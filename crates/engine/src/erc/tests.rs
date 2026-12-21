@@ -19,12 +19,25 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
     assert_eq!(
         ids,
-        ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "reference_designators", "multi_unit_consistency"]
+        [
+            "no_connect",
+            "bus",
+            "hierarchy_pairing",
+            "undriven_input",
+            "multiply_driven",
+            "pin_conflict",
+            "voltage_rating",
+            "reference_designators",
+            "multi_unit_consistency",
+        ]
     );
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
     assert_eq!(rules()[1].title, "Bus names and entries");
     assert_eq!(rules()[2].title, "Unmatched hierarchical labels");
-    assert_eq!(rules()[5].title, "Duplicate and unannotated references");
+    assert_eq!(rules()[5].title, "Pin-type and interface conflicts");
+    assert_eq!(rules()[6].title, "Voltage ratings");
+    assert_eq!(rules()[7].title, "Duplicate and unannotated references");
+    assert_eq!(rules()[8].title, "Multi-unit consistency");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
@@ -42,11 +55,18 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert!(!report.rules[3].truncated);
     assert_eq!(report.rules[4].title, "Conflicting drivers");
     assert_eq!(report.rules[4].total_findings, 0);
+    assert_eq!(report.rules[5].title, rules()[5].title);
     assert_eq!(report.rules[5].total_findings, 0);
     assert!(!report.rules[5].truncated);
-    assert_eq!(rules()[6].title, "Multi-unit consistency");
+    assert_eq!(report.rules[6].title, rules()[6].title);
     assert_eq!(report.rules[6].total_findings, 0);
     assert!(!report.rules[6].truncated);
+    assert_eq!(report.rules[7].title, rules()[7].title);
+    assert_eq!(report.rules[7].total_findings, 0);
+    assert!(!report.rules[7].truncated);
+    assert_eq!(report.rules[8].title, rules()[8].title);
+    assert_eq!(report.rules[8].total_findings, 0);
+    assert!(!report.rules[8].truncated);
     assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
@@ -64,6 +84,23 @@ fn runs_on_one_revision_are_byte_identical() {
     assert_eq!(ran, again);
     let reply: Value = serde_json::from_slice(&ran).unwrap();
     assert_eq!(serde_json::to_vec(&reply["erc_report"]).unwrap(), serde_json::to_vec(&serde_json::from_slice::<Value>(&first).unwrap()).unwrap());
+}
+
+/// Oversized details outside the conflict rule must also fit the complete frame.
+#[test]
+fn erc_budget_counts_escaped_strings_and_retains_totals_across_detail_lists() {
+    let s = stub();
+    let mut report = run(s.project().unwrap(), s.revision());
+    if let RuleResult::NoConnectCheck(check) = &mut report.rules[0].result {
+        check.findings[0].key = "\n".repeat(budget::MAX_FRAME_BYTES / 2);
+    }
+    budget::fit(&mut report, budget::MAX_FRAME_BYTES);
+    let check = report.no_connect().unwrap();
+    assert!(check.truncated && report.rules[0].truncated);
+    assert!(check.findings.is_empty() && check.wire_findings.is_empty());
+    assert_eq!((check.total_findings, report.rules[0].total_findings, report.total_findings), (2, 2, 2));
+    let frame = json!({"result": budget::current(&report)});
+    assert!(serde_json::to_vec(&frame).unwrap().len() <= budget::MAX_FRAME_BYTES);
 }
 
 /// Findings in the ERC report keep the keys the focused check has always produced:
@@ -634,7 +671,7 @@ fn reference_designator_report_truncates_at_max_findings_with_exact_total() {
         parts.insert(i, part);
     }
     let report = run(&project, s.revision());
-    let rule_run = &report.rules[5];
+    let rule_run = &report.rules[7];
     assert_eq!(rule_run.rule, REFERENCE_DESIGNATORS.id);
     assert_eq!(rule_run.total_findings, count);
     assert!(rule_run.truncated);
@@ -642,6 +679,56 @@ fn reference_designator_report_truncates_at_max_findings_with_exact_total() {
     assert_eq!(refs.total_findings, count);
     assert_eq!(refs.findings.len(), references::MAX_FINDINGS);
     assert!(refs.truncated);
+}
+
+/// A 24-claimant duplicate group would exceed the 256-byte waiver key limit if every part ID
+/// were concatenated; its bounded fingerprint key passes waiver validation, keeps all 24 part
+/// IDs on the finding, and round-trips through `schematic.waive_erc_finding`.
+#[test]
+fn large_duplicate_reference_group_waives_with_bounded_key() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    for i in 0..24i64 {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":i * 25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let mut project = s.project().unwrap().clone();
+    let expected_ids: Vec<String> = Arc::make_mut(&mut project.components)
+        .values_mut()
+        .map(|part| {
+            part.reference = "R1".to_owned();
+            part.id()
+        })
+        .collect();
+    s.open_snapshot(Arc::new(project));
+
+    let before = run(s.project().unwrap(), s.revision());
+    let refs = before.reference_designators().unwrap();
+    assert_eq!(refs.total_findings, 1);
+    let dup = &refs.findings[0];
+    assert_eq!(dup.rule, references::DUPLICATE_REFERENCE);
+    assert_eq!(dup.reference, "R1");
+    assert_eq!(dup.parts, expected_ids);
+    assert!(dup.key.starts_with("duplicate_reference/#"));
+    assert!(dup.key.len() <= waivers::MAX_KEY_LEN);
+    assert!(waivers::valid_finding(&json!({"key":dup.key})));
+    assert_eq!(dup.key, run(s.project().unwrap(), s.revision()).reference_designators().unwrap().findings[0].key);
+
+    s.apply(waivers::WAIVE, &json!({"finding":{"key":dup.key},"reason":"Intentional parallel group","expected_revision":s.revision()})).unwrap();
+
+    let after = run(s.project().unwrap(), s.revision());
+    let after_refs = after.reference_designators().unwrap();
+    assert_eq!(after_refs.total_findings, 0);
+    assert!(after_refs.findings.is_empty());
+    assert!(after.stale_waivers.is_empty());
+    assert_eq!(after.waived.len(), 1);
+    let waived = &after.waived[0];
+    assert_eq!(waived.id.key, dup.key);
+    assert_eq!(waived.reason, "Intentional parallel group");
+    let waivers::Finding::ReferenceDesignators(ref waived_finding) = waived.finding else { panic!("expected reference designators finding") };
+    assert_eq!(waived_finding.key, dup.key);
+    assert_eq!(waived_finding.reference, "R1");
+    assert_eq!(waived_finding.parts, expected_ids);
+    assert_eq!(waived_finding.appearances.len(), 24);
 }
 
 /// Reopen a snapshot with its lazy `named_graph` cache cleared, matching a freshly opened file.
@@ -746,6 +833,47 @@ fn scaled_labeled_project(sheets: usize, tiles_per_sheet: usize, with_wires_and_
     let mut cold = Session::default();
     cold.open_snapshot(Arc::new(project));
     cold
+}
+
+/// A full sheet of coincident markers needs one contact star, not a clique.
+#[test]
+fn cold_coincident_labels_match_sync_topology_in_linear_batches() {
+    use crate::schematic::WireEndpoint;
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    for i in 0..256 {
+        session
+            .apply(crate::net_labels::ADD, &json!({"name":format!("N{i}"),"style":"local","x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
+            .unwrap();
+    }
+    let cold = cold_session(&session);
+    let project = cold.snapshot().unwrap();
+    let mut batch = Batch::default();
+    let mut future = std::pin::pin!(project.build_topology_batched(None, &mut batch));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut polls = 0;
+    let graph = loop {
+        polls += 1;
+        // Allow 32 batched items per label plus the sheet pause and final poll.
+        assert!(polls <= 2 + 32 * 256 / 64, "coincident contacts must not expand pairwise");
+        if let Poll::Ready(graph) = future.as_mut().poll(&mut cx) {
+            break graph;
+        }
+    };
+    assert!(polls > 2);
+    assert!(project.named_graph.get().is_none());
+    let sync = project.build_net_topology(None);
+    assert_eq!(graph.nets.len(), 1);
+    for label in project.net_labels() {
+        let end = WireEndpoint::NetLabel(label.id);
+        assert_eq!(graph.net_index_for_endpoint(end), Some(0));
+        assert_eq!(graph.net_index_for_endpoint(end), sync.net_index_for_endpoint(end));
+    }
 }
 
 /// Cold named-graph preparation builds in resumable batches, cancels without touching the
@@ -1325,7 +1453,7 @@ fn multi_unit_consistency_report_truncates_at_max_findings_with_exact_total() {
         parts.insert(second.ordinal, second);
     }
     let report = run(&project, s.revision());
-    let rule_run = &report.rules[6];
+    let rule_run = &report.rules[8];
     assert_eq!(rule_run.rule, MULTI_UNIT_CONSISTENCY.id);
     assert_eq!(rule_run.total_findings, count);
     assert!(rule_run.truncated);
