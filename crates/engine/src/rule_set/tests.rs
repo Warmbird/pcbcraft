@@ -420,7 +420,10 @@ fn looser_board_limits_are_kept_unless_applied() {
 
     let review = import(&mut session, &document, json!({"apply_looser_limits":true}));
     assert!(rows(&review, "kept").is_empty());
-    assert_eq!(reasons(&review, "changed"), ["clearance_nm", "max_via_drill_nm", "hole_to_copper_nm", "min_mask_sliver_nm", "min_plane_web_nm", "parallel_runs"]);
+    assert_eq!(
+        reasons(&review, "changed"),
+        ["clearance_nm", "max_via_drill_nm", "hole_to_copper_nm", "min_mask_sliver_nm", "min_plane_web_nm", "parallel_runs"]
+    );
     let after = saved(&session);
     assert_eq!((after.values.clearance_nm, after.values.max_via_drill_nm), (200_000, 2_000_000));
     assert_eq!(after.planes, None);

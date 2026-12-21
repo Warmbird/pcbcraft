@@ -420,10 +420,7 @@ fn request_local_plane_perforation_waiver_uses_plane_rule_format() {
     // Older headers must refuse a `plane_perforation` waiver.
     for older in ["pcbcraft-board/97", "pcbcraft-board/98", "pcbcraft-board/99"] {
         let mut downgraded = saved.clone();
-        downgraded.insert(
-            path.clone(),
-            text.replace(crate::persistence::PLANE_RULE_BOARD_FORMAT, older).into_bytes(),
-        );
+        downgraded.insert(path.clone(), text.replace(crate::persistence::PLANE_RULE_BOARD_FORMAT, older).into_bytes());
         let err = decode_documents(&downgraded).err().unwrap();
         assert!(err.contains(crate::persistence::PLANE_RULE_BOARD_FORMAT), "{older}: {err}");
     }
