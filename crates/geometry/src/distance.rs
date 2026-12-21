@@ -112,11 +112,7 @@ pub fn horizontal_minimum(subject: Geometry<'_>, reference: Geometry<'_>) -> Res
 /// Returns [`ErrorCode::InvalidParams`] if `vertical_gap_nm` is negative, the kernel error for
 /// unavailable tessellation, or an operation failure for empty/degenerate meshes or exceeding the
 /// 2,000,000 triangle-pair budget.
-pub fn horizontal_minimum_within_vertical_gap(
-    subject: Geometry<'_>,
-    reference: Geometry<'_>,
-    vertical_gap_nm: i64,
-) -> Result<Option<Distance>> {
+pub fn horizontal_minimum_within_vertical_gap(subject: Geometry<'_>, reference: Geometry<'_>, vertical_gap_nm: i64) -> Result<Option<Distance>> {
     use Geometry::*;
     if vertical_gap_nm < 0 {
         return Err(GeometryError::new(ErrorCode::InvalidParams, "vertical_gap_nm must be non-negative"));
@@ -127,11 +123,8 @@ pub fn horizontal_minimum_within_vertical_gap(
         (Placed(a), Placed(b)) => match (a.block, b.block) {
             (Some(a), Some(b)) => {
                 let v_gap = self::vertical_gap_nm(&a, &b);
-                let vertically_clear = if vertical_gap_nm > 0 {
-                    v_gap >= vertical_gap_nm
-                } else {
-                    a.max_nm[2] < b.min_nm[2] || b.max_nm[2] < a.min_nm[2]
-                };
+                let vertically_clear =
+                    if vertical_gap_nm > 0 { v_gap >= vertical_gap_nm } else { a.max_nm[2] < b.min_nm[2] || b.max_nm[2] < a.min_nm[2] };
                 if vertically_clear { Ok(None) } else { Ok(Some(blocks_horizontal(a, b))) }
             }
             _ => {

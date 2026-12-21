@@ -716,9 +716,7 @@ fn component_clearance_isolates_library_assets_by_model_record_reference() {
         assert_eq!(ms[avail_idx].1, "bound", "available_first={available_first}, states={ms:?}");
         assert_eq!(ms[unavail_idx].1, "geometry_unavailable", "available_first={available_first}, states={ms:?}");
 
-        let reply = session
-            .execute(CHECK_COMPONENT_CLEARANCE, &json!({"min_clearance_nm": 500_000, "max_height_nm": 100_000_000}))
-            .unwrap();
+        let reply = session.execute(CHECK_COMPONENT_CLEARANCE, &json!({"min_clearance_nm": 500_000, "max_height_nm": 100_000_000})).unwrap();
         let cc = &reply["component_clearance"];
         assert_eq!(cc["checked_pairs"], 1, "available_first={available_first}: {cc}");
         assert_eq!(cc["counts"]["missing"], 1, "available_first={available_first}: {cc}");

@@ -210,10 +210,7 @@ fn horizontal_within_vertical_gap_handles_hollow_enclosure_and_sloped_faces() {
     // At any single x their vertical separation is 2 mm, so with vertical_gap_nm = 1 mm,
     // the minimum horizontal distance with |z1 - z2| <= 1 mm is 1 mm (e.g. x1=1,z1=1 vs x2=0,z2=2).
     let slope_a = substrate::BoardMesh { positions_nm: vec![[0, 0, 0], [10 * MM, 0, 10 * MM], [0, MM, 0]], triangles: vec![[0, 1, 2]] };
-    let slope_b = substrate::BoardMesh {
-        positions_nm: vec![[0, 0, 2 * MM], [10 * MM, 0, 12 * MM], [0, MM, 2 * MM]],
-        triangles: vec![[0, 1, 2]],
-    };
+    let slope_b = substrate::BoardMesh { positions_nm: vec![[0, 0, 2 * MM], [10 * MM, 0, 12 * MM], [0, MM, 2 * MM]], triangles: vec![[0, 1, 2]] };
     let sloped = mesh::estimate_horizontal_within_vertical_gap(&slope_a, &slope_b, MM).unwrap().unwrap();
     assert_eq!(sloped.distance_nm, MM);
 

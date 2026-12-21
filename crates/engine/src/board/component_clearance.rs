@@ -694,12 +694,11 @@ fn evaluate_body_pair(a: &Body, b: &Body, rule: ComponentClearanceRule) -> PairO
                             } else {
                                 let local_v_gap = mhb.on_subject_nm[2].abs_diff(mhb.on_reference_nm[2]).min(i64::MAX as u64) as i64;
                                 let z_disjoint_or_touching = bbox_a.max_nm[2] <= bbox_b.min_nm[2] || bbox_b.max_nm[2] <= bbox_a.min_nm[2];
-                                let required_nm =
-                                    if mhb.distance_nm == 0 && (z_disjoint_or_touching || local_v_gap > 0) {
-                                        vertical_gap_nm
-                                    } else {
-                                        rule.min_clearance_nm
-                                    };
+                                let required_nm = if mhb.distance_nm == 0 && (z_disjoint_or_touching || local_v_gap > 0) {
+                                    vertical_gap_nm
+                                } else {
+                                    rule.min_clearance_nm
+                                };
                                 PairOutcome::ApproximateViolation {
                                     distance_nm: m3d.distance_nm,
                                     horizontal_distance_nm: mhb.distance_nm,
@@ -1153,11 +1152,7 @@ fn capture_component_geometry(project: &Project, catalog: &Catalog, footprint_id
                     Ok(pose) => pose,
                     Err(reason) => return CapturedGeometry::Missing(reason),
                 };
-                let key = AssetKey {
-                    library_ref: None,
-                    sha256: item.record.geometry.sha256.clone(),
-                    size_bytes: item.record.geometry.size_bytes,
-                };
+                let key = AssetKey { library_ref: None, sha256: item.record.geometry.sha256.clone(), size_bytes: item.record.geometry.size_bytes };
                 let source = if item.embedded { AssetSource::Embedded(item.bytes.clone()) } else { AssetSource::Linked(item.bytes.clone()) };
                 sources.push(CapturedBodySource { key, source, world_pose });
             }
@@ -1977,21 +1972,15 @@ mod tests {
         let reference = ReferenceIdentity { id: "hollow-enclosure".into(), name: Some("Hollow Enclosure".into()) };
 
         let report = board
-            .check_reference_clearance(
-                rule,
-                reference,
-                ComponentGeometry::Bodies(&enclosure),
-                ComponentGeometry::Bodies(&board_body),
-                |_, id| {
-                    if id == ids[0] {
-                        ComponentGeometry::Bodies(&clear_comp)
-                    } else if id == ids[1] {
-                        ComponentGeometry::Bodies(&near_wall)
-                    } else {
-                        ComponentGeometry::Bodies(&near_floor)
-                    }
-                },
-            )
+            .check_reference_clearance(rule, reference, ComponentGeometry::Bodies(&enclosure), ComponentGeometry::Bodies(&board_body), |_, id| {
+                if id == ids[0] {
+                    ComponentGeometry::Bodies(&clear_comp)
+                } else if id == ids[1] {
+                    ComponentGeometry::Bodies(&near_wall)
+                } else {
+                    ComponentGeometry::Bodies(&near_floor)
+                }
+            })
             .unwrap();
         assert_eq!(report.checked_pairs, 4);
         assert_eq!(report.counts.get(&PairOutcomeKind::ApproximateClear), Some(&2), "{report:?}");
@@ -2015,10 +2004,7 @@ mod tests {
             report.findings[2].outcome
         );
         assert!(
-            matches!(
-                report.findings[3].outcome,
-                PairOutcome::ApproximateViolation { horizontal_distance_nm: 0, required_nm: 1_000_000, .. }
-            ),
+            matches!(report.findings[3].outcome, PairOutcome::ApproximateViolation { horizontal_distance_nm: 0, required_nm: 1_000_000, .. }),
             "component 0.4 mm above floor must fail vertical gap: {:?}",
             report.findings[3].outcome
         );

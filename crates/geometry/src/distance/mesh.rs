@@ -373,8 +373,7 @@ impl BestHorizontal {
                     for k in 1..(poly.len() - 1) {
                         let h1 = poly[k];
                         let h2 = poly[k + 1];
-                        let area2 =
-                            cross2([h1.diff[0] - h0.diff[0], h1.diff[1] - h0.diff[1]], [h2.diff[0] - h0.diff[0], h2.diff[1] - h0.diff[1]]);
+                        let area2 = cross2([h1.diff[0] - h0.diff[0], h1.diff[1] - h0.diff[1]], [h2.diff[0] - h0.diff[0], h2.diff[1] - h0.diff[1]]);
                         if area2 <= 0. {
                             continue;
                         }
