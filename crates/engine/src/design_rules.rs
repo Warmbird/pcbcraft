@@ -458,11 +458,7 @@ impl Record {
     /// The oldest vocabulary that expresses this record's rules and sets, or `None` when empty.
     pub(crate) fn content_format(&self) -> Option<&'static str> {
         let has_sets = self.sets.as_ref().is_some_and(|sets| !sets.is_empty());
-        if self.rules.is_empty() && !has_sets {
-            None
-        } else {
-            Some(catalog_format(&self.rules, has_sets))
-        }
+        if self.rules.is_empty() && !has_sets { None } else { Some(catalog_format(&self.rules, has_sets)) }
     }
 }
 
