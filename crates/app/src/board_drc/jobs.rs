@@ -132,6 +132,28 @@ impl Work for pcbcraft_engine::board::model_states::Job {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl Work for pcbcraft_engine::board::component_clearance::Job {
+    type Output = pcbcraft_engine::board::component_clearance::Report;
+    type Source = CheckSource;
+
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    fn step(&mut self, _budget: usize) -> bool {
+        self.step()
+    }
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_report())
+    }
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.cancellation())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Work for pcbcraft_engine::library::model_align::Job {
     type Output = Result<serde_json::Value, pcbcraft_engine::CommandError>;
     type Source = pcbcraft_engine::library::model_align::Source;

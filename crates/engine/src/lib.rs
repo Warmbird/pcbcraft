@@ -83,6 +83,7 @@ pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_
 pub use board::drc::CHECK_DESIGN;
 pub use board::fabrication::{EXPORT_FABRICATION, INSPECT_PAD_OPENINGS};
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
+pub use board::component_clearance::CHECK_COMPONENT_CLEARANCE;
 pub use board::height::CHECK_HEIGHTS;
 pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
@@ -581,6 +582,8 @@ enum ParamKind {
     /// Schematic snap spacing for arranging symbols, within the editor's grid range.
     SchematicGrid,
     BoardSide,
+    ComponentClearanceScope,
+    ComponentClearanceVerticalMode,
     HeightArea,
     InstalledHeights,
     RuleLength,
@@ -1111,6 +1114,16 @@ impl ParamKind {
             Self::SymbolSpan => json!({"type":"integer","minimum":0,"maximum":2 * MAX_CENTER_NM}),
             Self::SchematicGrid => json!({"type":"integer","minimum":schematic::align::MIN_GRID_NM,"maximum":schematic::align::MAX_GRID_NM}),
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
+            Self::ComponentClearanceScope => json!({
+                "type":"object",
+                "properties":{
+                    "group":Self::ClassId.schema(),
+                    "area":Self::HeightArea.schema(),
+                    "side":Self::BoardSide.schema()
+                },
+                "additionalProperties":false
+            }),
+            Self::ComponentClearanceVerticalMode => json!({"type":"string","enum":["finite","infinite"]}),
             Self::BoardRules => board::rules::schema(),
             Self::ImpedanceTopology => json!({"type":"string","enum":board::impedance::Topology::ALL}),
             Self::ImpedanceMode => json!({"type":"string","enum":board::impedance::CalculationMode::ALL}),
@@ -2296,6 +2309,8 @@ impl ParamKind {
             Self::HoleDrillMax if value.as_i64().is_some_and(|n| (1..=board::rules::MAX_HOLE_DRILL_NM).contains(&n)) => Ok(()),
             Self::HoleDrillMax => Err("must be a hole drill maximum from 1 to 100000000 nanometers"),
             Self::HeightArea => board::height::validate_area(value),
+            Self::ComponentClearanceScope => board::component_clearance::validate_scope(value),
+            Self::ComponentClearanceVerticalMode => board::component_clearance::validate_vertical_mode(value),
             Self::InstalledHeights => board::height::validate_heights(value),
             Self::CopperGap if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::CopperGap => Err("must be a length above 0, within the board coordinate range; the tracks may not touch"),
@@ -5194,6 +5209,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     part_instances::fields::COMMAND,
     part_instances::table::COMMAND,
     board::model_states::COMMAND,
+    board::component_clearance::COMMAND,
     library::model_align::COMMANDS[0],
     library::model_align::COMMANDS[1],
     library::model_align::COMMANDS[2],
@@ -9900,6 +9916,7 @@ impl Session {
             | COPY_BLOCK_LAYOUT
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
+            | CHECK_COMPONENT_CLEARANCE
             | CHECK_HEIGHTS
             | board::drc::capability::CHECK_CAPABILITY
             | REFILL_ZONES
@@ -10584,6 +10601,9 @@ impl Session {
         // Returns its own report; running it through apply too would read every model twice.
         if id == board::model_states::INSPECT_MODEL_STATES {
             return self.inspect_model_states(params);
+        }
+        if id == CHECK_COMPONENT_CLEARANCE {
+            return self.component_clearance_check(params);
         }
         if matches!(id, library::model_align::ALIGN_FACE | library::model_align::ALIGN_TWO_POINTS | library::model_align::ALIGN_AUTO) {
             self.validate_project_command(id, params)?;
@@ -11396,6 +11416,7 @@ impl Session {
                 INSPECT_LAYER_GROUPS
                     | SET_OUTPUT_RECIPE
                     | CHECK_ASSEMBLY
+                    | CHECK_COMPONENT_CLEARANCE
                     | CHECK_HEIGHTS
                     | board::drc::capability::CHECK_CAPABILITY
                     | EXPORT_FABRICATION
@@ -11511,6 +11532,7 @@ impl Session {
                 | COPY_BLOCK_LAYOUT
                 | CHECK_DESIGN
                 | CHECK_ASSEMBLY
+                | CHECK_COMPONENT_CLEARANCE
                 | CHECK_HEIGHTS
                 | board::drc::capability::CHECK_CAPABILITY
                 | REFILL_ZONES
@@ -12236,6 +12258,9 @@ impl Session {
             }
             board::model_states::INSPECT_MODEL_STATES => {
                 self.inspect_model_states(params)?;
+            }
+            CHECK_COMPONENT_CLEARANCE => {
+                self.component_clearance_check(params)?;
             }
             library::model_align::ALIGN_FACE | library::model_align::ALIGN_TWO_POINTS | library::model_align::ALIGN_AUTO => {
                 library::model_align::execute(self, id, params)?;

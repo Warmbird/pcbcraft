@@ -946,6 +946,7 @@ fn board_cases(coverage: &mut Coverage) {
     coverage.run(
         &s,
         &[
+            ("pcb.check_component_clearance", Payload("component_clearance"), json!({"board":board,"min_clearance_nm":500_000})),
             ("pcb.check_heights", Payload("height_check"), json!({"board":board,"max_nm":2_000_000,"heights":{}})),
             ("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true})),
             ("pcb.export_test_points", Payload("test_points"), json!({"board":board,"purpose":"assembly"})),

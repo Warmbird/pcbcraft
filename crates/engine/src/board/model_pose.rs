@@ -114,7 +114,7 @@ pub fn imported_model_to_footprint_transform(alignment: Option<&Alignment>, scal
 
 /// Compose the world pose in `board/1` using [`component_pose`], applying KiCad's bottom-side
 /// 180° Z reconciliation when `kicad_rotation` is true (matching the 3D render workspace).
-fn placement_world_pose(position: Point, rotation: u16, bottom: bool, thickness_nm: i64, local: &Transform, kicad_rotation: bool) -> Transform {
+pub(crate) fn placement_world_pose(position: Point, rotation: u16, bottom: bool, thickness_nm: i64, local: &Transform, kicad_rotation: bool) -> Transform {
     let eff_rotation = if kicad_rotation && bottom { (rotation % 360 + 180) % 360 } else { rotation };
     component_pose(position, eff_rotation, bottom, thickness_nm, local)
 }

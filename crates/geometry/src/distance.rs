@@ -51,7 +51,7 @@ pub fn against_reference<'a, Id: Copy>(
     subjects.into_iter().map(move |(id, subject)| (id, reference_id, minimum(subject, reference)))
 }
 
-/// Compare two placed bodies. Missing takes precedence over unsupported.
+/// Compare two placed bodies in 3D. Missing takes precedence over unsupported.
 ///
 /// # Errors
 /// Returns the kernel error for unavailable tessellation or an operation failure for
@@ -71,6 +71,41 @@ pub fn minimum(subject: Geometry<'_>, reference: Geometry<'_>) -> Result<Distanc
             }
         },
     }
+}
+
+/// Compare two placed bodies horizontally (projected onto the board XY plane, i.e. an infinite
+/// vertical check that ignores Z separation). Missing takes precedence over unsupported.
+///
+/// The returned witness points keep each body's actual Z coordinate in the board/1 frame while
+/// `distance_nm` is the horizontal XY separation. Only construction-proven rectangular stock gets
+/// an analytic result; tessellated bodies always return [`Distance::Approximate`].
+///
+/// # Errors
+/// Returns the kernel error for unavailable tessellation or an operation failure for
+/// empty or degenerate meshes. Exceeding the 2,000,000 triangle-pair budget returns
+/// [`ErrorCode::OperationFailed`] with [`GeometryError::is_size_limit`] set. No partial result.
+pub fn horizontal_minimum(subject: Geometry<'_>, reference: Geometry<'_>) -> Result<Distance> {
+    use Geometry::*;
+    match (subject, reference) {
+        (Missing, _) | (_, Missing) => Ok(Distance::Missing),
+        (Unsupported, _) | (_, Unsupported) => Ok(Distance::Unsupported),
+        (Placed(a), Placed(b)) => match (a.block, b.block) {
+            (Some(a), Some(b)) => Ok(blocks_horizontal(a, b)),
+            _ => {
+                let a = substrate::tessellate(a, 10_000)?;
+                let b = substrate::tessellate(b, 10_000)?;
+                mesh::estimate_horizontal(&a, &b).map(Distance::Approximate)
+            }
+        },
+    }
+}
+
+/// Exact vertical (Z) separation between two axis-aligned boxes in board nanometres.
+/// Returns `0` when the Z intervals touch or overlap.
+pub fn vertical_gap_nm(a: &BoundingBox, b: &BoundingBox) -> i64 {
+    let low = i128::from(a.min_nm[2].max(b.min_nm[2]));
+    let high = i128::from(a.max_nm[2].min(b.max_nm[2]));
+    (low - high).clamp(0, i128::from(i64::MAX)) as i64
 }
 
 // Only signed permutations and integer translations preserve the exact block representation.
@@ -104,6 +139,33 @@ fn blocks(a: BoundingBox, b: BoundingBox) -> Distance {
         m.on_reference_nm[i] = low.min(b.max_nm[i]);
         squared += i128::from((low - high).max(0)).pow(2);
     }
+    let floor = squared.isqrt();
+    m.distance_nm = (floor + i128::from(squared - floor * floor > floor)) as i64;
+    let relation = if squared > 0 {
+        Relation::Separated
+    } else if touching {
+        Relation::Touching
+    } else {
+        Relation::Penetrating
+    };
+    Distance::Analytic(m, relation)
+}
+
+fn blocks_horizontal(a: BoundingBox, b: BoundingBox) -> Distance {
+    let mut m = Measurement { distance_nm: 0, on_subject_nm: [0; 3], on_reference_nm: [0; 3] };
+    let mut squared = 0_i128;
+    let mut touching = false;
+    for i in 0..2 {
+        let low = a.min_nm[i].max(b.min_nm[i]);
+        let high = a.max_nm[i].min(b.max_nm[i]);
+        touching |= low == high;
+        m.on_subject_nm[i] = low.min(a.max_nm[i]);
+        m.on_reference_nm[i] = low.min(b.max_nm[i]);
+        squared += i128::from((low - high).max(0)).pow(2);
+    }
+    let low_z = a.min_nm[2].max(b.min_nm[2]);
+    m.on_subject_nm[2] = low_z.min(a.max_nm[2]);
+    m.on_reference_nm[2] = low_z.min(b.max_nm[2]);
     let floor = squared.isqrt();
     m.distance_nm = (floor + i128::from(squared - floor * floor > floor)) as i64;
     let relation = if squared > 0 {

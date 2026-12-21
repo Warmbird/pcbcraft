@@ -20,6 +20,7 @@ pub mod class_rules;
 pub mod class_thermal;
 pub mod clearance;
 pub mod clipboard;
+pub mod component_clearance;
 pub mod compound_pad;
 pub mod correspondence;
 mod cutouts;

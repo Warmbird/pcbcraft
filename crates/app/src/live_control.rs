@@ -15,7 +15,7 @@ use craft_control::loopback::{AcceptedPeer, Listener, Token};
 use pcbcraft_engine::{
     APPLY_FOOTPRINT_REVISION, CommandError, Session,
     board::{
-        drc,
+        component_clearance, drc,
         matching_groups::{self, MatchingGroupEditJob, PreparedMatchingGroupEdit},
         model_states, reference_check,
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
@@ -452,6 +452,7 @@ enum CheckKind {
     Design,
     Reference,
     Models,
+    ComponentClearance,
 }
 
 impl CheckKind {
@@ -464,6 +465,7 @@ impl CheckKind {
             pcbcraft_engine::CHECK_DESIGN => Some(Self::Design),
             reference_check::CHECK => Some(Self::Reference),
             model_states::INSPECT_MODEL_STATES => Some(Self::Models),
+            component_clearance::CHECK_COMPONENT_CLEARANCE => Some(Self::ComponentClearance),
             _ => None,
         }
     }
@@ -474,6 +476,7 @@ impl CheckKind {
             Self::Design => pcbcraft_engine::CHECK_DESIGN,
             Self::Reference => reference_check::CHECK,
             Self::Models => model_states::INSPECT_MODEL_STATES,
+            Self::ComponentClearance => component_clearance::CHECK_COMPONENT_CLEARANCE,
         }
     }
 
@@ -483,6 +486,7 @@ impl CheckKind {
             Self::Design => "Design check",
             Self::Reference => "Reference copper check",
             Self::Models => "Model state check",
+            Self::ComponentClearance => "Component clearance check",
         }
     }
 
@@ -495,6 +499,9 @@ impl CheckKind {
             }
             Self::Reference => session.reference_check_job(params).map(|job| RemoteCheckJob::Reference(Box::new(job))),
             Self::Models => session.model_states_job(params).map(|job| RemoteCheckJob::Models(Box::new(job))),
+            Self::ComponentClearance => {
+                session.component_clearance_job(params).map(|job| RemoteCheckJob::ComponentClearance(Box::new(job)))
+            }
         }
     }
 }
@@ -733,12 +740,14 @@ enum RemoteCheckJob {
     Design(Box<drc::CheckJob>),
     Reference(Box<reference_check::Job>),
     Models(Box<model_states::Job>),
+    ComponentClearance(Box<component_clearance::Job>),
 }
 
 enum RemoteCheckReport {
     Design(Box<drc::Report>),
     Reference(reference_check::Report),
     Models(model_states::Report),
+    ComponentClearance(component_clearance::Report),
 }
 
 impl RemoteCheckReport {
@@ -748,6 +757,7 @@ impl RemoteCheckReport {
             Self::Design(report) => json!({"revision":source.revision(),"design_check":report.as_ref()}),
             Self::Reference(report) => report.reply(source),
             Self::Models(report) => report.reply(source),
+            Self::ComponentClearance(report) => report.reply(source),
         }
     }
 }
@@ -762,6 +772,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::source(job.as_ref()),
             Self::Reference(job) => Work::source(job.as_ref()),
             Self::Models(job) => Work::source(job.as_ref()),
+            Self::ComponentClearance(job) => Work::source(job.as_ref()),
         }
     }
 
@@ -771,6 +782,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::progress(job.as_ref()),
             Self::Reference(job) => Work::progress(job.as_ref()),
             Self::Models(job) => Work::progress(job.as_ref()),
+            Self::ComponentClearance(job) => Work::progress(job.as_ref()),
         }
     }
 
@@ -780,6 +792,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::step(job.as_mut(), budget),
             Self::Reference(job) => Work::step(job.as_mut(), budget),
             Self::Models(job) => Work::step(job.as_mut(), budget),
+            Self::ComponentClearance(job) => Work::step(job.as_mut(), budget),
         }
     }
 
@@ -789,6 +802,9 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::take_output(job.as_mut()).map(|report| report.map(|report| RemoteCheckReport::Design(Box::new(report)))),
             Self::Reference(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Reference)),
             Self::Models(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Models)),
+            Self::ComponentClearance(job) => {
+                Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::ComponentClearance))
+            }
         }
     }
 
@@ -798,6 +814,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::cancellation(job.as_ref()),
             Self::Reference(job) => Work::cancellation(job.as_ref()),
             Self::Models(job) => Work::cancellation(job.as_ref()),
+            Self::ComponentClearance(job) => Work::cancellation(job.as_ref()),
         }
     }
 }
