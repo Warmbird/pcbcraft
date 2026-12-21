@@ -13,8 +13,8 @@
 
 use super::{
     model_pose::{
-        PayloadFault, SelectedFootprintModel, embedded_payload, imported_model_to_footprint_transform, model_to_footprint_transform,
-        placement_world_pose, select_footprint_model,
+        ImportedBodyFault, PayloadFault, SelectedFootprintModel, embedded_payload, imported_model_to_footprint_transform, inspect_imported_bodies,
+        model_to_footprint_transform, placement_world_pose, select_footprint_model,
     },
     setup::Side,
     view::{BoardTarget, BoardView},
@@ -300,6 +300,49 @@ impl Report {
     }
 }
 
+/// Stable caller-supplied identity of a read-only mechanical reference (such as an enclosure).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReferenceIdentity {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Stable board-order identity of a subject checked against a read-only mechanical reference.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReferenceSubjectIdentity {
+    Board { board: BoardTarget },
+    Component(ComponentIdentity),
+}
+
+/// One deterministic clearance result between the board or a scoped component and a reference.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReferenceClearanceFinding {
+    pub subject: ReferenceSubjectIdentity,
+    pub reference: ReferenceIdentity,
+    #[serde(flatten)]
+    pub outcome: PairOutcome,
+}
+
+/// Complete, deterministic clearance report comparing the board solid and scoped components
+/// against one read-only mechanical reference.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReferenceReport {
+    pub board: BoardTarget,
+    pub reference: ReferenceIdentity,
+    pub min_clearance_nm: i64,
+    pub vertical: VerticalMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_height_nm: Option<u64>,
+    pub checked_pairs: usize,
+    pub skipped_no_body_components: usize,
+    pub counts: BTreeMap<PairOutcomeKind, usize>,
+    pub findings: Vec<ReferenceClearanceFinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height_checks: Option<Vec<ComponentHeightFinding>>,
+}
+
 #[derive(Deserialize)]
 struct AreaParam {
     min: Point,
@@ -491,8 +534,18 @@ impl OwnedGeometry {
     }
 }
 
+fn horizontal_distance_sq(m: Measurement) -> i128 {
+    let dx = i128::from(m.on_subject_nm[0]) - i128::from(m.on_reference_nm[0]);
+    let dy = i128::from(m.on_subject_nm[1]) - i128::from(m.on_reference_nm[1]);
+    dx * dx + dy * dy
+}
+
 fn horizontal_clear_analytic(m: Measurement, rel: Relation, min_clearance_nm: i64) -> bool {
-    (rel == Relation::Separated && m.distance_nm >= min_clearance_nm) || (min_clearance_nm == 0 && rel != Relation::Penetrating)
+    if min_clearance_nm == 0 {
+        return rel != Relation::Penetrating;
+    }
+    let min = i128::from(min_clearance_nm);
+    rel == Relation::Separated && horizontal_distance_sq(m) >= min * min
 }
 
 fn vertical_clear_analytic(a: &BoundingBox, b: &BoundingBox, v_gap: i64, vertical_gap_nm: i64) -> bool {
@@ -652,60 +705,7 @@ fn evaluate_component_pair(
     second_geom: ComponentGeometry<'_>,
     rule: ComponentClearanceRule,
 ) -> Option<PairOutcome> {
-    if matches!(first_geom, ComponentGeometry::NoBody) || matches!(second_geom, ComponentGeometry::NoBody) {
-        return None;
-    }
-
-    let missing_reason = |id: &ComponentIdentity, geom: ComponentGeometry<'_>| match geom {
-        ComponentGeometry::Missing(r) => Some(format!("{}: {r}", id.footprint)),
-        ComponentGeometry::Bodies([]) => Some(format!("{}: no solid geometry", id.footprint)),
-        _ => None,
-    };
-    let unsupported_reason = |id: &ComponentIdentity, geom: ComponentGeometry<'_>| match geom {
-        ComponentGeometry::Unsupported(r) => Some(format!("{}: {r}", id.footprint)),
-        _ => None,
-    };
-
-    // Missing takes precedence over Unsupported, matching geometry::distance.
-    match (missing_reason(first_id, first_geom), missing_reason(second_id, second_geom)) {
-        (Some(a), Some(b)) => return Some(PairOutcome::Missing { reason: format!("{a}; {b}") }),
-        (Some(r), None) | (None, Some(r)) => return Some(PairOutcome::Missing { reason: r }),
-        (None, None) => {}
-    }
-    match (unsupported_reason(first_id, first_geom), unsupported_reason(second_id, second_geom)) {
-        (Some(a), Some(b)) => return Some(PairOutcome::Unsupported { reason: format!("{a}; {b}") }),
-        (Some(r), None) | (None, Some(r)) => return Some(PairOutcome::Unsupported { reason: r }),
-        (None, None) => {}
-    }
-
-    let (ComponentGeometry::Bodies(bodies_a), ComponentGeometry::Bodies(bodies_b)) = (first_geom, second_geom) else {
-        return None;
-    };
-
-    let mut worst: Option<PairOutcome> = None;
-    let mut any_approximate = false;
-    for a in bodies_a {
-        for b in bodies_b {
-            let candidate = evaluate_body_pair(a, b, rule);
-            if matches!(candidate, PairOutcome::ApproximateClear { .. } | PairOutcome::ApproximateViolation { .. }) {
-                any_approximate = true;
-            }
-            let replace = match &worst {
-                None => true,
-                Some(current) => outcome_rank(&candidate) < outcome_rank(current),
-            };
-            if replace {
-                worst = Some(candidate);
-            }
-        }
-    }
-    let mut result = worst?;
-    // A multi-body component with any mesh-estimated sub-body must never certify VerifiedClear.
-    if any_approximate && let PairOutcome::VerifiedClear { distance_nm, horizontal_distance_nm, vertical_gap_nm, on_first_nm, on_second_nm } = result
-    {
-        result = PairOutcome::ApproximateClear { distance_nm, horizontal_distance_nm, vertical_gap_nm, on_first_nm, on_second_nm };
-    }
-    Some(result)
+    evaluate_labeled_pair(&first_id.footprint, first_geom, &second_id.footprint, second_geom, rule, true, true)
 }
 
 fn evaluate_component_height(
@@ -804,6 +804,155 @@ fn build_report<'a>(
     })
 }
 
+fn evaluate_labeled_pair(
+    first_label: &str,
+    first_geom: ComponentGeometry<'_>,
+    second_label: &str,
+    second_geom: ComponentGeometry<'_>,
+    rule: ComponentClearanceRule,
+    skip_first_no_body: bool,
+    skip_second_no_body: bool,
+) -> Option<PairOutcome> {
+    if (skip_first_no_body && matches!(first_geom, ComponentGeometry::NoBody))
+        || (skip_second_no_body && matches!(second_geom, ComponentGeometry::NoBody))
+    {
+        return None;
+    }
+
+    let missing_reason = |label: &str, geom: ComponentGeometry<'_>| match geom {
+        ComponentGeometry::Missing(r) => Some(format!("{label}: {r}")),
+        ComponentGeometry::Bodies([]) | ComponentGeometry::NoBody => Some(format!("{label}: no solid geometry")),
+        ComponentGeometry::Bodies(_) | ComponentGeometry::Unsupported(_) => None,
+    };
+    let unsupported_reason = |label: &str, geom: ComponentGeometry<'_>| match geom {
+        ComponentGeometry::Unsupported(r) => Some(format!("{label}: {r}")),
+        _ => None,
+    };
+
+    // Missing takes precedence over Unsupported, matching geometry::distance.
+    match (missing_reason(first_label, first_geom), missing_reason(second_label, second_geom)) {
+        (Some(a), Some(b)) => return Some(PairOutcome::Missing { reason: format!("{a}; {b}") }),
+        (Some(r), None) | (None, Some(r)) => return Some(PairOutcome::Missing { reason: r }),
+        (None, None) => {}
+    }
+    match (unsupported_reason(first_label, first_geom), unsupported_reason(second_label, second_geom)) {
+        (Some(a), Some(b)) => return Some(PairOutcome::Unsupported { reason: format!("{a}; {b}") }),
+        (Some(r), None) | (None, Some(r)) => return Some(PairOutcome::Unsupported { reason: r }),
+        (None, None) => {}
+    }
+
+    let (ComponentGeometry::Bodies(bodies_a), ComponentGeometry::Bodies(bodies_b)) = (first_geom, second_geom) else {
+        return None;
+    };
+
+    let mut worst: Option<PairOutcome> = None;
+    let mut any_approximate = false;
+    for a in bodies_a {
+        for b in bodies_b {
+            let candidate = evaluate_body_pair(a, b, rule);
+            if matches!(candidate, PairOutcome::ApproximateClear { .. } | PairOutcome::ApproximateViolation { .. }) {
+                any_approximate = true;
+            }
+            let replace = match &worst {
+                None => true,
+                Some(current) => outcome_rank(&candidate) < outcome_rank(current),
+            };
+            if replace {
+                worst = Some(candidate);
+            }
+        }
+    }
+    let mut result = worst?;
+    if any_approximate && let PairOutcome::VerifiedClear { distance_nm, horizontal_distance_nm, vertical_gap_nm, on_first_nm, on_second_nm } = result
+    {
+        result = PairOutcome::ApproximateClear { distance_nm, horizontal_distance_nm, vertical_gap_nm, on_first_nm, on_second_nm };
+    }
+    Some(result)
+}
+
+fn select_reference_components(project: &Project, board: BoardView<'_>, rule: ComponentClearanceRule) -> Result<Vec<ComponentIdentity>, String> {
+    validate_rule_on_project(project, rule)?;
+    let mut components = Vec::new();
+    for footprint in board.footprint_ids() {
+        let placement = board.placement(&footprint).ok_or("unresolved component clearance placement")?;
+        let side = if placement.bottom { Side::Back } else { Side::Front };
+        let origin = Point { x_nm: placement.x_nm, y_nm: placement.y_nm };
+        let owner = placement.schematic_owner();
+        let in_first = scope_matches(project, rule.first, owner, origin, side);
+        let in_second = rule.second.is_some_and(|scope| scope_matches(project, scope, owner, origin, side));
+        if !in_first && !in_second {
+            continue;
+        }
+        if 1 + components.len() >= MAX_PAIRS {
+            return Err(format!("component clearance pair limit ({MAX_PAIRS}) exceeded"));
+        }
+        components.push(ComponentIdentity {
+            board: board.target,
+            footprint,
+            component: owner.map(|id| format!("component-{id}")),
+            reference: placement.reference_on(project).unwrap_or_default().to_owned(),
+            origin,
+            side,
+        });
+    }
+    Ok(components)
+}
+
+fn build_reference_report<'a>(
+    board: BoardTarget,
+    rule: ComponentClearanceRule,
+    (reference, reference_geometry): (ReferenceIdentity, ComponentGeometry<'a>),
+    board_geometry: ComponentGeometry<'a>,
+    components: &[ComponentIdentity],
+    geometries: &[ComponentGeometry<'a>],
+    declared_thickness_nm: Option<i64>,
+) -> ReferenceReport {
+    let mut findings = Vec::with_capacity(1 + components.len());
+    let mut counts = BTreeMap::new();
+    let skipped_no_body_components = geometries.iter().filter(|g| matches!(g, ComponentGeometry::NoBody)).count();
+
+    if let Some(outcome) = evaluate_labeled_pair("board", board_geometry, &reference.id, reference_geometry, rule, false, false) {
+        *counts.entry(outcome.kind()).or_default() += 1;
+        findings.push(ReferenceClearanceFinding { subject: ReferenceSubjectIdentity::Board { board }, reference: reference.clone(), outcome });
+    }
+
+    for (identity, &geom) in components.iter().zip(geometries.iter()) {
+        let Some(outcome) = evaluate_labeled_pair(&identity.footprint, geom, &reference.id, reference_geometry, rule, true, false) else {
+            continue;
+        };
+        *counts.entry(outcome.kind()).or_default() += 1;
+        findings.push(ReferenceClearanceFinding {
+            subject: ReferenceSubjectIdentity::Component(identity.clone()),
+            reference: reference.clone(),
+            outcome,
+        });
+    }
+
+    let height_checks = rule.max_height_nm.map(|max_height_nm| {
+        components
+            .iter()
+            .zip(geometries.iter())
+            .map(|(identity, &geom)| ComponentHeightFinding {
+                component: identity.clone(),
+                outcome: evaluate_component_height(identity, geom, max_height_nm, declared_thickness_nm),
+            })
+            .collect()
+    });
+
+    ReferenceReport {
+        board,
+        reference,
+        min_clearance_nm: rule.min_clearance_nm,
+        vertical: rule.vertical,
+        max_height_nm: rule.max_height_nm,
+        checked_pairs: findings.len(),
+        skipped_no_body_components,
+        counts,
+        findings,
+        height_checks,
+    }
+}
+
 impl BoardView<'_> {
     /// Check one component clearance rule in deterministic board order using caller-supplied
     /// world-frame component geometry. The resolver is called once per matched component,
@@ -819,6 +968,35 @@ impl BoardView<'_> {
         let declared_thickness_nm = project.board.setup.as_ref().and_then(|setup| setup.stackup().finished_thickness_nm);
         let geometries: Vec<ComponentGeometry<'a>> = selection.components.iter().map(|c| geometry(board.target, &c.footprint)).collect();
         build_report(board, rule, &selection, &geometries, declared_thickness_nm, None).ok_or_else(|| "component clearance check canceled".into())
+    }
+
+    /// Check the board solid and scoped components against one read-only mechanical reference
+    /// in deterministic order (board first, then matched components in board order).
+    pub fn check_reference_clearance<'a>(
+        self,
+        rule: ComponentClearanceRule,
+        reference: ReferenceIdentity,
+        reference_geometry: ComponentGeometry<'a>,
+        board_geometry: ComponentGeometry<'a>,
+        mut component_geometry: impl FnMut(BoardTarget, &str) -> ComponentGeometry<'a>,
+    ) -> Result<ReferenceReport, String> {
+        if reference.id.trim().is_empty() {
+            return Err("reference identity id must not be empty".into());
+        }
+        let project = self.project();
+        let board = project.board_view(self.target).ok_or("unknown component clearance board")?;
+        let components = select_reference_components(project, board, rule)?;
+        let declared_thickness_nm = project.board.setup.as_ref().and_then(|setup| setup.stackup().finished_thickness_nm);
+        let geometries: Vec<ComponentGeometry<'a>> = components.iter().map(|c| component_geometry(board.target, &c.footprint)).collect();
+        Ok(build_reference_report(
+            board.target,
+            rule,
+            (reference, reference_geometry),
+            board_geometry,
+            &components,
+            &geometries,
+            declared_thickness_nm,
+        ))
     }
 }
 
@@ -890,9 +1068,34 @@ fn capture_component_geometry(project: &Project, catalog: &Catalog, footprint_id
 
     match select_footprint_model(project, footprint, Some(catalog), true) {
         SelectedFootprintModel::NoBody => CapturedGeometry::NoBody,
-        SelectedFootprintModel::Unbound => CapturedGeometry::Missing("no 3D model is bound to this placement".into()),
-        SelectedFootprintModel::RecordMissing { reason, .. } => CapturedGeometry::Missing(reason),
-        SelectedFootprintModel::Imported(bodies) => {
+        SelectedFootprintModel::Unbound | SelectedFootprintModel::Imported(_) => {
+            let Some(fp_def) = project.board.definition_for(footprint) else {
+                return CapturedGeometry::Missing("no 3D model is bound to this placement".into());
+            };
+            let (bodies, faults) = inspect_imported_bodies(project, fp_def);
+            let missing: Vec<&str> = faults
+                .iter()
+                .filter_map(|fault| match fault {
+                    ImportedBodyFault::Missing(reason) => Some(reason.as_str()),
+                    ImportedBodyFault::Unsupported(_) => None,
+                })
+                .collect();
+            if !missing.is_empty() {
+                return CapturedGeometry::Missing(missing.join("; "));
+            }
+            let unsupported: Vec<&str> = faults
+                .iter()
+                .filter_map(|fault| match fault {
+                    ImportedBodyFault::Unsupported(reason) => Some(reason.as_str()),
+                    ImportedBodyFault::Missing(_) => None,
+                })
+                .collect();
+            if !unsupported.is_empty() {
+                return CapturedGeometry::Unsupported(unsupported.join("; "));
+            }
+            if bodies.is_empty() {
+                return CapturedGeometry::Missing("no 3D model is bound to this placement".into());
+            }
             let mut sources = Vec::with_capacity(bodies.len());
             for item in bodies {
                 let local = imported_model_to_footprint_transform(item.alignment.as_ref(), item.body.scale_ppm);
@@ -906,6 +1109,7 @@ fn capture_component_geometry(project: &Project, catalog: &Catalog, footprint_id
             }
             CapturedGeometry::Models(sources)
         }
+        SelectedFootprintModel::RecordMissing { reason, .. } => CapturedGeometry::Missing(reason),
         SelectedFootprintModel::Native { record, alignment, embedded, .. } => {
             let local = model_to_footprint_transform(alignment.as_ref(), record.source_frame.as_ref());
             let world_pose = match world_pose_for(&local, false) {
@@ -925,6 +1129,88 @@ fn capture_component_geometry(project: &Project, catalog: &Catalog, footprint_id
             CapturedGeometry::Models(vec![CapturedBodySource { key, source, world_pose }])
         }
     }
+}
+
+fn resolve_captured_geometries(captured: &[CapturedGeometry], catalog: &Catalog, canceled: Option<&AtomicBool>) -> Option<Vec<OwnedGeometry>> {
+    if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return None;
+    }
+
+    // Load each distinct STEP asset at most once.
+    let mut loaded_assets: BTreeMap<AssetKey, Result<Vec<Body>, AssetLoadError>> = BTreeMap::new();
+    for item in captured {
+        let CapturedGeometry::Models(models) = item else { continue };
+        for model in models {
+            if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return None;
+            }
+            if loaded_assets.contains_key(&model.key) {
+                continue;
+            }
+            let loaded = match &model.source {
+                AssetSource::Embedded(bytes) | AssetSource::Linked(bytes) => read_exact_step_bodies(bytes),
+                AssetSource::Library(record) => match catalog.verified_model_asset(record) {
+                    Ok(bytes) => read_exact_step_bodies(&bytes),
+                    Err(ModelAssetError::Missing(reason)) => Err(AssetLoadError::Missing(reason)),
+                    Err(ModelAssetError::Mismatch(reason)) => Err(AssetLoadError::Unsupported(reason)),
+                },
+            };
+            loaded_assets.insert(model.key.clone(), loaded);
+        }
+    }
+
+    // Transform loaded bodies into the board/1 world frame for each scoped component.
+    let mut resolved: Vec<OwnedGeometry> = Vec::with_capacity(captured.len());
+    for item in captured {
+        if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return None;
+        }
+        let owned = match item {
+            CapturedGeometry::NoBody => OwnedGeometry::NoBody,
+            CapturedGeometry::Missing(reason) => OwnedGeometry::Missing(reason.clone()),
+            CapturedGeometry::Unsupported(reason) => OwnedGeometry::Unsupported(reason.clone()),
+            CapturedGeometry::Models(models) => {
+                let mut placed = Vec::new();
+                let mut missing: Option<String> = None;
+                let mut unsupported: Option<String> = None;
+                for model in models {
+                    match loaded_assets.get(&model.key) {
+                        Some(Ok(bodies)) if missing.is_none() && unsupported.is_none() => {
+                            for body in bodies {
+                                match body.transformed(&model.world_pose) {
+                                    Ok(moved) => placed.push(moved),
+                                    Err(err) => {
+                                        unsupported.get_or_insert_with(|| err.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(AssetLoadError::Missing(reason))) => {
+                            missing.get_or_insert_with(|| reason.clone());
+                        }
+                        Some(Err(AssetLoadError::Unsupported(reason))) => {
+                            unsupported.get_or_insert_with(|| reason.clone());
+                        }
+                        None => {
+                            missing.get_or_insert_with(|| "model asset was not loaded".into());
+                        }
+                    }
+                }
+                if let Some(reason) = missing {
+                    OwnedGeometry::Missing(reason)
+                } else if let Some(reason) = unsupported {
+                    OwnedGeometry::Unsupported(reason)
+                } else {
+                    OwnedGeometry::Bodies(placed)
+                }
+            }
+        };
+        resolved.push(owned);
+    }
+
+    Some(resolved)
 }
 
 /// A captured, read-only component clearance job. Only its host publishes the report.
@@ -963,82 +1249,10 @@ impl Job {
         if self.done {
             return true;
         }
-        if self.canceled.load(Ordering::Acquire) {
+        let Some(resolved) = resolve_captured_geometries(&self.captured, &self.catalog, Some(&self.canceled)) else {
             self.done = true;
             return true;
-        }
-
-        // Load each distinct STEP asset at most once.
-        let mut loaded_assets: BTreeMap<AssetKey, Result<Vec<Body>, AssetLoadError>> = BTreeMap::new();
-        for item in &self.captured {
-            let CapturedGeometry::Models(models) = item else { continue };
-            for model in models {
-                if self.canceled.load(Ordering::Acquire) {
-                    self.done = true;
-                    return true;
-                }
-                if loaded_assets.contains_key(&model.key) {
-                    continue;
-                }
-                let loaded = match &model.source {
-                    AssetSource::Embedded(bytes) | AssetSource::Linked(bytes) => read_exact_step_bodies(bytes),
-                    AssetSource::Library(record) => match self.catalog.verified_model_asset(record) {
-                        Ok(bytes) => read_exact_step_bodies(&bytes),
-                        Err(ModelAssetError::Missing(reason)) => Err(AssetLoadError::Missing(reason)),
-                        Err(ModelAssetError::Mismatch(reason)) => Err(AssetLoadError::Unsupported(reason)),
-                    },
-                };
-                loaded_assets.insert(model.key.clone(), loaded);
-            }
-        }
-
-        // Transform loaded bodies into the board/1 world frame for each scoped component.
-        let mut resolved: Vec<OwnedGeometry> = Vec::with_capacity(self.captured.len());
-        for item in &self.captured {
-            if self.canceled.load(Ordering::Acquire) {
-                self.done = true;
-                return true;
-            }
-            let owned = match item {
-                CapturedGeometry::NoBody => OwnedGeometry::NoBody,
-                CapturedGeometry::Missing(reason) => OwnedGeometry::Missing(reason.clone()),
-                CapturedGeometry::Unsupported(reason) => OwnedGeometry::Unsupported(reason.clone()),
-                CapturedGeometry::Models(models) => {
-                    let mut placed = Vec::new();
-                    let mut error: Option<OwnedGeometry> = None;
-                    for model in models {
-                        match loaded_assets.get(&model.key) {
-                            Some(Ok(bodies)) => {
-                                for body in bodies {
-                                    match body.transformed(&model.world_pose) {
-                                        Ok(moved) => placed.push(moved),
-                                        Err(err) => {
-                                            error = Some(OwnedGeometry::Unsupported(err.to_string()));
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            Some(Err(AssetLoadError::Missing(reason))) => {
-                                error = Some(OwnedGeometry::Missing(reason.clone()));
-                            }
-                            Some(Err(AssetLoadError::Unsupported(reason))) => {
-                                error = Some(OwnedGeometry::Unsupported(reason.clone()));
-                            }
-                            None => {
-                                error = Some(OwnedGeometry::Missing("model asset was not loaded".into()));
-                            }
-                        }
-                        if error.is_some() {
-                            break;
-                        }
-                    }
-                    error.unwrap_or(OwnedGeometry::Bodies(placed))
-                }
-            };
-            resolved.push(owned);
-        }
-
+        };
         let refs: Vec<ComponentGeometry<'_>> = resolved.iter().map(OwnedGeometry::as_ref).collect();
         if let Some(board) = self.source.snapshot.board_view(self.source.target()) {
             self.report = build_report(board, self.rule, &self.selection, &refs, self.declared_thickness_nm, Some(&self.canceled));
@@ -1103,6 +1317,35 @@ impl Session {
         while !job.step() {}
         let report = job.take_report().ok_or_else(|| CommandError::Unavailable("Component clearance check canceled.".into()))?;
         Ok(report.reply(job.source()))
+    }
+
+    /// Check the board solid and scoped bound component models against one read-only placed
+    /// mechanical reference (such as an enclosure) in board coordinates, without editing the
+    /// project. Resolves bound STEP models via the session's library catalog and caches each
+    /// distinct STEP asset at most once.
+    pub fn check_reference_clearance(
+        &self,
+        board: Option<&str>,
+        rule: ComponentClearanceRule,
+        reference: ReferenceIdentity,
+        reference_geometry: ComponentGeometry<'_>,
+        board_geometry: ComponentGeometry<'_>,
+    ) -> Result<ReferenceReport, CommandError> {
+        self.authorize_command(CHECK_COMPONENT_CLEARANCE)?;
+        if reference.id.trim().is_empty() {
+            return Err(CommandError::InvalidParams("reference identity id must not be empty".into()));
+        }
+        let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("No project is open.".into()))?;
+        let target = snapshot.resolve_board(board)?;
+        let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown board.".into()))?;
+        let components = select_reference_components(&snapshot, view, rule).map_err(CommandError::InvalidParams)?;
+        let declared_thickness_nm = snapshot.board.setup.as_ref().and_then(|setup| setup.stackup().finished_thickness_nm);
+        let captured: Vec<CapturedGeometry> =
+            components.iter().map(|c| capture_component_geometry(&snapshot, self.libraries(), &c.footprint, declared_thickness_nm)).collect();
+        let resolved = resolve_captured_geometries(&captured, self.libraries(), None)
+            .ok_or_else(|| CommandError::Unavailable("Component clearance check canceled.".into()))?;
+        let refs: Vec<ComponentGeometry<'_>> = resolved.iter().map(OwnedGeometry::as_ref).collect();
+        Ok(build_reference_report(view.target, rule, (reference, reference_geometry), board_geometry, &components, &refs, declared_thickness_nm))
     }
 }
 
@@ -1424,5 +1667,175 @@ mod tests {
             );
         }
         assert_eq!(session.inspect(), before);
+    }
+
+    #[test]
+    fn analytic_threshold_compares_exact_squared_xy_deltas_without_rounding_false_pass() {
+        let session = routed_fixture();
+        let board = view(&session);
+        let ids: Vec<String> = board.footprint_ids().take(2).collect();
+        assert_eq!(ids.len(), 2);
+
+        // Two 1 mm cubes with overlapping Z and XY gaps 499,999 nm and 900 nm:
+        // squared gap = 499_999^2 + 900^2 = 249_999_810_001 < 500_000^2 = 250_000_000_000,
+        // even though nearest-nm rounding of sqrt(249_999_810_001) rounds up to 500,000 nm.
+        let a = vec![cuboid("a", [0, 0, 0], [MM, MM, MM])];
+        let sub_threshold_diag = vec![cuboid("b", [MM + 499_999, MM + 900, 0], [MM, MM, MM])];
+        // Exact Pythagorean equality: 300,000^2 + 400,000^2 == 500,000^2.
+        let exact_diag = vec![cuboid("b", [MM + 300_000, MM + 400_000, 0], [MM, MM, MM])];
+        // Exact 1D equality: 500,000^2 + 0^2 == 500,000^2.
+        let exact_axis = vec![cuboid("b", [MM + 500_000, 0, 0], [MM, MM, MM])];
+
+        let run = |vertical, b: &[Body]| {
+            let rule =
+                ComponentClearanceRule { min_clearance_nm: 500_000, vertical, max_height_nm: None, first: ComponentScope::default(), second: None };
+            board
+                .check_component_clearance(rule, |_, id| {
+                    if id == ids[0] {
+                        ComponentGeometry::Bodies(&a)
+                    } else if id == ids[1] {
+                        ComponentGeometry::Bodies(b)
+                    } else {
+                        ComponentGeometry::NoBody
+                    }
+                })
+                .unwrap()
+        };
+
+        for mode in [VerticalMode::Finite { vertical_gap_nm: 500_000 }, VerticalMode::Infinite] {
+            let sub = run(mode, &sub_threshold_diag);
+            assert!(
+                matches!(
+                    sub.findings[0].outcome,
+                    PairOutcome::Violation { relation: ContactRelation::Separated, horizontal_distance_nm: 500_000, required_nm: 500_000, .. }
+                ),
+                "sub-threshold diagonal must fail in {mode:?}, got {:?}",
+                sub.findings[0].outcome
+            );
+
+            let eq_diag = run(mode, &exact_diag);
+            assert!(
+                matches!(eq_diag.findings[0].outcome, PairOutcome::VerifiedClear { horizontal_distance_nm: 500_000, .. }),
+                "exact diagonal equality must pass in {mode:?}, got {:?}",
+                eq_diag.findings[0].outcome
+            );
+
+            let eq_axis = run(mode, &exact_axis);
+            assert!(
+                matches!(eq_axis.findings[0].outcome, PairOutcome::VerifiedClear { horizontal_distance_nm: 500_000, .. }),
+                "exact axis equality must pass in {mode:?}, got {:?}",
+                eq_axis.findings[0].outcome
+            );
+        }
+    }
+
+    #[test]
+    fn reference_clearance_checks_board_and_single_placement_against_enclosure() {
+        let session = routed_fixture();
+        let board = view(&session);
+        let ids: Vec<String> = board.footprint_ids().collect();
+        let first_pos = board.placement(&ids[0]).unwrap();
+        let single_scope = ComponentScope {
+            group: None,
+            area: Some((Point { x_nm: first_pos.x_nm - 1, y_nm: first_pos.y_nm - 1 }, Point { x_nm: first_pos.x_nm + 1, y_nm: first_pos.y_nm + 1 })),
+            side: None,
+        };
+
+        let board_body = vec![cuboid("board", [0, 0, -1_600_000], [10 * MM, 10 * MM, 1_600_000])];
+        let tall_component = vec![cuboid("u1", [MM, MM, 0], [MM, MM, 3 * MM])];
+        // Enclosure lid spans Z=[2.5mm..3.5mm]: 2.5 mm above the board (clear), penetrating the 3 mm component!
+        let enclosure = vec![cuboid("enclosure_lid", [0, 0, 2_500_000], [10 * MM, 10 * MM, MM])];
+        let reference = ReferenceIdentity { id: "enclosure-main".into(), name: Some("Main Enclosure".into()) };
+
+        let rule = ComponentClearanceRule {
+            min_clearance_nm: 500_000,
+            vertical: VerticalMode::Finite { vertical_gap_nm: 1_000_000 },
+            max_height_nm: Some(2_000_000),
+            first: single_scope,
+            second: None,
+        };
+
+        // Component-to-component with 1 placement has 0 pairs, whereas reference clearance checks
+        // both the board solid and that single placement against the enclosure (checked_pairs == 2).
+        let comp_only = board.check_component_clearance(rule, |_, _| ComponentGeometry::Bodies(&tall_component)).unwrap();
+        assert_eq!(comp_only.checked_pairs, 0);
+
+        let ref_report = board
+            .check_reference_clearance(
+                rule,
+                reference.clone(),
+                ComponentGeometry::Bodies(&enclosure),
+                ComponentGeometry::Bodies(&board_body),
+                |_, id| {
+                    assert_eq!(id, ids[0]);
+                    ComponentGeometry::Bodies(&tall_component)
+                },
+            )
+            .unwrap();
+        assert_eq!(ref_report.checked_pairs, 2);
+        assert_eq!(ref_report.counts.get(&PairOutcomeKind::VerifiedClear), Some(&1));
+        assert_eq!(ref_report.counts.get(&PairOutcomeKind::Violation), Some(&1));
+        assert_eq!(ref_report.findings[0].subject, ReferenceSubjectIdentity::Board { board: board.target });
+        assert_eq!(ref_report.findings[0].reference, reference);
+        assert!(matches!(ref_report.findings[0].outcome, PairOutcome::VerifiedClear { distance_nm: 2_500_000, vertical_gap_nm: 2_500_000, .. }));
+        assert!(matches!(
+            &ref_report.findings[1].subject,
+            ReferenceSubjectIdentity::Component(c) if c.footprint == ids[0]
+        ));
+        assert!(matches!(ref_report.findings[1].outcome, PairOutcome::Violation { relation: ContactRelation::Penetrating, distance_nm: 0, .. }));
+        let heights = ref_report.height_checks.as_ref().unwrap();
+        assert_eq!(heights.len(), 1);
+        assert_eq!(heights[0].outcome, HeightOutcome::ExceedsLimit { height_nm: 3 * MM as u64, max_height_nm: 2 * MM as u64 });
+
+        // Deterministic repetition.
+        let repeat = board
+            .check_reference_clearance(
+                rule,
+                reference.clone(),
+                ComponentGeometry::Bodies(&enclosure),
+                ComponentGeometry::Bodies(&board_body),
+                |_, _| ComponentGeometry::Bodies(&tall_component),
+            )
+            .unwrap();
+        assert_eq!(ref_report, repeat);
+
+        // Infinite vertical mode ignores the 2.5 mm vertical gap above the board and flags both.
+        let inf_report = board
+            .check_reference_clearance(
+                ComponentClearanceRule { vertical: VerticalMode::Infinite, ..rule },
+                reference.clone(),
+                ComponentGeometry::Bodies(&enclosure),
+                ComponentGeometry::Bodies(&board_body),
+                |_, _| ComponentGeometry::Bodies(&tall_component),
+            )
+            .unwrap();
+        assert_eq!(inf_report.counts.get(&PairOutcomeKind::Violation), Some(&2));
+
+        // Missing reference geometry is never silently skipped or certified clear.
+        let missing_ref = board
+            .check_reference_clearance(
+                rule,
+                reference.clone(),
+                ComponentGeometry::Missing("enclosure STEP unavailable"),
+                ComponentGeometry::Bodies(&board_body),
+                |_, _| ComponentGeometry::Bodies(&tall_component),
+            )
+            .unwrap();
+        assert_eq!(missing_ref.checked_pairs, 2);
+        assert_eq!(missing_ref.counts.get(&PairOutcomeKind::Missing), Some(&2));
+        assert_eq!(missing_ref.counts.get(&PairOutcomeKind::VerifiedClear), None);
+
+        // Blank reference identity is rejected.
+        assert!(
+            board
+                .check_reference_clearance(
+                    rule,
+                    ReferenceIdentity { id: "  ".into(), name: None },
+                    ComponentGeometry::Bodies(&enclosure),
+                    ComponentGeometry::Bodies(&board_body),
+                    |_, _| ComponentGeometry::Bodies(&tall_component),
+                )
+                .is_err()
+        );
     }
 }
