@@ -757,3 +757,199 @@ fn command_search_remove_loops_refuses_bad_params_and_invalidates_stale_preview(
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
 }
+
+/// A through-track bypassed between two interior points paints only the removed middle span as
+/// dashed removal, keeps both outer tails solid, and reports split-track and teardrop counts.
+#[test]
+fn command_search_remove_loops_split_track_draws_only_removed_span_and_shows_split_counts() {
+    use pcbcraft_engine::schematic::Point;
+    let mut h = harness();
+    h.set_size(egui::vec2(1400.0, 900.0));
+    h.state_mut().run("project.new", &json!({"create_board": true}));
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": rev}));
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let top = super::board_tracks::layer_named(&h, "Top");
+    let target = h.state().session.project().unwrap().board_target().unwrap().board;
+    let p = |x: i64, y: i64| json!({"x_nm": x * 1_000_000, "y_nm": y * 1_000_000});
+    let add = |h: &mut Harness<'_, PcbApp>, points: Vec<Value>| {
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board": target, "layer": top, "width_nm": 250_000, "points": points, "expected_revision": rev}),
+        );
+    };
+    // 20 mm through-track bypassed between 4 mm and 16 mm.
+    add(&mut h, vec![p(0, 0), p(20, 0)]);
+    add(&mut h, vec![p(4, 0), p(4, 4), p(16, 4), p(16, 0)]);
+    let bypass: Vec<uuid::Uuid> =
+        super::board_tracks::tracks(&h).into_iter().filter(|t| t.start.y_nm != 0 || t.end.y_nm != 0).map(|t| t.id).collect();
+    h.run();
+
+    search(&mut h, &format!("{} {}", pcbcraft_engine::REMOVE_LOOPS, json!({"keep_tracks": bypass})));
+    h.key_press(Key::Enter);
+    h.run();
+    wait_for_label(&mut h, "Selected: 0 of 1 eligible");
+    assert!(h.query_by_label_contains("Split tracks: 1").is_some(), "dialog must state split-track count");
+    assert!(h.query_by_label_contains("Removed teardrops: 0").is_some(), "dialog must state removed teardrop count");
+
+    let canon = |(a, b): (Point, Point)| if (a.x_nm, a.y_nm) <= (b.x_nm, b.y_nm) { (a, b) } else { (b, a) };
+    let pt = |x: i64, y: i64| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
+    {
+        let Dialog::RemoveLoops(edit) = &h.state().dialog else { panic!("Remove Loops dialog is open") };
+        let removed: Vec<_> = edit.removed_span_segments(&BTreeSet::new()).into_iter().map(canon).collect();
+        assert_eq!(removed, vec![canon((pt(4, 0), pt(16, 0)))], "dashed overlay must cover only the middle 4..16 mm span");
+        let retained: Vec<_> = edit.retained_span_segments(&BTreeSet::new()).into_iter().map(canon).collect();
+        assert!(retained.contains(&canon((pt(0, 0), pt(4, 0)))), "left 0..4 mm tail must be drawn as staying: {retained:?}");
+        assert!(retained.contains(&canon((pt(16, 0), pt(20, 0)))), "right 16..20 mm tail must be drawn as staying: {retained:?}");
+    }
+    h.get_by_label("Cancel").click();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+}
+
+/// Selecting an off-screen ambiguous loop row highlights only that loop and frames it in the
+/// canvas space left free by the dialog; clicking the board backdrop does not discard the review.
+#[test]
+fn command_search_remove_loops_focuses_offscreen_ambiguous_loop_and_keeps_dialog_open_on_canvas_click() {
+    use pcbcraft_engine::schematic::Point;
+    let mut h = harness();
+    h.set_size(egui::vec2(1400.0, 900.0));
+    h.state_mut().run("project.new", &json!({"create_board": true}));
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": rev}));
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let top = super::board_tracks::layer_named(&h, "Top");
+    let target = h.state().session.project().unwrap().board_target().unwrap().board;
+    let p = |x: i64, y: i64| json!({"x_nm": x * 1_000_000, "y_nm": y * 1_000_000});
+    let add = |h: &mut Harness<'_, PcbApp>, points: Vec<Value>| {
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board": target, "layer": top, "width_nm": 250_000, "points": points, "expected_revision": rev}),
+        );
+    };
+    // Ambiguous loop 1 near origin.
+    add(&mut h, vec![p(-2, 0), p(0, 0), p(10, 0), p(12, 0)]);
+    add(&mut h, vec![p(0, 0), p(2, 6), p(8, 6), p(10, 0)]);
+    // Ambiguous loop 2 far away at (400 mm, 400 mm).
+    add(&mut h, vec![p(398, 400), p(400, 400), p(410, 400), p(412, 400)]);
+    add(&mut h, vec![p(400, 400), p(402, 406), p(408, 406), p(410, 400)]);
+    h.run();
+
+    // Frame tightly on loop 1 so loop 2 starts well outside the viewport.
+    {
+        let cam = &mut h.state_mut().views.active.camera;
+        let a = cam.screen(Point { x_nm: -2_000_000, y_nm: -2_000_000 }, egui::Rect::ZERO);
+        let b = cam.screen(Point { x_nm: 12_000_000, y_nm: 8_000_000 }, egui::Rect::ZERO);
+        cam.frame_bounds(egui::Rect::from_two_pos(a, b));
+    }
+    h.run();
+    let far_center = Point { x_nm: 405_000_000, y_nm: 403_000_000 };
+    let full_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+    assert!(!full_rect.contains(h.state().views.active.camera.screen(far_center, full_rect)), "second loop must start off-screen");
+
+    search(&mut h, "remove loops");
+    h.key_press(Key::Enter);
+    h.run();
+    wait_for_label(&mut h, "Selected: 0 of 0 eligible");
+
+    // Clicking the board outside the dialog must not dismiss the review.
+    let dialog_rect = pcbcraft_chrome::shell::dialog_rect(&h.ctx, "remove_loops_dialog").expect("dialog rect recorded");
+    let outside = egui::pos2((dialog_rect.left() * 0.5).max(10.0), (dialog_rect.top() * 0.5).max(10.0));
+    h.input_mut().events.push(egui::Event::PointerMoved(outside));
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: outside,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: outside,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::RemoveLoops(_)), "clicking the board must not discard the review");
+
+    let (all_ret, all_rem, _, _) = {
+        let Dialog::RemoveLoops(edit) = &h.state().dialog else { unreachable!() };
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        edit.visible_counts(board, &BTreeSet::new())
+    };
+    // Click Loop 1, then Loop 2; at least one of them is the far loop at (405 mm, 403 mm).
+    let mut framed_far = false;
+    for label in ["Loop 1 · No net", "Loop 2 · No net"] {
+        h.get_by_label(label).click();
+        for _ in 0..8 {
+            h.step();
+        }
+        let Dialog::RemoveLoops(edit) = &h.state().dialog else { panic!("dialog closed unexpectedly") };
+        assert!(edit.focused_loop().is_some(), "ambiguous row must be selectable");
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let (ret, rem, _, _) = edit.visible_counts(board, &BTreeSet::new());
+        assert!(ret < all_ret && rem < all_rem, "selecting one loop must highlight only that loop");
+        let far_pos = h.state().views.active.camera.screen(far_center, full_rect);
+        if full_rect.contains(far_pos) && !dialog_rect.contains(far_pos) {
+            framed_far = true;
+        }
+    }
+    assert!(framed_far, "selecting the off-screen ambiguous loop must frame it in the canvas area outside the dialog");
+    h.get_by_label("Cancel").click();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+}
+
+/// Many loops sharing one retained route are de-duplicated in the cached overlay so shared copper
+/// is painted once rather than once per loop.
+#[test]
+fn command_search_remove_loops_deduplicates_shared_retained_route_in_overlay() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400.0, 900.0));
+    h.state_mut().run("project.new", &json!({"create_board": true}));
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": rev}));
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let top = super::board_tracks::layer_named(&h, "Top");
+    let target = h.state().session.project().unwrap().board_target().unwrap().board;
+    let p = |x: i64, y: i64| json!({"x_nm": x * 1_000_000, "y_nm": y * 1_000_000});
+    let add = |h: &mut Harness<'_, PcbApp>, points: Vec<Value>| {
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board": target, "layer": top, "width_nm": 250_000, "points": points, "expected_revision": rev}),
+        );
+    };
+    add(&mut h, vec![p(0, 0), p(10, 0)]);
+    let spine = super::board_tracks::tracks(&h)[0].id;
+    add(&mut h, vec![p(-4, 0), p(0, 0)]);
+    add(&mut h, vec![p(10, 0), p(14, 0)]);
+    // Six distinct parallel bypass loops sharing the single retained spine.
+    for dy in [3, 6, 9, -3, -6, -9] {
+        add(&mut h, vec![p(0, 0), p(2, dy), p(8, dy), p(10, 0)]);
+    }
+    h.run();
+
+    search(&mut h, &format!("{} {}", pcbcraft_engine::REMOVE_LOOPS, json!({"keep_tracks": [spine]})));
+    h.key_press(Key::Enter);
+    h.run();
+    wait_for_label(&mut h, "Selected: 0 of 6 eligible");
+
+    {
+        let Dialog::RemoveLoops(edit) = &h.state().dialog else { panic!("Remove Loops dialog is open") };
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let (retained_painted, removed_painted, _, _) = edit.visible_counts(board, &BTreeSet::new());
+        assert_eq!(retained_painted, 1, "shared retained spine must be de-duplicated to 1 painted segment across all 6 loops");
+        assert_eq!(removed_painted, 18, "6 loops * 3 segments each");
+    }
+    h.get_by_label("Cancel").click();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+}

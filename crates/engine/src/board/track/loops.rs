@@ -93,6 +93,12 @@ pub struct RemovedLoop {
     pub net: Option<String>,
     /// Straight track segments removed or split for this loop, in UUID order.
     pub tracks: Vec<Uuid>,
+    /// Exact straight-track spans proposed for removal in this loop.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub track_spans: Vec<review::TrackSpan>,
+    /// Surviving tail spans of any straight track split by this loop.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tail_spans: Vec<review::TrackSpan>,
     /// Circular tracks removed for this loop, in UUID order.
     pub arcs: Vec<Uuid>,
     /// Vias removed with this loop, in UUID order.
@@ -1977,7 +1983,7 @@ impl IslandContext<'_> {
             let kept_vias = std::mem::take(&mut outcome.initial_kept_vias);
             let mut canceled = IslandOutcome { exclusions: outcome.exclusions, kept_locked, kept_narrower, kept_vias, ..IslandOutcome::default() };
             if let Some(review) = self.review {
-                scoped.describe_paths(review, &verts, &edges, &adj, &removed_sub_edges, &mut canceled, retained_bytes).await?;
+                scoped.describe_paths(review, &verts, &edges, &adj, &track_sub_edges, &removed_sub_edges, &mut canceled, retained_bytes).await?;
                 // Before normalization tracks also include arcs. The veto cancels other
                 // blocks on this island too, even if they do not own the assignment.
                 for row in &outcome.loops {
@@ -2065,7 +2071,7 @@ impl IslandContext<'_> {
         }
 
         if let Some(review) = self.review {
-            scoped.describe_paths(review, &verts, &edges, &adj, &removed_sub_edges, &mut outcome, retained_bytes).await?;
+            scoped.describe_paths(review, &verts, &edges, &adj, &track_sub_edges, &removed_sub_edges, &mut outcome, retained_bytes).await?;
         }
         Ok(outcome)
     }
@@ -3320,6 +3326,8 @@ impl IslandContext<'_> {
             width_nm: ce.max_width_nm,
             net: None,
             tracks: Vec::with_capacity(ce.track_sub_edges.len()),
+            track_spans: Vec::new(),
+            tail_spans: Vec::new(),
             arcs: Vec::new(),
             vias: Vec::with_capacity(ce.via_locals.len()),
             length_nm: u64::try_from(ce.length_nm).unwrap_or(u64::MAX),

@@ -2452,7 +2452,13 @@ impl PcbApp {
                     .view(id)
                     .is_some_and(|view| view.workspace == Workspace::Schematic || view.board.target.is_some())
                     .then(|| pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(canvas, &docked), true));
-                let covered = [covered.as_slice(), &[navigation.as_ref().map_or(Rect::NOTHING, |bar| bar.rect)]].concat();
+                let review_dialog = match &self.dialog {
+                    Dialog::RemoveLoops(edit) if edit.view == id => {
+                        shell::dialog_rect(ui.ctx(), crate::board_remove_loops::DIALOG_ID).unwrap_or(Rect::NOTHING)
+                    }
+                    _ => Rect::NOTHING,
+                };
+                let covered = [covered.as_slice(), &[navigation.as_ref().map_or(Rect::NOTHING, |bar| bar.rect), review_dialog]].concat();
                 let uncovered = workspace::catalog::uncovered(canvas, &covered);
                 if let Some(view) = self.views.view_mut(id) {
                     view.canvas_cards = covered.iter().map(|card| card.intersect(canvas)).filter(|card| card.is_positive()).collect();

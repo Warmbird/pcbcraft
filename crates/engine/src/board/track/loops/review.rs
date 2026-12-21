@@ -11,12 +11,47 @@ pub(super) fn oversized() -> CommandError {
     CommandError::CapExceeded("Loop review exceeds 15 MiB; narrow the net selection.".into())
 }
 
+/// One straight-track sub-segment span in board coordinates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TrackSpan {
+    pub track: Uuid,
+    pub start: Point,
+    pub end: Point,
+}
+
+/// Merge contiguous sub-edge indices of one straight track into minimal `(start, end)` spans.
+fn merge_sub_spans(track: Uuid, sub_pts: &[(Point, Point)], indices: &BTreeSet<usize>) -> Vec<TrackSpan> {
+    let mut spans = Vec::new();
+    let mut run_start: Option<Point> = None;
+    let mut run_end: Option<Point> = None;
+    for (sub_idx, &(p_start, p_end)) in sub_pts.iter().enumerate() {
+        if indices.contains(&sub_idx) {
+            if run_start.is_none() {
+                run_start = Some(p_start);
+            }
+            run_end = Some(p_end);
+        } else if let (Some(start), Some(end)) = (run_start.take(), run_end.take())
+            && start != end
+        {
+            spans.push(TrackSpan { track, start, end });
+        }
+    }
+    if let (Some(start), Some(end)) = (run_start, run_end)
+        && start != end
+    {
+        spans.push(TrackSpan { track, start, end });
+    }
+    spans
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Path {
     tracks: BTreeSet<Uuid>,
     arcs: BTreeSet<Uuid>,
     vias: BTreeSet<Uuid>,
     length_nm: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    track_spans: Vec<TrackSpan>,
 }
 
 impl Sweep {
@@ -253,6 +288,7 @@ impl IslandContext<'_> {
         verts: &[Vertex],
         edges: &[Edge],
         adj: &[Vec<(usize, usize)>],
+        track_sub_edges: &[Vec<(Point, Point)>],
         removed: &Removed,
         outcome: &mut IslandOutcome,
         retained_bytes: &mut usize,
@@ -278,10 +314,39 @@ impl IslandContext<'_> {
             };
             outcome.exclusions.insert(id, reason);
         }
+        let mut straight_local: BTreeMap<Uuid, usize> = BTreeMap::new();
+        for (local_ti, &ti) in self.island_tracks.iter().enumerate() {
+            if local_ti > 0 && local_ti.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if let Some(Strand::Straight(line)) = self.tracks.get(ti) {
+                straight_local.insert(line.id, local_ti);
+            }
+        }
         coalesce_dependent_loops_async(&mut outcome.loops).await;
         for row in &mut outcome.loops {
             yield_unit().await;
-            let graph = Surviving { context: self, verts, edges, adj, removed };
+            let mut row_subs: BTreeMap<Uuid, BTreeSet<usize>> = BTreeMap::new();
+            for (step, &(track_id, sub_idx)) in row.spans.iter().enumerate() {
+                if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                row_subs.entry(track_id).or_default().insert(sub_idx);
+            }
+            for (track_id, removed_indices) in row_subs {
+                let Some(&local_ti) = straight_local.get(&track_id) else { continue };
+                let Some(sub_pts) = track_sub_edges.get(local_ti) else { continue };
+                row.track_spans.extend(merge_sub_spans(track_id, sub_pts, &removed_indices));
+                if removed_indices.len() < sub_pts.len() {
+                    let surviving_indices: BTreeSet<usize> = (0..sub_pts.len())
+                        .filter(|sub_idx| !removed.get(&local_ti).is_some_and(|subs| subs.contains_key(sub_idx)))
+                        .collect();
+                    row.tail_spans.extend(merge_sub_spans(track_id, sub_pts, &surviving_indices));
+                }
+            }
+            let span_bytes = row.track_spans.len().saturating_add(row.tail_spans.len()).saturating_mul(128);
+            *retained_bytes = retained_bytes.checked_sub(span_bytes).ok_or_else(oversized)?;
+            let graph = Surviving { context: self, verts, edges, adj, track_sub_edges, removed };
             let resolved = if review.keep.is_empty() { None } else { graph.paths(&row.end_pairs, Some(&review.keep)).await };
             let path = match resolved {
                 Some(path) => Some(path),
@@ -295,9 +360,11 @@ impl IslandContext<'_> {
                     row.exclusion = Some("wider than retained path");
                 }
                 // A single surviving route can occur in thousands of rows. Charge every
-                // occurrence across islands before retaining it (quoted UUID = 38 bytes).
+                // occurrence across islands before retaining it (quoted UUID = 38 bytes;
+                // each serialized span = ~128 bytes).
                 let count = path.tracks.len() + path.arcs.len() + path.vias.len();
-                *retained_bytes = retained_bytes.checked_sub(count.saturating_mul(38)).ok_or_else(oversized)?;
+                let charge = count.saturating_mul(38).saturating_add(path.track_spans.len().saturating_mul(128));
+                *retained_bytes = retained_bytes.checked_sub(charge).ok_or_else(oversized)?;
                 row.retained = path;
             } else {
                 row.exclusion = Some("no independent surviving path");
@@ -412,6 +479,7 @@ struct Surviving<'a, 'b> {
     verts: &'a [Vertex],
     edges: &'a [Edge],
     adj: &'a [Vec<(usize, usize)>],
+    track_sub_edges: &'a [Vec<(Point, Point)>],
     removed: &'a Removed,
 }
 impl Surviving<'_, '_> {
@@ -422,10 +490,20 @@ impl Surviving<'_, '_> {
         let mut combined = Path::default();
         let mut width = i64::MAX;
         let mut seen_edges = BTreeSet::new();
+        let mut kept_subs: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         for &pair in end_pairs {
-            let pair_width = self.trace_into(pair, keep, &mut combined, &mut seen_edges).await?;
+            let pair_width = self.trace_into(pair, keep, &mut combined, &mut seen_edges, &mut kept_subs).await?;
             width = width.min(pair_width);
         }
+        for (step, (local_ti, sub_indices)) in kept_subs.into_iter().enumerate() {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let Some(track) = self.context.strand(local_ti) else { continue };
+            let Some(sub_pts) = self.track_sub_edges.get(local_ti) else { continue };
+            combined.track_spans.extend(merge_sub_spans(track.id(), sub_pts, &sub_indices));
+        }
+        combined.track_spans.sort_by_key(|span| (span.track, span.start.x_nm, span.start.y_nm, span.end.x_nm, span.end.y_nm));
         Some((combined, width))
     }
 
@@ -435,6 +513,7 @@ impl Surviving<'_, '_> {
         keep: Option<&BTreeSet<Uuid>>,
         path: &mut Path,
         seen_edges: &mut BTreeSet<usize>,
+        kept_subs: &mut BTreeMap<usize, BTreeSet<usize>>,
     ) -> Option<i64> {
         if start == end {
             return None;
@@ -485,8 +564,13 @@ impl Surviving<'_, '_> {
             width = width.min(track.width_nm());
             if seen_edges.insert(i) {
                 match track {
-                    Strand::Straight(_) => path.tracks.insert(track.id()),
-                    Strand::Circular(..) => path.arcs.insert(track.id()),
+                    Strand::Straight(_) => {
+                        path.tracks.insert(track.id());
+                        kept_subs.entry(edge.track_local).or_default().insert(edge.sub_index);
+                    }
+                    Strand::Circular(..) => {
+                        path.arcs.insert(track.id());
+                    }
                 };
                 path.length_nm = path.length_nm.saturating_add(edge.span_nm);
             }

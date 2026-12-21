@@ -1526,9 +1526,9 @@ impl PcbApp {
         let navigation_enabled = ui.is_enabled()
             && (crate::IN_BROWSER || ui.input(|input| input.focused))
             && !self.home
-            && matches!(self.dialog, Dialog::None)
+            && matches!(self.dialog, Dialog::None | Dialog::RemoveLoops(_))
             && !self.project_action_pending();
-        let enabled = navigation_enabled && self.views.active.id() == id;
+        let enabled = navigation_enabled && matches!(self.dialog, Dialog::None) && self.views.active.id() == id;
         let owner_enabled = enabled;
         let enabled = enabled && !egui::Popup::is_any_open(ui.ctx());
         self.board_nudge(ui, id, enabled);

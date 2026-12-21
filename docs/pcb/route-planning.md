@@ -871,10 +871,12 @@ paths may both carry current, so compare `tracks`, `arcs`, `vias` and `length_nm
 
 Preview again with `keep_tracks` naming every segment of the intended retained path.
 In the editor, running **Remove Loops** from Command Search opens a review dialog bound to
-the preview revision: retained copper is drawn solid and proposed removed copper dashed
-(with solid rings for retained vias and dashed crosses for removed vias), alongside each
-loop's net, lengths, exclusions, retained-path choice buttons, selection IDs, selected count,
-**Apply**, and **Cancel**.
+the preview revision: retained copper and surviving tails of split tracks are drawn solid
+while proposed removed spans are drawn dashed (with solid rings for retained vias and dashed
+crosses for removed vias), alongside each loop's net, lengths, split-track and removed-teardrop
+counts, exclusions, retained-path choice buttons, selection IDs, selected count, **Apply**,
+and **Cancel**. Selecting any loop or exclusion row isolates and frames it in the uncovered
+canvas area with **Keep** and **Remove** labels.
 A wider alternative stays protected. Ambiguous rows have no selectable ID. To cancel,
 discard the preview (or choose **Cancel** in the dialog). To apply, check the reviewed loops
 and choose **Apply**, or repeat the same board, nets, `keep_tracks` and
