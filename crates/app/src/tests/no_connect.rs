@@ -2390,7 +2390,9 @@ fn erc_dialog_keeps_lone_label_severity_across_waiver_and_rating_reruns() {
     h.state_mut().automation.observing = true;
     h.run();
 
-    open_erc(&mut h);
+    click(&mut h, "Analyze");
+    queue_click(&mut h, "Run electrical rules check");
+    h.step();
     finish_erc(&mut h);
     assert_eq!(h.state().session.erc_report().unwrap().0.severities.lone_global_label, Severity::Ignore);
     assert!(h.query_by_label("name SPARE · Warning: Global label used only once").is_none());
@@ -2398,7 +2400,8 @@ fn erc_dialog_keeps_lone_label_severity_across_waiver_and_rating_reruns() {
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Lone global label").click();
     h.run();
     click(&mut h, "Warning");
-    click(&mut h, "Run again");
+    queue_click(&mut h, "Run again");
+    h.step();
     finish_erc(&mut h);
     let raised = h.state().session.erc_report().unwrap().0;
     assert_eq!(raised.severities.lone_global_label, Severity::Warning);
@@ -2408,7 +2411,8 @@ fn erc_dialog_keeps_lone_label_severity_across_waiver_and_rating_reruns() {
     live_click(&mut h, &format!("dialog:no_connect_check:waive:{key}"));
     h.event(egui::Event::Text("Spare pin".into()));
     h.run();
-    live_click(&mut h, "dialog:waive_erc_finding:waive");
+    queue_click(&mut h, "Waive");
+    h.step();
     finish_erc(&mut h);
     let after_waive = h.state().session.erc_report().unwrap().0;
     assert_eq!(after_waive.severities.lone_global_label, Severity::Warning);
@@ -2417,7 +2421,8 @@ fn erc_dialog_keeps_lone_label_severity_across_waiver_and_rating_reruns() {
     h.get_by_label("name SPARE · Warning: Global label used only once");
 
     click(&mut h, "Voltage ratings…");
-    click(&mut h, "OK");
+    queue_click(&mut h, "OK");
+    h.step();
     finish_erc(&mut h);
     let after_ratings = h.state().session.erc_report().unwrap().0;
     assert_eq!(after_ratings.severities.lone_global_label, Severity::Warning);
