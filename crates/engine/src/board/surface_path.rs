@@ -9,9 +9,12 @@
 //!
 //! In a simple polygon a shortest path bends only at reflex corners of the outline, so the
 //! distance is the smaller of a direct straight segment between the two groups and a
-//! visibility-graph route through reflex corners. The direct case takes, per pair of atoms,
-//! their exact closest pair of core points when the segment between them stays on the board. A
-//! shortest straight path that grazes a reflex corner is found by the corner route instead.
+//! visibility-graph route through reflex corners. Because circular arc cores are not convex,
+//! their distance to another shape or corner can have several local minima: the direct stage
+//! evaluates every locally shortest pair of core points for each atom pair (segments have one;
+//! arc pairs yield endpoints, radial projections, crossings, and centre-line pairs), and each
+//! corner leg likewise evaluates both endpoints and the radial projection of every arc. Any
+//! shorter straight path that would graze a reflex corner is covered by the corner route instead.
 //! Expansion radii are subtracted at both ends and the result never goes below zero. Reported
 //! whole nanometres absorb floating-point roundoff within [`CONTACT_TOLERANCE_NM`] at integer
 //! boundaries and round down otherwise, so exact boundary distances do not lose 1 nm to
@@ -89,13 +92,32 @@ impl ArcCore {
         delta <= self.sweep.abs() + rounding || TAU - delta <= rounding
     }
 
-    fn nearest(self, p: Xy) -> Xy {
+    /// Radial projection of `p` onto this arc, when `p` is off the centre and the ray hits the arc.
+    fn radial_point(self, p: Xy) -> Option<Xy> {
         let radial = sub(p, self.center);
         let dist = norm(radial);
+        if dist > 0.0 && self.accepts(radial) {
+            Some((self.center.0 + radial.0 * (self.arc_radius / dist), self.center.1 + radial.1 * (self.arc_radius / dist)))
+        } else {
+            None
+        }
+    }
+
+    /// Every locally nearest point of this arc to `p`: both endpoints, plus the radial projection
+    /// when it lies on the arc.
+    fn local_nearest(self, p: Xy, mut emit: impl FnMut(Xy)) {
+        emit(self.start);
+        emit(self.end);
+        if let Some(on_arc) = self.radial_point(p) {
+            emit(on_arc);
+        }
+    }
+
+    #[cfg(test)]
+    fn nearest(self, p: Xy) -> Xy {
         let d_start = norm(sub(p, self.start));
         let d_end = norm(sub(p, self.end));
-        if dist > 0.0 && self.accepts(radial) {
-            let on_arc = (self.center.0 + radial.0 * (self.arc_radius / dist), self.center.1 + radial.1 * (self.arc_radius / dist));
+        if let Some(on_arc) = self.radial_point(p) {
             let d_arc = norm(sub(p, on_arc));
             if d_arc <= d_start && d_arc <= d_end {
                 return on_arc;
@@ -136,6 +158,15 @@ impl Atom {
         }
     }
 
+    /// Every locally nearest core point of this atom to `p`.
+    fn local_nearest_points(self, p: Xy, mut emit: impl FnMut(Xy)) {
+        match self.shape {
+            AtomShape::Segment { a, b } => emit(nearest_on_segment(p, a, b)),
+            AtomShape::Arc(arc) => arc.local_nearest(p, emit),
+        }
+    }
+
+    #[cfg(test)]
     fn nearest_point(self, p: Xy) -> Xy {
         match self.shape {
             AtomShape::Segment { a, b } => nearest_on_segment(p, a, b),
@@ -302,19 +333,21 @@ fn closest_points(p1: Xy, q1: Xy, p2: Xy, q2: Xy) -> (f64, Xy, Xy) {
     (norm(sub(c1, c2)), c1, c2)
 }
 
-/// Exact closest pair of points between the closed segment `ab` and the closed circular arc `arc`.
-fn closest_segment_arc(a: Xy, b: Xy, arc: ArcCore) -> (f64, Xy, Xy) {
-    let mut best = (f64::INFINITY, a, arc.start);
+/// Emit every locally shortest pair of core points between the closed segment `ab` and the closed
+/// circular arc `arc`: arc endpoints against the segment, segment endpoints against the arc's
+/// radial point, segment-arc crossings, and the perpendicular foot against both arc normals.
+fn segment_arc_candidates(a: Xy, b: Xy, arc: ArcCore, mut emit: impl FnMut(f64, Xy, Xy)) {
     let mut consider = |p: Xy, q: Xy| {
-        let d = norm(sub(p, q));
-        if d < best.0 {
-            best = (d, p, q);
-        }
+        emit(norm(sub(p, q)), p, q);
     };
-    consider(a, arc.nearest(a));
-    consider(b, arc.nearest(b));
     consider(nearest_on_segment(arc.start, a, b), arc.start);
     consider(nearest_on_segment(arc.end, a, b), arc.end);
+    if let Some(on_arc) = arc.radial_point(a) {
+        consider(a, on_arc);
+    }
+    if let Some(on_arc) = arc.radial_point(b) {
+        consider(b, on_arc);
+    }
 
     let along = sub(b, a);
     let length = norm(along);
@@ -323,8 +356,7 @@ fn closest_segment_arc(a: Xy, b: Xy, arc: ArcCore) -> (f64, Xy, Xy) {
         let normal = (-unit.1, unit.0);
         let offset = sub(arc.center, a);
         let foot_t = dot(offset, unit);
-        let side = cross(unit, offset);
-        let h = side.abs();
+        let h = cross(unit, offset).abs();
 
         if h <= arc.arc_radius + CONTACT_TOLERANCE_NM {
             let half_chord = ((arc.arc_radius - h).max(0.0) * (arc.arc_radius + h)).sqrt();
@@ -333,10 +365,7 @@ fn closest_segment_arc(a: Xy, b: Xy, arc: ArcCore) -> (f64, Xy, Xy) {
                 if (-CONTACT_TOLERANCE_NM..=length + CONTACT_TOLERANCE_NM).contains(&t) {
                     let t_clamped = t.clamp(0.0, length);
                     let on_seg = (a.0 + unit.0 * t_clamped, a.1 + unit.1 * t_clamped);
-                    let radial = sub(on_seg, arc.center);
-                    let r_len = norm(radial);
-                    if r_len > 0.0 && arc.accepts(radial) {
-                        let on_arc = (arc.center.0 + radial.0 * (arc.arc_radius / r_len), arc.center.1 + radial.1 * (arc.arc_radius / r_len));
+                    if let Some(on_arc) = arc.radial_point(on_seg) {
                         consider(on_seg, on_arc);
                     }
                 }
@@ -354,22 +383,37 @@ fn closest_segment_arc(a: Xy, b: Xy, arc: ArcCore) -> (f64, Xy, Xy) {
             }
         }
     }
-    best
 }
 
-/// Exact closest pair of points between two closed circular arcs `a` and `b`.
-fn closest_arc_arc(a: ArcCore, b: ArcCore) -> (f64, Xy, Xy) {
-    let mut best = (f64::INFINITY, a.start, b.start);
-    let mut consider = |p: Xy, q: Xy| {
-        let d = norm(sub(p, q));
+/// Exact closest pair of points between the closed segment `ab` and the closed circular arc `arc`.
+fn closest_segment_arc(a: Xy, b: Xy, arc: ArcCore) -> (f64, Xy, Xy) {
+    let mut best = (f64::INFINITY, a, arc.start);
+    segment_arc_candidates(a, b, arc, |d, p, q| {
         if d < best.0 {
             best = (d, p, q);
         }
+    });
+    best
+}
+
+/// Emit every locally shortest pair of core points between two closed circular arcs `a` and `b`:
+/// endpoint-to-endpoint pairs, endpoint-to-radial pairs, circle crossings, and centre-line pairs.
+fn arc_arc_candidates(a: ArcCore, b: ArcCore, mut emit: impl FnMut(f64, Xy, Xy)) {
+    let mut consider = |p: Xy, q: Xy| {
+        emit(norm(sub(p, q)), p, q);
     };
-    consider(a.start, b.nearest(a.start));
-    consider(a.end, b.nearest(a.end));
-    consider(a.nearest(b.start), b.start);
-    consider(a.nearest(b.end), b.end);
+    for p in [a.start, a.end] {
+        consider(p, b.start);
+        consider(p, b.end);
+        if let Some(on_b) = b.radial_point(p) {
+            consider(p, on_b);
+        }
+    }
+    for q in [b.start, b.end] {
+        if let Some(on_a) = a.radial_point(q) {
+            consider(on_a, q);
+        }
+    }
 
     let offset = sub(b.center, a.center);
     let center_gap = norm(offset);
@@ -409,19 +453,20 @@ fn closest_arc_arc(a: ArcCore, b: ArcCore) -> (f64, Xy, Xy) {
             }
         }
     }
-    best
 }
 
-/// Exact closest pair of points between two atom core shapes.
-fn closest_shapes(first: AtomShape, second: AtomShape) -> (f64, Xy, Xy) {
+/// Emit every locally shortest pair of core points between two atom core shapes.
+fn shape_candidates(first: AtomShape, second: AtomShape, mut emit: impl FnMut(f64, Xy, Xy)) {
     match (first, second) {
-        (AtomShape::Segment { a: p1, b: q1 }, AtomShape::Segment { a: p2, b: q2 }) => closest_points(p1, q1, p2, q2),
-        (AtomShape::Segment { a, b }, AtomShape::Arc(arc)) => closest_segment_arc(a, b, arc),
-        (AtomShape::Arc(arc), AtomShape::Segment { a, b }) => {
-            let (d, p_seg, p_arc) = closest_segment_arc(a, b, arc);
-            (d, p_arc, p_seg)
+        (AtomShape::Segment { a: p1, b: q1 }, AtomShape::Segment { a: p2, b: q2 }) => {
+            let (d, from, to) = closest_points(p1, q1, p2, q2);
+            emit(d, from, to);
         }
-        (AtomShape::Arc(a), AtomShape::Arc(b)) => closest_arc_arc(a, b),
+        (AtomShape::Segment { a, b }, AtomShape::Arc(arc)) => segment_arc_candidates(a, b, arc, emit),
+        (AtomShape::Arc(arc), AtomShape::Segment { a, b }) => {
+            segment_arc_candidates(a, b, arc, |d, p_seg, p_arc| emit(d, p_arc, p_seg));
+        }
+        (AtomShape::Arc(a), AtomShape::Arc(b)) => arc_arc_candidates(a, b, emit),
     }
 }
 
@@ -601,17 +646,22 @@ pub(crate) struct Measured {
     pub(crate) route: Route,
 }
 
-/// Exact distances from an atom set to `target`, ascending, with the nearest core point.
+/// Locally shortest distances from an atom set to `target`, ascending, with each candidate core
+/// point (segments yield their single closest point; arcs yield both endpoints and their radial
+/// projection when on the arc).
 fn ordered_legs(atoms: &[Atom], target: Xy, budget: &mut Budget) -> Result<Vec<(f64, Xy)>, CommandError> {
     budget.spend(atoms.len() as u64)?;
-    budget.spend_sort(atoms.len())?;
-    let mut legs: Vec<_> = atoms
-        .iter()
-        .map(|atom| {
-            let at = atom.nearest_point(target);
-            (norm(sub(target, at)) - atom.radius, at)
-        })
-        .collect();
+    let mut legs = Vec::with_capacity(atoms.len());
+    for atom in atoms {
+        atom.local_nearest_points(target, |at| {
+            legs.push((norm(sub(target, at)) - atom.radius, at));
+        });
+    }
+    let extra = legs.len().saturating_sub(atoms.len()) as u64;
+    if extra > 0 {
+        budget.spend(extra)?;
+    }
+    budget.spend_sort(legs.len())?;
     legs.sort_by(|x, y| x.0.total_cmp(&y.0));
     Ok(legs)
 }
@@ -626,32 +676,35 @@ fn leg(surface: &Surface, atoms: &[Atom], corner: Xy, budget: &mut Budget) -> Re
     Ok(None)
 }
 
-/// One direct-stage candidate: the gap between two capsules, their indices and the closest pair
-/// of their core points.
+/// One direct-stage candidate: the gap between two capsules, their indices, the critical-pair
+/// index within that atom pair, and the pair of core points.
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
     gap: f64,
     first: usize,
     second: usize,
+    part: u8,
     from: Xy,
     to: Xy,
 }
 
 impl Candidate {
-    /// Ascending gap, ties in capsule order; no two candidates of one measurement are equal.
+    /// Ascending gap, ties in `(first, second, part)` order; no two candidates of one measurement
+    /// are equal.
     fn order(&self, other: &Self) -> std::cmp::Ordering {
-        self.gap.total_cmp(&other.gap).then(self.first.cmp(&other.first)).then(self.second.cmp(&other.second))
+        self.gap.total_cmp(&other.gap).then(self.first.cmp(&other.first)).then(self.second.cmp(&other.second)).then(self.part.cmp(&other.part))
     }
 }
 
-/// The nearest capsule pair whose straight segment between closest core points stays on the
-/// surface, as a direct route.
+/// The nearest locally shortest straight segment between two capsules that stays on the surface,
+/// as a direct route.
 ///
 /// Candidates are tested in ascending [`Candidate::order`] without building the whole cross
-/// product: each pass streams every pair once (charged `|A| * |B|`) and keeps only the pairs after
-/// the last one tested, cutting back to the [`DIRECT_BATCH`] smallest whenever `2 * DIRECT_BATCH`
-/// are held. The kept pairs are exactly the next ones in order, so the first visible pair is the
-/// same one a full sort would give.
+/// product: each pass streams every pair's critical candidates once (charged `|A| * |B|` plus one
+/// step for each extra arc candidate) and keeps only those after the last one tested, cutting back
+/// to the [`DIRECT_BATCH`] smallest whenever `2 * DIRECT_BATCH` are held. The kept candidates are
+/// exactly the next ones in order, so the first visible candidate is the same one a full sort
+/// would give.
 fn direct(surface: &Surface, group_a: &[Atom], group_b: &[Atom], budget: &mut Budget) -> Result<Option<Measured>, CommandError> {
     let pairs = (group_a.len() as u64).saturating_mul(group_b.len() as u64);
     let mut after: Option<Candidate> = None;
@@ -662,17 +715,35 @@ fn direct(surface: &Surface, group_a: &[Atom], group_b: &[Atom], budget: &mut Bu
         let mut cut: Option<Candidate> = None;
         for (first, atom_a) in group_a.iter().enumerate() {
             for (second, atom_b) in group_b.iter().enumerate() {
-                let (distance, from, to) = closest_shapes(atom_a.shape, atom_b.shape);
-                let candidate = Candidate { gap: distance - atom_a.radius - atom_b.radius, first, second, from, to };
-                if after.is_some_and(|after| candidate.order(&after).is_le()) || cut.is_some_and(|cut| candidate.order(&cut).is_ge()) {
-                    continue;
-                }
-                batch.push(candidate);
-                if batch.len() == 2 * DIRECT_BATCH {
-                    budget.spend(batch.len() as u64)?;
-                    batch.select_nth_unstable_by(DIRECT_BATCH - 1, Candidate::order);
-                    batch.truncate(DIRECT_BATCH);
-                    cut = Some(batch[DIRECT_BATCH - 1]);
+                let mut part: u8 = 0;
+                let mut budget_err: Option<CommandError> = None;
+                shape_candidates(atom_a.shape, atom_b.shape, |distance, from, to| {
+                    if budget_err.is_some() {
+                        return;
+                    }
+                    let index = part;
+                    part += 1;
+                    if index > 0 && let Err(error) = budget.spend(1) {
+                        budget_err = Some(error);
+                        return;
+                    }
+                    let candidate = Candidate { gap: distance - atom_a.radius - atom_b.radius, first, second, part: index, from, to };
+                    if after.is_some_and(|after| candidate.order(&after).is_le()) || cut.is_some_and(|cut| candidate.order(&cut).is_ge()) {
+                        return;
+                    }
+                    batch.push(candidate);
+                    if batch.len() == 2 * DIRECT_BATCH {
+                        if let Err(error) = budget.spend(batch.len() as u64) {
+                            budget_err = Some(error);
+                            return;
+                        }
+                        batch.select_nth_unstable_by(DIRECT_BATCH - 1, Candidate::order);
+                        batch.truncate(DIRECT_BATCH);
+                        cut = Some(batch[DIRECT_BATCH - 1]);
+                    }
+                });
+                if let Some(error) = budget_err {
+                    return Err(error);
                 }
             }
         }
@@ -683,7 +754,7 @@ fn direct(surface: &Surface, group_a: &[Atom], group_b: &[Atom], budget: &mut Bu
                 return Ok(Some(Measured { distance_nm: candidate.gap.max(0.0), route: Route::Direct }));
             }
         }
-        // Without a cut the pass held every remaining pair, and none is visible.
+        // Without a cut the pass held every remaining candidate, and none is visible.
         if cut.is_none() {
             return Ok(None);
         }

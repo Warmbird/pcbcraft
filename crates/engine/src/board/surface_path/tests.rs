@@ -101,13 +101,15 @@ fn step_budget_refuses_instead_of_truncating() {
     assert!(matches!(error, CommandError::CapExceeded(_)), "{error:?}");
 }
 
-/// The first visible pair of a full sort of every atom pair: the order the direct stage keeps.
+/// The first visible candidate of a full sort of every critical pair: the order the direct stage
+/// keeps.
 fn direct_by_full_sort(board: &Surface, group_a: &[Atom], group_b: &[Atom]) -> Option<f64> {
     let mut all = Vec::new();
     for first in group_a {
         for second in group_b {
-            let (distance, from, to) = closest_shapes(first.shape, second.shape);
-            all.push((distance - first.radius - second.radius, from, to));
+            shape_candidates(first.shape, second.shape, |distance, from, to| {
+                all.push((distance - first.radius - second.radius, from, to));
+            });
         }
     }
     all.sort_by(|x, y| x.0.total_cmp(&y.0));
@@ -822,4 +824,178 @@ fn command_arc_track_at_exact_limit_gives_no_false_finding() {
         measure_command(&mut session, json!({"layer":front,"limits":[{"class_a":mains,"class_b":selv,"required_creepage_nm":4_000_001}]})).unwrap();
     assert_eq!(above_limit["pairs"][0]["faces"][0]["below_required_creepage"], true, "{above_limit}");
     assert_eq!(above_limit["findings"].as_array().unwrap().len(), 1, "{above_limit}");
+}
+
+/// When a board notch hides an arc's nearest point while another locally shortest point on the
+/// same arc is visible, both direct and corner-leg searches find the shorter visible path.
+#[test]
+fn arc_with_blocked_nearest_end_finds_visible_far_end_direct_and_corner() {
+    // Semicircle arc track, centre (0, 0), radius 5 mm, from (0, 5) through (-5, 0) to (0, -5),
+    // width 0.25 mm.
+    let arc = ArcGeometry::from_stroke(
+        Point { x_nm: 0, y_nm: 0 },
+        Point { x_nm: 0, y_nm: 5_000_000 },
+        Point { x_nm: 0, y_nm: -5_000_000 },
+        Direction::Clockwise,
+        250_000,
+    )
+    .unwrap();
+    let mut arc_atoms = Vec::new();
+    contour_atoms(&Contour::from_arc(arc), &mut arc_atoms).unwrap();
+    assert_eq!(arc_atoms.len(), 1);
+
+    // Case 1: notch x in [1, 2], y in [0, 10] hides the near end (0, 5) from track (3, 1)-(4, 1),
+    // while the straight path to the far end (0, -5) is clear: hypot(3, 6) - 0.25 = 6.458203932 mm.
+    let board = surface(&[(-10.0, -10.0), (20.0, -10.0), (20.0, 10.0), (2.0, 10.0), (2.0, 0.0), (1.0, 0.0), (1.0, 10.0), (-10.0, 10.0)]);
+    let trk = [track(3.0, 4.0, 1.0, 0.25)];
+    let expected_direct = (3.0 * MM).hypot(6.0 * MM) - 250_000.0;
+    let direct_res = measure(&board, &trk, &arc_atoms, &mut budget()).unwrap().unwrap();
+    assert_eq!(direct_res.route, Route::Direct);
+    assert!((direct_res.distance_nm - expected_direct).abs() < 1e-3, "{direct_res:?} vs {expected_direct}");
+    assert_eq!(reported_nm(direct_res.distance_nm), 6_458_203);
+    assert_eq!(measure(&board, &arc_atoms, &trk, &mut budget()).unwrap().unwrap(), direct_res);
+
+    // Control without the notch: straight across to the near end (0, 5) is 4.75 mm.
+    let open_board = surface(&[(-10.0, -10.0), (20.0, -10.0), (20.0, 10.0), (-10.0, 10.0)]);
+    let open_res = measure(&open_board, &trk, &arc_atoms, &mut budget()).unwrap().unwrap();
+    assert_eq!(open_res.route, Route::Direct);
+    assert_eq!(reported_nm(open_res.distance_nm), 4_750_000);
+
+    // Case 2: a second notch x in [3, 4] from y = -10 up to y = 1 hides track (10, 1)-(12, 1),
+    // forcing turns at (4, 1) and (3, 1); from (3, 1) the near arc end is blocked and the far end
+    // is visible: (6 - 0.125) + 1 + (hypot(3, 6) - 0.125) = 13.458203932 mm.
+    let two_pts = [
+        (-10.0, -10.0),
+        (3.0, -10.0),
+        (3.0, 1.0),
+        (4.0, 1.0),
+        (4.0, -10.0),
+        (20.0, -10.0),
+        (20.0, 10.0),
+        (2.0, 10.0),
+        (2.0, 0.0),
+        (1.0, 0.0),
+        (1.0, 10.0),
+        (-10.0, 10.0),
+    ];
+    let two = surface(&two_pts);
+    let far_trk = [track(10.0, 12.0, 1.0, 0.25)];
+    let expected_corner = 7.0 * MM + (3.0 * MM).hypot(6.0 * MM) - 250_000.0;
+    let corner_res = measure(&two, &far_trk, &arc_atoms, &mut budget()).unwrap().unwrap();
+    assert_eq!(corner_res.route, Route::AroundBoardEdge);
+    assert!((corner_res.distance_nm - expected_corner).abs() < 1e-3, "{corner_res:?} vs {expected_corner}");
+    assert_eq!(reported_nm(corner_res.distance_nm), 13_458_203);
+    assert_eq!(measure(&two, &arc_atoms, &far_trk, &mut budget()).unwrap().unwrap(), corner_res);
+
+    // Arc-to-arc: a second arc (centre (7, 2), radius 5 mm, from (7, -3) clockwise through (12, 2)
+    // to (3, 5)) has its strictly nearest end (3, 5) blocked at 2.75 mm by the notch while its
+    // far end (7, -3) sees (0, -5) directly at hypot(7, 2) - 0.25 = 7.030109 mm (shorter than the
+    // 10.948 mm detour around the notch).
+    let arc_right = ArcGeometry::from_stroke(
+        Point { x_nm: 7_000_000, y_nm: 2_000_000 },
+        Point { x_nm: 7_000_000, y_nm: -3_000_000 },
+        Point { x_nm: 3_000_000, y_nm: 5_000_000 },
+        Direction::Clockwise,
+        250_000,
+    )
+    .unwrap();
+    let mut right_atoms = Vec::new();
+    contour_atoms(&Contour::from_arc(arc_right), &mut right_atoms).unwrap();
+    let expected_arc_arc = (7.0 * MM).hypot(2.0 * MM) - 250_000.0;
+    let arc_arc_res = measure(&board, &arc_atoms, &right_atoms, &mut budget()).unwrap().unwrap();
+    assert_eq!(arc_arc_res.route, Route::Direct);
+    assert!((arc_arc_res.distance_nm - expected_arc_arc).abs() < 1e-3, "{arc_arc_res:?} vs {expected_arc_arc}");
+    assert_eq!(reported_nm(arc_arc_res.distance_nm), 7_030_109);
+}
+
+/// Command-level regression: when a board notch hides an arc track's nearest end while its far
+/// end is directly visible below the 7 mm limit (6.458203 mm), the command reports the direct
+/// distance and emits the below-limit finding identically over MCP and desktop.
+#[test]
+fn command_arc_with_blocked_nearest_end_reports_below_limit_finding() {
+    use crate::board::arc::{ArcTrack, SET_ARCS};
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for index in 0..4 {
+        apply(&mut session, PLACE_RESISTOR, json!({"x_nm":index * 10_000_000,"y_nm":0}));
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let definition = basic_components("resistor-0402").unwrap();
+    let positions = [(-6_000_000, 5_000_000), (-8_000_000, 5_000_000), (10_000_000, 1_000_000), (14_000_000, 1_000_000)];
+    for (index, (_, component)) in symbols.iter().enumerate() {
+        apply(
+            &mut session,
+            ASSIGN_FOOTPRINT,
+            json!({"component":format!("component-{component}"),"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        apply(
+            &mut session,
+            PLACE_ASSIGNED_FOOTPRINT,
+            json!({"component":format!("component-{component}"),"x_nm":positions[index].0,"y_nm":positions[index].1}),
+        );
+    }
+    for (from, to) in [(0, 1), (2, 3)] {
+        apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":symbols[from].0,"terminal":"1"},"to":{"symbol":symbols[to].0,"terminal":"1"}}));
+    }
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    apply(&mut session, INITIALIZE_BASELINE, json!({}));
+
+    let mains = class(&mut session, "Mains");
+    let selv = class(&mut session, "SELV");
+    assign(&mut session, 0, "1", &[mains]);
+    assign(&mut session, 2, "1", &[selv]);
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a":mains,"class_b":selv,"requirement":{"insulation":"basic"}}));
+
+    let front = copper_layers(&session)[0];
+    let mains_pad = pad(&session, 0, "1");
+    let selv_pad = pad(&session, 2, "1");
+    // Mains track connects to the near end (0, 5) of the semicircle arc behind the notch.
+    route(&mut session, front, &[mains_pad, at(mains_pad.x_nm, 5_000_000), at(0, 5_000_000)]).unwrap();
+    // SELV track runs to (3, 1) on the right side of the notch.
+    route(&mut session, front, &[selv_pad, at(selv_pad.x_nm, 1_000_000), at(3_000_000, 1_000_000)]).unwrap();
+    let board = view(&session).target.board;
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xA4C2),
+        layer: front,
+        width_nm: crate::board::track::DEFAULT_WIDTH_NM,
+        center: at(0, 0),
+        start: at(0, 5_000_000),
+        end: at(0, -5_000_000),
+        direction: Direction::Clockwise,
+    };
+    apply(&mut session, SET_ARCS, json!({"board":board,"arcs":[arc]}));
+
+    let outline_layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({
+            "layer": outline_layer,
+            "closed": true,
+            "points": [
+                at(-10_000_000, -10_000_000),
+                at(20_000_000, -10_000_000),
+                at(20_000_000, 10_000_000),
+                at(2_000_000, 10_000_000),
+                at(2_000_000, 0),
+                at(1_000_000, 0),
+                at(1_000_000, 10_000_000),
+                at(-10_000_000, 10_000_000),
+            ],
+        }),
+    );
+
+    let limits = json!([{"class_a":mains,"class_b":selv,"required_creepage_nm":7_000_000}]);
+    let report = measure_command(&mut session, json!({"layer":front,"limits":limits})).unwrap();
+    let face = &report["pairs"][0]["faces"][0];
+    assert_eq!(face["state"], "measured", "{report}");
+    assert_eq!(face["route"], "direct", "{report}");
+    assert_eq!(face["distance_nm"], 6_458_203, "{report}");
+    assert_eq!(face["below_required_creepage"], true, "{report}");
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{report}");
+    assert!(findings[0]["message"].as_str().unwrap().contains("surface path 6.458203 mm of 7 mm required creepage"), "{report}");
+    assert_eq!(session.project().unwrap().measure_surface_paths(&json!({"layer":front,"limits":limits})).unwrap(), report);
 }
