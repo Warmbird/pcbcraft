@@ -43,6 +43,10 @@ pub(crate) struct ErcCheck {
     /// Defer polling while the ERC modal runs its invisible first-frame sizing pass so a fast
     /// incremental run cannot advance before the dialog is painted.
     sizing_pass: bool,
+    /// Let a live run take one rule per frame, for tests of the pending state. Other tests get
+    /// its result in the next frame, so its repaints cannot stretch a later click into a press.
+    #[cfg(test)]
+    pub(crate) one_rule_per_frame: bool,
 }
 
 impl ErcCheck {
@@ -178,7 +182,14 @@ impl ErcCheck {
             }
             changed = true;
         }
-        let completion = self.queue.poll();
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut completion = self.queue.poll();
+        #[cfg(test)]
+        if self.waiting_kind == Some(RunKind::Live) && !self.one_rule_per_frame {
+            for _ in 0..erc::rules().len() {
+                completion = completion.or_else(|| self.queue.poll());
+            }
+        }
         if let Some(completion) = completion {
             if completion.id == self.generation && self.waiting.is_some() {
                 let kind = self.waiting_kind.take();

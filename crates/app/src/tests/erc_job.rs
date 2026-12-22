@@ -283,6 +283,7 @@ fn dismiss_on_discarded_pass_cancels_without_closing_and_keeps_height_steady() {
 fn live_editor() -> Harness<'static, PcbApp> {
     let mut app = PcbApp::default();
     assert!(app.preferences.live_erc, "Live ERC defaults on");
+    app.erc.one_rule_per_frame = true;
     app.parts.open = false;
     app.properties_open = false;
     app.run("project.new", &json!({}));
