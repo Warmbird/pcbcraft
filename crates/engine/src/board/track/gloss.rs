@@ -9,8 +9,8 @@
 //! length with fewer corners), stays in the same homotopy class (encloses no other copper or
 //! mechanical obstacle), avoids self-intersection, respects footprint track rule areas
 //! (`Restriction::Tracks`), and passes the shared overlay clearance probe and board-outline
-//! edge clearance and hole-to-copper checks (for example IPC-2221A §6.3 Table 6-1 conductor spacing when
-//! configured on the board).
+//! edge clearance and hole-to-copper checks (for example IPC-2221A §6.3 Table 6-1 conductor
+//! spacing when configured on the board). The result must add no design check finding.
 //!
 //! Three strength levels are supported: `off` performs collinear and stacked-duplicate
 //! cleanup only, `weak` limits pull-tight to local two-segment corners, and `strong`
