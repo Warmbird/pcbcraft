@@ -723,7 +723,9 @@ fn direct(surface: &Surface, group_a: &[Atom], group_b: &[Atom], budget: &mut Bu
                     }
                     let index = part;
                     part += 1;
-                    if index > 0 && let Err(error) = budget.spend(1) {
+                    if index > 0
+                        && let Err(error) = budget.spend(1)
+                    {
                         budget_err = Some(error);
                         return;
                     }
