@@ -884,9 +884,9 @@ fn plan_sites_resolves_track_and_pair_nets_from_supplied_baseline_fill() {
 
     // Precondition: with the controlled fill, both segments gain net membership that differs from routed-only.
     let filled = board_view.copper_presentation_with_fill(false, Some(&controlled_fill)).unwrap();
-    assert!(filled.routed_members.get(&floating_gnd).is_some());
+    assert!(filled.routed_members.contains_key(&floating_gnd));
     assert_ne!(filled.routed_members.get(&floating_gnd), routed_only.routed_members.get(&floating_gnd));
-    assert!(filled.routed_members.get(&floating_sig_p).is_some());
+    assert!(filled.routed_members.contains_key(&floating_sig_p));
     assert_ne!(filled.routed_members.get(&floating_sig_p), routed_only.routed_members.get(&floating_sig_p));
 
     // 1. Track mode: ignoring fill (None) would accept fencing floating_gnd with GND, whereas
