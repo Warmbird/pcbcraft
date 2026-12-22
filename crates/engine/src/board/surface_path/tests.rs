@@ -952,9 +952,9 @@ fn command_arc_with_blocked_nearest_end_reports_below_limit_finding() {
     let mains_pad = pad(&session, 0, "1");
     let selv_pad = pad(&session, 2, "1");
     // Mains track connects to the near end (0, 5) of the semicircle arc behind the notch.
-    route(&mut session, front, &[mains_pad, at(mains_pad.x_nm, 5_000_000), at(0, 5_000_000)]).unwrap();
+    route(&mut session, front, &[mains_pad, at(0, 5_000_000)]).unwrap();
     // SELV track runs to (3, 1) on the right side of the notch.
-    route(&mut session, front, &[selv_pad, at(selv_pad.x_nm, 1_000_000), at(3_000_000, 1_000_000)]).unwrap();
+    route(&mut session, front, &[selv_pad, at(3_000_000, 1_000_000)]).unwrap();
     let board = view(&session).target.board;
     let arc = ArcTrack {
         id: Uuid::from_u128(0xA4C2),
