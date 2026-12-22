@@ -2079,10 +2079,7 @@ fn cold_compute_yields_during_display_naming_and_cancels() {
     {
         let mut fut = std::pin::pin!(cold.prepare_erc(&json!({})).unwrap().compute());
         for step in 0..(topo_polls + 10) {
-            assert!(
-                matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
-                "cold compute must remain cancellable inside display naming at poll {step}"
-            );
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending), "cold compute must remain cancellable inside display naming at poll {step}");
         }
     }
     assert!(cold.erc_report().is_none());
