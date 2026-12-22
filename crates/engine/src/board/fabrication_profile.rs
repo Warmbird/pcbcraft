@@ -424,6 +424,13 @@ pub struct ViaCapabilities {
 }
 
 impl ViaCapabilities {
+    /// Whether the profile offers `span` for microvias and not for blind or buried vias. A placed via
+    /// or named type does not say how its hole is made, so its limits there stay open.
+    pub(crate) fn offers_for_microvias_only(&self, span: ViaLayerSpan) -> bool {
+        self.microvia.as_ref().is_some_and(|microvia| microvia.permitted_spans.contains(&span))
+            && !self.blind_buried.as_ref().is_some_and(|blind| blind.permitted_spans.contains(&span))
+    }
+
     /// Validate every declared via capability group independently.
     fn validate(&self) -> Result<(), String> {
         if let Some(through) = &self.through {

@@ -2462,7 +2462,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     }
     if let Some(marker) = board.pad_override_format {
         if !reference_format && !curved_vocabulary && !relations_format {
-            return Err("board.json: pad_override_format is a board format 83–101 record".into());
+            return Err("board.json: pad_override_format is a board format 83–102 record".into());
         }
         if !marker {
             return Err("board.json: pad_override_format must be true when present".into());

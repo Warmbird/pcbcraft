@@ -872,9 +872,10 @@ bytes. Detaching the last `via_type_id` restores the header required by the rema
 Earlier readers (including `pcbcraft-board/101`) refuse `via_type_id` rather than dropping it.
 
 Clipboard copies of through vias that carry a `via_type_id` use `pcbcraft-clipboard/18` to preserve
-the optional type reference alongside explicit geometry; pasting onto a board whose stackup defines
-the same `id` keeps `via_type_id`, while pasting onto a board without that type detaches to custom
-geometry (`via_type_id` omitted). Copies with no `via_type_id` keep the earlier clipboard header.
+the optional type reference alongside explicit geometry. Pasting onto the same board keeps
+`via_type_id` while the type exists, and another board keeps it only when it has a type with the same
+`id` and geometry. Otherwise the via becomes custom with its geometry unchanged (`via_type_id`
+omitted). Copies with no `via_type_id` keep the earlier clipboard header.
 
 ### Waivers
 

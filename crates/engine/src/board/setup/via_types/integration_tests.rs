@@ -750,6 +750,70 @@ fn fabrication_profile_four_modes_on_add_via_add_via_array_and_apply_via_type() 
     assert!(!unk_app["review"]["unverified"].as_array().unwrap().is_empty());
 }
 
+/// A span the profile offers for microvias only is unverified, not a conflict, in every command that
+/// reviews a construction, as in `pcb.check_capability`. The general hole limits still apply.
+#[test]
+fn a_span_offered_for_microvias_only_is_unverified_in_every_command_and_mode() {
+    let span = |start: u16, end: u16| json!([{"start_copper_index": start, "end_copper_index": end}]);
+    let microvia = json!({"supported": true, "permitted_spans": span(1, 2), "min_diameter_nm": 100_000, "min_land_diameter_nm": 250_000, "max_aspect_ratio": "1"});
+    let unsupported = json!({"supported": false});
+    let elsewhere = json!({"supported": true, "permitted_spans": span(2, 3), "min_finished_hole_nm": 300_000, "min_land_diameter_nm": 600_000});
+    for blind_buried in [unsupported, elsewhere] {
+        let mut profile = blank_profile();
+        profile["constraints"] = json!({"via_capabilities": {"blind_buried": blind_buried, "microvia": microvia}});
+        for enforce in [false, true] {
+            let mut s = board_with_layers(4);
+            let ids = copper_ids(&s);
+            let blind = via_types_for(&ids)[1].clone();
+            let type_id = blind["id"].clone();
+            let open = |reply: &Value| {
+                assert_eq!(reply["review"]["conflicts"], json!([]), "{reply}");
+                let unverified = reply["review"]["unverified"].as_array().unwrap();
+                assert!(unverified.iter().any(|line| line.as_str().unwrap().contains("span 1:2 offered for microvias only")), "{reply}");
+            };
+            open(&set_types(&mut s, json!({"via_types": [blind], "profile": profile, "enforce": enforce})).unwrap());
+            let added = s
+                .execute(
+                    ADD_VIA,
+                    &json!({"at": {"x_nm": 2_000_000, "y_nm": 2_000_000}, "via_type_id": type_id, "profile": profile, "enforce": enforce, "expected_revision": s.revision()}),
+                )
+                .unwrap();
+            open(&added);
+            let array = json!({
+                "origin": {"x_nm": 2_000_000, "y_nm": 6_000_000}, "count": 2, "step": {"x_nm": 2_000_000, "y_nm": 0},
+                "via_diameter_nm": 500_000, "via_drill_nm": 200_000, "span": {"start": ids[0], "end": ids[1]},
+                "via_type_id": type_id, "profile": profile, "enforce": enforce, "expected_revision": s.revision()
+            });
+            open(&s.execute(ADD_VIA_ARRAY, &array).unwrap());
+            let through =
+                s.execute(ADD_VIA, &json!({"at": {"x_nm": 2_000_000, "y_nm": 10_000_000}, "expected_revision": s.revision()})).unwrap()["via_id"]
+                    .clone();
+            let apply = json!({"vias": [through], "via_type_id": type_id, "profile": profile, "enforce": enforce, "expected_revision": s.revision()});
+            open(&s.execute(APPLY_VIA_TYPE, &apply).unwrap());
+            assert_eq!(view(&s).vias().iter().filter(|via| via.span.is_some()).count(), 4);
+
+            // The capability check of the same vias finds nothing against the profile and leaves it open.
+            let check = s.execute(CHECK_CAPABILITY, &json!({"profile": profile})).unwrap();
+            assert_eq!(check["capability_check"]["total"], 0, "{check}");
+            assert_ne!(check["capability_check"]["passed"], json!(true), "{check}");
+        }
+
+        // A general hole limit is not a via capability, so it still conflicts and blocks.
+        profile["constraints"]["holes"] = json!({"min_finished_plated_hole_nm": 250_000});
+        let mut s = board_with_layers(4);
+        let types = json!([via_types_for(&copper_ids(&s))[1]]);
+        let error = set_types(&mut s, json!({"via_types": types, "profile": profile, "enforce": true})).unwrap_err().to_string();
+        assert!(error.contains("finished plated hole") && !error.contains("not supported") && !error.contains("permitted_spans"), "{error}");
+        let check = {
+            set_types(&mut s, json!({"via_types": types})).unwrap();
+            let at = json!({"at": {"x_nm": 2_000_000, "y_nm": 2_000_000}, "via_type_id": types[0]["id"], "expected_revision": s.revision()});
+            s.execute(ADD_VIA, &at).unwrap();
+            s.execute(CHECK_CAPABILITY, &json!({"profile": profile})).unwrap()
+        };
+        assert_eq!(check["capability_check"]["total"], 1, "{check}");
+    }
+}
+
 #[test]
 fn stackup_layer_removal_names_placed_vias_and_intermediate_changes_revalidate() {
     // 1. Removing a copper layer used as a placed via endpoint names the placed via and refuses atomically.
@@ -1175,9 +1239,17 @@ fn done_test_blind_1_2_via_from_named_type_isolates_l3_l4_across_islands_ratsnes
         .collect();
     assert!(bad_drc.is_empty(), "blind 1:2 via must have no short/clearance/hole findings with L3/L4 copper: {bad_drc:?}");
 
-    // 5. Unsupported fabrication outputs refuse naming the blind via rather than writing it as through.
-    let fab_err = s.execute(EXPORT_FABRICATION, &json!({})).unwrap_err().to_string();
-    assert!(fab_err.contains(&blind_via_id.to_string()), "fabrication export must refuse naming blind via: {fab_err}");
+    // 5. The fabrication package drills the blind via only in its own L1:L2 file, and the board-wide file holds the
+    //    three through vias. IPC-2581 cannot write a blind via, so it refuses naming the via.
+    let package = s.execute(EXPORT_FABRICATION, &json!({})).unwrap();
+    let hits = |suffix: &str| {
+        let files = package["fabrication"]["files"].as_array().unwrap();
+        let file = files.iter().find(|file| file["name"].as_str().unwrap().ends_with(suffix)).unwrap_or_else(|| panic!("no {suffix}"));
+        file["contents"].as_str().unwrap().lines().filter(|line| line.starts_with('X')).map(str::to_owned).collect::<Vec<_>>()
+    };
+    let (blind_hits, through_hits) = (hits("-PTH-L1-L2.drl"), hits("-PTH.drl"));
+    assert_eq!((blind_hits.len(), through_hits.len()), (1, 3), "{blind_hits:?} {through_hits:?}");
+    assert!(!through_hits.contains(&blind_hits[0]), "the blind via must not be drilled through the board: {through_hits:?}");
     let ipc_err = s.execute(EXPORT_IPC2581, &json!({})).unwrap_err().to_string();
     assert!(ipc_err.contains(&blind_via_id.to_string()), "IPC-2581 export must refuse naming blind via: {ipc_err}");
 }

@@ -44,6 +44,11 @@ impl Review {
         }
         let caps = p.constraints.via_capabilities.as_ref();
         let through = kind == Kind::Through;
+        let span = ViaLayerSpan { start_copper_index: (start + 1) as u16, end_copper_index: (end + 1) as u16 };
+        if !through && caps.is_some_and(|c| c.offers_for_microvias_only(span)) {
+            self.unverified.push(format!("{label}: span {}:{} offered for microvias only; via limits not compared", start + 1, end + 1));
+            return;
+        }
         let limits = if through {
             caps.and_then(|c| c.through.as_ref()).map(|c| {
                 (c.supported, c.min_finished_hole_nm, c.min_land_diameter_nm, c.min_annular_ring_nm, c.min_drill_nm, c.max_aspect_ratio.as_deref())
@@ -69,11 +74,11 @@ impl Review {
         {
             self.unverified.push(format!("{label}: via tool drill minimum {min} nm; only finished hole specified"));
         }
-        if !through && let Some(c) = caps.and_then(|c| c.blind_buried.as_ref()) {
-            let span = ViaLayerSpan { start_copper_index: (start + 1) as u16, end_copper_index: (end + 1) as u16 };
-            if !c.permitted_spans.contains(&span) {
-                self.conflicts.push(format!("{label}: span {}:{} not in permitted_spans", start + 1, end + 1));
-            }
+        if !through
+            && let Some(c) = caps.and_then(|c| c.blind_buried.as_ref())
+            && !c.permitted_spans.contains(&span)
+        {
+            self.conflicts.push(format!("{label}: span {}:{} not in permitted_spans", start + 1, end + 1));
         }
         if let Some(max) = ratio.and_then(|s| s.parse::<f64>().ok()) {
             let depth = if through {
