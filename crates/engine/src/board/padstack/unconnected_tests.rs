@@ -4007,7 +4007,7 @@ fn isolated_same_net_zone_connection_none_stabilizes_for_zone_net_class_and_pad(
         .unwrap();
         s.apply(
             "net_classes.create",
-            &json!({"name": "IsolatedInner", "thermal": {"connection": "none"}, "expected_revision": s.revision()}),
+            &json!({"name": "IsolatedInner", "rules": {}, "thermal": {"connection": "none"}, "expected_revision": s.revision()}),
         )
         .unwrap();
         let class_id = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "IsolatedInner").unwrap().id;
