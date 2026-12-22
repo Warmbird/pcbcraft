@@ -1429,7 +1429,7 @@ fn castellated_loose_piece_does_not_lend_its_net_to_the_hole() {
     let refused = escape(&mut s);
     assert_eq!(refused["escaped"], json!([]), "{refused}");
     let blocked = &refused["refused"][0]["blocked"];
-    assert_eq!((&blocked["rule"], &blocked["other"]), (&json!("hole_to_copper"), &json!(hole)), "{refused}");
+    assert_eq!((&blocked["rule"], &blocked["other_object"]), (&json!("hole_to_copper"), &json!(hole)), "{refused}");
 
     let before: Vec<_> = view(&s).tracks().iter().map(|track| track.id).collect();
     let ends = [&stub["start"], &stub["end"]].map(|at| serde_json::from_value::<Point>(at.clone()).unwrap());
