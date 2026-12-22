@@ -162,6 +162,7 @@ fn circuit(names: &[String], pins: &BTreeMap<Order, LogicalPin<'_>>) -> Vec<Stri
 
 /// nets and component instances come from its resolved netlist; names, the wired-or-named
 /// scope and drawings still come from the definition net each resolved net was copied from.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn findings<'a, C: Clone, F: Into<waivers::Finding>>(
     project: &'a Project,
     expansion: Option<&Expansion<'a>>,
