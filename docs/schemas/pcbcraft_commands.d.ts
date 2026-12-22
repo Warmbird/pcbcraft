@@ -5764,6 +5764,10 @@ export interface CommandSignatures {
       "net"?: string;
       "object_kind"?: ("track" | "arc" | "via" | "pad" | "zone");
     };
+    "scope_query"?: {
+      "board": string;
+      "text": string;
+    };
   }): unknown;
   "rules.kinds"(options: Record<string, never>): unknown;
   "rules.preview_set_import"(options: {

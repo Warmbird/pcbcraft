@@ -130,6 +130,47 @@ are unresolved too, but a preference outside a hard limit leaves the hard
 limit in force. An unresolved dimension has a null `winner` and retains its
 `level`. With no match, both are null and both lists are empty.
 
+## Scopes from a query
+
+Give `rules.inspect` a `scope_query` instead of `resolve` to turn
+[object-query text](../design/object-queries.md#grammar) into a rule scope:
+
+```json
+{"command":"rules.inspect","params":{"scope_query":{"board":"<board UUID>",
+ "text":"(net_class = \"Power\" or net_class = \"HV\") and kind = \"track\""}}}
+```
+
+The reply holds `revision` and a structured `scope`, here
+`{"boards":["…"],"net_classes":["…","…"],"object_kinds":["track"]}`. Use it unchanged
+as the `scope` of a rule definition. The command creates no rule and edits
+nothing. Rules store the resulting UUIDs, not the text, so a later rename does
+not change them, and they resolve exactly like rules written by hand.
+
+A query always addresses one board, so the scope names that board. `true` alone
+selects the whole board. To widen a scope to the project, remove its `boards`
+term before you create the rule.
+
+| Query term | Scope term | Values joined with `or` |
+| --- | --- | --- |
+| `kind = "track"` (`arc`, `via`, `pad`, `zone`) | `object_kinds` | yes |
+| `layer = "…"` | `layer` | no |
+| `net_class = "…"` | `net_classes` | yes, up to 256 |
+| `net = "…"` | `nets` | yes, up to 256 |
+
+Join different terms with `and`, using each selector once. Names are
+case-sensitive. Net names are those that
+[board copper evaluation](../design/object-queries.md#board-copper-evaluation)
+accepts, and the net must have one saved identity; board-local nets have none.
+A layer must belong to the board setup.
+
+A query that a scope cannot express exactly is refused as a whole, with the
+byte position and the reason. This covers `not` and `!=`, `false`, `true` inside a
+larger query, `or` between different selectors, `and` inside `or`, part and
+footprint selectors, numeric properties, several layers, and unknown or
+ambiguous names. The structure is checked before any name. For several layers,
+write one rule per layer or use a `layer_group`. Queries cannot name layer
+groups, regions or class pairs; write those terms directly.
+
 ## Named sets and class-pair cells
 
 Create a set once, then reuse its UUID from `rules.inspect` in place of
@@ -188,8 +229,9 @@ takes `expected_revision` and is one undo step. A refused edit changes nothing.
 - `rules.update` takes the `rule` UUID and a complete replacement
   `definition`. An update that changes nothing adds no history.
 - `rules.remove` takes the `rule` UUID.
-- `rules.inspect` without `resolve` returns `revision`, `rules` and `sets`,
-  each list in ascending UUID order. Both forms work in read-only sessions.
+- `rules.inspect` without parameters returns `revision`, `rules` and `sets`,
+  each list in ascending UUID order. `resolve` and `scope_query` cannot be
+  combined. All forms work in read-only sessions.
   Project inspection also lists `design_rules` and `rule_sets`.
 
 ```json

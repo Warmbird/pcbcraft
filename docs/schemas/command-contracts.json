@@ -34463,6 +34463,24 @@
               "mode"
             ],
             "type": "object"
+          },
+          "scope_query": {
+            "additionalProperties": false,
+            "properties": {
+              "board": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "text": {
+                "maxLength": 16384,
+                "type": "string"
+              }
+            },
+            "required": [
+              "board",
+              "text"
+            ],
+            "type": "object"
           }
         },
         "required": [],

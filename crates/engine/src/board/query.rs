@@ -151,7 +151,7 @@ impl Session {
 }
 
 /// A name can alias one identity but must not silently choose between distinct identities.
-struct Catalog<Id>(BTreeMap<String, Option<Id>>);
+pub(crate) struct Catalog<Id>(BTreeMap<String, Option<Id>>);
 
 impl<Id> Default for Catalog<Id> {
     /// Start with no named identities.
@@ -162,7 +162,7 @@ impl<Id> Default for Catalog<Id> {
 
 impl<Id: Copy + Eq> Catalog<Id> {
     /// Multiple sightings of the same name and identity are harmless; collisions stay ambiguous.
-    fn insert(&mut self, name: String, id: Id) {
+    pub(crate) fn insert(&mut self, name: String, id: Id) {
         self.0
             .entry(name)
             .and_modify(|entry| {
@@ -174,7 +174,7 @@ impl<Id: Copy + Eq> Catalog<Id> {
     }
 
     /// Resolve a case-sensitive label, without using it to compare physical membership.
-    fn resolve(&self, field: TextField, value: &str, offset: usize) -> Result<Id, Error> {
+    pub(crate) fn resolve(&self, field: TextField, value: &str, offset: usize) -> Result<Id, Error> {
         match self.0.get(value) {
             Some(Some(id)) => Ok(*id),
             Some(None) => Err(Error::AmbiguousValue { field, value: value.to_owned(), offset }),
@@ -230,7 +230,7 @@ impl Context<'_> {
 /// declared board-local net name also enters the catalog with its own membership identity, even
 /// when unreferenced, and active explicit via intent can name memberships for islands with no
 /// accepted pads.
-fn net_catalog(board: BoardView<'_>) -> (Catalog<usize>, Memberships) {
+pub(crate) fn net_catalog(board: BoardView<'_>) -> (Catalog<usize>, Memberships) {
     let project = board.project();
     let mut catalog = Catalog::default();
     if let Some(baseline) = &project.board.baseline {

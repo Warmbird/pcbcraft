@@ -690,6 +690,8 @@ enum ParamKind {
     DesignRuleDraft,
     /// A unary rule lookup on one board object.
     DesignRuleQuery,
+    /// A board and object-query text to translate to a rule scope.
+    DesignRuleScopeQuery,
     /// A design rule UUID from inspection.
     DesignRuleId,
     IntentVersion,
@@ -1187,6 +1189,7 @@ impl ParamKind {
             Self::ClassId => json!({"type":"string","format":"uuid"}),
             Self::DesignRuleDraft => design_rules::draft_schema(),
             Self::DesignRuleQuery => design_rules::query_schema(),
+            Self::DesignRuleScopeQuery => design_rules::scope_query_schema(),
             Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
             Self::StitchGroupId => non_nil_uuid_schema(),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
@@ -2024,6 +2027,9 @@ impl ParamKind {
             Self::DesignRuleQuery => design_rules::parse_query(value)
                 .map(|_| ())
                 .map_err(|_| "must identify a board, optional net, layer, object kind and point, kind and mode"),
+            Self::DesignRuleScopeQuery => {
+                design_rules::parse_scope_query(value).map(|_| ()).map_err(|_| "must give a board UUID and query text of at most 16,384 bytes")
+            }
             Self::DesignRuleId => serde_json::from_value::<uuid::Uuid>(value.clone())
                 .ok()
                 .filter(|id| !id.is_nil())
@@ -6624,13 +6630,21 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: design_rules::INSPECT,
         title: "Inspect Scoped Rules",
-        summary: "List rules and named sets or resolve a dimension. Returns the revision and either the catalog or the winner, source, level, contributors and conflicts.",
-        params: &[Param {
-            name: "resolve",
-            kind: ParamKind::DesignRuleQuery,
-            required: false,
-            summary: "Board UUID, optional persistent net, layer, object kind and point, kind and live/full mode",
-        }],
+        summary: "List rules and named sets, resolve a dimension or turn object-query text into a rule scope. Returns the revision and either the catalog, the scope, or the winner, source, level, contributors and conflicts.",
+        params: &[
+            Param {
+                name: "resolve",
+                kind: ParamKind::DesignRuleQuery,
+                required: false,
+                summary: "Board UUID, optional persistent net, layer, object kind and point, kind and live/full mode",
+            },
+            Param {
+                name: "scope_query",
+                kind: ParamKind::DesignRuleScopeQuery,
+                required: false,
+                summary: "Board UUID and object-query text to turn into a rule scope; use without resolve",
+            },
+        ],
     },
     Command {
         id: rule_set::EXPORT,

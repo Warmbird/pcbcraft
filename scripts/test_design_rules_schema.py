@@ -210,6 +210,24 @@ class DesignRulesSchemaTests(unittest.TestCase):
             with self.subTest(bad_resolve=bad_extra):
                 self.assertFalse(self.inspect_validator.is_valid({"resolve": {**base, **bad_extra}}))
 
+    def test_scope_query_requires_a_board_and_bounded_text(self):
+        """A scope query is an object holding exactly a board UUID and bounded query text."""
+        base = {"board": SAMPLE_ID, "text": 'kind = "track"'}
+        self.assertTrue(self.inspect_validator.is_valid({"scope_query": base}))
+        self.assertTrue(self.inspect_validator.is_valid({"scope_query": {**base, "text": "x" * 16_384}}))
+        for bad in (
+            None,
+            [SAMPLE_ID, "true"],
+            {"board": SAMPLE_ID},
+            {"text": "true"},
+            {**base, "board": "board-1"},
+            {**base, "text": None},
+            {**base, "text": "x" * 16_385},
+            {**base, "mode": "live"},
+        ):
+            with self.subTest(bad=type(bad).__name__):
+                self.assertFalse(self.inspect_validator.is_valid({"scope_query": bad}))
+
 
 if __name__ == "__main__":
     unittest.main()

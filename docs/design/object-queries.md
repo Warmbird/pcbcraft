@@ -148,7 +148,17 @@ baseline-free connectivity, explicit via net intent or baseline-free pad
 projections may also read model-bounded schematic objects across the project's
 sheets before scanning the board. Only a net predicate requests copper
 membership. There is no new saved netlist or query cache. Net class, part and
-numeric property selectors remain syntax-only.
+numeric property selectors remain syntax-only in this evaluator.
+
+## Rule scopes
+
+`Project::scope_from_query(board, text)` translates the subset of this syntax
+that a design-rule scope can express exactly, and refuses the rest with a
+`ScopeRefusal` (`kind`, byte `offset` and `message`). It evaluates no objects.
+Layer and net names use the same catalogs as board copper evaluation, then
+resolve to saved UUIDs, never to snapshot-local memberships. See
+[Scopes from a query](../pcb/design-rules.md#scopes-from-a-query) for the
+accepted form and the `rules.inspect` request.
 
 ## Extension and compatibility boundary
 
@@ -166,7 +176,7 @@ library items. A counter id is meaningful only with its project and source
 revision, because separately edited copies of a project can reuse it. If the
 identity inventory changes, results follow it. A result position, a display
 name or a path is never an identity, and a parsed reference or name is a
-selector, not an object ID. Rule-scope resolution, rectangle and
+selector, not an object ID. Rectangle and
 polygon predicates, deterministic paging and bulk commands remain separate work.
 The non-exhaustive expression/predicate/selector enums leave room for those
 predicates without adding a second parser or changing saved documents.

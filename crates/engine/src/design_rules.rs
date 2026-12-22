@@ -659,6 +659,9 @@ mod layers;
 pub use layers::LayerGroup;
 mod terms;
 pub use terms::{MAX_SCOPE_REGIONS, ObjectKind, Region};
+mod from_query;
+pub use from_query::{ScopeRefusal, ScopeRefusalKind};
+pub(crate) use from_query::{parse_scope_query, scope_query_schema};
 mod resolve;
 pub use resolve::{Conflict, Contributor, Mode, Resolution};
 pub(crate) use resolve::{parse_query, query_schema};
@@ -726,17 +729,31 @@ impl Session {
 
     /// Read the project's rules without changing history.
     ///
-    /// Without `resolve`, return `{revision, rules, sets}` with each list in ascending id order.
+    /// Without a parameter, return `{revision, rules, sets}` with each list in ascending id order.
     /// With `resolve` (`board`, optional `net`, `layer`, `object_kind` and `at`, `kind` and `mode`), return
     /// `{revision, winner, level, contributors, conflicts}` from [`Project::resolve_design_rule_for`].
     /// No match gives null winner and level; an unresolved match retains its level and conflicts.
     /// A winner borrowing a dimension includes the effective `value_nm` and returns its source
     /// as the top-level `rule_set`.
+    /// With `scope_query` (`board` and object-query `text`), return `{revision, scope}` from
+    /// [`Project::scope_from_query`]; the scope can be used unchanged in a rule definition.
     ///
     /// Errors: `Unavailable` when no project is open or the net is not active; `InvalidParams`
-    /// for a malformed `resolve` object; `NotFound` for an unknown board, net or layer.
+    /// for a malformed object, both parameters together or refused query text; `NotFound` for an
+    /// unknown board, net or layer.
     pub(crate) fn design_rule_query(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
+        if let Some(value) = params.get("scope_query") {
+            if params.get("resolve").is_some() {
+                return Err(CommandError::InvalidParams("Use either resolve or scope_query, not both.".into()));
+            }
+            let (board, text) = parse_scope_query(value).map_err(CommandError::InvalidParams)?;
+            let scope = project.scope_from_query(board, &text).map_err(|refusal| match refusal.kind {
+                ScopeRefusalKind::UnknownBoard => CommandError::NotFound(refusal.message),
+                _ => CommandError::InvalidParams(refusal.to_string()),
+            })?;
+            return Ok(json!({"revision":self.revision(),"scope":scope}));
+        }
         if let Some(value) = params.get("resolve") {
             let query = parse_query(value).map_err(CommandError::InvalidParams)?;
             let resolution =

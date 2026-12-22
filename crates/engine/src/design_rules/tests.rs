@@ -1,5 +1,6 @@
 use super::*;
 
+mod from_query;
 mod layers;
 mod named_sets;
 mod terms;
@@ -717,6 +718,7 @@ fn discovery_schema_and_param_checks_match_every_kind_and_scope_bound() {
     let snapshot: Value = serde_json::from_str(include_str!("../../../../docs/schemas/command-contracts.json")).unwrap();
 
     assert_eq!(snapshot["commands"][INSPECT]["params"]["properties"]["resolve"], query_schema());
+    assert_eq!(snapshot["commands"][INSPECT]["params"]["properties"]["scope_query"], scope_query_schema());
     for (cmd_id, cmd) in [(CREATE, create_cmd), (UPDATE, update_cmd)] {
         let contract = crate::command_api::contract_of(&cmd.to_json());
         let published = &contract["params"]["properties"]["definition"];
