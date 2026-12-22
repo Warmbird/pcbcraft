@@ -878,7 +878,7 @@ fn command_search_remove_loops_focuses_offscreen_ambiguous_loop_and_keeps_dialog
     assert!(matches!(h.state().dialog, Dialog::RemoveLoops(_)), "clicking the board must not discard the review");
 
     let (all_ret, all_rem, _, _) = {
-        let Dialog::RemoveLoops(edit) = &h.state().dialog else { unreachable!() };
+        let Dialog::RemoveLoops(edit) = &h.state().dialog else { panic!("Remove Loops dialog is open") };
         let board = h.state().session.project().unwrap().boards().next().unwrap();
         edit.visible_counts(board, &BTreeSet::new())
     };
