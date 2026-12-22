@@ -1277,7 +1277,10 @@ fn castellated_tie_bridge_does_not_approve_a_detached_lobe() {
     let board = view(&s).target.board;
     s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
     let error = view(&s).require_pad_group_geometry_support().unwrap_err();
-    assert!(error.contains("\"tie-1\"") && error.contains("has disconnected pads"), "the bridge touches only the lobe that profiling cut off: {error}");
+    assert!(
+        error.contains("\"tie-1\"") && error.contains("has disconnected pads"),
+        "the bridge touches only the lobe that profiling cut off: {error}"
+    );
     // With the edge clear of the pad its copper is whole again, so the same contact is approved.
     move_edge(&mut s, -2_000_000, 0);
     view(&s).require_pad_group_geometry_support().unwrap();

@@ -273,10 +273,7 @@ fn open_ends(view: BoardView<'_>, nets: &[usize]) -> Vec<Vec<End>> {
         }
         for ends in &mut found {
             ends.retain(|end| {
-                !lands.iter().any(|pad| {
-                    pad.contact_covers(end.layer, end.at)
-                        || (pad.through_hole && pad.contact_on(end.layer) == Some(end.at))
-                })
+                !lands.iter().any(|pad| pad.contact_covers(end.layer, end.at) || (pad.through_hole && pad.contact_on(end.layer) == Some(end.at)))
             });
         }
     }

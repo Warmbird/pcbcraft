@@ -692,7 +692,8 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
     {
         let (at, address, land) = pad_on_net(view, &query, params, &format!("start_{role}"), (layer, width_nm), (role, membership, &name))?;
         let end_key = format!("end_{role}");
-        let end = params.get(&end_key).map(|_| pad_on_net(view, &query, params, &end_key, (end_layer, width_nm), (role, membership, &name))).transpose()?;
+        let end =
+            params.get(&end_key).map(|_| pad_on_net(view, &query, params, &end_key, (end_layer, width_nm), (role, membership, &name))).transpose()?;
         let (end, end_land) = end.map(|(at, address, land)| ((at, address), land)).unzip();
         members.push(Member { role, net, name, membership, start: (at, address), end, lands: [Some(land), end_land] });
     }

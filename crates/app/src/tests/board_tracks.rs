@@ -1111,7 +1111,11 @@ fn routes_meet_a_castellated_pad_clear_of_the_board_edge() {
     let project = h.state().session.project().unwrap();
     let view = project.boards().next().unwrap();
     for pad in view.footprints().next().unwrap().pads {
-        assert!(placed.iter().any(|track| [track.start, track.end].into_iter().any(|end| pad.contact_covers(track.layer, end))), "pad {}", pad.number);
+        assert!(
+            placed.iter().any(|track| [track.start, track.end].into_iter().any(|end| pad.contact_covers(track.layer, end))),
+            "pad {}",
+            pad.number
+        );
     }
     let report = serde_json::to_value(view.check_design(Default::default())).unwrap();
     assert!(!report.to_string().contains("edge_clearance\""), "{report:#}");
