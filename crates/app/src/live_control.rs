@@ -705,6 +705,18 @@ pub(super) struct RemoteCheck {
     request: Option<PendingCheck>,
     ticketed: Option<design_check::TicketedCheck>,
     stale: std::collections::VecDeque<design_check::StaleTicket>,
+    #[cfg(test)]
+    reply_limit: Option<usize>,
+}
+
+impl RemoteCheck {
+    fn reply_limit(&self) -> usize {
+        #[cfg(test)]
+        if let Some(limit) = self.reply_limit {
+            return limit;
+        }
+        pcbcraft_mcp::live::MAX_REPLY_BYTES
+    }
 }
 
 #[cfg(test)]
@@ -1359,9 +1371,11 @@ impl PcbApp {
                 Err(obsolete(valid, &format!("{subject} canceled or its source changed"), self.session.revision()))
             } else {
                 completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|report| {
-                    report
-                        .map(|report| report.reply(&completion.source))
-                        .ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))
+                    let report = report.ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))?;
+                    let reply = report.reply(&completion.source);
+                    let limit = self.remote_check.reply_limit();
+                    pcbcraft_mcp::live::check_report_reply_size(pending.kind.command(), pending.request.body(), &reply, limit)?;
+                    Ok(reply)
                 })
             };
             if let Some(started) = prep_start {

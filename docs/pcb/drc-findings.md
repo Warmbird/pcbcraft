@@ -98,16 +98,17 @@ and closest points omitted):
 | `component_clearance`, `reference_clearance` | `min_clearance_nm` | Minimum horizontal gap. |
 | `component_clearance`, `reference_clearance` | `vertical_gap_nm` | Minimum vertical gap, for bodies that overlap in plan view in `finite` mode. |
 | `component_height` | `max_height_nm` | Maximum height above the mounting face. |
-| `component_clearance_unavailable`, `reference_clearance_unavailable`, `component_height_unavailable` | `geometry_availability` | Missing or unsupported geometry; nothing was measured. |
+| `component_clearance_unavailable`, `reference_clearance_unavailable`, `component_height_unavailable` | `geometry_availability` | Missing or unsupported geometry, or bodies too detailed to compare; nothing was measured. |
 
 - **Items:** a component pair lists both footprint IDs in the order of `first` and
   `second`. A height finding lists one.
 - **Mechanical reference:** the engine's check against a placed reference, such as
   an enclosure, lists the board UUID or a footprint ID, then the reference ID. No
   command or window runs that check yet.
-- **Location:** `at` is midway between the two closest points of a measured pair,
-  in ordinary board coordinates with Y down. `on_first_nm` and `on_second_nm` keep
-  the 3D points in the model frame, with Y up. Without a measurement, `at` is the
+- **Location:** `at` is midway between the two measured points, in ordinary board
+  coordinates with Y down. `on_first_nm` and `on_second_nm` keep the 3D points in
+  the model frame, with Y up. For `vertical_gap_nm` they are where the vertical gap
+  between the overlapping bodies is smallest. Without a measurement, `at` is the
   origin of the component that lacks geometry, or of the first component listed
   when the reference lacks it or the comparison itself failed. A board comparison
   without a measurement uses 0, 0.
@@ -115,6 +116,10 @@ and closest points omitted):
   `approximate_violation` is a mesh estimate, and its message starts with
   "Mesh estimate". Neither `approximate_clear` nor an unavailable kind is a
   verified pass.
+- **Partly checked:** for components with several bodies, a violation is reported
+  even when another pair of their bodies could not be checked. `unchecked_reason`
+  and the message then say why, and `measure` covers only the checked bodies.
+  Without a violation, the whole comparison is reported as not checked.
 - **Contact:** touching and overlapping bodies both measure 0, so a limit of 0 can
   show as equality. `relation` tells them apart in an exact measurement.
 - **Sources:** every limit comes from the request, so `sources[rule_id]` is

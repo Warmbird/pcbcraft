@@ -227,6 +227,9 @@ pub enum PairOutcome {
         required_nm: i64,
         on_first_nm: [i64; 3],
         on_second_nm: [i64; 3],
+        /// Why another body pair of the same two sides could not be checked, if any.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unchecked_reason: Option<String>,
     },
     /// Mesh-estimated geometry passes the threshold; explicitly NOT a verified analytic pass.
     ApproximateClear { distance_nm: i64, horizontal_distance_nm: i64, vertical_gap_nm: i64, on_first_nm: [i64; 3], on_second_nm: [i64; 3] },
@@ -241,6 +244,9 @@ pub enum PairOutcome {
         required_nm: i64,
         on_first_nm: [i64; 3],
         on_second_nm: [i64; 3],
+        /// Why another body pair of the same two sides could not be checked, if any.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unchecked_reason: Option<String>,
     },
     /// At least one component lacks usable geometry.
     Missing { reason: String },
@@ -618,6 +624,7 @@ fn evaluate_body_pair(a: &Body, b: &Body, rule: ComponentClearanceRule) -> PairO
                         required_nm: rule.min_clearance_nm,
                         on_first_nm: m.on_subject_nm,
                         on_second_nm: m.on_reference_nm,
+                        unchecked_reason: None,
                     }
                 }
             }
@@ -639,6 +646,7 @@ fn evaluate_body_pair(a: &Body, b: &Body, rule: ComponentClearanceRule) -> PairO
                         required_nm: rule.min_clearance_nm,
                         on_first_nm: m.on_subject_nm,
                         on_second_nm: m.on_reference_nm,
+                        unchecked_reason: None,
                     }
                 }
             }
@@ -678,6 +686,7 @@ fn evaluate_body_pair(a: &Body, b: &Body, rule: ComponentClearanceRule) -> PairO
                             required_nm,
                             on_first_nm: m3d.on_subject_nm,
                             on_second_nm: m3d.on_reference_nm,
+                            unchecked_reason: None,
                         }
                     }
                 }
@@ -693,6 +702,7 @@ fn evaluate_body_pair(a: &Body, b: &Body, rule: ComponentClearanceRule) -> PairO
                             required_nm: rule.min_clearance_nm,
                             on_first_nm: m3d.on_subject_nm,
                             on_second_nm: m3d.on_reference_nm,
+                            unchecked_reason: None,
                         };
                     }
                     let h_clear = mh.distance_nm >= rule.min_clearance_nm && mh.distance_nm > 0;
@@ -750,6 +760,7 @@ fn evaluate_body_pair(a: &Body, b: &Body, rule: ComponentClearanceRule) -> PairO
                                     required_nm,
                                     on_first_nm: mhb.on_subject_nm,
                                     on_second_nm: mhb.on_reference_nm,
+                                    unchecked_reason: None,
                                 }
                             }
                         }
@@ -766,23 +777,52 @@ fn evaluate_body_pair(a: &Body, b: &Body, rule: ComponentClearanceRule) -> PairO
 }
 
 /// Severity ordering for aggregating sub-body pairs of two multi-body components.
-/// Smaller key = worse outcome (wins over better outcomes).
+/// Smaller key = worse outcome (wins over better outcomes). A measured violation outranks a pair
+/// that could not be checked, which in turn outranks both clear outcomes.
 fn outcome_rank(outcome: &PairOutcome) -> (u8, i64, u8) {
     match outcome {
-        PairOutcome::Missing { .. } => (0, 0, 0),
-        PairOutcome::Unsupported { .. } => (1, 0, 0),
         PairOutcome::Violation { relation, distance_nm, .. } => {
             let rel_rank = match relation {
                 ContactRelation::Penetrating => 0,
                 ContactRelation::Touching => 1,
                 ContactRelation::Separated => 2,
             };
-            (2, *distance_nm, rel_rank)
+            (0, *distance_nm, rel_rank)
         }
-        PairOutcome::ApproximateViolation { distance_nm, .. } => (3, *distance_nm, 0),
+        PairOutcome::ApproximateViolation { distance_nm, .. } => (1, *distance_nm, 0),
+        PairOutcome::Missing { .. } => (2, 0, 0),
+        PairOutcome::Unsupported { .. } => (3, 0, 0),
         PairOutcome::ApproximateClear { distance_nm, .. } => (4, *distance_nm, 0),
         PairOutcome::VerifiedClear { distance_nm, .. } => (5, *distance_nm, 0),
     }
+}
+
+/// Reduce the body pairs of two multi-body sides to their worst outcome. A violation keeps the
+/// first reason another body pair was not checked, and one estimated pair makes a clear result
+/// approximate.
+fn worst_outcome(candidates: impl IntoIterator<Item = PairOutcome>) -> Option<PairOutcome> {
+    let mut worst: Option<PairOutcome> = None;
+    let mut any_approximate = false;
+    let mut unchecked: Option<String> = None;
+    for candidate in candidates {
+        match &candidate {
+            PairOutcome::ApproximateClear { .. } | PairOutcome::ApproximateViolation { .. } => any_approximate = true,
+            PairOutcome::Missing { reason } | PairOutcome::Unsupported { reason } if unchecked.is_none() => unchecked = Some(reason.clone()),
+            _ => {}
+        }
+        if worst.as_ref().is_none_or(|current| outcome_rank(&candidate) < outcome_rank(current)) {
+            worst = Some(candidate);
+        }
+    }
+    let mut result = worst?;
+    if any_approximate && let PairOutcome::VerifiedClear { distance_nm, horizontal_distance_nm, vertical_gap_nm, on_first_nm, on_second_nm } = result
+    {
+        result = PairOutcome::ApproximateClear { distance_nm, horizontal_distance_nm, vertical_gap_nm, on_first_nm, on_second_nm };
+    }
+    if let PairOutcome::Violation { unchecked_reason, .. } | PairOutcome::ApproximateViolation { unchecked_reason, .. } = &mut result {
+        *unchecked_reason = unchecked;
+    }
+    Some(result)
 }
 
 fn evaluate_component_pair(
@@ -949,29 +989,7 @@ fn evaluate_labeled_pair(
         return None;
     };
 
-    let mut worst: Option<PairOutcome> = None;
-    let mut any_approximate = false;
-    for a in bodies_a {
-        for b in bodies_b {
-            let candidate = evaluate_body_pair(a, b, rule);
-            if matches!(candidate, PairOutcome::ApproximateClear { .. } | PairOutcome::ApproximateViolation { .. }) {
-                any_approximate = true;
-            }
-            let replace = match &worst {
-                None => true,
-                Some(current) => outcome_rank(&candidate) < outcome_rank(current),
-            };
-            if replace {
-                worst = Some(candidate);
-            }
-        }
-    }
-    let mut result = worst?;
-    if any_approximate && let PairOutcome::VerifiedClear { distance_nm, horizontal_distance_nm, vertical_gap_nm, on_first_nm, on_second_nm } = result
-    {
-        result = PairOutcome::ApproximateClear { distance_nm, horizontal_distance_nm, vertical_gap_nm, on_first_nm, on_second_nm };
-    }
-    Some(result)
+    worst_outcome(bodies_a.iter().flat_map(|a| bodies_b.iter().map(move |b| evaluate_body_pair(a, b, rule))))
 }
 
 fn select_reference_components(project: &Project, board: BoardView<'_>, rule: ComponentClearanceRule) -> Result<Vec<ComponentIdentity>, String> {

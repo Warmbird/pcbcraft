@@ -185,14 +185,23 @@ pub(super) fn pair_finding(
 ) -> Option<Finding> {
     let labels = (first.label, second.label);
     let items = vec![first.item.clone(), second.item.clone()];
-    let violation = |limit: ClearanceLimit, horizontal: i64, gap: i64, required: i64, on_first: [i64; 3], on_second: [i64; 3], contact, prefix| {
+    let violation = |limit: ClearanceLimit,
+                     horizontal: i64,
+                     gap: i64,
+                     required: i64,
+                     on_first: [i64; 3],
+                     on_second: [i64; 3],
+                     contact,
+                     prefix,
+                     unchecked: Option<&str>| {
+        let unchecked = unchecked.map(|reason| format!("; some of their body pairs were not checked: {reason}")).unwrap_or_default();
         let value = match limit {
             ClearanceLimit::Horizontal => horizontal,
             ClearanceLimit::Vertical => gap,
         };
         Finding {
             kind: kinds.0,
-            message: format!("{prefix}{}", shortfall(labels, contact, limit, vertical, value, required)),
+            message: format!("{prefix}{}{unchecked}", shortfall(labels, contact, limit, vertical, value, required)),
             at: between(on_first, on_second),
             items: items.clone(),
             rule_id: limit.rule_id(),
@@ -202,17 +211,56 @@ pub(super) fn pair_finding(
     };
     Some(match outcome {
         PairOutcome::VerifiedClear { .. } | PairOutcome::ApproximateClear { .. } => return None,
-        PairOutcome::Violation { relation, horizontal_distance_nm, vertical_gap_nm, limit, required_nm, on_first_nm, on_second_nm, .. } => {
+        PairOutcome::Violation {
+            relation,
+            horizontal_distance_nm,
+            vertical_gap_nm,
+            limit,
+            required_nm,
+            on_first_nm,
+            on_second_nm,
+            unchecked_reason,
+            ..
+        } => {
             let contact = match relation {
                 ContactRelation::Separated => None,
                 ContactRelation::Touching => Some("touch"),
                 ContactRelation::Penetrating => Some("overlap"),
             };
-            violation(*limit, *horizontal_distance_nm, *vertical_gap_nm, *required_nm, *on_first_nm, *on_second_nm, contact, "")
+            violation(
+                *limit,
+                *horizontal_distance_nm,
+                *vertical_gap_nm,
+                *required_nm,
+                *on_first_nm,
+                *on_second_nm,
+                contact,
+                "",
+                unchecked_reason.as_deref(),
+            )
         }
-        PairOutcome::ApproximateViolation { distance_nm, horizontal_distance_nm, vertical_gap_nm, limit, required_nm, on_first_nm, on_second_nm } => {
+        PairOutcome::ApproximateViolation {
+            distance_nm,
+            horizontal_distance_nm,
+            vertical_gap_nm,
+            limit,
+            required_nm,
+            on_first_nm,
+            on_second_nm,
+            unchecked_reason,
+        } => {
             let contact = (*distance_nm == 0).then_some("touch or overlap");
-            violation(*limit, *horizontal_distance_nm, *vertical_gap_nm, *required_nm, *on_first_nm, *on_second_nm, contact, "Mesh estimate: ")
+            violation(
+                *limit,
+                *horizontal_distance_nm,
+                *vertical_gap_nm,
+                *required_nm,
+                *on_first_nm,
+                *on_second_nm,
+                contact,
+                "Mesh estimate: ",
+                unchecked_reason.as_deref(),
+            )
         }
         PairOutcome::Missing { reason } | PairOutcome::Unsupported { reason } => {
             // Point at the side that lacks geometry, then at whichever side has a placement.

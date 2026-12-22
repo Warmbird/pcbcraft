@@ -158,7 +158,14 @@ and optional `height_checks`. Only construction-proven analytic geometry yields
 `approximate_violation`, and missing or unsupported geometry (including
 unbound placements, missing records/bytes, hash mismatches, refused solids or
 undeclared board thickness on bottom placements) is reported explicitly as
-`missing` or `unsupported` rather than skipped or promoted to a pass.
+`missing` or `unsupported` rather than skipped or promoted to a pass. A violation
+between components with several bodies has `unchecked_reason` when another pair of
+their bodies could not be checked.
+
+One check covers at most 65,536 pairs. In a live desktop session the reply is also
+limited to 16 MiB, which a board with a few hundred components can exceed. The
+check then returns `cap_exceeded` without a partial report: narrow `first` and
+`second` by group, area or side, or run it in a headless session.
 
 A `findings` or `height_checks` row that fails or could not be checked also has
 `kind`, `message`, `at`, `items`, `rule_id`, `rule_source` and, when something

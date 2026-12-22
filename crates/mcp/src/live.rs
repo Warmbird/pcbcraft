@@ -76,7 +76,7 @@ pub fn check_package_completion_reply_size_limit(request: &Value, report: &Value
 
 /// Count the serialized result, envelope and warnings before sending a large read-only
 /// report. Keep the transport limit out of desktop file saves and headless commands.
-fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: usize) -> Result<(), Failure> {
+pub fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: usize) -> Result<(), Failure> {
     let guidance = match id {
         pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES => {
             "Part-group candidate preview exceeds the live reply limit; use a narrower field value pattern."
@@ -86,6 +86,9 @@ fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: 
         }
         pcbcraft_engine::schematic_pdf::EXPORT_PDF => {
             "The schematic PDF exceeds the 16 MiB live reply limit. Export one sheet at a time with `sheet` or use the desktop export dialog."
+        }
+        pcbcraft_engine::board::component_clearance::CHECK_COMPONENT_CLEARANCE => {
+            "The component clearance report exceeds the 16 MiB live reply limit. Narrow `first` and `second` by group, area or side, or run the check in a headless session."
         }
         _ => return Ok(()),
     };

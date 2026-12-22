@@ -344,6 +344,9 @@
         "reason": {
           "type": "string"
         },
+        "unchecked_reason": {
+          "type": "string"
+        },
         "kind": {
           "$ref": "#/$defs/kind"
         },
@@ -388,6 +391,7 @@
             "relation": false,
             "required_nm": false,
             "reason": false,
+            "unchecked_reason": false,
             "kind": false,
             "message": false,
             "at": false,
@@ -501,6 +505,7 @@
             },
             "relation": false,
             "required_nm": false,
+            "unchecked_reason": false,
             "distance_nm": false,
             "horizontal_distance_nm": false,
             "vertical_gap_nm": false,
@@ -577,6 +582,9 @@
         "reason": {
           "type": "string"
         },
+        "unchecked_reason": {
+          "type": "string"
+        },
         "kind": {
           "$ref": "#/$defs/kind"
         },
@@ -621,6 +629,7 @@
             "relation": false,
             "required_nm": false,
             "reason": false,
+            "unchecked_reason": false,
             "kind": false,
             "message": false,
             "at": false,
@@ -734,6 +743,7 @@
             },
             "relation": false,
             "required_nm": false,
+            "unchecked_reason": false,
             "distance_nm": false,
             "horizontal_distance_nm": false,
             "vertical_gap_nm": false,

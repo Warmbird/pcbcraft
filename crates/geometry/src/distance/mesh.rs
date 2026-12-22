@@ -500,6 +500,105 @@ impl BestHorizontal {
     }
 }
 
+/// Rounding allowance on a barycentric weight: 0.0001 nm across a 100 mm face.
+const WEIGHT_EPS: f64 = 1e-12;
+
+/// Twice the signed area of the XY projection; zero for a vertical face.
+fn area2_xy([a, b, c]: Triangle) -> f64 {
+    cross2([b[0] - a[0], b[1] - a[1]], [c[0] - a[0], c[1] - a[1]])
+}
+
+/// Barycentric weights of `p` in the XY projection of `face`, a non-vertical face.
+fn weights_xy(p: Point, face: Triangle, area2: f64) -> Point {
+    std::array::from_fn(|i| {
+        let (a, b) = (face[(i + 1) % 3], face[(i + 2) % 3]);
+        cross2([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]) / area2
+    })
+}
+
+/// The smallest `|dz|` between faces whose XY projections overlap, over all scanned pairs.
+struct VerticalGap {
+    gap: f64,
+    pair: [Point; 2],
+    /// Overlap polygon of the current pair: a point on the clipped face and its weights on the other.
+    corners: Vec<(Point, Point)>,
+    clipped: Vec<(Point, Point)>,
+}
+
+impl VerticalGap {
+    fn new() -> Self {
+        Self { gap: f64::INFINITY, pair: [[0.; 3]; 2], corners: Vec::new(), clipped: Vec::new() }
+    }
+
+    fn found(&self) -> bool {
+        self.gap.is_finite()
+    }
+
+    /// Clip one projection by the other. `dz` is linear over the overlap polygon, so its extremes
+    /// are at the corners, and `|dz|` is smallest at a corner or zero where the sign changes.
+    /// Two vertical faces are skipped: in a closed mesh the ends of every vertical line through
+    /// the solid lie on a non-vertical face. Only gaps that stay below `limit` once rounded count.
+    fn scan(&mut self, first: Triangle, second: Triangle, limit: f64) {
+        let (first_area, second_area) = (area2_xy(first), area2_xy(second));
+        let (face, onto, area2, reverse) = if second_area != 0. {
+            (first, second, second_area, false)
+        } else if first_area != 0. {
+            (second, first, first_area, true)
+        } else {
+            return;
+        };
+        self.corners.clear();
+        self.corners.extend(face.map(|p| (p, weights_xy(p, onto, area2))));
+        for side in 0..3 {
+            self.clipped.clear();
+            let Some(&(mut from)) = self.corners.last() else { return };
+            for &to in &self.corners {
+                let (u, w) = (from.1[side], to.1[side]);
+                if (u < -WEIGHT_EPS) != (w < -WEIGHT_EPS) {
+                    let t = (u / (u - w)).clamp(0., 1.);
+                    self.clipped.push((lerp_point(from.0, to.0, t), lerp_point(from.1, to.1, t)));
+                }
+                if w >= -WEIGHT_EPS {
+                    self.clipped.push(to);
+                }
+                from = to;
+            }
+            std::mem::swap(&mut self.corners, &mut self.clipped);
+        }
+        let mut low = (f64::INFINITY, [[0.; 3]; 2]);
+        let mut high = (f64::NEG_INFINITY, [[0.; 3]; 2]);
+        for &(p, weights) in &self.corners {
+            let weights = weights.map(|w| w.max(0.));
+            let z = dot(weights, onto.map(|q| q[2])) / weights.iter().sum::<f64>();
+            let (dz, pair) = (p[2] - z, [p, [p[0], p[1], z]]);
+            if dz < low.0 {
+                low = (dz, pair);
+            }
+            if dz > high.0 {
+                high = (dz, pair);
+            }
+        }
+        if !low.0.is_finite() {
+            return;
+        }
+        let (gap, mut pair) = if low.0 < 0. && high.0 > 0. {
+            let p = lerp_point(low.1[0], high.1[0], low.0 / (low.0 - high.0));
+            (0., [p, p])
+        } else if low.0 >= 0. {
+            low
+        } else {
+            (-high.0, high.1)
+        };
+        if gap < self.gap && (pair[0][2].round() - pair[1][2].round()).abs() < limit {
+            if reverse {
+                pair.swap(0, 1);
+            }
+            self.gap = gap;
+            self.pair = pair;
+        }
+    }
+}
+
 pub(super) fn estimate_horizontal(subject: &BoardMesh, reference: &BoardMesh) -> Result<Measurement> {
     let pairs = subject.triangles.len().saturating_mul(reference.triangles.len());
     if pairs == 0 {
@@ -522,6 +621,8 @@ pub(super) fn estimate_horizontal(subject: &BoardMesh, reference: &BoardMesh) ->
     Ok(Measurement { distance_nm: best.squared.sqrt().round() as i64, on_subject_nm, on_reference_nm })
 }
 
+/// Bodies that overlap in plan view inside the band are 0 apart horizontally; the returned points
+/// are then where the vertical gap between them is smallest.
 pub(super) fn estimate_horizontal_within_vertical_gap(
     subject: &BoardMesh,
     reference: &BoardMesh,
@@ -541,6 +642,7 @@ pub(super) fn estimate_horizontal_within_vertical_gap(
     let v = vertical_gap_nm as f64;
     let min_clearance = min_clearance_nm.map(|h| h as f64);
     let mut best = BestHorizontal { squared: f64::INFINITY, pair: [[0.; 3]; 2] };
+    let mut overlap = VerticalGap::new();
     'pairs: for (&first, &(z1_min, z1_max)) in a.iter().zip(&a_z) {
         for (&second, &(z2_min, z2_max)) in b.iter().zip(&b_z) {
             let z_gap = (z1_min.max(z2_min) - z1_max.min(z2_max)).max(0.);
@@ -549,6 +651,16 @@ pub(super) fn estimate_horizontal_within_vertical_gap(
                     continue;
                 }
             } else if z_gap > 0. {
+                continue;
+            }
+            // A zero band only admits contact, so it has no gap to minimise.
+            if vertical_gap_nm > 0 && z_gap < overlap.gap {
+                overlap.scan(first, second, v);
+                if overlap.gap == 0. {
+                    break 'pairs;
+                }
+            }
+            if overlap.found() {
                 continue;
             }
             if (vertical_gap_nm > 0 && (z1_max - z2_min) < v && (z2_max - z1_min) < v)
@@ -562,6 +674,9 @@ pub(super) fn estimate_horizontal_within_vertical_gap(
                 break 'pairs;
             }
         }
+    }
+    if overlap.found() {
+        best = BestHorizontal { squared: 0., pair: overlap.pair };
     }
     if !best.squared.is_finite() {
         return Ok(None);

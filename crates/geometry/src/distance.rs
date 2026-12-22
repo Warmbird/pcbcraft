@@ -106,6 +106,8 @@ pub fn horizontal_minimum(subject: Geometry<'_>, reference: Geometry<'_>) -> Res
 ///
 /// Returns `Ok(None)` when both bodies are present and every pair of features is vertically
 /// separated by at least `vertical_gap_nm` (strictly separated when `vertical_gap_nm == 0`).
+/// When tessellated bodies overlap in plan view inside a positive band, the distance is 0 and the
+/// points are where the vertical gap between the overlapping features is smallest.
 /// Missing takes precedence over unsupported.
 ///
 /// # Errors

@@ -240,6 +240,59 @@ fn horizontal_within_vertical_gap_handles_hollow_enclosure_and_sloped_faces() {
     assert!(!mesh::estimate_horizontal_within_vertical_gap(&mesh(1), &mesh(0), MM, None).unwrap_err().is_size_limit());
 }
 
+/// A closed 60 mm deep lid over x 0..`width`, whose underside falls from `z0` to `z1` along X.
+fn sloped_lid(width: i64, z0: i64, z1: i64) -> substrate::BoardMesh {
+    let mut lid = rect_box_mesh([0, 0, 0], [width, 60 * MM, 20 * MM]);
+    for p in lid.positions_nm.iter_mut().filter(|p| p[2] == 0) {
+        p[2] = if p[0] == 0 { z0 } else { z1 };
+    }
+    lid
+}
+
+#[test]
+fn overlap_in_the_vertical_band_reports_the_smallest_vertical_gap() {
+    // Component x 20..30, y 20..30, z 0..2 mm.
+    let component = rect_box_mesh([20 * MM, 20 * MM, 0], [30 * MM, 30 * MM, 2 * MM]);
+    let other_diagonals = {
+        let mut mesh = rect_box_mesh([20 * MM, 20 * MM, 0], [30 * MM, 30 * MM, 2 * MM]);
+        for quad in mesh.triangles.chunks_exact_mut(2) {
+            let ([a, b, c], d) = (quad[0], quad[1][2]);
+            quad.copy_from_slice(&[[b, c, d], [b, d, a]]);
+        }
+        mesh
+    };
+    // (lid, x of the smallest gap, gap): under a component corner, then under the lid's own edge
+    // at x = 25 mm, which crosses the component without a vertex of either body in the overlap.
+    for (lid, x, gap) in [
+        (sloped_lid(100 * MM, 5_100_000, -4_900_000), 30 * MM, 100_000),
+        (sloped_lid(100 * MM, 200_000, 10_200_000), 20 * MM, 200_000),
+        (sloped_lid(25 * MM, 4_600_000, 2_100_000), 25 * MM, 100_000),
+    ] {
+        for component in [&component, &other_diagonals] {
+            for min_clearance in [None, Some(0), Some(500_000)] {
+                for (first, second) in [(component, &lid), (&lid, component)] {
+                    let m = mesh::estimate_horizontal_within_vertical_gap(first, second, MM, min_clearance).unwrap().unwrap();
+                    let ([ax, ay, az], [bx, by, bz]) = (m.on_subject_nm, m.on_reference_nm);
+                    assert_eq!((m.distance_nm, ax, bx, ay), (0, x, x, by), "{m:?}");
+                    assert_eq!(az.abs_diff(bz), gap, "{m:?}");
+                    assert!((20 * MM..=30 * MM).contains(&ay), "{m:?}");
+                }
+            }
+        }
+    }
+
+    // Faces that cross inside the overlap meet at one shared point.
+    let crossing = sloped_lid(100 * MM, 4_500_000, -5_500_000);
+    let m = mesh::estimate_horizontal_within_vertical_gap(&component, &crossing, MM, Some(500_000)).unwrap().unwrap();
+    assert_eq!((m.distance_nm, m.on_subject_nm), (0, m.on_reference_nm));
+
+    // A gap of exactly the limit is outside the band; one nanometre less is inside.
+    let above = |z| rect_box_mesh([0, 0, z], [100 * MM, 60 * MM, z + MM]);
+    assert_eq!(mesh::estimate_horizontal_within_vertical_gap(&component, &above(3 * MM), MM, Some(500_000)).unwrap(), None);
+    let inside = mesh::estimate_horizontal_within_vertical_gap(&component, &above(3 * MM - 1), MM, Some(500_000)).unwrap().unwrap();
+    assert_eq!(inside.on_subject_nm[2].abs_diff(inside.on_reference_nm[2]), 999_999);
+}
+
 #[test]
 fn horizontal_clearance_within_vertical_gap_validates_inputs() {
     assert_eq!(horizontal_clearance_within_vertical_gap(Missing, Missing, -1, MM).unwrap_err().code(), ErrorCode::InvalidParams);

@@ -37,24 +37,35 @@ fn deferred_component_clearance_check_returns_the_shared_read_only_report() {
     let expected = app.session.execute(CHECK_COMPONENT_CLEARANCE, &params).unwrap();
     assert_eq!(expected["component_clearance"]["checked_pairs"], 1, "{expected}");
 
-    let body = json!({"method":"engine.execute_versioned","params":{"command":CHECK_COMPONENT_CLEARANCE,
-        "version":pcbcraft_engine::command_api::COMMAND_API_VERSION,"inspect":false,"params":params}});
-    let endpoint = app.live_control.as_ref().unwrap();
-    let mut client = Connection::connect(endpoint.port(), &endpoint.token, body, Duration::from_secs(10)).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while app.remote_check.request.is_none() {
-        app.poll_live_control(&ctx);
-        assert!(Instant::now() < deadline, "the editor did not defer the component clearance check");
-        thread::yield_now();
+    // The reply is refused one byte over the limit, and sent whole at the limit and by default.
+    let size = serde_json::to_vec(&json!({"result":expected})).unwrap().len();
+    for reply_limit in [Some(size - 1), Some(size), None] {
+        app.remote_check.reply_limit = reply_limit;
+        let body = json!({"method":"engine.execute_versioned","params":{"command":CHECK_COMPONENT_CLEARANCE,
+            "version":pcbcraft_engine::command_api::COMMAND_API_VERSION,"inspect":false,"params":params}});
+        let endpoint = app.live_control.as_ref().unwrap();
+        let mut client = Connection::connect(endpoint.port(), &endpoint.token, body, Duration::from_secs(10)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.remote_check.request.is_none() {
+            app.poll_live_control(&ctx);
+            assert!(Instant::now() < deadline, "the editor did not defer the component clearance check");
+            thread::yield_now();
+        }
+        while app.remote_check.queue.busy() {
+            app.native_project_tick(&ctx, Duration::ZERO);
+            assert!(Instant::now() < deadline, "the deferred component clearance check did not finish");
+            thread::yield_now();
+        }
+        let reply = client.receive(8192).unwrap().unwrap();
+        if reply_limit == Some(size - 1) {
+            assert_eq!(reply["code"], "cap_exceeded", "{reply}");
+            let message = reply["error"].as_str().unwrap_or_else(|| panic!("no message: {reply}"));
+            assert!(message.contains("`first` and `second`") && message.contains("headless session"), "{reply}");
+        } else {
+            assert_eq!(reply["result"], expected, "{reply}");
+        }
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
     }
-    while app.remote_check.queue.busy() {
-        app.native_project_tick(&ctx, Duration::ZERO);
-        assert!(Instant::now() < deadline, "the deferred component clearance check did not finish");
-        thread::yield_now();
-    }
-    let reply = client.receive(8192).unwrap().unwrap();
-    assert_eq!(reply["result"], expected, "{reply}");
-    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
 }
 
 /// Native live model state checks run in the deferred check slot and return the same read-only

@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     Session,
     board::{
-        component_clearance::{ComponentScope, ReferenceReport, Report},
+        component_clearance::{ComponentScope, ReferenceReport, Report, worst_outcome},
         drc::{
             finding_tests::{draft2020_12, schema as design_check_schema},
             waivers::WAIVE_FINDING,
@@ -11,7 +11,11 @@ use crate::{
         track::tests::{routed_fixture, view},
     },
 };
-use pcbcraft_geometry::Body;
+use pcbcraft_geometry::{
+    Body, HAS_STEP_KERNEL, Transform, read_step,
+    substrate::{self, BoardPoint, OutlinePath},
+    write_step,
+};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::OnceLock};
 
@@ -108,6 +112,115 @@ fn pair_findings_carry_both_items_the_compared_limit_and_a_board_location() {
         assert_eq!(row["on_first_nm"][1], 3 * MM, "{row}");
         assert!(row["message"].as_str().unwrap().contains(words), "{row}");
     }
+}
+
+/// The underside of a 100 x 60 mm STEP lid falls from z 5.1 to -4.9 mm along X, above a component
+/// at x 20..30, y 20..30, z 0..2 mm. The gap is smallest at x = 30 mm: 5.1 - 3 - 2 = 0.1 mm.
+#[test]
+fn sloped_step_lid_finding_reports_the_smallest_vertical_gap_and_its_place() {
+    if !HAS_STEP_KERNEL {
+        return;
+    }
+    let session = routed_fixture();
+    // Drawn as an XZ profile, extruded 60 mm, then turned upright.
+    let profile = [[0, 5_100_000], [100 * MM, -4_900_000], [100 * MM, 7 * MM], [0, 7 * MM]];
+    let outline = OutlinePath { points: profile.map(BoardPoint).to_vec(), closed: true };
+    let upright = Transform { axes: [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]], translation_nm: [0, 60 * MM, 0] };
+    let solid = substrate::build(&[outline], &[], 60 * MM).unwrap().transformed(&upright).unwrap();
+    let lid = read_step(&write_step("lid", &[solid]).unwrap()).unwrap().placed_bodies().unwrap();
+    let component = cuboid([20 * MM, 20 * MM, 0], [10 * MM, 10 * MM, 2 * MM]);
+    let rule = rule(500_000, VerticalMode::Finite { vertical_gap_nm: MM });
+
+    for (first, second) in [(&component, &lid), (&lid, &component)] {
+        let report = check_pair(&session, rule, ComponentGeometry::Bodies(first), ComponentGeometry::Bodies(second));
+        let row = json!(report.findings[0]);
+        assert_eq!((&row["outcome"], &row["rule_id"]), (&json!("approximate_violation"), &json!("vertical_gap_nm")), "{row}");
+        let finding = report.findings[0].finding.as_ref().unwrap();
+        let measured = finding.measure.as_ref().unwrap();
+        // The STEP round trip is held to 1 micrometre.
+        assert!((measured.value - 100_000).abs() <= 1_000 && measured.limit == MM, "{row}");
+        assert_eq!(row["vertical_gap_nm"], measured.value, "{row}");
+        assert!((finding.at.x_nm - 30 * MM).abs() <= 1_000, "{row}");
+        assert!((-30 * MM - 1_000..=-20 * MM + 1_000).contains(&finding.at.y_nm), "{row}");
+        assert!(finding.message.contains("0.100 mm vertical gap"), "{row}");
+    }
+}
+
+/// Two connectors whose pins overlap by 0.5 mm, with shells too detailed to compare.
+#[test]
+fn an_unchecked_body_pair_never_hides_a_violation() {
+    if !HAS_STEP_KERNEL {
+        return;
+    }
+    let session = routed_fixture();
+    // A 500-sided plate has almost 2,000 triangles, so two exceed the 2,000,000 pair limit.
+    let shell = |x_mm: f64| {
+        let points = (0..500_i32)
+            .map(|i| {
+                let (sin, cos) = (f64::from(i) * std::f64::consts::TAU / 500.0).sin_cos();
+                BoardPoint([((x_mm + 5.0 * cos) * 1e6).round() as i64, (5e6 * sin).round() as i64])
+            })
+            .collect();
+        substrate::build(&[OutlinePath { points, closed: true }], &[], MM).unwrap()
+    };
+    let pin = |x_nm| Body::cuboid("pin", [x_nm, 20 * MM, 0], [MM; 3]).unwrap();
+    let rule = rule(500_000, VerticalMode::Finite { vertical_gap_nm: 500_000 });
+    let check = |first: &[Body], second: &[Body]| {
+        let report = check_pair(&session, rule, ComponentGeometry::Bodies(first), ComponentGeometry::Bodies(second));
+        json!(report.findings[0])
+    };
+
+    let row = check(&[shell(0.0)], &[shell(40.0)]);
+    assert_eq!((&row["outcome"], &row["kind"]), (&json!("unsupported"), &json!("component_clearance_unavailable")), "{row}");
+    let reason = row["reason"].as_str().unwrap().to_owned();
+    assert!(reason.contains("triangle pair limit"), "{row}");
+
+    // With pins that clear each other the comparison is still incomplete, never a pass.
+    assert_eq!(check(&[pin(0), shell(0.0)], &[pin(5 * MM), shell(40.0)])["outcome"], "unsupported");
+
+    for (first, second) in [([pin(0), shell(0.0)], [pin(500_000), shell(40.0)]), ([shell(0.0), pin(0)], [shell(40.0), pin(500_000)])] {
+        let row = check(&first, &second);
+        assert_eq!((&row["outcome"], &row["relation"]), (&json!("violation"), &json!("penetrating")), "{row}");
+        assert_eq!(row["kind"], "component_clearance", "{row}");
+        assert_eq!(row["measure"], json!({"value":0,"limit":500_000}), "{row}");
+        assert_eq!(row["unchecked_reason"], reason, "{row}");
+        let message = row["message"].as_str().unwrap();
+        assert!(message.contains("overlap; some of their body pairs were not checked") && message.ends_with(&reason), "{row}");
+    }
+}
+
+#[test]
+fn worst_body_pair_keeps_estimated_violations_and_ranks_unchecked_above_clear() {
+    let (on_first_nm, on_second_nm) = ([0; 3], [100_000, 0, 0]);
+    let estimate = PairOutcome::ApproximateViolation {
+        distance_nm: 100_000,
+        horizontal_distance_nm: 100_000,
+        vertical_gap_nm: 0,
+        limit: ClearanceLimit::Horizontal,
+        required_nm: 500_000,
+        on_first_nm,
+        on_second_nm,
+        unchecked_reason: None,
+    };
+    let (distance_nm, horizontal_distance_nm, vertical_gap_nm) = (MM, MM, 0);
+    let verified = PairOutcome::VerifiedClear { distance_nm, horizontal_distance_nm, vertical_gap_nm, on_first_nm, on_second_nm };
+    let approximate = PairOutcome::ApproximateClear { distance_nm, horizontal_distance_nm, vertical_gap_nm, on_first_nm, on_second_nm };
+    let unsupported = PairOutcome::Unsupported { reason: "too detailed".into() };
+    let mut incomplete = estimate.clone();
+    if let PairOutcome::ApproximateViolation { unchecked_reason, .. } = &mut incomplete {
+        *unchecked_reason = Some("too detailed".into());
+    }
+    for (a, b, expected) in [
+        (&estimate, &unsupported, &incomplete),
+        (&estimate, &verified, &estimate),
+        (&unsupported, &verified, &unsupported),
+        (&unsupported, &approximate, &unsupported),
+        (&verified, &approximate, &approximate),
+    ] {
+        assert_eq!(worst_outcome([a.clone(), b.clone()]).as_ref(), Some(expected));
+        assert_eq!(worst_outcome([b.clone(), a.clone()]).as_ref(), Some(expected));
+    }
+    assert_eq!(worst_outcome([]), None);
 }
 
 #[test]
