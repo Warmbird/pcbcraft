@@ -242,36 +242,12 @@ fn referenced_materials(strata: &[Stratum]) -> BTreeSet<MaterialRef> {
 fn relevant_stratum_changed(before: &Stratum, after: &Stratum) -> bool {
     match (before, after) {
         (
-            Stratum::Copper {
-                layer: l1,
-                thickness_nm: t1,
-                thickness_tolerance_nm: tol1,
-                thickness_basis: b1,
-                ..
-            },
-            Stratum::Copper {
-                layer: l2,
-                thickness_nm: t2,
-                thickness_tolerance_nm: tol2,
-                thickness_basis: b2,
-                ..
-            },
+            Stratum::Copper { layer: l1, thickness_nm: t1, thickness_tolerance_nm: tol1, thickness_basis: b1, .. },
+            Stratum::Copper { layer: l2, thickness_nm: t2, thickness_tolerance_nm: tol2, thickness_basis: b2, .. },
         ) => l1 != l2 || t1 != t2 || tol1 != tol2 || b1 != b2,
         (
-            Stratum::Dielectric {
-                id: i1,
-                material: m1,
-                construction: c1,
-                thickness_tolerance_nm: tol1,
-                thickness_nm: t1,
-            },
-            Stratum::Dielectric {
-                id: i2,
-                material: m2,
-                construction: c2,
-                thickness_tolerance_nm: tol2,
-                thickness_nm: t2,
-            },
+            Stratum::Dielectric { id: i1, material: m1, construction: c1, thickness_tolerance_nm: tol1, thickness_nm: t1 },
+            Stratum::Dielectric { id: i2, material: m2, construction: c2, thickness_tolerance_nm: tol2, thickness_nm: t2 },
         ) => i1 != i2 || m1 != m2 || c1 != c2 || tol1 != tol2 || t1 != t2,
         _ => true,
     }
@@ -325,10 +301,8 @@ pub(crate) fn relevant_stack_fingerprint(setup: &BoardSetup, signal: Uuid) -> St
             json!({"ref": mat_ref, "dielectric": dielectric})
         })
         .collect();
-    let front_mask = matches!(stackup.strata.first(), Some(Stratum::Copper { layer, .. }) if *layer == signal)
-        .then_some(&stackup.front_solder_mask);
-    let back_mask = matches!(stackup.strata.last(), Some(Stratum::Copper { layer, .. }) if *layer == signal)
-        .then_some(&stackup.back_solder_mask);
+    let front_mask = matches!(stackup.strata.first(), Some(Stratum::Copper { layer, .. }) if *layer == signal).then_some(&stackup.front_solder_mask);
+    let back_mask = matches!(stackup.strata.last(), Some(Stratum::Copper { layer, .. }) if *layer == signal).then_some(&stackup.back_solder_mask);
     let payload = json!({
         "strata": strata,
         "materials": materials,
@@ -376,11 +350,11 @@ pub(crate) fn reconcile_merged_staleness(
         if profile.layers.is_empty() {
             continue;
         }
-        if profile.layers.iter().any(|row| {
-            row.calculation
-                .as_ref()
-                .is_some_and(|calc| calc.stack_fingerprint != relevant_stack_fingerprint(after, row.signal))
-        }) {
+        if profile
+            .layers
+            .iter()
+            .any(|row| row.calculation.as_ref().is_some_and(|calc| calc.stack_fingerprint != relevant_stack_fingerprint(after, row.signal)))
+        {
             profile.mark_stale();
             continue;
         }
@@ -780,9 +754,7 @@ pub(crate) fn validate(profiles: &[Profile], setup: Option<&BoardSetup>) -> Resu
                         "impedance profile {name}: bound calculation impedance figure must match mode and be omitted when status has no number"
                     ));
                 }
-                if calc.stack_fingerprint.len() != 64
-                    || !calc.stack_fingerprint.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                {
+                if calc.stack_fingerprint.len() != 64 || !calc.stack_fingerprint.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
                     return Err(format!("impedance profile {name}: bound calculation stack_fingerprint must be 64 lowercase hexadecimal digits"));
                 }
             }

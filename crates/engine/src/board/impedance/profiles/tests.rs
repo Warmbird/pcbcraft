@@ -189,11 +189,7 @@ fn stack_and_profile_edits_invalidate_matching_trials_without_changing_solver_st
     assert!(s.project().unwrap().impedance_profiles()[0].is_stale());
 
     // Passing review_profiles clears stale status under the same UUID without changing dimensions.
-    s.apply(
-        SET,
-        &json!({"profiles":records,"review_profiles":[records[1]["id"]],"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    s.apply(SET, &json!({"profiles":records,"review_profiles":[records[1]["id"]],"expected_revision":s.revision()})).unwrap();
     assert!(!s.project().unwrap().impedance_profiles()[0].is_stale());
 
     // Adding the first signal layer to a target-only profile leaves it current.
@@ -266,11 +262,7 @@ fn bound_calculation_tracks_stack_fingerprint_and_relevant_stack_edits() {
     assert_eq!(after_edit["impedance"]["status"], before_edit["impedance"]["status"]);
 
     // Re-reviewing refreshes the stack_fingerprint and clears stale under the same UUID.
-    s.apply(
-        SET,
-        &json!({"profiles":records,"review_profiles":[records[1]["id"]],"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    s.apply(SET, &json!({"profiles":records,"review_profiles":[records[1]["id"]],"expected_revision":s.revision()})).unwrap();
     assert!(!s.project().unwrap().impedance_profiles()[0].is_stale());
     let after_review = s.execute(super::super::CALCULATE_IMPEDANCE, &trial).unwrap();
     assert_eq!(after_review["impedance"]["profile_bindings"][0]["profile_stale"], false);

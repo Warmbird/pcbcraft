@@ -1126,13 +1126,7 @@ fn impedance_profiles_become_stale_when_merged_with_a_changed_stackup() {
     let setup_base = edited(&base(), |session| {
         apply(session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 4}));
     });
-    let copper: Vec<_> = decode_documents(&setup_base)
-        .unwrap()
-        .board_setup()
-        .unwrap()
-        .copper_stack()
-        .map(|row| row.layer)
-        .collect();
+    let copper: Vec<_> = decode_documents(&setup_base).unwrap().board_setup().unwrap().copper_stack().map(|row| row.layer).collect();
     let profile = |name: &str| {
         json!({
             "id": uuid::Uuid::from_u128(0x201),

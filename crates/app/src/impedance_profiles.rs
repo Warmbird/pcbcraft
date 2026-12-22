@@ -113,8 +113,7 @@ impl Draft {
                 }
             }
         }
-        let reviewed: Vec<Uuid> =
-            self.profiles.iter().filter(|profile| self.reviewed.contains(&profile.id)).map(|profile| profile.id).collect();
+        let reviewed: Vec<Uuid> = self.profiles.iter().filter(|profile| self.reviewed.contains(&profile.id)).map(|profile| profile.id).collect();
         if !reviewed.is_empty() {
             params["review_profiles"] = json!(reviewed);
         }
