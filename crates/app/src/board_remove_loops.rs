@@ -970,7 +970,9 @@ impl PcbApp {
                     format!("keep_tracks: {}", edit.keep_tracks.len())
                 };
                 ui.label(format!("Revision {} · {net_scope} · {keep_note}", edit.snapshot.revision()));
-                ui.label(shell::dim("Canvas: solid = retained/staying, dashed = proposed removal, solid ring = retained via, dashed × = removed via."));
+                ui.label(shell::dim(
+                    "Canvas: solid = retained/staying, dashed = proposed removal, solid ring = retained via, dashed × = removed via.",
+                ));
                 if let Some(preview) = &edit.preview {
                     ui.label(format!(
                         "Selected: {selected_count} of {eligible} eligible · Split tracks: {} · Removed teardrops: {}",
