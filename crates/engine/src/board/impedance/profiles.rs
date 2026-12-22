@@ -335,8 +335,7 @@ pub(crate) fn relevant_stack_fingerprint(setup: &BoardSetup, signal: Uuid) -> St
         "front_solder_mask": front_mask,
         "back_solder_mask": back_mask,
     });
-    let bytes = serde_json::to_vec(&payload).expect("stack fingerprint payload serializes");
-    format!("{:x}", Sha256::digest(bytes))
+    format!("{:x}", Sha256::digest(payload.to_string().as_bytes()))
 }
 
 /// Reference selection is a calculation input, not owned by a profile. Without a
