@@ -255,9 +255,9 @@ fn overlap_in_the_vertical_band_reports_the_smallest_vertical_gap() {
     let component = rect_box_mesh([20 * MM, 20 * MM, 0], [30 * MM, 30 * MM, 2 * MM]);
     let other_diagonals = {
         let mut mesh = rect_box_mesh([20 * MM, 20 * MM, 0], [30 * MM, 30 * MM, 2 * MM]);
-        for quad in mesh.triangles.chunks_exact_mut(2) {
-            let ([a, b, c], d) = (quad[0], quad[1][2]);
-            quad.copy_from_slice(&[[b, c, d], [b, d, a]]);
+        for quad in mesh.triangles.as_chunks_mut::<2>().0 {
+            let [[a, b, c], [_, _, d]] = *quad;
+            *quad = [[b, c, d], [b, d, a]];
         }
         mesh
     };
