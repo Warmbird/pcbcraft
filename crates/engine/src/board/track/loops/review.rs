@@ -338,9 +338,8 @@ impl IslandContext<'_> {
                 let Some(sub_pts) = track_sub_edges.get(local_ti) else { continue };
                 row.track_spans.extend(merge_sub_spans(track_id, sub_pts, &removed_indices));
                 if removed_indices.len() < sub_pts.len() {
-                    let surviving_indices: BTreeSet<usize> = (0..sub_pts.len())
-                        .filter(|sub_idx| !removed.get(&local_ti).is_some_and(|subs| subs.contains_key(sub_idx)))
-                        .collect();
+                    let surviving_indices: BTreeSet<usize> =
+                        (0..sub_pts.len()).filter(|sub_idx| !removed.get(&local_ti).is_some_and(|subs| subs.contains_key(sub_idx))).collect();
                     row.tail_spans.extend(merge_sub_spans(track_id, sub_pts, &surviving_indices));
                 }
             }

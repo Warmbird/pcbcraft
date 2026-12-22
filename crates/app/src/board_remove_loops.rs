@@ -573,11 +573,7 @@ impl Edit {
             Some(Focus::Exclusion(_)) => &[][..],
             None => &self.cache.overview_removed_paths,
         };
-        paths
-            .iter()
-            .filter(|p| !hidden.contains(&p.layer) && p.points.len() == 2)
-            .map(|p| (p.points[0], p.points[1]))
-            .collect()
+        paths.iter().filter(|p| !hidden.contains(&p.layer) && p.points.len() == 2).map(|p| (p.points[0], p.points[1])).collect()
     }
 
     /// Straight segments currently scheduled for solid retained/staying painting on visible layers.
@@ -588,11 +584,7 @@ impl Edit {
             Some(Focus::Exclusion(idx)) => self.cache.exclusions.get(idx).map_or(&[][..], |ex| &ex.paths),
             None => &self.cache.overview_retained_paths,
         };
-        paths
-            .iter()
-            .filter(|p| !hidden.contains(&p.layer) && p.points.len() == 2)
-            .map(|p| (p.points[0], p.points[1]))
-            .collect()
+        paths.iter().filter(|p| !hidden.contains(&p.layer) && p.points.len() == 2).map(|p| (p.points[0], p.points[1])).collect()
     }
 
     /// Currently focused loop index, if any.
@@ -652,10 +644,7 @@ impl Edit {
             let stroke = Stroke::new(if emphasized { 3.0 } else { 2.0 }, color);
             let width = path.width_nm as f32 * scale;
             if width > stroke.width && rect.intersects(bounds.expand(width)) {
-                painter.add(Shape::line(
-                    points.clone(),
-                    Stroke::new(width, color.gamma_multiply(if emphasized { 0.45 } else { 0.25 })),
-                ));
+                painter.add(Shape::line(points.clone(), Stroke::new(width, color.gamma_multiply(if emphasized { 0.45 } else { 0.25 }))));
             }
             let collapsed = !points.is_empty() && bounds.width().max(bounds.height()) < 1.0;
             let margin = if collapsed && dashed { 2.5 * stroke.width } else { stroke.width };
@@ -690,8 +679,7 @@ impl Edit {
             }
             painter.circle_filled(center, radius, color.gamma_multiply(if emphasized { 0.45 } else { 0.25 }));
             if removed {
-                let edge: Vec<Pos2> =
-                    (0..=24).map(|step| center + radius * Vec2::angled(step as f32 * std::f32::consts::TAU / 24.0)).collect();
+                let edge: Vec<Pos2> = (0..=24).map(|step| center + radius * Vec2::angled(step as f32 * std::f32::consts::TAU / 24.0)).collect();
                 painter.extend(Shape::dashed_line(&edge, stroke, 4.0, 3.0));
                 let arm = radius * 0.65;
                 painter.line_segment([center + Vec2::new(-arm, -arm), center + Vec2::new(arm, arm)], stroke);
@@ -964,11 +952,8 @@ impl PcbApp {
                     Some(nets) => format!("{} selected net{}", nets.len(), if nets.len() == 1 { "" } else { "s" }),
                     None => "All nets".to_owned(),
                 };
-                let keep_note = if edit.keep_tracks.is_empty() {
-                    "no keep_tracks set".to_owned()
-                } else {
-                    format!("keep_tracks: {}", edit.keep_tracks.len())
-                };
+                let keep_note =
+                    if edit.keep_tracks.is_empty() { "no keep_tracks set".to_owned() } else { format!("keep_tracks: {}", edit.keep_tracks.len()) };
                 ui.label(format!("Revision {} · {net_scope} · {keep_note}", edit.snapshot.revision()));
                 ui.label(shell::dim(
                     "Canvas: solid = retained/staying, dashed = proposed removal, solid ring = retained via, dashed × = removed via.",
@@ -994,9 +979,7 @@ impl PcbApp {
                         {
                             state.action = Some(Action::ClearKeep);
                         }
-                        if edit.focus.is_some()
-                            && controls::named_button(ui, true, "Show all loops", format!("{scope}:show_all")).clicked()
-                        {
+                        if edit.focus.is_some() && controls::named_button(ui, true, "Show all loops", format!("{scope}:show_all")).clicked() {
                             state.action = Some(Action::Focus(None));
                         }
                     });
@@ -1142,10 +1125,7 @@ impl PcbApp {
                                 for index in rows {
                                     let excl = &edit.cache.exclusions[index];
                                     let focused = edit.focus == Some(Focus::Exclusion(index));
-                                    if ui
-                                        .add(egui::Button::selectable(focused, excl.label.as_str()).truncate())
-                                        .on_hover_text(&excl.label)
-                                        .clicked()
+                                    if ui.add(egui::Button::selectable(focused, excl.label.as_str()).truncate()).on_hover_text(&excl.label).clicked()
                                     {
                                         state.action = Some(Action::Focus(if focused { None } else { Some(Focus::Exclusion(index)) }));
                                     }
