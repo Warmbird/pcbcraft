@@ -736,7 +736,7 @@ fn command_pour_cleared_to_limit_gives_no_false_finding() {
     let face = &at_limit["pairs"][0]["faces"][0];
     assert_eq!(face["state"], "measured", "{at_limit}");
     let distance = face["distance_nm"].as_i64().unwrap();
-    assert!(distance >= 4_000_000 && distance <= 4_000_100, "expected ~4 mm pour clearance, got {distance}: {at_limit}");
+    assert!((4_000_000..=4_000_100).contains(&distance), "expected ~4 mm pour clearance, got {distance}: {at_limit}");
     assert_eq!(face["below_required_creepage"], false, "{at_limit}");
     assert!(at_limit["findings"].as_array().unwrap().is_empty(), "{at_limit}");
 
