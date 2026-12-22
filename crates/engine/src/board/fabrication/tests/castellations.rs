@@ -727,7 +727,7 @@ fn castellated_readers_use_only_the_copper_left_on_the_board() {
     assert_eq!(pins, vec![562.5; 10], "{text}");
     let shape = text.lines().find(|line| line.contains("(shape (polygon ")).unwrap();
     let numbers: Vec<f64> = shape.split([' ', ')']).filter_map(|word| word.parse().ok()).skip(1).collect();
-    let (left, right) = numbers.chunks_exact(2).fold((f64::MAX, f64::MIN), |(left, right), at| (left.min(at[0]), right.max(at[0])));
+    let (left, right) = numbers.as_chunks::<2>().0.iter().fold((f64::MAX, f64::MIN), |(left, right), at| (left.min(at[0]), right.max(at[0])));
     assert!(left == -562.5 && (187.3..=187.5).contains(&right), "the polygon runs from the board edge to the end of the pad: {shape}");
 
     let params = json!({"purpose":"fabrication","side":"top","spacing_nm":100_000,"land_nm":100_000,"expected_revision":s.revision()});

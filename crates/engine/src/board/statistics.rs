@@ -422,7 +422,8 @@ impl BoardView<'_> {
                 for land in super::track::split_lands(&footprint.id, pad)
                     .filter(|land| land.barrel_connected && !land.layers.iter().all(|layer| removed.contains(layer)))
                 {
-                    let contour = land.contour();
+                    // As in the design check, the ring is the one plated before the board edge cuts a castellated pad.
+                    let contour = land.plated_contour();
                     let ring = match (slot, drill) {
                         (Some(slot), _) => slot.annular_ring_nm(&contour),
                         (None, Some(drill)) => contour.boundary_margin_nm(center) - drill as f64 / 2.,
