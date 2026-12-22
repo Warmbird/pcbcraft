@@ -467,10 +467,7 @@ fn incremental_review_and_apply_job_support_browser_zones_and_commit() {
     assert_eq!(fixture.session.project().unwrap().board.tracks.len(), 5);
     assert_eq!(fixture.session.project().unwrap().board.vias.len(), 2);
 
-    assert_eq!(
-        fixture.session.commit_routing_apply(stale_prepared).unwrap_err(),
-        CommandError::StaleRevision { current: revision + 1 }
-    );
+    assert_eq!(fixture.session.commit_routing_apply(stale_prepared).unwrap_err(), CommandError::StaleRevision { current: revision + 1 });
     fixture.session.apply("edit.undo", &json!({})).unwrap();
     assert!(fixture.session.project().unwrap().board.tracks.is_empty());
     assert!(fixture.session.project().unwrap().board.vias.is_empty());

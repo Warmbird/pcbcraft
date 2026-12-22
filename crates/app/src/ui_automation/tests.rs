@@ -5088,8 +5088,7 @@ fn named_routing_review_previews_filters_by_net_and_applies_by_handle() {
 
     // Verify net-filter, apply and discard handles are published.
     let review_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
-    let review_names: Vec<_> =
-        review_handles["handles"].as_array().unwrap().iter().map(|entry| entry["name"].as_str().unwrap().to_owned()).collect();
+    let review_names: Vec<_> = review_handles["handles"].as_array().unwrap().iter().map(|entry| entry["name"].as_str().unwrap().to_owned()).collect();
     for suffix in ["net:all", "net:0", "net:1", "apply", "discard"] {
         let expected = format!("{prefix}{suffix}");
         assert!(review_names.contains(&expected), "missing {expected} in {review_names:?}");

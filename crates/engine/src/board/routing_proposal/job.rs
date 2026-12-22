@@ -68,15 +68,13 @@ impl Phase {
             }
             Self::Baseline { mut check, candidate, .. } => {
                 while !check.step(usize::MAX) {}
-                let baseline =
-                    check.take_report_with_connectivity().ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
+                let baseline = check.take_report_with_connectivity().ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
                 let next_check = Box::new(detached_check(source, Arc::clone(&candidate), canceled));
                 Self::Candidate { baseline: Box::new(baseline), candidate, check: next_check, zone_requested: false }
             }
             Self::Candidate { baseline, candidate, mut check, .. } => {
                 while !check.step(usize::MAX) {}
-                let checked =
-                    check.take_report_with_connectivity().ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
+                let checked = check.take_report_with_connectivity().ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
                 Self::Assemble { drc: Some(Box::new(ProposalDrcReport::compare(*baseline, checked))), candidate: Some(candidate) }
             }
             terminal @ (Self::Assemble { .. } | Self::Done) => terminal,
@@ -86,7 +84,13 @@ impl Phase {
     /// Advance at most one incremental work batch (`budget` checker units, or one build step).
     /// Yields right after entering `Baseline` and `Candidate` so browser hosts can dispatch
     /// isolated zone-fill work before any checker phase runs.
-    fn step_incremental(&mut self, budget: usize, proposal: &RoutingProposal, source: &Source, canceled: &Arc<AtomicBool>) -> Result<(), CommandError> {
+    fn step_incremental(
+        &mut self,
+        budget: usize,
+        proposal: &RoutingProposal,
+        source: &Source,
+        canceled: &Arc<AtomicBool>,
+    ) -> Result<(), CommandError> {
         match self {
             Self::Build => {
                 let baseline = Arc::new(proposal.baseline()?);
@@ -101,8 +105,7 @@ impl Phase {
                 let Self::Baseline { mut check, candidate, .. } = std::mem::replace(self, Self::Done) else {
                     return Ok(());
                 };
-                let baseline =
-                    check.take_report_with_connectivity().ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
+                let baseline = check.take_report_with_connectivity().ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
                 let next_check = Box::new(detached_check(source, Arc::clone(&candidate), canceled));
                 *self = Self::Candidate { baseline: Box::new(baseline), candidate, check: next_check, zone_requested: false };
             }
@@ -113,8 +116,7 @@ impl Phase {
                 let Self::Candidate { baseline, candidate, mut check, .. } = std::mem::replace(self, Self::Done) else {
                     return Ok(());
                 };
-                let checked =
-                    check.take_report_with_connectivity().ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
+                let checked = check.take_report_with_connectivity().ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
                 *self = Self::Assemble { drc: Some(Box::new(ProposalDrcReport::compare(*baseline, checked))), candidate: Some(candidate) };
             }
             Self::Assemble { .. } | Self::Done => {}
@@ -198,10 +200,7 @@ pub struct PreparedRoutingApply {
 impl std::fmt::Debug for PreparedRoutingApply {
     /// Debug output omits captured project contents.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PreparedRoutingApply")
-            .field("tracks", &self.proposal.tracks.len())
-            .field("vias", &self.proposal.vias.len())
-            .finish()
+        f.debug_struct("PreparedRoutingApply").field("tracks", &self.proposal.tracks.len()).field("vias", &self.proposal.vias.len()).finish()
     }
 }
 

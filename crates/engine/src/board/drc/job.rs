@@ -191,18 +191,12 @@ impl CheckJob {
     /// Capture an incremental design check over a detached snapshot (such as a routing
     /// proposal's baseline or candidate), sharing the caller's cooperative cancellation flag
     /// for zone work.
-    pub(in crate::board) fn for_detached_snapshot(
-        source: CheckSource,
-        page: Page,
-        canceled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Self {
+    pub(in crate::board) fn for_detached_snapshot(source: CheckSource, page: Page, canceled: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         let Some(view) = source.snapshot.board_view(source.target) else {
             return Self::detached_shell(source, Findings::new(page), 15);
         };
-        if let Err(message) = view
-            .require_post_machining_support()
-            .and_then(|()| view.require_pad_group_geometry_support())
-            .and_then(|()| view.require_no_teardrops())
+        if let Err(message) =
+            view.require_post_machining_support().and_then(|()| view.require_pad_group_geometry_support()).and_then(|()| view.require_no_teardrops())
         {
             let report = view.unsupported_geometry(&source.effective, page.clone(), message);
             let total = report.total;
