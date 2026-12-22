@@ -721,8 +721,8 @@ fn castellated_readers_use_only_the_copper_left_on_the_board() {
         assert!(!moved.is_cut(), "a preview away from its place is not cut by the old edge");
         assert_eq!(moved.board_land_on(front), moved.copper_land_on(front));
     }
-    let smallest = s.statistics_query(&json!({})).unwrap()["smallest"]["annular_ring"]["value"]["value_nm"].as_f64().unwrap();
-    assert_eq!(smallest, 350_000.);
+    let statistics = s.statistics_query(&json!({})).unwrap();
+    assert_eq!(statistics["statistics"]["smallest"]["annular_ring"]["value"]["value_nm"], json!(350_000.));
     let report = crate::board::preroute::evaluate_preroute(board, s.revision(), None).unwrap();
     assert!(!report.findings.iter().any(|finding| finding.object_ids.iter().any(|id| id.starts_with(&module))), "{:?}", report.findings);
 
