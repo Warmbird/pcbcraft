@@ -8,13 +8,22 @@
 //! edits the board.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use serde::Serialize;
 use uuid::Uuid;
 
 use super::{CheckedSnapshot, CommandError, Project, ProposalDrcReport, RoutingJobOutcome, RoutingJobReport, RoutingProposal, RoutingRun, Session};
-use crate::board::work::{Progress, Source};
+use crate::{
+    ADD_TRACKS,
+    board::{
+        drc::{CheckJob, Page},
+        work::{Progress, Source},
+    },
+};
 
 /// Most unfinished routing jobs one [`RoutingJobs`] keeps behind receipts. A submit that would
 /// need another receipt is refused with [`CommandError::CapExceeded`]; a live job is never
@@ -30,43 +39,143 @@ pub const MAX_CLOSED_ROUTING_RECEIPTS: usize = 64;
 /// assemble the report. Incomplete, canceled and failed runs only assemble.
 const CHECKED_PHASES: usize = 4;
 
-/// Where a resumable review stands. Each variant owns exactly the snapshot work still needed.
+/// Build an incremental [`CheckJob`] over a detached routing snapshot sharing `canceled`.
+fn detached_check(source: &Source, snapshot: Arc<Project>, canceled: &Arc<AtomicBool>) -> CheckJob {
+    let check_source = Source { fill_authority: snapshot.fill_authority(), fill_slot_stamp: None, snapshot, ..source.clone() };
+    CheckJob::for_detached_snapshot(check_source, Page::default(), Arc::clone(canceled))
+}
+
+/// Where a resumable review or apply preparation stands. Each variant owns only the snapshot
+/// work still needed, driving incremental [`CheckJob`] instances for both snapshots.
 enum Phase {
     Build,
-    Baseline { baseline: Box<Project>, candidate: Box<Project> },
-    Candidate { candidate: Box<Project>, baseline: Box<CheckedSnapshot> },
-    Assemble { drc: Option<Box<ProposalDrcReport>> },
+    Baseline { check: Box<CheckJob>, candidate: Arc<Project>, zone_requested: bool },
+    Candidate { baseline: Box<CheckedSnapshot>, candidate: Arc<Project>, check: Box<CheckJob>, zone_requested: bool },
+    Assemble { drc: Option<Box<ProposalDrcReport>>, candidate: Option<Arc<Project>> },
     Done,
 }
 
 impl Phase {
-    /// Run one snapshot phase. `Assemble` and `Done` need the owned inputs and stay unchanged.
-    fn advance(self, proposal: &RoutingProposal) -> Result<Self, CommandError> {
+    /// Run one whole phase (for receipt-based [`RoutingJob::step`]). `Assemble` and `Done`
+    /// need the caller's owned inputs and stay unchanged.
+    fn advance_phase(self, proposal: &RoutingProposal, source: &Source, canceled: &Arc<AtomicBool>) -> Result<Self, CommandError> {
         Ok(match self {
             Self::Build => {
-                let baseline = proposal.baseline()?;
-                let candidate = proposal.build_candidate(&baseline)?;
-                Self::Baseline { baseline: Box::new(baseline), candidate: Box::new(candidate) }
+                let baseline = Arc::new(proposal.baseline()?);
+                let candidate = Arc::new(proposal.build_candidate(&baseline)?);
+                let check = Box::new(detached_check(source, baseline, canceled));
+                Self::Baseline { check, candidate, zone_requested: false }
             }
-            Self::Baseline { baseline, candidate } => Self::Candidate { baseline: Box::new(proposal.check_snapshot(&baseline)?), candidate },
-            Self::Candidate { candidate, baseline } => {
-                let checked = proposal.check_snapshot(&candidate)?;
-                Self::Assemble { drc: Some(Box::new(ProposalDrcReport::compare(*baseline, checked))) }
+            Self::Baseline { mut check, candidate, .. } => {
+                while !check.step(usize::MAX) {}
+                let baseline =
+                    check.take_report_with_connectivity().ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
+                let next_check = Box::new(detached_check(source, Arc::clone(&candidate), canceled));
+                Self::Candidate { baseline: Box::new(baseline), candidate, check: next_check, zone_requested: false }
+            }
+            Self::Candidate { baseline, candidate, mut check, .. } => {
+                while !check.step(usize::MAX) {}
+                let checked =
+                    check.take_report_with_connectivity().ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
+                Self::Assemble { drc: Some(Box::new(ProposalDrcReport::compare(*baseline, checked))), candidate: Some(candidate) }
             }
             terminal @ (Self::Assemble { .. } | Self::Done) => terminal,
         })
     }
+
+    /// Advance at most one incremental work batch (`budget` checker units, or one build step).
+    /// Yields right after entering `Baseline` and `Candidate` so browser hosts can dispatch
+    /// isolated zone-fill work before any checker phase runs.
+    fn step_incremental(&mut self, budget: usize, proposal: &RoutingProposal, source: &Source, canceled: &Arc<AtomicBool>) -> Result<(), CommandError> {
+        match self {
+            Self::Build => {
+                let baseline = Arc::new(proposal.baseline()?);
+                let candidate = Arc::new(proposal.build_candidate(&baseline)?);
+                let check = Box::new(detached_check(source, baseline, canceled));
+                *self = Self::Baseline { check, candidate, zone_requested: false };
+            }
+            Self::Baseline { check, .. } => {
+                if !check.step(budget) {
+                    return Ok(());
+                }
+                let Self::Baseline { mut check, candidate, .. } = std::mem::replace(self, Self::Done) else {
+                    return Ok(());
+                };
+                let baseline =
+                    check.take_report_with_connectivity().ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
+                let next_check = Box::new(detached_check(source, Arc::clone(&candidate), canceled));
+                *self = Self::Candidate { baseline: Box::new(baseline), candidate, check: next_check, zone_requested: false };
+            }
+            Self::Candidate { check, .. } => {
+                if !check.step(budget) {
+                    return Ok(());
+                }
+                let Self::Candidate { baseline, candidate, mut check, .. } = std::mem::replace(self, Self::Done) else {
+                    return Ok(());
+                };
+                let checked =
+                    check.take_report_with_connectivity().ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
+                *self = Self::Assemble { drc: Some(Box::new(ProposalDrcReport::compare(*baseline, checked))), candidate: Some(candidate) };
+            }
+            Self::Assemble { .. } | Self::Done => {}
+        }
+        Ok(())
+    }
+
+    /// Supply the next isolated browser zone-fill request for the active snapshot check, at most
+    /// once per snapshot so browser hosts never fall back to foreground zone geometry.
+    fn next_browser_zone_request(&mut self) -> Option<Result<String, String>> {
+        match self {
+            Self::Baseline { check, zone_requested, .. } | Self::Candidate { check, zone_requested, .. } => {
+                if *zone_requested {
+                    return None;
+                }
+                *zone_requested = true;
+                check.browser_zone_request()
+            }
+            Self::Build | Self::Assemble { .. } | Self::Done => None,
+        }
+    }
+
+    /// Deliver an isolated browser worker zone-fill response to the active snapshot check.
+    fn accept_browser_zones(&mut self, response: &str) -> Result<(), String> {
+        match self {
+            Self::Baseline { check, .. } | Self::Candidate { check, .. } => check.accept_browser_zones(response),
+            Self::Build | Self::Assemble { .. } | Self::Done => Err("No isolated routing zone work was requested.".into()),
+        }
+    }
+}
+
+/// Capture the snapshot [`Source`] shared by [`RoutingJob`] and [`RoutingApplyJob`].
+fn capture_routing_source(session: &Session, proposal: &RoutingProposal) -> Result<Source, CommandError> {
+    let snapshot = proposal.authority.snapshot().clone();
+    let source = Source {
+        fill_authority: snapshot.fill_authority(),
+        fill_slot_stamp: None,
+        session: session.clearance_identity.clone(),
+        opening: session.history_root_revision(),
+        revision: proposal.authority.revision(),
+        target: proposal.authority.target(),
+        effective: proposal.authority.rules().clone(),
+        snapshot,
+    };
+    // Another session sharing the source can change pour policy during capture.
+    if !source.is_current(session) || !proposal.is_current(session) {
+        return Err(CommandError::StaleRevision { current: session.revision() });
+    }
+    Ok(source)
 }
 
 /// A resumable review of one routing proposal over its captured snapshot.
 ///
-/// One budget unit is one phase: building the detached candidate, one full design check of the
-/// baseline, one of the candidate, or assembling the report. A phase is indivisible; this limits
-/// phase count, not elapsed time or geometry operations. Dropping the job discards its work
-/// without publishing anything.
+/// [`Self::step`] advances by phase count (4 phases for checked runs) for receipt hosts;
+/// [`Self::step_incremental`] advances in small [`CheckJob`] batches with cooperative
+/// cancellation and isolated browser zone-fill handoff for interactive UI queues. Dropping
+/// the job discards its work without publishing anything.
 pub struct RoutingJob {
     source: Source,
     checks: bool,
+    canceled: Arc<AtomicBool>,
     phase: Phase,
     inputs: Option<(RoutingProposal, RoutingRun)>,
     result: Option<Result<RoutingJobReport, CommandError>>,
@@ -79,36 +188,80 @@ impl std::fmt::Debug for RoutingJob {
     }
 }
 
+/// Background-checked routing proposal ready for fast UI-thread publication through
+/// [`Session::commit_routing_apply`]. Only [`RoutingApplyJob`] constructs one.
+pub struct PreparedRoutingApply {
+    proposal: RoutingProposal,
+    candidate: Project,
+}
+
+impl std::fmt::Debug for PreparedRoutingApply {
+    /// Debug output omits captured project contents.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedRoutingApply")
+            .field("tracks", &self.proposal.tracks.len())
+            .field("vias", &self.proposal.vias.len())
+            .finish()
+    }
+}
+
+impl PreparedRoutingApply {
+    /// Consume the validated proposal and detached candidate for [`Session::commit_routing_apply`].
+    pub(super) fn into_parts(self) -> (RoutingProposal, Project) {
+        (self.proposal, self.candidate)
+    }
+}
+
+/// Resumable apply-preparation job that runs full candidate build, zone fills and two-snapshot
+/// DRC off the UI thread before [`Session::commit_routing_apply`] rechecks authority and commits.
+pub struct RoutingApplyJob {
+    source: Source,
+    checks: bool,
+    canceled: Arc<AtomicBool>,
+    phase: Phase,
+    proposal: Option<RoutingProposal>,
+    result: Option<Result<PreparedRoutingApply, CommandError>>,
+}
+
+impl std::fmt::Debug for RoutingApplyJob {
+    /// Debug output exposes progress without formatting captured project contents.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoutingApplyJob").field("progress", &self.progress()).field("result", &self.result.is_some()).finish()
+    }
+}
+
 impl Session {
     /// Capture a resumable review of `proposal` without building the candidate or running a
     /// design check, and without edits or an undo entry.
     ///
     /// Refuses stale authority and rules that differ from the live board, as the synchronous
     /// review does; a finished run also refuses copper touching an unassigned pad. The DRC
-    /// comparison runs later in [`RoutingJob::step`] on the captured snapshot.
+    /// comparison runs later in [`RoutingJob::step`] or [`RoutingJob::step_incremental`].
     pub fn routing_job(&self, proposal: RoutingProposal, run: RoutingRun) -> Result<RoutingJob, CommandError> {
         let query = self.routing_proposal_source(&proposal)?;
         let checks = matches!(run.outcome, RoutingJobOutcome::Finished);
         if checks && !proposal.is_empty() {
             proposal.refuse_unassigned_contacts(&query)?;
         }
-        let snapshot = proposal.authority.snapshot().clone();
-        let source = Source {
-            fill_authority: snapshot.fill_authority(),
-            fill_slot_stamp: None,
-            session: self.clearance_identity.clone(),
-            opening: self.history_root_revision(),
-            revision: proposal.authority.revision(),
-            target: proposal.authority.target(),
-            effective: proposal.authority.rules().clone(),
-            snapshot,
-        };
-        // Another session sharing the source can change pour policy during capture.
-        if !source.is_current(self) || !proposal.is_current(self) {
-            return Err(CommandError::StaleRevision { current: self.revision() });
+        let source = capture_routing_source(self, &proposal)?;
+        let phase = if checks { Phase::Build } else { Phase::Assemble { drc: None, candidate: None } };
+        Ok(RoutingJob { source, checks, canceled: Arc::new(AtomicBool::new(false)), phase, inputs: Some((proposal, run)), result: None })
+    }
+
+    /// Capture a resumable apply-preparation job for `proposal` without running DRC or zone
+    /// fills on the UI thread, and without mutating the board or undo history.
+    pub fn prepare_routing_apply(&self, proposal: RoutingProposal) -> Result<RoutingApplyJob, CommandError> {
+        self.authorize_command(ADD_TRACKS)?;
+        proposal.check_capacity(0)?;
+        let query = self.routing_proposal_source(&proposal)?;
+        let checks = !proposal.is_empty();
+        if checks {
+            query.complete_view()?.profile_drawings().map_err(CommandError::InvalidParams)?;
+            proposal.refuse_unassigned_contacts(&query)?;
         }
-        let phase = if checks { Phase::Build } else { Phase::Assemble { drc: None } };
-        Ok(RoutingJob { source, checks, phase, inputs: Some((proposal, run)), result: None })
+        let source = capture_routing_source(self, &proposal)?;
+        let phase = if checks { Phase::Build } else { Phase::Assemble { drc: None, candidate: None } };
+        Ok(RoutingApplyJob { source, checks, canceled: Arc::new(AtomicBool::new(false)), phase, proposal: Some(proposal), result: None })
     }
 }
 
@@ -116,6 +269,11 @@ impl RoutingJob {
     /// Captured authority. Hosts check it is still current before handing out the report.
     pub fn source(&self) -> &Source {
         &self.source
+    }
+
+    /// Shared cooperative cancellation flag also sampled by detached zone fills.
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.canceled)
     }
 
     /// Completed phases out of the phases this run needs. Work units, not a time estimate.
@@ -143,10 +301,50 @@ impl RoutingJob {
         matches!(self.phase, Phase::Done)
     }
 
+    /// Advance at most one incremental work batch (`budget` checker units) and return whether
+    /// the job has finished. A zero budget makes no progress; cooperative cancellation ends
+    /// the job with no result.
+    pub fn step_incremental(&mut self, budget: usize) -> bool {
+        if matches!(self.phase, Phase::Done) {
+            return true;
+        }
+        if budget == 0 {
+            return false;
+        }
+        if self.canceled.load(Ordering::Acquire) {
+            self.phase = Phase::Done;
+            return true;
+        }
+        if matches!(self.phase, Phase::Assemble { .. }) {
+            self.advance();
+            return matches!(self.phase, Phase::Done);
+        }
+        let step_result = match &self.inputs {
+            Some((proposal, _)) => self.phase.step_incremental(budget, proposal, &self.source, &self.canceled),
+            None => Err(CommandError::Unavailable("Routing job inputs were already consumed.".into())),
+        };
+        if let Err(error) = step_result {
+            self.phase = Phase::Done;
+            self.result = Some(Err(error));
+            return true;
+        }
+        matches!(self.phase, Phase::Done)
+    }
+
+    /// Request isolated browser worker zone calculation for the current snapshot check, if any.
+    pub fn next_browser_zone_request(&mut self) -> Option<Result<String, String>> {
+        self.phase.next_browser_zone_request()
+    }
+
+    /// Retain validated isolated browser worker zone results for the current snapshot check.
+    pub fn accept_browser_zones(&mut self, response: &str) -> Result<(), String> {
+        self.phase.accept_browser_zones(response)
+    }
+
     fn advance(&mut self) {
         let next = match std::mem::replace(&mut self.phase, Phase::Done) {
             Phase::Done => return,
-            Phase::Assemble { drc } => match self.inputs.take() {
+            Phase::Assemble { drc, .. } => match self.inputs.take() {
                 Some((proposal, run)) => {
                     self.result = Some(Ok(RoutingJobReport::assemble(proposal, run, drc.map(|drc| *drc))));
                     return;
@@ -154,7 +352,7 @@ impl RoutingJob {
                 None => Err(CommandError::Unavailable("Routing job inputs were already consumed.".into())),
             },
             phase => match &self.inputs {
-                Some((proposal, _)) => phase.advance(proposal),
+                Some((proposal, _)) => phase.advance_phase(proposal, &self.source, &self.canceled),
                 None => Err(CommandError::Unavailable("Routing job inputs were already consumed.".into())),
             },
         };
@@ -166,6 +364,101 @@ impl RoutingJob {
 
     /// Consume only a terminal result, once. No partial review is ever exposed.
     pub fn take_result(&mut self) -> Result<Option<RoutingJobReport>, CommandError> {
+        self.result.take().transpose()
+    }
+}
+
+impl RoutingApplyJob {
+    /// Captured authority. Hosts recheck it before committing the prepared apply.
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+
+    /// Shared cooperative cancellation flag also sampled by detached zone fills.
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.canceled)
+    }
+
+    /// Stage-level progress for the background apply preparation.
+    pub fn progress(&self) -> Progress {
+        let total = if self.checks { CHECKED_PHASES } else { 1 };
+        let (stage, completed) = match &self.phase {
+            Phase::Build => ("Preparing routing apply", 0),
+            Phase::Baseline { .. } => ("Checking apply baseline", 1),
+            Phase::Candidate { .. } => ("Checking apply candidate", 2),
+            Phase::Assemble { .. } => ("Verifying routing apply", total - 1),
+            Phase::Done => ("Routing apply ready", total),
+        };
+        Progress { stage, completed, total }
+    }
+
+    /// Advance at most one incremental work batch (`budget` checker units) and return whether
+    /// preparation has finished. A zero budget makes no progress; cancellation leaves no result.
+    pub fn step(&mut self, budget: usize) -> bool {
+        if matches!(self.phase, Phase::Done) {
+            return true;
+        }
+        if budget == 0 {
+            return false;
+        }
+        if self.canceled.load(Ordering::Acquire) {
+            self.phase = Phase::Done;
+            return true;
+        }
+        if matches!(self.phase, Phase::Assemble { .. }) {
+            let Phase::Assemble { drc, candidate } = std::mem::replace(&mut self.phase, Phase::Done) else {
+                return true;
+            };
+            self.result = Some(self.finish_assemble(drc, candidate));
+            return true;
+        }
+        let step_result = match &self.proposal {
+            Some(proposal) => self.phase.step_incremental(budget, proposal, &self.source, &self.canceled),
+            None => Err(CommandError::Unavailable("Routing apply inputs were already consumed.".into())),
+        };
+        if let Err(error) = step_result {
+            self.phase = Phase::Done;
+            self.result = Some(Err(error));
+            return true;
+        }
+        matches!(self.phase, Phase::Done)
+    }
+
+    /// Validate the completed DRC comparison and package the detached candidate for commit.
+    fn finish_assemble(
+        &mut self,
+        drc: Option<Box<ProposalDrcReport>>,
+        candidate: Option<Arc<Project>>,
+    ) -> Result<PreparedRoutingApply, CommandError> {
+        let proposal = self.proposal.take().ok_or_else(|| CommandError::Unavailable("Routing apply inputs were already consumed.".into()))?;
+        if !self.checks {
+            let candidate = proposal.baseline()?;
+            return Ok(PreparedRoutingApply { proposal, candidate });
+        }
+        let drc = drc.ok_or_else(|| CommandError::Unavailable("Routing apply DRC did not complete.".into()))?;
+        if !drc.introduces_no_new_findings() {
+            return Err(CommandError::InvalidParams("Routing proposal introduces design violations or exceeds the DRC page limit.".into()));
+        }
+        if !drc.checks_complete() {
+            return Err(CommandError::Unavailable("Routing proposal requires a complete design check.".into()));
+        }
+        let candidate = candidate.ok_or_else(|| CommandError::Unavailable("Routing apply candidate missing.".into()))?;
+        let candidate = Arc::try_unwrap(candidate).unwrap_or_else(|arc| (*arc).clone());
+        Ok(PreparedRoutingApply { proposal, candidate })
+    }
+
+    /// Request isolated browser worker zone calculation for the current snapshot check, if any.
+    pub fn next_browser_zone_request(&mut self) -> Option<Result<String, String>> {
+        self.phase.next_browser_zone_request()
+    }
+
+    /// Retain validated isolated browser worker zone results for the current snapshot check.
+    pub fn accept_browser_zones(&mut self, response: &str) -> Result<(), String> {
+        self.phase.accept_browser_zones(response)
+    }
+
+    /// Consume only a terminal prepared apply or refusal, once.
+    pub fn take_result(&mut self) -> Result<Option<PreparedRoutingApply>, CommandError> {
         self.result.take().transpose()
     }
 }

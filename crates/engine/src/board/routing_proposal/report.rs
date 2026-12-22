@@ -219,6 +219,15 @@ impl RoutingJobReport {
         self.drc.as_ref()
     }
 
+    /// Capture a resumable apply-preparation job that rechecks authority, rules, geometry and
+    /// DRC off the UI thread before [`Session::commit_routing_apply`] publishes the edit.
+    pub fn prepare_apply(&self, session: &Session) -> Result<super::RoutingApplyJob, CommandError> {
+        if !matches!(self.run.outcome, RoutingJobOutcome::Finished) {
+            return Err(CommandError::Unavailable("Cannot apply an incomplete, canceled or failed routing job.".into()));
+        }
+        session.prepare_routing_apply(self.proposal.clone())
+    }
+
     /// Recheck authority and all ordinary publication gates; never accept substitute copper.
     pub fn apply(&self, session: &mut Session) -> Result<u64, CommandError> {
         if !matches!(self.run.outcome, RoutingJobOutcome::Finished) {

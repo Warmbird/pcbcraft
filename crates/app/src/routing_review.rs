@@ -5,10 +5,11 @@ use crate::{
     canvas_camera::Camera,
 };
 use egui::{Color32, Rect, Ui};
+use pcbcraft_chrome::{automation, controls};
 use pcbcraft_engine::{
     Session,
     board::{
-        routing_proposal::{RoutingJob, RoutingJobReport, RoutingProposal},
+        routing_proposal::{PreparedRoutingApply, RoutingApplyJob, RoutingJob, RoutingJobReport, RoutingProposal},
         view::BoardTarget,
     },
 };
@@ -22,6 +23,14 @@ struct Preview {
     report: Option<RoutingJobReport>,
 }
 
+/// Result of one UI frame of [`Review::controls`]: either a freshly completed background apply
+/// ready for fast UI-thread publication, or a user click to start apply preparation.
+enum ControlAction {
+    None,
+    StartApply,
+    Commit(PreparedRoutingApply),
+}
+
 #[derive(Debug)]
 pub(super) struct Review {
     first: usize,
@@ -29,17 +38,33 @@ pub(super) struct Review {
     offset_mm: f64,
     bridge: bool,
     queue: Queue<RoutingJob>,
+    apply_queue: Queue<RoutingApplyJob>,
     preview: Option<Preview>,
     error: Option<String>,
 }
 
 impl Default for Review {
     fn default() -> Self {
-        Self { first: 1, count: 1, offset_mm: -2.54, bridge: false, queue: Queue::default(), preview: None, error: None }
+        Self {
+            first: 1,
+            count: 1,
+            offset_mm: -2.54,
+            bridge: false,
+            queue: Queue::default(),
+            apply_queue: Queue::default(),
+            preview: None,
+            error: None,
+        }
     }
 }
 
 impl Review {
+    /// True while either the preview check or the apply-preparation check is running.
+    fn busy(&self) -> bool {
+        self.queue.busy() || self.apply_queue.busy()
+    }
+
+    /// Sketch manual airwires and enqueue the background two-snapshot review job.
     fn start(&mut self, session: &Session, target: BoardTarget) -> Result<(), String> {
         let (proposal, run) = session
             .sketch_airwires(target, self.first - 1, self.count, (self.offset_mm * 1e6).round() as i64, self.bridge)
@@ -53,20 +78,25 @@ impl Review {
         }
         let runtime_ms = run.runtime_ms;
         let job = session.routing_job(proposal.clone(), run).map_err(|e| e.to_string())?;
+        self.apply_queue.cancel();
         self.preview = Some(Preview { proposal, nets, selected: None, runtime_ms, report: None });
         self.queue.submit(Request { id: 1, job });
         Ok(())
     }
 
+    /// Cancel any in-flight review or apply job and discard the preview when the board changes.
     pub(super) fn invalidate(&mut self, session: &Session, target: Option<BoardTarget>) {
         if self.preview.as_ref().is_some_and(|p| Some(p.proposal.authority().target()) != target || !p.proposal.is_current(session)) {
             self.queue.cancel();
+            self.apply_queue.cancel();
             self.preview = None;
             self.error = Some("Board changed. Preview again before applying.".into());
         }
     }
 
-    fn controls(&mut self, ui: &mut Ui, session: &Session, target: BoardTarget) -> bool {
+    /// Render the view-scoped routing review controls and poll background preview/apply jobs.
+    fn controls(&mut self, ui: &mut Ui, session: &Session, target: BoardTarget, view_id: u64) -> ControlAction {
+        let scope = format!("routing_review:{view_id}");
         self.invalidate(session, Some(target));
         if let Some(done) = self.queue.poll()
             && let Some(preview) = &mut self.preview
@@ -76,7 +106,16 @@ impl Review {
                 Err(error) => self.error = Some(error),
             }
         }
-        if self.queue.busy() {
+        let mut ready_apply = None;
+        if let Some(done) = self.apply_queue.poll()
+            && self.preview.is_some()
+        {
+            match done.report.and_then(|result| result.ok_or_else(|| "Apply canceled".to_owned())).and_then(|r| r.map_err(|e| e.to_string())) {
+                Ok(prepared) => ready_apply = Some(prepared),
+                Err(error) => self.error = Some(error),
+            }
+        }
+        if self.busy() {
             ui.ctx().request_repaint();
         }
         if let Some(error) = &self.error {
@@ -86,19 +125,23 @@ impl Review {
             ui.label("Sketch accepted airwires in board order, including hidden nets. Top copper, 0.25 mm wide. No obstacle search.");
             ui.horizontal(|ui| {
                 let first = ui.label("First airwire");
-                ui.add(egui::DragValue::new(&mut self.first).range(1..=1_000_000)).labelled_by(first.id);
+                let first_resp = ui.add(egui::DragValue::new(&mut self.first).range(1..=1_000_000)).labelled_by(first.id);
+                automation::publish(ui, &first_resp, format!("{scope}:first"));
                 let count = ui.label("Count");
-                ui.add(egui::DragValue::new(&mut self.count).range(1..=16)).labelled_by(count.id);
+                let count_resp = ui.add(egui::DragValue::new(&mut self.count).range(1..=16)).labelled_by(count.id);
+                automation::publish(ui, &count_resp, format!("{scope}:count"));
             });
             ui.horizontal(|ui| {
                 let offset = ui.label("Alternating offset");
-                ui.add(egui::DragValue::new(&mut self.offset_mm).speed(0.1).range(-100.0..=100.0).suffix(" mm")).labelled_by(offset.id);
+                let offset_resp =
+                    ui.add(egui::DragValue::new(&mut self.offset_mm).speed(0.1).range(-100.0..=100.0).suffix(" mm")).labelled_by(offset.id);
+                automation::publish(ui, &offset_resp, format!("{scope}:offset"));
             });
-            ui.checkbox(&mut self.bridge, "Bottom bridge with two through vias per airwire");
-            if ui.add_enabled(!self.queue.busy(), egui::Button::new("Preview copper")).clicked() {
+            controls::named_checkbox(ui, &mut self.bridge, "Bottom bridge with two through vias per airwire", format!("{scope}:bridge"));
+            if controls::named_button(ui, !self.busy(), "Preview copper", format!("{scope}:preview")).clicked() {
                 self.error = self.start(session, target).err();
             }
-            return false;
+            return ControlAction::None;
         };
         let proposal = &preview.proposal;
         let length: i64 = proposal.tracks().map(|t| t.length_nm()).sum();
@@ -106,19 +149,22 @@ impl Review {
         ui.label(format!("Sketch: {} ms · Memory and reference limits not measured", preview.runtime_ms));
         ui.label("Overlay includes hidden layers. Filtering does not change Apply.");
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut preview.selected, None, "All nets");
+            let all = ui.selectable_value(&mut preview.selected, None, "All nets");
+            automation::publish(ui, &all, format!("{scope}:net:all"));
             for (i, net) in preview.nets.iter().enumerate() {
-                ui.selectable_value(&mut preview.selected, Some(i), net);
+                let net_resp = ui.selectable_value(&mut preview.selected, Some(i), net);
+                automation::publish(ui, &net_resp, format!("{scope}:net:{i}"));
             }
         });
         if let Some(i) = preview.selected {
             let (tracks, vias) = proposal.items_for_net(&preview.nets[i]);
             ui.label(format!("Showing {} tracks and {} vias", tracks.len(), vias.len()));
         }
-        if let Some(progress) = self.queue.progress() {
+        if let Some(progress) = self.apply_queue.progress().or_else(|| self.queue.progress()) {
             ui.label(format!("{} · {}/{}", progress.stage, progress.completed, progress.total));
         }
-        let mut apply = false;
+        let mut start_apply = false;
+        let applying = self.apply_queue.busy() || ready_apply.is_some();
         if let Some(report) = &preview.report
             && let Some(drc) = report.drc()
         {
@@ -153,15 +199,32 @@ impl Review {
                     }
                 });
             }
-            apply = ui.add_enabled(drc.checks_complete() && drc.introduces_no_new_findings(), egui::Button::new("Apply all nets")).clicked();
+            let can_apply = !applying && drc.checks_complete() && drc.introduces_no_new_findings();
+            start_apply = controls::named_button(ui, can_apply, "Apply all nets", format!("{scope}:apply")).clicked();
         }
-        if ui.button(if self.queue.busy() { "Cancel review" } else { "Discard preview" }).clicked() {
+        let discard_label = if applying {
+            "Cancel apply"
+        } else if self.queue.busy() {
+            "Cancel review"
+        } else {
+            "Discard preview"
+        };
+        // Even on the frame apply preparation finishes, dismissal wins over publication.
+        if controls::named_button(ui, true, discard_label, format!("{scope}:discard")).clicked() {
             self.queue.cancel();
-            self.preview = None;
-            self.error = None;
-            return false;
+            self.apply_queue.cancel();
+            if applying {
+                self.error = Some("Apply canceled".into());
+            } else {
+                self.preview = None;
+                self.error = None;
+            }
+            return ControlAction::None;
         }
-        apply
+        if let Some(prepared) = ready_apply {
+            return ControlAction::Commit(prepared);
+        }
+        if start_apply { ControlAction::StartApply } else { ControlAction::None }
     }
 
     pub(super) fn paint(&self, p: &egui::Painter, camera: &Camera, rect: Rect) {
@@ -196,7 +259,7 @@ impl PcbApp {
         let Some(target) = view.board.target else { return Rect::NOTHING };
         let Some(review) = &mut view.board.routing_review else { return Rect::NOTHING };
         let mut open = true;
-        let mut apply = false;
+        let mut action = ControlAction::None;
         let window = egui::Window::new("Routing review")
             .id(egui::Id::unique(("routing_review", id)))
             .open(&mut open)
@@ -205,24 +268,36 @@ impl PcbApp {
             .vscroll(true)
             .show(ui.ctx(), |ui| {
                 ui.add_enabled_ui(enabled, |ui| {
-                    apply = review.controls(ui, &self.session, target);
+                    action = review.controls(ui, &self.session, target, id.0);
                 });
             });
-        if open
-            && enabled
-            && apply
-            && let Some(report) = review.preview.as_ref().and_then(|p| p.report.as_ref())
-        {
-            match report.apply(&mut self.session) {
-                Ok(_) => {
-                    open = false;
-                    self.message = None;
+        if open && enabled {
+            match action {
+                ControlAction::None => {}
+                ControlAction::StartApply => {
+                    if let Some(report) = review.preview.as_ref().and_then(|p| p.report.as_ref()) {
+                        match report.prepare_apply(&self.session) {
+                            Ok(job) => {
+                                review.error = None;
+                                review.apply_queue.submit(Request { id: 2, job });
+                                ui.ctx().request_repaint();
+                            }
+                            Err(error) => review.error = Some(error.to_string()),
+                        }
+                    }
                 }
-                Err(error) => review.error = Some(error.to_string()),
+                ControlAction::Commit(prepared) => match self.session.commit_routing_apply(prepared) {
+                    Ok(_) => {
+                        open = false;
+                        self.message = None;
+                    }
+                    Err(error) => review.error = Some(error.to_string()),
+                },
             }
         }
         if !open {
             review.queue.cancel();
+            review.apply_queue.cancel();
             view.board.routing_review = None;
             self.views.sync(&self.session);
             self.repaint_editors(ui.ctx());

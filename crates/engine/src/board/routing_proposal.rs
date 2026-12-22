@@ -27,7 +27,7 @@ use crate::{ADD_TRACKS, CommandError, Project, Session, schematic::Point};
 mod job;
 mod manual;
 mod report;
-pub use job::{MAX_CLOSED_ROUTING_RECEIPTS, MAX_LIVE_ROUTING_RECEIPTS, RoutingAsk, RoutingJob, RoutingJobs, RoutingReceipt};
+pub use job::{MAX_CLOSED_ROUTING_RECEIPTS, MAX_LIVE_ROUTING_RECEIPTS, PreparedRoutingApply, RoutingApplyJob, RoutingAsk, RoutingJob, RoutingJobs, RoutingReceipt};
 pub use report::{ReferenceLimits, RoutingJobOutcome, RoutingJobReport, RoutingRun, RoutingWorkload, UnresolvedConnection, UnresolvedReason};
 
 /// One full design check of a detached snapshot, with its ratsnest counts when available.
@@ -560,13 +560,21 @@ impl Session {
 
     /// Atomically apply `proposal` and return the verified pre/post [`ApplyCensusGate`] proof.
     pub fn apply_routing_proposal_with_census(&mut self, proposal: &RoutingProposal) -> Result<ProposalApplyReport, CommandError> {
-        self.apply_routing_proposal_inner(proposal, || {}, |prepared| prepared)
+        self.apply_routing_proposal_inner(proposal, None, || {}, |prepared| prepared)
+    }
+
+    /// Commit a background-checked [`PreparedRoutingApply`] after rechecking session, revision,
+    /// rules, pour authority, locks, relations and the pre/post board census gate.
+    pub fn commit_routing_apply(&mut self, prepared: PreparedRoutingApply) -> Result<ProposalApplyReport, CommandError> {
+        let (proposal, candidate) = prepared.into_parts();
+        self.apply_routing_proposal_inner(&proposal, Some(candidate), || {}, |prepared| prepared)
     }
 
     #[cfg(test)]
     fn apply_routing_proposal_checked(&mut self, proposal: &RoutingProposal, before_publish: impl FnOnce()) -> Result<u64, CommandError> {
         self.apply_routing_proposal_inner(
             proposal,
+            None,
             || {},
             |prepared| {
                 before_publish();
@@ -584,6 +592,7 @@ impl Session {
     ) -> Result<ProposalApplyReport, CommandError> {
         self.apply_routing_proposal_inner(
             proposal,
+            None,
             || {},
             |mut prepared| {
                 transform(Arc::make_mut(&mut prepared.snapshot));
@@ -595,6 +604,7 @@ impl Session {
     fn apply_routing_proposal_inner(
         &mut self,
         proposal: &RoutingProposal,
+        prechecked_candidate: Option<Project>,
         after_census: impl FnOnce(),
         transform_prepared: impl FnOnce(super::relations::Prepared) -> super::relations::Prepared,
     ) -> Result<ProposalApplyReport, CommandError> {
@@ -621,17 +631,23 @@ impl Session {
             let census = before_census.verify_add_only_apply(before_view, current, &[], &[])?;
             return Ok(ProposalApplyReport { revision: current, census: accept_census(census)? });
         }
-        source.complete_view()?.profile_drawings().map_err(CommandError::InvalidParams)?;
-        proposal.refuse_unassigned_contacts(&source)?;
-        // Full DRC resolves classes on the final islands, including via dimensions, mechanical
-        // openings and class clearances. Never publish a partial or unsupported comparison.
-        let (mut candidate, report) = proposal.checked_candidate()?;
-        if !report.introduces_no_new_findings() {
-            return Err(CommandError::InvalidParams("Routing proposal introduces design violations or exceeds the DRC page limit.".into()));
-        }
-        if !report.checks_complete() {
-            return Err(CommandError::Unavailable("Routing proposal requires a complete design check.".into()));
-        }
+        let mut candidate = match prechecked_candidate {
+            Some(candidate) => candidate,
+            None => {
+                source.complete_view()?.profile_drawings().map_err(CommandError::InvalidParams)?;
+                proposal.refuse_unassigned_contacts(&source)?;
+                // Full DRC resolves classes on the final islands, including via dimensions, mechanical
+                // openings and class clearances. Never publish a partial or unsupported comparison.
+                let (candidate, report) = proposal.checked_candidate()?;
+                if !report.introduces_no_new_findings() {
+                    return Err(CommandError::InvalidParams("Routing proposal introduces design violations or exceeds the DRC page limit.".into()));
+                }
+                if !report.checks_complete() {
+                    return Err(CommandError::Unavailable("Routing proposal requires a complete design check.".into()));
+                }
+                candidate
+            }
+        };
         // Keep Remove pours shared across undo/redo. The live cache keys completed fills by
         // board source, so the new board cannot reuse a result from before the additions.
         candidate.board_fill = Arc::clone(&source.authority().snapshot().board_fill);

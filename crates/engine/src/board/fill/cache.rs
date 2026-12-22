@@ -378,6 +378,12 @@ impl FillJob {
     /// stays in a private slot, since planning an edit must not publish a fill, a failed worker or
     /// removed pours for the whole board. A failure recorded on the board does not stop this job.
     pub(in crate::board) fn for_source(source: &super::super::work::Source) -> Option<Self> {
+        Self::for_source_with_cancel(source, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Variant of [`Self::for_source`] that shares the caller's cooperative cancellation flag
+    /// so canceling an outer snapshot job also stops zone calculation between zones.
+    pub(in crate::board) fn for_source_with_cancel(source: &super::super::work::Source, canceled: Arc<AtomicBool>) -> Option<Self> {
         let view = source.snapshot.board_view(source.target)?;
         if matches!(view.filled_zones(), Some(Ok(_))) {
             return None;
@@ -388,7 +394,7 @@ impl FillJob {
             slot: Slot::default(),
             output: None,
             complete: false,
-            canceled: Arc::new(AtomicBool::new(false)),
+            canceled,
             progress: super::super::work::Progress { stage: "Filling copper zones", completed: 0, total: view.zones().len() },
         })
     }

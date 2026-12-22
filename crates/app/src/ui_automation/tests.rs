@@ -5025,3 +5025,107 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
     assert_eq!(h.state().files.dirty(&h.state().session), dirty_before);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
 }
+
+/// Routing review publishes stable view-scoped handles for its sketch fields, bridge toggle,
+/// preview action, net filters, apply and discard controls, allowing live MCP discovery and
+/// end-to-end preview, net-filter and asynchronous apply purely through named UI input.
+#[test]
+fn named_routing_review_previews_filters_by_net_and_applies_by_handle() {
+    let mut h = crate::tests::board_tracks::routable_two_nets();
+    let outline = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .board
+        .setup
+        .layers
+        .iter()
+        .find(|layer| layer.name == "Board Outline")
+        .unwrap()
+        .id;
+    let p = |x: i64, y: i64| json!({"x_nm": x, "y_nm": y});
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({
+            "layer": outline,
+            "points": [p(-5_000_000, -5_000_000), p(15_000_000, -5_000_000), p(15_000_000, 5_000_000), p(-5_000_000, 5_000_000)],
+            "closed": true,
+            "expected_revision": revision,
+        }),
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+
+    let revision = h.state().session.revision();
+    let view = h.state().views.active.id().0;
+    let prefix = format!("routing_review:{view}:");
+
+    // Open Routing review through named ribbon handles.
+    if command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Route:Routing review"})).is_ok() {
+        click_handle(&mut h, "toolbar:Route:Routing review");
+    } else {
+        click_handle(&mut h, "toolbar:Route:menu");
+        click_handle(&mut h, "toolbar:Route:menu:Routing review");
+    }
+    assert!(h.state().views.active.board.routing_review.is_some());
+
+    // Discover all sketch controls through ui.handles.
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().map(|entry| entry["name"].as_str().unwrap().to_owned()).collect();
+    for suffix in ["first", "count", "offset", "bridge", "preview"] {
+        let expected = format!("{prefix}{suffix}");
+        assert!(names.contains(&expected), "missing {expected} in {names:?}");
+    }
+
+    // Configure count = 2, enable bridge and start preview via named handles.
+    h.state_mut().views.active.board.routing_review.as_mut().unwrap().count = 2;
+    click_handle(&mut h, &format!("{prefix}bridge"));
+    click_handle(&mut h, &format!("{prefix}preview"));
+    let apply_handle = format!("{prefix}apply");
+    let mut ready = false;
+    for _ in 0..120 {
+        tick(&mut h);
+        let current = command(&mut h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        if current["handles"].as_array().unwrap().iter().any(|entry| entry["name"] == apply_handle && entry["enabled"] == true) {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "routing review apply handle did not become enabled");
+
+    // Verify net-filter, apply and discard handles are published.
+    let review_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+    let review_names: Vec<_> =
+        review_handles["handles"].as_array().unwrap().iter().map(|entry| entry["name"].as_str().unwrap().to_owned()).collect();
+    for suffix in ["net:all", "net:0", "net:1", "apply", "discard"] {
+        let expected = format!("{prefix}{suffix}");
+        assert!(review_names.contains(&expected), "missing {expected} in {review_names:?}");
+    }
+
+    // Filter overlay to net 0 by named handle without touching the board.
+    let tint = egui::Color32::from_rgba_unmultiplied(50, 230, 255, 200);
+    let segments = |h: &Harness<'_, PcbApp>| {
+        h.output().shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == tint)).count()
+    };
+    assert_eq!(segments(&h), 6);
+    click_handle(&mut h, &format!("{prefix}net:0"));
+    assert_eq!(segments(&h), 3);
+    assert_eq!(h.state().session.revision(), revision);
+
+    // Trigger Apply by named handle and let asynchronous apply preparation finish.
+    click_handle(&mut h, &apply_handle);
+    for _ in 0..120 {
+        tick(&mut h);
+        if h.state().session.revision() == revision + 1 {
+            break;
+        }
+    }
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(h.state().session.project().unwrap().board.tracks.len(), 6);
+    assert_eq!(h.state().session.project().unwrap().board.vias.len(), 4);
+    assert!(h.state().views.active.board.routing_review.is_none());
+}

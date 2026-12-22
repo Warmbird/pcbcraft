@@ -149,8 +149,9 @@
   connections and unsupported checks. If either DRC list is truncated and the candidate still has
   findings, the review shows full totals but cannot identify new findings, so Apply is disabled.
   A clean candidate needs no baseline listing. Discard to change the sketch. **Apply all nets** rechecks
-  the full proposal irrespective of the display filter and makes one undoable edit. A changed board
-  requires another preview. This workflow does not qualify a routing workload or measure peak memory.
+  the full proposal asynchronously (with progress and Cancel, offloading copper zone fills to an
+  isolated worker in the browser) irrespective of the display filter and commits one undoable edit.
+  A changed board requires another preview. This workflow does not qualify a routing workload or measure peak memory.
 - Reviewable routing proposals (engine API `board::routing_proposal::RoutingProposal`) project added tracks
   and through vias onto the shared disposable clearance overlay, compare candidate DRC findings
   against the captured snapshot without editing, and commit all added copper in a single undo

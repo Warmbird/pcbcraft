@@ -379,3 +379,99 @@ fn review_refusal_is_returned_once_without_edits() {
     assert_eq!(fixture.session.revision(), revision);
     assert!(Arc::ptr_eq(&before, &fixture.session.snapshot().unwrap()));
 }
+
+/// Incremental review and apply-preparation jobs step in small batches, offload both baseline and
+/// candidate zone fills to the isolated browser worker protocol, and refuse stale or canceled
+/// apply preparation without mutating the board.
+#[test]
+fn incremental_review_and_apply_job_support_browser_zones_and_commit() {
+    use crate::board::zones::ADD_ZONE;
+
+    let mut fixture = routing_fixture();
+    let points = [(-4_000_000, -4_000_000), (16_000_000, -4_000_000), (16_000_000, 4_000_000), (-4_000_000, 4_000_000)]
+        .map(|(x, y)| json!({"x_nm": x, "y_nm": y}));
+    fixture
+        .session
+        .apply(
+            ADD_ZONE,
+            &json!({
+                "layer": fixture.back,
+                "target": fixture.net_name,
+                "points": points,
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
+
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let proposal = build_five_track_proposal(&fixture, &query);
+    let run = example_run(RoutingJobOutcome::Finished);
+    let expected = json!(fixture.session.routing_job_report(proposal.clone(), run.clone()).unwrap());
+    let before = fixture.session.snapshot().unwrap();
+    let revision = fixture.session.revision();
+
+    // Incremental review with isolated zone worker requests for baseline and candidate.
+    let mut review_job = fixture.session.routing_job(proposal.clone(), run).unwrap();
+    let mut review_zone_requests = 0usize;
+    let mut review_steps = 0usize;
+    while !review_job.step_incremental(16) {
+        review_steps += 1;
+        if let Some(request) = review_job.next_browser_zone_request() {
+            let payload = request.unwrap();
+            let response = crate::board::fill::worker::execute(&payload);
+            review_job.accept_browser_zones(&response).unwrap();
+            review_zone_requests += 1;
+        }
+        assert!(review_steps < 10_000, "incremental review did not terminate");
+    }
+    assert_eq!(review_zone_requests, 2, "both baseline and candidate must request isolated zone fills");
+    assert!(review_steps > 4, "incremental stepping must split checks into smaller batches");
+    let report = review_job.take_result().unwrap().unwrap();
+    assert_eq!(json!(report), expected);
+
+    // Cooperative cancellation stops apply preparation with no output and no board edit.
+    let mut canceled = report.prepare_apply(&fixture.session).unwrap();
+    canceled.cancellation().store(true, std::sync::atomic::Ordering::Release);
+    assert!(canceled.step(16));
+    assert!(canceled.take_result().unwrap().is_none());
+    assert_eq!(fixture.session.revision(), revision);
+
+    // Incremental apply preparation offloads both snapshots' zone fills before fast commit.
+    let mut apply_job = report.prepare_apply(&fixture.session).unwrap();
+    let mut apply_zone_requests = 0usize;
+    let mut apply_steps = 0usize;
+    while !apply_job.step(16) {
+        apply_steps += 1;
+        if let Some(request) = apply_job.next_browser_zone_request() {
+            let payload = request.unwrap();
+            let response = crate::board::fill::worker::execute(&payload);
+            apply_job.accept_browser_zones(&response).unwrap();
+            apply_zone_requests += 1;
+        }
+        assert!(apply_steps < 10_000, "incremental apply preparation did not terminate");
+    }
+    assert_eq!(apply_zone_requests, 2);
+    let prepared = apply_job.take_result().unwrap().unwrap();
+    // Still read-only until commit_routing_apply runs.
+    assert_eq!(fixture.session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &fixture.session.snapshot().unwrap()));
+
+    // A second prepared apply becomes stale after the first commit and is refused cleanly.
+    let mut stale_job = report.prepare_apply(&fixture.session).unwrap();
+    while !stale_job.step(usize::MAX) {}
+    let stale_prepared = stale_job.take_result().unwrap().unwrap();
+
+    let applied = fixture.session.commit_routing_apply(prepared).unwrap();
+    assert_eq!(applied.revision, revision + 1);
+    assert_eq!(fixture.session.project().unwrap().board.tracks.len(), 5);
+    assert_eq!(fixture.session.project().unwrap().board.vias.len(), 2);
+
+    assert_eq!(
+        fixture.session.commit_routing_apply(stale_prepared).unwrap_err(),
+        CommandError::StaleRevision { current: revision + 1 }
+    );
+    fixture.session.apply("edit.undo", &json!({})).unwrap();
+    assert!(fixture.session.project().unwrap().board.tracks.is_empty());
+    assert!(fixture.session.project().unwrap().board.vias.is_empty());
+}

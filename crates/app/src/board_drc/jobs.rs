@@ -29,7 +29,7 @@ pub(crate) trait Work: Send + 'static {
     /// A job that [`Self::browser_prepares`] can need more isolated work between its steps. This is
     /// asked after each unfinished step, and the next step waits for the response.
     #[cfg(target_arch = "wasm32")]
-    fn browser_continues(&mut self) -> Option<String> {
+    fn browser_continues(&mut self) -> Option<Result<String, String>> {
         None
     }
     /// Some isolated work prepares a job that must subsequently resume incremental phases.
@@ -178,8 +178,8 @@ impl Work for pcbcraft_engine::board::track::preparation::CopperEditJob {
     }
     /// A straightening fills zones in an isolated worker when its planning gets to them.
     #[cfg(target_arch = "wasm32")]
-    fn browser_continues(&mut self) -> Option<String> {
-        self.next_browser_fill_request()
+    fn browser_continues(&mut self) -> Option<Result<String, String>> {
+        self.next_browser_fill_request().map(Ok)
     }
     /// A fan-out's zone fill runs in an isolated worker first; the planning then continues here.
     /// A board that can't be encoded for the worker is filled here, as before.
@@ -228,13 +228,64 @@ impl Work for pcbcraft_engine::board::routing_proposal::RoutingJob {
     fn progress(&self) -> CheckProgress {
         self.progress()
     }
-    /// Yield between indivisible review phases for progress and cancellation on both hosts.
+    /// Advance in incremental checker units so native workers and browser frames stay responsive.
     fn step(&mut self, budget: usize) -> bool {
-        self.step(budget.min(1))
+        self.step_incremental(budget)
     }
     /// Keep review refusals in the completed output, distinct from worker failures.
     fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
         Ok(self.take_result().transpose())
+    }
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.cancellation())
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn browser_prepares(&self) -> bool {
+        true
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn browser_continues(&mut self) -> Option<Result<String, String>> {
+        self.next_browser_zone_request()
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn browser_response(&mut self, response: &str) -> Result<Option<Self::Output>, String> {
+        self.accept_browser_zones(response)?;
+        Ok(None)
+    }
+}
+
+impl Work for pcbcraft_engine::board::routing_proposal::RoutingApplyJob {
+    type Output = Result<pcbcraft_engine::board::routing_proposal::PreparedRoutingApply, pcbcraft_engine::CommandError>;
+    type Source = CheckSource;
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    /// Advance apply-preparation checks in incremental units off the UI thread.
+    fn step(&mut self, budget: usize) -> bool {
+        self.step(budget)
+    }
+    /// Keep apply-preparation refusals in the completed output, distinct from worker failures.
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_result().transpose())
+    }
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.cancellation())
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn browser_prepares(&self) -> bool {
+        true
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn browser_continues(&mut self) -> Option<Result<String, String>> {
+        self.next_browser_zone_request()
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn browser_response(&mut self, response: &str) -> Result<Option<Self::Output>, String> {
+        self.accept_browser_zones(response)?;
+        Ok(None)
     }
 }
 
@@ -634,8 +685,8 @@ mod incremental {
                     self.run_ns = self.run_ns.saturating_add(duration_ns(batch_start.elapsed()));
                 }
                 #[cfg(target_arch = "wasm32")]
-                if let Some(payload) = request.job.browser_continues() {
-                    match super::browser_worker::start(&payload) {
+                if let Some(next) = request.job.browser_continues() {
+                    match next.and_then(|payload| super::browser_worker::start(&payload)) {
                         Ok(id) => self.worker = Some(id),
                         Err(error) => self.failure = Some(error),
                     }

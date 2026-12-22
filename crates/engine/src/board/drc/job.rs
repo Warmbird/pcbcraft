@@ -74,6 +74,7 @@ pub struct CheckJob {
     /// The solder mask sliver pass over the silkscreen check's openings.
     mask_check: Option<super::mask::SliverCheck>,
     report: Option<Report>,
+    connectivity: Option<ConnectivityCounts>,
     zone_worker: Option<super::super::fill::FillJob>,
     zone_problems: Option<Vec<super::super::fill::Problem>>,
     zone_fill: Option<std::sync::Arc<super::super::fill::Fill>>,
@@ -141,6 +142,7 @@ impl Session {
             parallel_check: None,
             mask_check: None,
             report: None,
+            connectivity: None,
             zone_worker: fill.worker,
             zone_problems: None,
             zone_fill: fill.ready,
@@ -149,6 +151,77 @@ impl Session {
 }
 
 impl CheckJob {
+    /// Build an empty job for a detached snapshot before filling in its zone worker or early error.
+    fn detached_shell(source: CheckSource, found: Findings, phase: u8) -> Self {
+        Self {
+            source,
+            phase,
+            lands: Vec::new(),
+            builder: None,
+            arcs: Vec::new(),
+            copper: Copper::default(),
+            members: Vec::new(),
+            geometry: None,
+            outline: None,
+            keepouts: None,
+            class_rules: None,
+            clearance_walk: None,
+            cursor: (0, 1),
+            work: 0,
+            projection: Default::default(),
+            found,
+            courtyards: Vec::new(),
+            silk: None,
+            silk_check: None,
+            mask_openings: None,
+            mask_bridge_check: None,
+            completed_violations: None,
+            holes: Vec::new(),
+            hole_check: None,
+            parallel_check: None,
+            mask_check: None,
+            report: None,
+            connectivity: None,
+            zone_worker: None,
+            zone_problems: None,
+            zone_fill: None,
+        }
+    }
+
+    /// Capture an incremental design check over a detached snapshot (such as a routing
+    /// proposal's baseline or candidate), sharing the caller's cooperative cancellation flag
+    /// for zone work.
+    pub(in crate::board) fn for_detached_snapshot(
+        source: CheckSource,
+        page: Page,
+        canceled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        let Some(view) = source.snapshot.board_view(source.target) else {
+            return Self::detached_shell(source, Findings::new(page), 15);
+        };
+        if let Err(message) = view
+            .require_post_machining_support()
+            .and_then(|()| view.require_pad_group_geometry_support())
+            .and_then(|()| view.require_no_teardrops())
+        {
+            let report = view.unsupported_geometry(&source.effective, page.clone(), message);
+            let total = report.total;
+            let mut job = Self::detached_shell(source, Findings::new(page), 15);
+            job.completed_violations = Some(total);
+            job.report = Some(report);
+            return job;
+        }
+        let found = Findings::with_waivers(page, view);
+        let zone_worker = if view.zone_fill_enabled() && !view.zones().is_empty() {
+            super::super::fill::FillJob::for_source_with_cancel(&source, canceled)
+        } else {
+            None
+        };
+        let mut job = Self::detached_shell(source, found, 0);
+        job.zone_worker = zone_worker;
+        job
+    }
+
     /// Capture analytic zone checking for an isolated browser worker. Remaining checker
     /// phases continue incrementally after this result, without any foreground kernel call.
     pub fn browser_zone_request(&mut self) -> Option<Result<String, String>> {
@@ -378,7 +451,10 @@ impl CheckJob {
             }
             6 => {
                 let copper = self.zone_fill.as_ref().map_or(&self.copper, |fill| &fill.copper);
-                super::push_unrouted(view, view.ratsnest_with_copper(copper), &mut self.found);
+                let ratsnest = view.ratsnest_with_copper(copper);
+                self.connectivity =
+                    ratsnest.as_ref().ok().map(|result| ConnectivityCounts { airwires: result.lines.len(), missing: result.missing.len() });
+                super::push_unrouted(view, ratsnest, &mut self.found);
             }
             7 => {
                 if let Some(g) = &self.geometry {
@@ -501,6 +577,11 @@ impl CheckJob {
     /// Consume a complete report once; pending and canceled work never masquerades as a pass.
     pub fn take_report(&mut self) -> Option<Report> {
         self.report.take()
+    }
+
+    /// Consume the complete report alongside the ratsnest counts measured in phase 6.
+    pub(in crate::board) fn take_report_with_connectivity(&mut self) -> Option<(Report, Option<ConnectivityCounts>)> {
+        self.report.take().map(|report| (report, self.connectivity.take()))
     }
 }
 
