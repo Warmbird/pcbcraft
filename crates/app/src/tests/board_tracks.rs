@@ -651,7 +651,7 @@ fn unsupported_copper_does_not_replay_drawing_delete_after_measurement() {
     arc_board_measure_does_not_replay_delete(false);
 }
 
-pub(super) fn tracks(h: &Harness<'_, PcbApp>) -> Vec<Track> {
+pub(crate) fn tracks(h: &Harness<'_, PcbApp>) -> Vec<Track> {
     h.state().session.project().unwrap().boards().next().unwrap().tracks().to_vec()
 }
 
@@ -1753,12 +1753,12 @@ fn routing_requires_a_visible_copper_layer() {
     assert!(tracks(&h).is_empty());
 }
 
-pub(super) fn vias(h: &Harness<'_, PcbApp>) -> Vec<pcbcraft_engine::board::track::Via> {
+pub(crate) fn vias(h: &Harness<'_, PcbApp>) -> Vec<pcbcraft_engine::board::track::Via> {
     h.state().session.project().unwrap().boards().next().unwrap().vias().to_vec()
 }
 
 /// The copper layer ID with this name.
-pub(super) fn layer_named(h: &Harness<'_, PcbApp>, name: &str) -> String {
+pub(crate) fn layer_named(h: &Harness<'_, PcbApp>, name: &str) -> String {
     let project = h.state().session.project().unwrap();
     let board = project.boards().next().unwrap();
     board.layers().into_iter().find(|layer| layer.name == name).unwrap().id.to_string()

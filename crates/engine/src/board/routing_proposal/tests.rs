@@ -1560,6 +1560,7 @@ fn census_gate_rechecks_shared_pour_before_acceptance() {
         // Interleave a repour at the end of a successful traversal, before accepting its proof.
         let result = session.apply_routing_proposal_inner(
             &proposal,
+            None,
             || {
                 other.prepare_zone_fill(target, true).unwrap();
                 refreshed = Some(snapshot.fill_authority());

@@ -45,7 +45,7 @@ mod board_test_points;
 mod board_track_group;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use board_ratsnest_nets::{ratsnest_nets, two_nets as two_nets_harness};
-mod board_tracks;
+pub(crate) mod board_tracks;
 mod board_update;
 mod board_via_nets;
 pub(super) mod board_views;

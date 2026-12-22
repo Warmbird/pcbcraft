@@ -5032,18 +5032,7 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
 #[test]
 fn named_routing_review_previews_filters_by_net_and_applies_by_handle() {
     let mut h = crate::tests::board_tracks::routable_two_nets();
-    let outline = h
-        .state()
-        .session
-        .project()
-        .unwrap()
-        .board
-        .setup
-        .layers
-        .iter()
-        .find(|layer| layer.name == "Board Outline")
-        .unwrap()
-        .id;
+    let outline = crate::tests::board_tracks::layer_named(&h, "Board Outline");
     let p = |x: i64, y: i64| json!({"x_nm": x, "y_nm": y});
     let revision = h.state().session.revision();
     h.state_mut().run(
@@ -5125,7 +5114,7 @@ fn named_routing_review_previews_filters_by_net_and_applies_by_handle() {
         }
     }
     assert_eq!(h.state().session.revision(), revision + 1);
-    assert_eq!(h.state().session.project().unwrap().board.tracks.len(), 6);
-    assert_eq!(h.state().session.project().unwrap().board.vias.len(), 4);
+    assert_eq!(crate::tests::board_tracks::tracks(&h).len(), 6);
+    assert_eq!(crate::tests::board_tracks::vias(&h).len(), 4);
     assert!(h.state().views.active.board.routing_review.is_none());
 }

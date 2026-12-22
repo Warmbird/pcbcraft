@@ -28,7 +28,7 @@ struct Preview {
 enum ControlAction {
     None,
     StartApply,
-    Commit(PreparedRoutingApply),
+    Commit(Box<PreparedRoutingApply>),
 }
 
 #[derive(Debug)]
@@ -222,7 +222,7 @@ impl Review {
             return ControlAction::None;
         }
         if let Some(prepared) = ready_apply {
-            return ControlAction::Commit(prepared);
+            return ControlAction::Commit(Box::new(prepared));
         }
         if start_apply { ControlAction::StartApply } else { ControlAction::None }
     }
@@ -286,7 +286,7 @@ impl PcbApp {
                         }
                     }
                 }
-                ControlAction::Commit(prepared) => match self.session.commit_routing_apply(prepared) {
+                ControlAction::Commit(prepared) => match self.session.commit_routing_apply(*prepared) {
                     Ok(_) => {
                         open = false;
                         self.message = None;
