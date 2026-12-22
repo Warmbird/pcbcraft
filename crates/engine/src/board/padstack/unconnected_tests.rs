@@ -3942,7 +3942,13 @@ fn isolated_same_net_zone_connection_none_stabilizes_for_zone_net_class_and_pad(
                 layer: CopperSelector::Inner { index: 1 },
                 feature: LayerFeature::Shape {
                     land: OffsetLand {
-                        geometry: LandGeometry { width_nm: 2_400_000, height_nm: 2_400_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 },
+                        geometry: LandGeometry {
+                            width_nm: 2_400_000,
+                            height_nm: 2_400_000,
+                            rotation: 0,
+                            shape: PadShape::Circle,
+                            corner_radius_nm: 0,
+                        },
                         offset: pt(0, 0),
                     },
                 },
