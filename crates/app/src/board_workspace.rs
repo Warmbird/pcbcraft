@@ -1526,7 +1526,7 @@ impl PcbApp {
         let navigation_enabled = ui.is_enabled()
             && (crate::IN_BROWSER || ui.input(|input| input.focused))
             && !self.home
-            && matches!(self.dialog, Dialog::None | Dialog::RemoveLoops(_))
+            && (matches!(self.dialog, Dialog::None) || matches!(&self.dialog, Dialog::RemoveLoops(edit) if edit.view == id))
             && !self.project_action_pending();
         let enabled = navigation_enabled && matches!(self.dialog, Dialog::None) && self.views.active.id() == id;
         let owner_enabled = enabled;

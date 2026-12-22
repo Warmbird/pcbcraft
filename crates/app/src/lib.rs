@@ -4968,12 +4968,15 @@ impl PcbApp {
             self.shortcuts(&ctx, assistant_keys, self.views.active.id());
         }
         let integrated = std::mem::replace(&mut self.integrated_titlebar, integrated_titlebar);
+        let remove_loops_open = matches!(self.dialog, Dialog::RemoveLoops(_));
+        let remove_loops_other_host = matches!(&self.dialog, Dialog::RemoveLoops(edit) if self.views.owner(edit.view) != Some(self.views.host));
         let enabled = !self.project_action_pending()
             && (main || (!self.home && !had_dialog))
             && self.window_dialog_host().is_none()
             && self.arrangement_dialog_host().is_none()
-            && self.rule_dialog_host().is_none();
-        self.app_bar(ui, enabled && !matches!(self.dialog, Dialog::RemoveLoops(_)));
+            && self.rule_dialog_host().is_none()
+            && !remove_loops_other_host;
+        self.app_bar(ui, enabled && !remove_loops_open);
         let overlay_rect = ui
             .add_enabled_ui(enabled, |ui| {
                 let (overlay_rect, workspace) = if self.home && main {
@@ -4982,7 +4985,7 @@ impl PcbApp {
                     self.home_page(ui);
                     (area, None)
                 } else {
-                    let ribbon = self.ribbon(ui);
+                    let ribbon = ui.add_enabled_ui(!remove_loops_open, |ui| self.ribbon(ui)).inner;
                     self.views.sync(&self.session);
                     if !matches!(self.dialog, Dialog::None) {
                         self.cancel_dialog_gestures();

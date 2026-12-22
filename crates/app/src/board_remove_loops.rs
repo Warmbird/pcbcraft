@@ -1207,7 +1207,7 @@ impl PcbApp {
         if edit.rect != prev_rect {
             ctx.request_repaint();
         }
-        let closing = header_close || ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        let closing = header_close || ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
 
         // Even on the frame Apply finishes, dismissal wins over publication.
         if closing || actions.cancel {

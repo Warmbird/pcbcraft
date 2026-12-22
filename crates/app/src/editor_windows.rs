@@ -828,6 +828,7 @@ impl PcbApp {
             Dialog::Statistics(report) => Some(report.view),
             Dialog::Mass(report) => Some(report.view),
             Dialog::FabricationCheck(edit) => Some(edit.view),
+            Dialog::RemoveLoops(edit) => Some(edit.view),
             Dialog::OutlinePreview { view, .. } => Some(*view),
             _ => None,
         };
