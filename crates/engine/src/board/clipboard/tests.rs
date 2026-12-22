@@ -366,16 +366,16 @@ fn duplicated_circuit_joining_nets_retargets_unlocked_pasted_vias_and_keeps_lock
         s.apply(crate::APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":s.revision()})).unwrap();
     }
 
-    let (project_id, scope) = {
+    let (project_id, scope, board) = {
         let p = s.project().unwrap();
-        (p.id, p.net_scope())
+        (p.id, p.net_scope(), p.board_target().unwrap().board)
     };
     let target_a = json!({"kind":"persistent","project":project_id,"scope":scope,"net":net_a});
     s.apply(crate::ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":5_000_000},"target":target_a,"expected_revision":s.revision()})).unwrap();
     let unlocked_via = s.project().unwrap().board.vias.last().unwrap().id;
     s.apply(crate::ADD_VIA, &json!({"at":{"x_nm":5_000_000,"y_nm":5_000_000},"target":target_a,"expected_revision":s.revision()})).unwrap();
     let locked_via = s.project().unwrap().board.vias.last().unwrap().id;
-    s.apply(crate::SET_COPPER_LOCKED, &json!({"vias":[locked_via],"locked":true,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::SET_COPPER_LOCKED, &json!({"board":board,"vias":[locked_via],"locked":true,"expected_revision":s.revision()})).unwrap();
 
     let before = s.snapshot().unwrap();
     let text = BoardFragment::capture(&before, &all(&s), false).unwrap().to_text().unwrap();
