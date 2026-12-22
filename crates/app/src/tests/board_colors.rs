@@ -674,7 +674,8 @@ fn live_color_edits_carry_agent_labels_and_gui_color_edits_stay_unlabelled() {
     let authored = HistoryLabel { title: "Rename Project", source: None };
     assert_eq!(h.state().session.undo_labels().next(), Some(authored));
 
-    let mcp_body = json!({"method":"engine.execute","params":{"command":"view.set_layer_color","params":{"view":view,"layer":top,"color":"#80D484"}}});
+    let mcp_body =
+        json!({"method":"engine.execute","params":{"command":"view.set_layer_color","params":{"view":view,"layer":top,"color":"#80D484"}}});
     let (request, reply) = crate::live_control::Request::local(mcp_body, Instant::now() + Duration::from_secs(10), 1);
     h.state_mut().run_live_request(&ctx, request);
     assert!(reply.recv_timeout(Duration::from_secs(2)).unwrap().get("result").is_some());

@@ -461,11 +461,7 @@ impl PcbApp {
     /// The agent session behind the synthetic `ui.*` input currently running on this host, if any.
     pub(super) fn active_ui_edit_source(&self) -> Option<pcbcraft_engine::edits::EditSource> {
         let host = self.views.host;
-        self.automation
-            .job
-            .as_ref()
-            .filter(|job| job.host == host && job.issued)
-            .and_then(|job| job.owner.as_ref().map(|owner| owner.source))
+        self.automation.job.as_ref().filter(|job| job.host == host && job.issued).and_then(|job| job.owner.as_ref().map(|owner| owner.source))
     }
 
     /// Snapshot each native host separately after its accepted UI pass, including definition views.

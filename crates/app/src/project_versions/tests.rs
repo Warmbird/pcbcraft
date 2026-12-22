@@ -109,10 +109,7 @@ fn a_version_is_chosen_and_restored() {
     h.run_steps(2);
     assert_eq!(settle(&mut h), Value::Null, "the dialog closes after the restore");
     assert_eq!(parts(&h), 1);
-    assert_eq!(
-        h.state().session.undo_labels().next(),
-        Some(pcbcraft_engine::edits::HistoryLabel { title: "Restore Version", source: None }),
-    );
+    assert_eq!(h.state().session.undo_labels().next(), Some(pcbcraft_engine::edits::HistoryLabel { title: "Restore Version", source: None }));
     assert!(h.state().file_notice.as_deref().unwrap().starts_with("Restored First layout (v1), "));
     assert!(h.state().files.dirty(&h.state().session));
     assert_eq!(git(folder.path(), &["status", "--porcelain"]), "");
