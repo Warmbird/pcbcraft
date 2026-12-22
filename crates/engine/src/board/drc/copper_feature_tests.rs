@@ -1437,10 +1437,16 @@ fn long_arc_cut_pour_with_internally_tangent_limit_disk_passes_and_flags_above()
     let (mut s, target) = board_with_net_sized(200 * MM, 40 * MM);
     let top = copper_layers(&s)[0];
     let board = s.project().unwrap().board_target().unwrap().board;
-    set_rules(&mut s, json!(Rules { clearance_nm: 50_000, min_track_width_nm: 100_000, ..Rules::default() }), None).unwrap();
-    // Foreign arc track of radius 205_000 (3-4-5 triple × 41_000), width 110_000, clearance 50_000
-    // leaves an exact inner clearance arc of center (ox + 20_000, oy + 10_000) and radius 100_000
-    // (sweeping +90° clockwise in board coordinates) while keeping a 28_000 nm bridge above y = oy.
+    set_rules(
+        &mut s,
+        json!(Rules { clearance_nm: 50_000 - crate::board::fill::CLEARANCE_RESERVE_NM, min_track_width_nm: 100_000, ..Rules::default() }),
+        None,
+    )
+    .unwrap();
+    // Foreign arc track of radius 205_000 (3-4-5 triple × 41_000), width 110_000, and effective
+    // fill clearance 50_000 (board clearance + CLEARANCE_RESERVE_NM) leaves an exact inner
+    // clearance arc of center (ox + 20_000, oy + 10_000) and radius 100_000 while keeping a
+    // 28_000 nm bridge above y = oy into the 160 mm tail.
     let arc = json!({
         "id": Uuid::from_u128(0xa11c_0001),
         "layer": top,
