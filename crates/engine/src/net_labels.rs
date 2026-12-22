@@ -161,9 +161,9 @@ impl Project {
 
     /// Whether names, hierarchy or multi-unit parts require project-wide electrical resolution.
     pub(crate) fn requires_project_graph(&self) -> bool {
-        self.sheets.iter().any(|sheet| {
-            !sheet.net_labels.is_empty() || !sheet.labels.is_empty() || sheet.symbols.iter().any(symbol_needs_project_graph)
-        })
+        self.sheets
+            .iter()
+            .any(|sheet| !sheet.net_labels.is_empty() || !sheet.labels.is_empty() || sheet.symbols.iter().any(symbol_needs_project_graph))
     }
 
     /// Single-symbol power-terminal marker shared by whole-project and budgeted connectivity.
