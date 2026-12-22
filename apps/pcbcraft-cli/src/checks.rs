@@ -294,6 +294,16 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
         let at = finding.drivers.iter().flat_map(|pin| &pin.appearances).next();
         add(finding.severity.as_str(), finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
     }
+    for finding in report.pin_conflict().into_iter().flat_map(|report| &report.findings) {
+        let what = format!("net {}, {} ({})", finding.net, finding.cell, counted(finding.total_members, "endpoint"));
+        let at = finding.members.iter().find_map(|member| match &member.endpoint {
+            erc::pin_conflict::Endpoint::Pin { appearances, .. } => appearances.first().map(|shown| (shown.sheet, shown.at)),
+            erc::pin_conflict::Endpoint::SheetPin { sheet, at, .. } | erc::pin_conflict::Endpoint::HierarchicalLabel { sheet, at, .. } => {
+                Some((*sheet, *at))
+            }
+        });
+        add(finding.severity.as_str(), finding.rule, &what, at);
+    }
     let polarity = report.capacitor_polarity();
     for finding in polarity.into_iter().flat_map(|report| &report.findings) {
         add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
@@ -301,6 +311,14 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
     let ratings = report.voltage_rating();
     for finding in ratings.into_iter().flat_map(|report| &report.findings) {
         add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
+    }
+    for finding in report.boundary_direction().into_iter().flat_map(|report| &report.findings) {
+        let side = match finding.side {
+            erc::boundary_direction::Side::Parent => "parent",
+            erc::boundary_direction::Side::Child => "child",
+        };
+        let what = format!("{} pin {} on {} ({}, {side} side)", finding.reference, finding.terminal, finding.name, finding.path);
+        add(finding.severity, finding.rule, &what, Some((finding.pin.sheet, finding.pin.at)));
     }
     let unlisted = report.total_findings.saturating_sub(found.len());
     found.sort_by_key(|(severity, _)| *severity != "error");

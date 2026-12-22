@@ -322,3 +322,124 @@ fn export_runs_a_saved_recipe_with_poured_zones() {
     let taken = run(dir.path(), &["export", "board.pc", "Fab", "by-id.zip"]);
     assert!(text(&taken.stderr).contains("export output already exists"), "{}", text(&taken.stderr));
 }
+
+/// Pin-conflict findings are printed in detail by `check --erc` rather than counted as unlisted.
+#[test]
+fn pin_conflict_findings_are_listed_on_the_command_line() {
+    use pcbcraft_engine::library::sources::{LOAD, symbol_digest};
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": false})).unwrap();
+    s.apply(
+        LOAD,
+        &json!({"source": "cli-erc-pin-conflict", "documents": {
+            "library.json": include_str!("../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json": include_str!("../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let definition = s.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let digest = symbol_digest(&definition).unwrap();
+    for x_nm in [0, 50_800_000] {
+        s.apply(
+            PLACE_SYMBOL,
+            &json!({
+                "sheet": main.id(),
+                "library": "parts-demo",
+                "definition": "dual-amplifier",
+                "definition_revision": 1,
+                "definition_digest": digest,
+                "unit": "a",
+                "x_nm": x_nm,
+                "y_nm": 0,
+                "expected_revision": s.revision()
+            }),
+        )
+        .unwrap();
+    }
+    let pins: Vec<_> = s.project().unwrap().symbols().iter().map(|symbol| json!({"symbol": symbol.id(), "terminal": "1"})).collect();
+    assert_eq!(pins.len(), 2);
+    s.apply(CONNECT_PINS, &json!({"from": pins[0], "to": pins[1], "expected_revision": s.revision()})).unwrap();
+    save(&s, dir.path());
+
+    let output = run(dir.path(), &["check", "board.pc", "--erc"]);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    let summary = text(&output.stdout);
+    assert!(summary.contains("error: pin conflict · ") && summary.contains("output:output"), "{summary}");
+    assert!(!summary.contains("not listed in detail"), "{summary}");
+}
+
+/// Boundary-direction findings are printed in detail by `check --erc` rather than counted as
+/// unlisted.
+#[test]
+fn boundary_direction_findings_are_listed_on_the_command_line() {
+    use pcbcraft_engine::{
+        DRAW_WIRE,
+        hierarchy::{ADD_LABEL, CREATE_CHILD},
+        library::sources::{LOAD, symbol_digest},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": false})).unwrap();
+    s.apply(
+        LOAD,
+        &json!({"source": "cli-erc-boundary", "documents": {
+            "library.json": include_str!("../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json": include_str!("../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let main = s.project().unwrap().sheet_target();
+    s.apply(CREATE_CHILD, &json!({"sheet": main.id(), "name": "Power", "x_nm": 50_800_000, "y_nm": 0, "expected_revision": s.revision()}))
+        .unwrap();
+    let power = s.project().unwrap().sheets().find(|sheet| sheet.name == "Power").unwrap().target;
+    s.apply(
+        ADD_LABEL,
+        &json!({"sheet": power.id(), "name": "SIG", "direction": "input", "x_nm": 2_540_000, "y_nm": 0, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let label_id = s.project().unwrap().for_sheet(power).unwrap().hierarchical_labels()[0].id;
+    let definition = s.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let digest = symbol_digest(&definition).unwrap();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({
+            "sheet": power.id(),
+            "library": "parts-demo",
+            "definition": "dual-amplifier",
+            "definition_revision": 1,
+            "definition_digest": digest,
+            "unit": "a",
+            "x_nm": 25_400_000,
+            "y_nm": -25_400_000,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let (terminal, from_at, to_at) = {
+        let sheet = s.project().unwrap().for_sheet(power).unwrap();
+        let terminal = sheet.symbols()[0].terminals().into_iter().find(|t| t.number() == "1").unwrap();
+        let from_at = sheet.terminal_position(terminal).unwrap();
+        let to_at = sheet.hierarchical_labels()[0].at;
+        (terminal, from_at, to_at)
+    };
+    s.apply(
+        DRAW_WIRE,
+        &json!({
+            "sheet": power.id(),
+            "from": terminal.inspect(),
+            "to": {"label": format!("label-{label_id}")},
+            "bends": [{"x_nm": from_at.x_nm, "y_nm": to_at.y_nm}],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    save(&s, dir.path());
+
+    let output = run(dir.path(), &["check", "board.pc", "--erc"]);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    let summary = text(&output.stdout);
+    assert!(summary.contains("error: boundary direction conflict · U1 pin 1 on SIG (Main/Power, child side)"), "{summary}");
+    assert!(!summary.contains("not listed in detail"), "{summary}");
+}
