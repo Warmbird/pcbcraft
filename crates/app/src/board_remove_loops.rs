@@ -805,7 +805,7 @@ fn parse_uuid_set(value: Option<&Value>) -> BTreeSet<Uuid> {
     value.and_then(Value::as_array).into_iter().flatten().filter_map(|item| item.as_str().and_then(|s| Uuid::parse_str(s).ok())).collect()
 }
 
-/// Shared state passed through `shell::form_dialog_width` body and fixed footer closures.
+/// Actions collected during one frame of the Remove Loops review card.
 struct DialogActions {
     action: Option<Action>,
     cancel: bool,
