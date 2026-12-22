@@ -2,36 +2,54 @@
 //!
 //! Planners check spacing as they go. Some findings only show on the whole board: copper joined
 //! or cut by refilled zones, thermal spokes, solder-mask openings and long parallel runs. The gate
-//! runs the ordinary design check on both boards, so an edit it lets through adds no finding.
+//! runs the ordinary design check on both boards and matches their findings one by one, so a
+//! finding that goes away at one place never hides a new one at another.
 use super::{
+    Copper,
     host_fill::HostFill,
-    straighten::{ZoneConnectivity, has_active_zones, zones_preserve_connectivity},
+    straighten::{fill_before_and_after, has_active_zones},
 };
 use crate::{
     CommandError, Project,
     board::{
-        drc::{CheckJob, Kind, Report, Violation},
-        fill::Fill,
+        drc::{CheckJob, Kind, Origin, Report, Violation},
+        fill::{Fill, IslandComponent},
+        view::BoardView,
         work::{Source, yield_unit},
     },
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
+use uuid::Uuid;
 
 /// Checker work units spent between two yields.
 const CHECK_BUDGET: usize = 256;
 
 /// A finding the planned board has and the starting board lacks.
 pub(super) struct NewFinding {
-    pub(super) kind: Kind,
+    /// Names this finding the same way on every planned board that shows it.
+    pub(super) key: String,
+    /// `None` when refilled zones would connect other pads and vias than now.
+    pub(super) kind: Option<Kind>,
+    /// The finding's own message, or what the refilled zones would do.
     pub(super) message: String,
-    /// Names of the objects involved; empty when the report lists no such finding.
+    /// Names of the objects involved, zones first when a zone is the cause.
     pub(super) items: Vec<String>,
+}
+
+impl NewFinding {
+    /// Why an edit with this finding is refused, opening with `subject`.
+    pub(super) fn refusal(&self, subject: &str) -> CommandError {
+        CommandError::InvalidParams(match self.kind {
+            None => format!("{subject} would {}.", self.message),
+            Some(_) => format!("{subject} would add a design check finding: {}", self.message),
+        })
+    }
 }
 
 /// Compares planned boards with one starting board, whose fill and report are made once.
@@ -40,6 +58,8 @@ pub(super) struct DesignGate<'a> {
     canceled: &'a AtomicBool,
     host: &'a HostFill,
     canceled_message: &'static str,
+    /// Common names of tracks that an edit may replace with one another.
+    aliases: BTreeMap<String, String>,
     fill: Option<Arc<Fill>>,
     baseline: Option<Report>,
 }
@@ -47,39 +67,53 @@ pub(super) struct DesignGate<'a> {
 impl<'a> DesignGate<'a> {
     /// Capture the starting board; nothing is calculated until the first comparison.
     pub(super) fn new(source: &'a Source, canceled: &'a AtomicBool, host: &'a HostFill, canceled_message: &'static str) -> Self {
-        Self { source, canceled, host, canceled_message, fill: None, baseline: None }
+        Self { source, canceled, host, canceled_message, aliases: BTreeMap::new(), fill: None, baseline: None }
     }
 
-    /// What the design check finds on `next` and not on the starting board.
+    /// Compare findings on these tracks by the names given here. For an edit that merges tracks,
+    /// where a finding that stays can go by the ID of another track afterwards.
+    pub(super) fn with_aliases(self, aliases: BTreeMap<String, String>) -> Self {
+        Self { aliases, ..self }
+    }
+
+    /// What the design check finds on `next` and not on the starting board, changes of the
+    /// connections through filled zones first.
     ///
     /// # Errors
-    /// `InvalidParams`, opening with `subject`, when refilled zones would connect other pads and
-    /// vias than now, and `Unavailable` when the job is canceled.
-    pub(super) async fn new_findings(&mut self, next: &Arc<Project>, subject: &str) -> Result<Vec<NewFinding>, CommandError> {
+    /// `InvalidParams` when the zones of the starting board cannot be filled, so there is nothing
+    /// to compare with, and `Unavailable` when the job is canceled.
+    pub(super) async fn new_findings(&mut self, next: &Arc<Project>) -> Result<Vec<NewFinding>, CommandError> {
         let (snapshot, target) = (&self.source.snapshot, self.source.target);
+        let mut found = Vec::new();
         let mut filled = None;
         if has_active_zones(snapshot, target) {
-            let (connectivity, after) =
-                zones_preserve_connectivity(snapshot, target, next, &mut self.fill, self.canceled, self.host, self.canceled_message).await?;
-            let change = match connectivity {
-                ZoneConnectivity::Unchanged => None,
-                ZoneConnectivity::Split => Some("disconnect copper joined by a filled zone"),
-                ZoneConnectivity::Joined => Some("connect previously separate copper through a filled zone"),
-                ZoneConnectivity::Changed => Some("change copper connectivity through a filled zone"),
+            filled = fill_before_and_after(snapshot, target, next, &mut self.fill, self.canceled, self.host, self.canceled_message).await?;
+            let Some(before) = &self.fill else {
+                return Err(CommandError::InvalidParams(
+                    "A copper zone on this board cannot be filled, so connections through filled zones cannot be checked.".into(),
+                ));
             };
-            if let Some(change) = change {
-                return Err(CommandError::InvalidParams(format!("{subject} would {change}.")));
-            }
-            filled = after;
+            let Some(after) = &filled else {
+                found.push(NewFinding {
+                    key: "zone fill".into(),
+                    kind: Some(Kind::ZoneFillUnavailable),
+                    message: "The copper zones could not be filled.".into(),
+                    items: Vec::new(),
+                });
+                return Ok(found);
+            };
+            connection_changes(before, after, &mut found);
         }
         let before = match self.baseline.take() {
             Some(report) => report,
             None => self.report(snapshot.clone(), self.fill.clone()).await?,
         };
         let after = self.report(next.clone(), filled).await?;
-        let added = added(&before, &after);
+        if let Some(view) = snapshot.board_view(target) {
+            Names { view, aliases: &self.aliases }.added(&before, &after, &mut found);
+        }
         self.baseline = Some(before);
-        Ok(added)
+        Ok(found)
     }
 
     /// The complete design check of one board with the fill already made for it.
@@ -98,38 +132,155 @@ impl<'a> DesignGate<'a> {
     }
 }
 
-/// Findings of `after` beyond those of `before`. A kind counts as worse when its number rises.
-/// Parallel runs and mask bridges name their nets, so there a finding on other nets is new even
-/// when another one went away.
-fn added(before: &Report, after: &Report) -> Vec<NewFinding> {
-    let by_nets = |kind: Kind| matches!(kind, Kind::ParallelRun | Kind::SolderMaskBridge);
-    let identity = |finding: &Violation| {
-        let nets = finding.nets.iter().map(|net| net.net).collect::<Vec<_>>();
-        if by_nets(finding.kind) { (finding.kind, nets, Vec::new()) } else { (finding.kind, Vec::new(), finding.items.clone()) }
-    };
-    let complete = [before, after].iter().all(|report| report.violations.len() == report.total);
-    let mut known = BTreeMap::<_, usize>::new();
-    for finding in &before.violations {
-        *known.entry(identity(finding)).or_default() += 1;
-    }
-    let mut unmatched = BTreeMap::<Kind, Vec<&Violation>>::new();
-    for finding in &after.violations {
-        match known.get_mut(&identity(finding)) {
-            Some(count) if *count > 0 => *count -= 1,
-            _ => unmatched.entry(finding.kind).or_default().push(finding),
-        }
-    }
+/// Two pads or vias that share a copper island on one board and not on another.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Parted {
+    pub(super) pair: [String; 2],
+    /// Their island on the board that joins them.
+    pub(super) island: usize,
+}
+
+/// Pads and vias that `joined` connects and `apart` does not, each paired with the first member of
+/// its island. Island numbers of the two boards are never compared with each other.
+pub(super) fn parted(joined: &Copper, apart: &Copper) -> Vec<Parted> {
+    let pads = joined.pads.iter().map(|(pad, &island)| (format!("{}:{}", pad.0, pad.1), island, apart.pads.get(pad)));
+    let vias = joined.vias.iter().map(|(via, &island)| (via.to_string(), island, apart.vias.get(via)));
+    let mut first = BTreeMap::<usize, (String, Option<usize>)>::new();
     let mut found = Vec::new();
-    for (&kind, &count) in &after.counts {
-        let rose = count > before.counts.get(&kind).copied().unwrap_or_default();
-        if !rose && !(by_nets(kind) && complete) {
-            continue;
+    for (name, island, other) in pads.chain(vias) {
+        let (leader, expected) = first.entry(island).or_insert_with(|| (name.clone(), other.copied()));
+        if other.is_none() || other != expected.as_ref() {
+            found.push(Parted { pair: [leader.clone(), name], island });
         }
-        let listed = unmatched.remove(&kind).unwrap_or_default();
-        if rose && listed.is_empty() {
-            found.push(NewFinding { kind, message: format!("more {kind:?} findings than before"), items: Vec::new() });
-        }
-        found.extend(listed.into_iter().map(|finding| NewFinding { kind, message: finding.message.clone(), items: finding.items.clone() }));
     }
     found
+}
+
+/// Report pads and vias that refilled zones would cut apart or join.
+fn connection_changes(before: &Fill, after: &Fill, found: &mut Vec<NewFinding>) {
+    let cases = [
+        (parted(&before.copper, &after.copper), before, "cut", "disconnect copper joined by a filled zone"),
+        (parted(&after.copper, &before.copper), after, "join", "connect previously separate copper through a filled zone"),
+    ];
+    for (changes, fill, key, message) in cases {
+        for Parted { pair, island } in changes {
+            // The browser's fills do not say which island a zone belongs to, so each may be it.
+            let part = |index: usize, count: usize| {
+                (0..count).any(|at| fill.island_component(index, at).is_none_or(|component| component == IslandComponent::Copper(island)))
+            };
+            let zones: BTreeSet<_> =
+                fill.zones.iter().enumerate().filter(|(index, zone)| part(*index, zone.islands.len())).map(|(_, zone)| zone.id.to_string()).collect();
+            found.push(NewFinding {
+                key: format!("{key} {} {}", pair[0], pair[1]),
+                kind: None,
+                message: message.into(),
+                items: zones.into_iter().chain(pair).collect(),
+            });
+        }
+    }
+}
+
+/// What makes two findings the same one on two boards.
+struct Identity {
+    key: String,
+    /// Members the finding may lose, but not gain, and still be the same.
+    members: BTreeSet<String>,
+    /// How far a parallel run goes; zero for other kinds.
+    length_nm: i64,
+}
+
+impl Identity {
+    /// Whether this finding is `old`, or less of it. Lengths are rounded to whole nanometres.
+    fn continues(&self, old: &Self) -> bool {
+        self.members.is_subset(&old.members) && self.length_nm <= old.length_nm.saturating_add(1)
+    }
+}
+
+/// Resolves the names in findings against the starting board.
+struct Names<'a> {
+    view: BoardView<'a>,
+    aliases: &'a BTreeMap<String, String>,
+}
+
+impl Names<'_> {
+    /// Whether an item is a track or a zone, which can be part of the same finding or not as widths
+    /// and fills change. Pads, vias, holes and drawings stay as they are.
+    fn is_loose(&self, item: &str) -> bool {
+        Uuid::parse_str(item).is_ok_and(|id| self.layer(id).is_some() || self.view.zones().iter().any(|zone| zone.id == id))
+    }
+
+    /// The layer of a straight or circular track.
+    fn layer(&self, id: Uuid) -> Option<Uuid> {
+        let tracks = self.view.tracks();
+        let straight = tracks.binary_search_by_key(&id, |track| track.id).ok().map(|at| tracks[at].layer);
+        straight.or_else(|| self.view.arc_tracks().iter().find(|arc| arc.id == id).map(|arc| arc.layer))
+    }
+
+    fn identity(&self, finding: &Violation) -> Identity {
+        let nets = || finding.nets.iter().map(|net| net.net.to_string()).collect::<BTreeSet<_>>();
+        let named = || finding.items.iter().map(|item| self.aliases.get(item).unwrap_or(item).clone()).collect::<BTreeSet<_>>();
+        let (names, members) = match finding.kind {
+            // Which pads an unrouted line joins is a choice; how many lines a net lacks is not.
+            Kind::Unconnected if !finding.nets.is_empty() => (nets(), BTreeSet::new()),
+            // One finding covers all of two nets on one layer or pair of layers.
+            Kind::ParallelRun => {
+                let layers = finding.items.iter().filter_map(|item| self.layer(Uuid::parse_str(item).ok()?));
+                (nets().into_iter().chain(layers.map(|layer| layer.to_string())).collect(), BTreeSet::new())
+            }
+            // The openings and pads tell one bridge or short from another on the same nets.
+            Kind::SolderMaskBridge | Kind::Short => {
+                let fixed: BTreeSet<_> = finding.items.iter().filter(|item| !self.is_loose(item)).cloned().collect();
+                (if fixed.is_empty() { named() } else { fixed }, nets())
+            }
+            Kind::ZoneDisconnected => (finding.items.iter().take(1).cloned().collect(), finding.items.iter().skip(1).cloned().collect()),
+            _ => (named(), BTreeSet::new()),
+        };
+        let rule = if let Origin::Parallel(index) = finding.origin { index.to_string() } else { String::new() };
+        let layer = finding.measure.and_then(|measure| measure.layer).map(|layer| layer.to_string()).unwrap_or_default();
+        let names = names.into_iter().collect::<Vec<_>>().join(" ");
+        let length_nm = finding.measure.filter(|_| finding.kind == Kind::ParallelRun).map_or(0, |measure| measure.value);
+        Identity { key: format!("{:?} {rule} {layer} {names}", finding.kind), members, length_nm }
+    }
+
+    /// Findings of `after` that continue none of `before`. A report lists a limited number of
+    /// findings; a kind it does not list completely counts as worse when its number rises.
+    fn added(&self, before: &Report, after: &Report, found: &mut Vec<NewFinding>) {
+        let mut known = BTreeMap::<String, Vec<Identity>>::new();
+        for finding in &before.violations {
+            let identity = self.identity(finding);
+            known.entry(identity.key.clone()).or_default().push(identity);
+        }
+        let listed = |report: &Report, kind: Kind| {
+            report.violations.iter().filter(|finding| finding.kind == kind).count() == report.counts.get(&kind).copied().unwrap_or_default()
+        };
+        let mut partly: BTreeMap<Kind, Option<&Violation>> =
+            after.counts.keys().filter(|&&kind| !(listed(before, kind) && listed(after, kind))).map(|&kind| (kind, None)).collect();
+        for finding in &after.violations {
+            let identity = self.identity(finding);
+            if let Some(old) = known.get_mut(&identity.key)
+                && let Some(at) = old.iter().position(|old| identity.continues(old))
+            {
+                old.swap_remove(at);
+            } else if let Some(example) = partly.get_mut(&finding.kind) {
+                example.get_or_insert(finding);
+            } else {
+                found.push(NewFinding {
+                    key: identity.key,
+                    kind: Some(finding.kind),
+                    message: finding.message.clone(),
+                    items: finding.items.clone(),
+                });
+            }
+        }
+        for (kind, example) in partly {
+            if after.counts.get(&kind) > before.counts.get(&kind) {
+                found.push(NewFinding {
+                    key: format!("{kind:?}"),
+                    kind: Some(kind),
+                    message: example.map_or_else(|| format!("more {kind:?} findings than before"), |finding| finding.message.clone()),
+                    items: example.map(|finding| finding.items.clone()).unwrap_or_default(),
+                });
+            }
+        }
+    }
 }

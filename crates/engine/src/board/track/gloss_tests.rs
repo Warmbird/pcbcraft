@@ -1337,3 +1337,51 @@ fn gloss_keeps_the_hole_to_copper_rule() {
     assert_eq!(counts(&mut s), before);
     assert!(before.get("hole_to_copper").is_none_or(|count| count == 0), "{before}");
 }
+
+/// A shortcut that gives one thermal pad its spoke back and takes one from another is refused in
+/// preview and apply, although the number of design check findings stays the same.
+#[test]
+fn gloss_refuses_a_thermal_finding_that_replaces_another() {
+    use crate::board::zones::{ADD_ZONE, Connection, Options};
+    let mut s = tests::routed_fixture();
+    set_clearance(&mut s, IPC_2221A_B4_50V_SPACING_NM);
+    crate::board::drc::tests::outline_square(&mut s, -100, -100, 250);
+    let front = tests::copper_layers(&s)[0];
+    let (_, pads, target) = crate::board::power::tests::command::drop_command::net_pads(&s);
+    let outline = [at(-3 * MM, -4 * MM), at(25 * MM, -4 * MM), at(25 * MM, 8 * MM), at(-3 * MM, 8 * MM)];
+    let options = Options { connection: Connection::Thermal, clearance_nm: Some(200_000), ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"layer":front,"target":target,"points":outline,"options":options,"expected_revision":s.revision()})).unwrap();
+    let [(a, pad_a), (b, pad_b)] = [0, 1].map(|index| {
+        let (_, pad, center) = &pads[index];
+        (*center, format!("{}:{}", pad["footprint"].as_str().unwrap(), pad["pad"].as_str().unwrap()))
+    });
+    // The neighbouring pad blocks one spoke and this copper the north one, so both pads need
+    // their south spoke. Pad edges are 0.3 mm from the center.
+    for center in [a, b] {
+        let y = center.y_nm + 800_000;
+        add(&mut s, front, 500_000, &[at(center.x_nm - 500_000, y), at(center.x_nm + 500_000, y)]);
+    }
+    let blocks = all_tracks(&s);
+    // The route runs under pad A and back around; its shortcut runs under pad B.
+    let y = b.y_nm - 900_000;
+    let (from, to) = (at(b.x_nm - 1_500_000, y), at(b.x_nm + 1_500_000, y));
+    let corners = [at(a.x_nm - 1_500_000, y), at(a.x_nm - 1_500_000, y - 3 * MM), at(to.x_nm, y - 3 * MM)];
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[from, corners[0], corners[1], corners[2], to]);
+    let route: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !blocks.contains(id)).collect();
+    let fill = crate::board::fill::compute(tests::view(&s)).unwrap();
+    let starved: Vec<_> = fill.problems.iter().flat_map(|problem| problem.items.clone()).collect();
+    assert_eq!(starved, [pad_a]);
+
+    let before = s.snapshot().unwrap();
+    let history = (s.revision(), s.undo.len());
+    for dry_run in [true, false] {
+        let params = json!({"board":board(&s),"tracks":route,"strength":"strong","dry_run":dry_run,"expected_revision":s.revision()});
+        let refused = s.execute(GLOSS_TRACKS, &params);
+        assert!(
+            matches!(&refused, Err(CommandError::InvalidParams(message)) if message.contains(&pad_b) && message.contains("thermal spokes")),
+            "{refused:?}"
+        );
+        assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!(history, (s.revision(), s.undo.len()));
+    }
+}

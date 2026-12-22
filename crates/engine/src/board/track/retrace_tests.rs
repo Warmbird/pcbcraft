@@ -6,8 +6,10 @@ use crate::{
     board::{
         compound_pad::{Anchor, CompoundPad, Primitive},
         definition::{CURRENT_FORMAT, PadShape},
+        pad_process::Process,
         rules::Values as RuleValues,
         setup::LayerPurpose,
+        zones::{ADD_ZONE, Connection, Options},
     },
     persistence::encode_documents,
     schematic::Point,
@@ -1287,13 +1289,55 @@ fn zone_bridge_fixture(preferred: i64) -> (Session, Uuid, Uuid, Uuid, Vec<Uuid>)
     (s, board, front, back, vias)
 }
 
-/// Widening a foreign track that ends across most of a narrow zone neck is refused in both
-/// preview and apply (and through the browser worker fill bridge) when its expanded clearance
-/// cutout severs the zone-only connection between distant vias; once an alternate connection
-/// exists, preview and apply succeed and Undo restores the original width.
+/// The same board with another width for one track.
+fn with_width(s: &Session, id: Uuid, width_nm: i64) -> Session {
+    let mut project = s.snapshot().unwrap();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    board.tracks.iter_mut().find(|track| track.id == id).unwrap().width_nm = width_nm;
+    let mut trial = Session::default();
+    trial.open_snapshot(project);
+    trial
+}
+
+/// The preview through the browser worker, which makes the fills outside the UI thread, and how
+/// many fills it asked for.
+fn browser_preview(s: &mut Session, params: &Value) -> (Value, usize) {
+    let mut params = params.clone();
+    params["dry_run"] = json!(true);
+    params["expected_revision"] = json!(s.revision());
+    let mut job = s.prepare_copper_edit(RETRACE_TRACKS, &params).unwrap();
+    assert!(job.browser_fill_request().is_none());
+    let mut fills = 0;
+    while !job.step(64) {
+        if let Some(request) = job.next_browser_fill_request() {
+            fills += 1;
+            job.accept_browser_fill(&crate::board::fill::worker::execute(&request)).unwrap();
+        }
+    }
+    let prepared = job.take_result().unwrap().unwrap();
+    let (_, report) = s.commit_copper_edit_with_report(prepared).unwrap();
+    (report.unwrap()["retrace_tracks"].clone(), fills)
+}
+
+/// A width that would sever or join a zone-only connection is not among the proposed changes, so
+/// a request that claims it was reviewed is refused without edits.
+fn assert_not_reviewable(s: &mut Session, params: &Value, id: Uuid, widths: [i64; 2]) {
+    let (before, history) = (s.snapshot().unwrap(), (s.revision(), s.undo.len()));
+    let change = json!({"revision":s.revision(),"old_width_nm":widths[0],"requested_width_nm":widths[1],"new_width_nm":widths[1]});
+    let refused = apply(s, params, &json!({(id.to_string()): change}));
+    assert!(matches!(&refused, Err(CommandError::InvalidParams(message)) if message.contains("current preview")), "{refused:?}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(history, (s.revision(), s.undo.len()));
+}
+
+/// A foreign track that ends across most of a narrow zone neck keeps its width, or takes the
+/// largest that leaves the neck whole, when its full width would sever the zone-only connection
+/// between distant vias. The report names the zone, also through the browser worker. Once an
+/// alternate connection exists it takes the full width, and Undo restores the original one.
 #[test]
-fn retrace_refuses_widening_that_severs_zone_bridge_until_alternate_path_exists() {
+fn retrace_stops_before_severing_zone_bridge_until_alternate_path_exists() {
     let (mut s, b, front, back, vias) = zone_bridge_fixture(800_000);
+    let zone = view(&s).zones()[0].id;
     let ids = add(&mut s, b, front, 200_000, &[(10_000_000, 35_000_000), (10_000_000, 40_500_000)]);
     let joined = |s: &Session| {
         let fill = crate::board::fill::compute(view(s)).unwrap();
@@ -1301,48 +1345,27 @@ fn retrace_refuses_widening_that_severs_zone_bridge_until_alternate_path_exists(
     };
     assert!(joined(&s));
 
-    let before = s.snapshot().unwrap();
-    let history = (s.revision(), s.undo.len());
-    for largest_fit in [false, true] {
-        let preview = json!({"board":b,"tracks":ids,"largest_fit":largest_fit,"dry_run":true,"expected_revision":s.revision()});
-        assert!(
-            matches!(s.execute(RETRACE_TRACKS, &preview), Err(CommandError::InvalidParams(message)) if message.contains("filled zone")),
-            "expected filled-zone refusal for largest_fit={largest_fit}"
-        );
-        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
-        assert_eq!(history, (s.revision(), s.undo.len()));
-    }
+    let stop = json!({"reason":"zone_connectivity","blocker":zone});
+    let exact = json!({"board":b,"tracks":ids});
+    let shown = preview(&mut s, &exact);
+    assert_eq!(shown["changed"], false, "{shown}");
+    assert_eq!(segment(&shown, ids[0])["requested_width_nm"], 800_000);
+    assert_eq!(segment(&shown, ids[0])["new_width_nm"], 200_000);
+    assert_eq!(segment(&shown, ids[0])["stop"], stop, "{shown}");
+    let (worker, fills) = browser_preview(&mut s, &exact);
+    assert_eq!(worker, shown);
+    assert!(fills >= 2, "expected before/after worker fills, got {fills}");
 
-    let change = json!({"revision": s.revision(), "old_width_nm": 200_000, "requested_width_nm": 800_000, "new_width_nm": 800_000});
-    let apply = json!({
-        "board": b,
-        "tracks": ids,
-        "dry_run": false,
-        "expected_revision": s.revision(),
-        "reviewed": {(ids[0].to_string()): change},
-    });
-    assert!(
-        matches!(s.execute(RETRACE_TRACKS, &apply), Err(CommandError::InvalidParams(message)) if message.contains("filled zone")),
-        "apply must refuse a widening that severs filled-zone connectivity"
-    );
-    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
-    assert_eq!(history, (s.revision(), s.undo.len()));
-
-    // Browser worker fill bridge runs the same check without freezing the UI thread.
-    let preview = json!({"board":b,"tracks":ids,"dry_run":true,"expected_revision":s.revision()});
-    let mut job = s.prepare_copper_edit(RETRACE_TRACKS, &preview).unwrap();
-    assert!(job.browser_fill_request().is_none());
-    let mut worker_fills = 0usize;
-    while !job.step(64) {
-        if let Some(request) = job.next_browser_fill_request() {
-            worker_fills += 1;
-            job.accept_browser_fill(&crate::board::fill::worker::execute(&request)).unwrap();
-        }
+    let partial = json!({"board":b,"tracks":ids,"largest_fit":true});
+    let shown = apply_and_undo(&mut s, b, &partial);
+    let width = segment(&shown, ids[0])["new_width_nm"].as_i64().unwrap();
+    assert!((200_001..800_000).contains(&width), "{shown}");
+    assert_eq!(segment(&shown, ids[0])["stop"], stop, "{shown}");
+    for (width_nm, whole) in [(width, true), (width + 1, false)] {
+        let trial = with_width(&s, ids[0], width_nm);
+        assert_eq!(joined(&trial), whole, "{width_nm}");
     }
-    assert!(worker_fills >= 2, "expected before/after worker fills, got {worker_fills}");
-    assert!(matches!(job.take_result(), Err(CommandError::InvalidParams(message)) if message.contains("filled zone")));
-    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
-    assert_eq!(history, (s.revision(), s.undo.len()));
+    assert_not_reviewable(&mut s, &exact, ids[0], [200_000, 800_000]);
 
     // Add an alternate back-copper path between the two vias: widening now keeps connectivity.
     add(&mut s, b, back, 200_000, &[(0, 40_000_000), (20_000_000, 40_000_000)]);
@@ -1420,13 +1443,13 @@ fn retrace_refuses_reviewed_subset_that_severs_zone_bridge() {
     assert!(joined(&s));
 }
 
-/// Narrowing a foreign track that currently cuts a narrow zone neck is refused in preview,
-/// reviewed apply, and the browser worker fill bridge when refill would join two previously
-/// separate same-net vias; once an alternate path already connects those vias, narrowing
-/// preserves connectivity and succeeds in one Undo step.
+/// A foreign track that cuts a narrow zone neck keeps its width when narrowing it would join two
+/// previously separate same-net vias, with or without partial fits and through the browser
+/// worker. Once an alternate path already connects those vias, narrowing succeeds in one Undo step.
 #[test]
-fn retrace_refuses_narrowing_that_joins_separate_zone_islands() {
+fn retrace_keeps_a_width_whose_narrowing_joins_separate_zone_islands() {
     let (mut s, b, front, back, vias) = zone_bridge_fixture(200_000);
+    let zone = view(&s).zones()[0].id;
     let ids = add(&mut s, b, front, 800_000, &[(10_000_000, 35_000_000), (10_000_000, 40_500_000)]);
     let joined = |project: &crate::Project| {
         let fill = crate::board::fill::compute(project.board_view(project.board_target().unwrap()).unwrap()).unwrap();
@@ -1440,64 +1463,18 @@ fn retrace_refuses_narrowing_that_joins_separate_zone_islands() {
     Arc::make_mut(&mut narrowed.board).tracks[pos].width_nm = 200_000;
     assert!(joined(&narrowed), "narrowing to 0.2 mm must join the two vias through the zone neck");
 
-    let history = (s.revision(), s.undo.len());
     for largest_fit in [false, true] {
-        let preview = json!({
-            "board": b,
-            "tracks": ids,
-            "match_preferred": true,
-            "largest_fit": largest_fit,
-            "dry_run": true,
-            "expected_revision": s.revision(),
-        });
-        assert!(
-            matches!(
-                s.execute(RETRACE_TRACKS, &preview),
-                Err(CommandError::InvalidParams(message)) if message.contains("filled zone") && message.contains("connect") && !message.contains("disconnect")
-            ),
-            "expected filled-zone join refusal for largest_fit={largest_fit}"
-        );
-        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
-        assert_eq!(history, (s.revision(), s.undo.len()));
+        let params = json!({"board":b,"tracks":ids,"match_preferred":true,"largest_fit":largest_fit});
+        let shown = preview(&mut s, &params);
+        assert_eq!(shown["changed"], false, "{shown}");
+        assert_eq!(segment(&shown, ids[0])["requested_width_nm"], 200_000);
+        assert_eq!(segment(&shown, ids[0])["new_width_nm"], 800_000);
+        assert_eq!(segment(&shown, ids[0])["stop"], json!({"reason":"zone_connectivity","blocker":zone}), "{shown}");
+        let (worker, fills) = browser_preview(&mut s, &params);
+        assert_eq!(worker, shown);
+        assert!(fills >= 2, "expected before/after worker fills, got {fills}");
+        assert_not_reviewable(&mut s, &params, ids[0], [800_000, 200_000]);
     }
-
-    let change = json!({"revision": s.revision(), "old_width_nm": 800_000, "requested_width_nm": 200_000, "new_width_nm": 200_000});
-    let apply = json!({
-        "board": b,
-        "tracks": ids,
-        "match_preferred": true,
-        "dry_run": false,
-        "expected_revision": s.revision(),
-        "reviewed": {(ids[0].to_string()): change},
-    });
-    assert!(
-        matches!(
-            s.execute(RETRACE_TRACKS, &apply),
-            Err(CommandError::InvalidParams(message)) if message.contains("filled zone") && message.contains("connect") && !message.contains("disconnect")
-        ),
-        "reviewed apply must refuse a narrowing that joins separate filled-zone islands"
-    );
-    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
-    assert_eq!(history, (s.revision(), s.undo.len()));
-
-    // Browser worker fill bridge runs the same join check without blocking the UI thread.
-    let preview = json!({"board": b, "tracks": ids, "match_preferred": true, "dry_run": true, "expected_revision": s.revision()});
-    let mut job = s.prepare_copper_edit(RETRACE_TRACKS, &preview).unwrap();
-    assert!(job.browser_fill_request().is_none());
-    let mut worker_fills = 0usize;
-    while !job.step(64) {
-        if let Some(request) = job.next_browser_fill_request() {
-            worker_fills += 1;
-            job.accept_browser_fill(&crate::board::fill::worker::execute(&request)).unwrap();
-        }
-    }
-    assert!(worker_fills >= 2, "expected before/after worker fills, got {worker_fills}");
-    assert!(matches!(
-        job.take_result(),
-        Err(CommandError::InvalidParams(message)) if message.contains("filled zone") && message.contains("connect") && !message.contains("disconnect")
-    ));
-    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
-    assert_eq!(history, (s.revision(), s.undo.len()));
 
     // Once an alternate back-copper path already connects the two vias, narrowing preserves connectivity.
     add(&mut s, b, back, 200_000, &[(0, 40_000_000), (20_000_000, 40_000_000)]);
@@ -1523,43 +1500,171 @@ fn retrace_refuses_narrowing_that_joins_separate_zone_islands() {
     assert!(joined(&s.snapshot().unwrap()));
 }
 
-/// Bidirectional partition comparison compares combined pad and via groups independent of raw
-/// island numbers and distinguishes unchanged, split, joined, and mixed changes.
+/// Pads and vias are compared as groups, whatever number an island has on either board, and
+/// every pair that is parted is named.
 #[test]
-fn compare_pad_via_groups_checks_combined_partitions_in_both_directions() {
-    use super::straighten::{ZoneConnectivity, compare_pad_via_groups};
-    use crate::board::track::Copper;
-    use std::collections::BTreeMap;
+fn parted_names_pads_and_vias_that_only_one_board_joins() {
+    use super::{
+        Copper,
+        design_gate::{Parted, parted},
+    };
+    let [via_a, via_b] = [1, 2].map(Uuid::from_u128);
+    let copper = |[pad_a, pad_b, a, b]: [usize; 4]| Copper {
+        pads: [("1", pad_a), ("2", pad_b)].map(|(number, island)| (("U1".to_string(), number.to_string()), island)).into(),
+        vias: [(via_a, a), (via_b, b)].into(),
+        ..Copper::default()
+    };
+    let pair = |first: &str, second: String, island| Parted { pair: [first.to_string(), second], island };
+    let base = copper([0, 1, 0, 1]);
 
-    let pad_a = ("U1".to_string(), "1".to_string());
-    let pad_b = ("U1".to_string(), "2".to_string());
-    let via_a = Uuid::from_u128(1);
-    let via_b = Uuid::from_u128(2);
+    let renumbered = copper([7, 3, 7, 3]);
+    assert_eq!(parted(&base, &renumbered), []);
+    assert_eq!(parted(&renumbered, &base), []);
 
-    let base = Copper {
-        pads: BTreeMap::from([(pad_a.clone(), 0), (pad_b.clone(), 1)]),
-        vias: BTreeMap::from([(via_a, 0), (via_b, 1)]),
-        ..Copper::default()
-    };
-    let renumbered = Copper {
-        pads: BTreeMap::from([(pad_a.clone(), 7), (pad_b.clone(), 3)]),
-        vias: BTreeMap::from([(via_a, 7), (via_b, 3)]),
-        ..Copper::default()
-    };
-    let split = Copper {
-        pads: BTreeMap::from([(pad_a.clone(), 0), (pad_b.clone(), 1)]),
-        vias: BTreeMap::from([(via_a, 2), (via_b, 1)]),
-        ..Copper::default()
-    };
-    let joined = Copper {
-        pads: BTreeMap::from([(pad_a.clone(), 5), (pad_b.clone(), 5)]),
-        vias: BTreeMap::from([(via_a, 5), (via_b, 5)]),
-        ..Copper::default()
-    };
-    let mixed = Copper { pads: BTreeMap::from([(pad_a, 0), (pad_b, 2)]), vias: BTreeMap::from([(via_a, 2), (via_b, 1)]), ..Copper::default() };
+    let split = copper([0, 1, 2, 1]);
+    assert_eq!(parted(&base, &split), [pair("U1:1", via_a.to_string(), 0)]);
+    assert_eq!(parted(&split, &base), []);
 
-    assert_eq!(compare_pad_via_groups(&base, &renumbered), ZoneConnectivity::Unchanged);
-    assert_eq!(compare_pad_via_groups(&base, &split), ZoneConnectivity::Split);
-    assert_eq!(compare_pad_via_groups(&base, &joined), ZoneConnectivity::Joined);
-    assert_eq!(compare_pad_via_groups(&base, &mixed), ZoneConnectivity::Changed);
+    let joined = copper([5, 5, 5, 5]);
+    assert_eq!(parted(&base, &joined), []);
+    assert_eq!(parted(&joined, &base), [pair("U1:1", "U1:2".into(), 5), pair("U1:1", via_b.to_string(), 5)]);
+
+    // Both vias change sides: each board joins pairs the other keeps apart.
+    let crossed = copper([0, 1, 1, 0]);
+    assert_eq!(parted(&base, &crossed).len(), 2);
+    assert_eq!(parted(&crossed, &base).len(), 2);
+}
+
+/// Pour the three-pad net around its pads with thermal reliefs and block the north spoke of the
+/// first two. The neighbouring pad already blocks one, so each keeps exactly the two it needs:
+/// the outward one and the south one. Returns the names and centers of these two pads.
+fn thermal_pads(s: &mut Session, front: Uuid) -> [(String, Point); 2] {
+    let (_, pads, target) = crate::board::power::tests::command::drop_command::net_pads(s);
+    let outline = [(-3, -4), (25, -4), (25, 8), (-3, 8)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+    let options = Options { connection: Connection::Thermal, clearance_nm: Some(200_000), ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"layer":front,"target":target,"points":outline,"options":options,"expected_revision":s.revision()})).unwrap();
+    let board = view(s).target.board;
+    [0, 1].map(|index| {
+        let (_, pad, at) = &pads[index];
+        beside(s, board, front, 500_000, *at, 500_000);
+        (format!("{}:{}", pad["footprint"].as_str().unwrap(), pad["pad"].as_str().unwrap()), *at)
+    })
+}
+
+/// A 1 mm long horizontal track centered `gap_nm` beyond the north edge of the 0.6 mm pad at
+/// `pad`, or beyond the south edge when negative.
+fn beside(s: &mut Session, board: Uuid, layer: Uuid, width: i64, pad: Point, gap_nm: i64) -> Uuid {
+    let y = pad.y_nm + gap_nm + gap_nm.signum() * 300_000;
+    add(s, board, layer, width, &[(pad.x_nm - 500_000, y), (pad.x_nm + 500_000, y)])[0]
+}
+
+/// One selection with a track limited by a zone neck, one by a thermal relief and a free one:
+/// each limit is reported with its object, the free track takes the full width, and partial fits
+/// end at the largest width without the finding.
+#[test]
+fn retrace_reports_zone_neck_and_thermal_limits_and_continues_with_the_others() {
+    let (mut s, b, front, _, vias) = zone_bridge_fixture(800_000);
+    let strip = view(&s).zones()[0].id;
+    let neck = add(&mut s, b, front, 200_000, &[(10_000_000, 35_000_000), (10_000_000, 40_500_000)])[0];
+    let [(pad, at), _] = thermal_pads(&mut s, front);
+    // Above 0.5 mm its 0.2 mm clearance reaches the 0.3 mm thermal gap and takes the spoke.
+    let thermal = beside(&mut s, b, front, 200_000, at, -750_000);
+    let free = add(&mut s, b, front, 200_000, &[(60_000_000, 60_000_000), (70_000_000, 60_000_000)])[0];
+    let finding = |s: &Session| {
+        let fill = crate::board::fill::compute(view(s)).unwrap();
+        let spokes = fill.problems.iter().any(|problem| problem.items.contains(&pad));
+        (fill.copper.vias[&vias[0]] != fill.copper.vias[&vias[1]], spokes)
+    };
+    assert_eq!(finding(&s), (false, false));
+
+    for largest_fit in [false, true] {
+        let params = json!({"board":b,"tracks":[neck, thermal, free],"largest_fit":largest_fit});
+        let shown = apply_and_undo(&mut s, b, &params);
+        assert_eq!(segment(&shown, neck)["stop"], json!({"reason":"zone_connectivity","blocker":strip}), "{shown}");
+        assert_eq!(segment(&shown, thermal)["stop"], json!({"reason":"thermal_spokes","blocker":pad}), "{shown}");
+        assert_eq!(segment(&shown, free)["new_width_nm"], 800_000, "{shown}");
+        for (id, cause) in [(neck, (true, false)), (thermal, (false, true))] {
+            assert_eq!(segment(&shown, id)["requested_width_nm"], 800_000);
+            let width = segment(&shown, id)["new_width_nm"].as_i64().unwrap();
+            if largest_fit {
+                assert!((200_001..800_000).contains(&width), "{shown}");
+                assert_eq!(finding(&with_width(&s, id, width)), (false, false), "{width}");
+                assert_eq!(finding(&with_width(&s, id, width + 1)), cause, "{width}");
+            } else {
+                assert_eq!(width, 200_000, "{shown}");
+            }
+        }
+    }
+}
+
+/// Narrowing a track gives one pad its spoke back while widening another track would take one
+/// from the next pad. The number of findings would stay the same, but the second is still new:
+/// the widening is held and names its pad.
+#[test]
+fn retrace_reports_a_thermal_finding_that_would_replace_another() {
+    let (mut s, b, front, ..) = zone_bridge_fixture(400_000);
+    let [(starved, a), (pad, at)] = thermal_pads(&mut s, front);
+    let wide = beside(&mut s, b, front, 800_000, a, -750_000);
+    let near = beside(&mut s, b, front, 200_000, at, -650_000);
+    let short_of_spokes = |s: &Session| -> Vec<String> {
+        crate::board::fill::compute(view(s)).unwrap().problems.iter().flat_map(|problem| problem.items.clone()).collect()
+    };
+    assert_eq!(short_of_spokes(&s), [starved]);
+    assert_eq!(short_of_spokes(&with_width(&s, near, 400_000)).len(), 2);
+
+    for largest_fit in [false, true] {
+        let params = json!({"board":b,"tracks":[wide, near],"match_preferred":true,"largest_fit":largest_fit});
+        let shown = preview(&mut s, &params);
+        assert_eq!(segment(&shown, wide)["new_width_nm"], 400_000, "{shown}");
+        assert_eq!(segment(&shown, near)["stop"], json!({"reason":"thermal_spokes","blocker":pad}), "{shown}");
+        let width = segment(&shown, near)["new_width_nm"].as_i64().unwrap();
+        assert_eq!(width > 200_000, largest_fit, "{shown}");
+        assert!(width < 400_000, "{shown}");
+        assert_eq!(apply(&mut s, &params, &shown["changes"]).unwrap(), shown);
+        assert_eq!(short_of_spokes(&s), Vec::<String>::new());
+        assert_eq!(preview(&mut s, &params)["changed"], false);
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!((track(&s, wide).width_nm, track(&s, near).width_nm), (800_000, 200_000));
+    }
+}
+
+/// A track beside another net's pad, whose solder-mask opening reaches 0.15 mm beyond the pad:
+/// partial fits end where the copper would enter the opening, and exact ones keep the width.
+#[test]
+fn retrace_takes_the_largest_width_outside_a_foreign_mask_opening() {
+    let mut s = super::tests::routed_fixture();
+    let (b, front) = (view(&s).target.board, super::tests::copper_layers(&s)[0]);
+    let mut project = s.snapshot().unwrap();
+    for definition in Arc::make_mut(&mut Arc::make_mut(&mut project).board).definitions.values_mut() {
+        Arc::make_mut(definition).process = Some(Process { mask_margin_nm: Some(150_000), ..Process::default() });
+    }
+    s.open_snapshot(project);
+    let rules = RuleValues { min_track_width_nm: 200_000, preferred_track_width_nm: 300_000, clearance_nm: 100_000, ..RuleValues::default() };
+    s.apply(SET_RULES, &json!({"board":b,"expected_revision":s.revision(),"rules":rules})).unwrap();
+    let (own, foreign, blocker) = {
+        let footprint = view(&s).footprints().min_by_key(|footprint| footprint.pads[0].center.x_nm).unwrap();
+        let mut pads: Vec<_> = footprint.pads.iter().map(|pad| (pad.center, pad.number.clone())).collect();
+        pads.sort_by_key(|(at, _)| at.x_nm);
+        (pads[0].0, pads[1].0, format!("{}:{}", footprint.id, pads[1].1))
+    };
+    // From one pad down and past the other: 0.27 mm from its edge, so 0.12 mm from its opening.
+    let y = foreign.y_nm - 300_000 - 270_000;
+    let ids = add(&mut s, b, front, 200_000, &[(own.x_nm, own.y_nm), (own.x_nm, y), (foreign.x_nm + 1_500_000, y)]);
+    let near = ids.into_iter().find(|&id| track(&s, id).start.y_nm == track(&s, id).end.y_nm).unwrap();
+    let bridges = |s: &mut Session| counts(s, b)["solder_mask_bridge"].as_u64().unwrap_or(0);
+    let start = bridges(&mut s);
+    assert_eq!(bridges(&mut with_width(&s, near, 300_000)), start + 1);
+
+    for largest_fit in [false, true] {
+        let params = json!({"board":b,"tracks":[near],"largest_fit":largest_fit});
+        let shown = if largest_fit { apply_and_undo(&mut s, b, &params) } else { preview(&mut s, &params) };
+        assert_eq!(segment(&shown, near)["stop"], json!({"reason":"solder_mask_bridge","blocker":blocker}), "{shown}");
+        let width = segment(&shown, near)["new_width_nm"].as_i64().unwrap();
+        if largest_fit {
+            assert!((235_000..=240_000).contains(&width), "{shown}");
+            assert_eq!(bridges(&mut with_width(&s, near, width + 1)), start + 1);
+        } else {
+            assert_eq!(width, 200_000, "{shown}");
+        }
+    }
 }

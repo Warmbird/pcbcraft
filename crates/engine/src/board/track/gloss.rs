@@ -1126,6 +1126,31 @@ async fn apply_gloss_sweep(
     Ok(true)
 }
 
+/// One name for all `edited` tracks of a layer that touch each other, directly or through other
+/// copper, on the board as saved. Glossing leaves such copper under fewer of its IDs, so a finding
+/// that stays may name another of them.
+async fn edited_copper(source: &Source, edited: &BTreeMap<Uuid, Track>) -> Result<BTreeMap<String, String>, CommandError> {
+    let mut prep = crate::board::clearance::preparation::Preparation::new(source.clone());
+    let query = loop {
+        if let Some(query) = prep.step(WORK_CHUNK)? {
+            break query;
+        }
+        yield_unit().await;
+    };
+    let mut names = BTreeMap::new();
+    for (index, item) in query.objects().iter().enumerate() {
+        if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if item.kind == ObjectKind::Track
+            && let Some(track) = Uuid::parse_str(&item.name).ok().and_then(|id| edited.get(&id))
+        {
+            names.insert(item.name.clone(), format!("copper {} on {}", item.island, track.layer));
+        }
+    }
+    Ok(names)
+}
+
 /// Plan and validate pull-tight track glossing against an immutable board snapshot without
 /// mutating live state or running intermediate relation finalizations. Yields across
 /// selection validation, chain decomposition, sweeps, candidate updates, and report sizing
@@ -1365,9 +1390,10 @@ async fn prepare(
         return Err(CommandError::CapExceeded(format!("the gloss report would exceed {report_budget} bytes; gloss fewer tracks at a time")));
     }
     if changed {
-        let mut gate = DesignGate::new(&source, &canceled, &host, "Glossing was canceled.");
-        if let Some(finding) = gate.new_findings(&current, "Glossing").await?.first() {
-            return Err(CommandError::InvalidParams(format!("Glossing would add a design check finding: {}", finding.message)));
+        let aliases = edited_copper(&source, &original_tracks).await?;
+        let mut gate = DesignGate::new(&source, &canceled, &host, "Glossing was canceled.").with_aliases(aliases);
+        if let Some(finding) = gate.new_findings(&current).await?.first() {
+            return Err(finding.refusal("Glossing"));
         }
     }
     let envelope = json!({"revision": revision, "gloss_tracks": report});

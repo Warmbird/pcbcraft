@@ -1,6 +1,10 @@
 //! Width planning at fixed centerlines, using the same physical contours and rule resolution as routing.
 use super::{
-    MAX_WIDTH_NM, MIN_WIDTH_NM, RETRACE_REPORT_MAX_BYTES, Track, design_gate::DesignGate, fanout::Drills, host_fill::HostFill, locks::protect_locked,
+    MAX_WIDTH_NM, MIN_WIDTH_NM, RETRACE_REPORT_MAX_BYTES, Track,
+    design_gate::{DesignGate, NewFinding},
+    fanout::Drills,
+    host_fill::HostFill,
+    locks::protect_locked,
     merge::report_fits,
 };
 use crate::{
@@ -10,8 +14,9 @@ use crate::{
         drc::{Kind, LongRuns, Outline, RunId, long_runs, worse_runs},
         footprint_rule_area::Restriction,
         geometry::Contour,
-        view::BoardTarget,
+        view::{BoardTarget, BoardView},
         work::{Source, yield_unit},
+        zones::Zone,
     },
     schematic::Point,
 };
@@ -783,7 +788,8 @@ impl<'a> ParallelGuard<'a> {
             let grown = |row: &Row| row.width_nm > row.track.width_nm && items.contains(row.track.id.to_string().as_str());
             let members: BTreeSet<_> = (0..rows.len()).filter(|&i| grown(&rows[i])).collect();
             if members.is_empty() {
-                return Err(CommandError::InvalidParams(format!("Retracing would add a design check finding: {}", finding.message)));
+                // The design check of the whole plan finds the track that causes it.
+                continue;
             }
             // A run already over its limit may not get longer at all.
             let open = !self.before.contains_key(&run);
@@ -861,16 +867,17 @@ impl GrowthSet {
     }
 }
 
-/// The board with the accepted widths, or `None` when no width changed.
-fn candidate(snapshot: &Project, rows: &[Row]) -> Result<Option<Arc<Project>>, CommandError> {
-    if rows.iter().all(|row| row.width_nm == row.track.width_nm) {
+/// The board with `width` for each row, or `None` when no width changed.
+fn candidate(snapshot: &Project, rows: &[Row], width: impl Fn(usize) -> i64) -> Result<Option<Arc<Project>>, CommandError> {
+    let changed: Vec<_> = rows.iter().enumerate().map(|(i, row)| (&row.track, width(i))).filter(|(track, width)| *width != track.width_nm).collect();
+    if changed.is_empty() {
         return Ok(None);
     }
     let mut next = snapshot.clone();
     let board = Arc::make_mut(&mut next.board);
-    for row in rows.iter().filter(|row| row.width_nm != row.track.width_nm) {
-        if let Ok(pos) = board.tracks.binary_search_by_key(&row.track.id, |track| track.id) {
-            board.tracks[pos].width_nm = row.width_nm;
+    for (track, width_nm) in changed {
+        if let Ok(pos) = board.tracks.binary_search_by_key(&track.id, |track| track.id) {
+            board.tracks[pos].width_nm = width_nm;
             board.tracks[pos].validate().map_err(CommandError::InvalidParams)?;
         }
     }
@@ -878,41 +885,154 @@ fn candidate(snapshot: &Project, rows: &[Row]) -> Result<Option<Arc<Project>>, C
     Ok(Some(Arc::new(next)))
 }
 
-/// Whole-board design check of `next`: the changed rows its new findings name, each with the
-/// width to fall back to. Refuses when a finding names no changed row.
+/// Finds which of the planned widths cause findings on the whole board, and what fits instead.
+struct Culprits<'p, 'g> {
+    gate: &'p mut DesignGate<'g>,
+    snapshot: &'p Project,
+    rows: &'p [Row],
+    /// Changed rows by place, so the result does not depend on selection or UUID order.
+    order: Vec<usize>,
+    /// The width under test for each row.
+    widths: Vec<i64>,
+    /// The findings of the whole plan. Others only show while part of it is in place.
+    keys: BTreeSet<String>,
+}
+
+impl Culprits<'_, '_> {
+    /// The first of the plan's findings that remains with only the first `count` rows changed.
+    async fn finding(&mut self, count: usize) -> Result<Option<NewFinding>, CommandError> {
+        let changed: BTreeSet<_> = self.order[..count].iter().copied().collect();
+        let width = |i: usize| if changed.contains(&i) { self.widths[i] } else { self.rows[i].track.width_nm };
+        let Some(next) = candidate(self.snapshot, self.rows, width)? else { return Ok(None) };
+        Ok(self.gate.new_findings(&next).await?.into_iter().find(|finding| self.keys.contains(&finding.key)))
+    }
+
+    /// The width for the last of the first `count` rows, which causes `finding` at its planned
+    /// width while the rows before it cause none. Explicit steps are undone one by one, then the
+    /// retrace itself. A partial fit takes the largest width that causes no finding.
+    async fn fit(&mut self, count: usize, mut finding: NewFinding, minimum: i64, partial: bool) -> Result<(i64, NewFinding), CommandError> {
+        let i = self.order[count - 1];
+        let row = &self.rows[i];
+        let original = row.track.width_nm;
+        let mut fails = self.widths[i];
+        let taken = &row.steps_taken_nm;
+        let earlier = taken.iter().rev().skip(1).copied().chain((!taken.is_empty()).then_some(row.retraced_nm));
+        for width in earlier.take_while(|&width| width != original) {
+            self.widths[i] = width;
+            match self.finding(count).await? {
+                Some(found) => (fails, finding) = (width, found),
+                None => return Ok((width, finding)),
+            }
+        }
+        let mut fits = original;
+        if partial && fails == row.retraced_nm {
+            while fails - fits > 1 {
+                let middle = fits + (fails - fits) / 2;
+                self.widths[i] = middle;
+                match self.finding(count).await? {
+                    Some(found) => (fails, finding) = (middle, found),
+                    None => fits = middle,
+                }
+            }
+            if fits < minimum {
+                fits = original;
+            }
+        }
+        self.widths[i] = fits;
+        Ok((fits, finding))
+    }
+}
+
+/// Whole-board design check of the planned widths in `next`: the rows that cause new findings,
+/// each with a width that does not and what the finding is about.
+///
+/// The starting board has none of these findings and the plan has all of them. So in a list of the
+/// changed rows there is one that brings the first of them, and halving the list finds it. With
+/// that row limited the search goes on behind it, until the whole list is free of findings.
+/// One search takes at most 1 + log2([`MAX_SELECTION`]) checks to find a row, [`MAX_STEPS`] to undo
+/// its steps and 24 for a partial fit, and limits each row at most once.
 async fn gate_limits(
     gate: &mut DesignGate<'_>,
     next: &Arc<Project>,
     rows: &[Row],
-    subject: &str,
-) -> Result<Vec<(usize, Option<i64>, Stop)>, CommandError> {
-    let mut limits = BTreeMap::new();
-    for finding in gate.new_findings(next, subject).await? {
-        let names: Vec<_> = rows.iter().map(|row| (row.width_nm != row.track.width_nm).then(|| row.track.id.to_string())).collect();
-        let involved: Vec<_> = (0..rows.len()).filter(|&i| names[i].as_ref().is_some_and(|name| finding.items.contains(name))).collect();
-        if involved.is_empty() {
-            return Err(CommandError::InvalidParams(format!("{subject} would add a design check finding: {}", finding.message)));
+    targets: &[Option<Target>],
+    policy: &Policy<'_>,
+) -> Result<Vec<(usize, i64, Stop)>, CommandError> {
+    let findings = gate.new_findings(next).await?;
+    if findings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let view = next.board_view(policy.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+    let mut order: Vec<_> = (0..rows.len()).filter(|&i| rows[i].width_nm != rows[i].track.width_nm).collect();
+    order.sort_by_key(|&i| {
+        let track = &rows[i].track;
+        let ends = [track.start, track.end].map(|at| (at.x_nm, at.y_nm));
+        (ends[0].min(ends[1]), ends[0].max(ends[1]), track.layer)
+    });
+    let total = order.len();
+    let keys = findings.iter().map(|finding| finding.key.clone()).collect();
+    let widths = rows.iter().map(|row| row.width_nm).collect();
+    let mut culprits = Culprits { gate, snapshot: policy.snapshot, rows, order, widths, keys };
+    let mut next_finding = findings.into_iter().next();
+    let mut limits = Vec::new();
+    let mut clean = 0;
+    while let Some(mut finding) = next_finding.take() {
+        let mut count = total;
+        while count - clean > 1 {
+            let middle = clean + (count - clean) / 2;
+            match culprits.finding(middle).await? {
+                Some(found) => (count, finding) = (middle, found),
+                None => clean = middle,
+            }
         }
-        let reason = match finding.kind {
-            Kind::HoleToCopper => "hole_to_copper",
-            Kind::ParallelRun => "parallel_run",
-            Kind::SolderMaskBridge => "solder_mask_bridge",
-            _ => "design_rule",
-        };
-        for i in involved {
-            let row = &rows[i];
-            let unchanged = finding.items.iter().find(|item| !names.iter().flatten().any(|name| name == *item));
-            let blocker = unchanged.or_else(|| finding.items.iter().find(|item| names[i].as_ref() != Some(item)));
-            // Undo the last explicit step first, then the retrace itself.
-            let back = match row.steps_taken_nm[..] {
-                [.., before, _] => Some(before),
-                [_] => Some(row.retraced_nm),
-                [] => (row.width_nm > row.track.width_nm).then_some(row.track.width_nm),
-            };
-            limits.entry(i).or_insert_with(|| (i, back, Stop::new(reason, blocker.map(String::as_str))));
+        let i = culprits.order[count - 1];
+        let minimum = targets[i].as_ref().map_or(0, |target| target.minimum);
+        let (width_nm, finding) = culprits.fit(count, finding, minimum, policy.partial).await?;
+        limits.push((i, width_nm, finding_stop(view, rows, i, &finding)));
+        clean = count;
+        if clean < total {
+            next_finding = culprits.finding(total).await?;
         }
     }
-    Ok(limits.into_values().collect())
+    Ok(limits)
+}
+
+/// The rule behind a finding that row `i` causes, and the zone, pad or other object it is about.
+fn finding_stop(view: BoardView<'_>, rows: &[Row], i: usize, finding: &NewFinding) -> Stop {
+    let track = &rows[i].track;
+    let reason = match finding.kind {
+        None | Some(Kind::ZoneDisconnected) => "zone_connectivity",
+        Some(Kind::ThermalSpokes) => "thermal_spokes",
+        Some(Kind::ZoneFillUnavailable) => "zone_fill",
+        Some(Kind::HoleToCopper) => "hole_to_copper",
+        Some(Kind::ParallelRun) => "parallel_run",
+        Some(Kind::SolderMaskBridge) => "solder_mask_bridge",
+        Some(_) => "design_rule",
+    };
+    let blocker = match finding.kind {
+        // The zone whose outline this track reaches, when several are involved.
+        None | Some(Kind::ZoneDisconnected) => {
+            let reached = |item: &&String| view.zones().iter().any(|zone| zone.id.to_string() == **item && reaches(zone, track));
+            finding.items.iter().find(reached).or_else(|| finding.items.first())
+        }
+        // The zone comes first, then its pad.
+        Some(Kind::ThermalSpokes) => finding.items.get(1),
+        _ => {
+            let changed: BTreeSet<_> = rows.iter().filter(|row| row.width_nm != row.track.width_nm).map(|row| row.track.id.to_string()).collect();
+            let own = track.id.to_string();
+            finding.items.iter().find(|item| !changed.contains(*item)).or_else(|| finding.items.iter().find(|item| **item != own))
+        }
+    };
+    Stop::new(reason, blocker.map(String::as_str))
+}
+
+/// Whether the boxes around a zone and a track on one of its layers meet.
+fn reaches(zone: &Zone, track: &Track) -> bool {
+    let span = |values: &mut dyn Iterator<Item = i64>| values.fold((i64::MAX, i64::MIN), |(low, high), value| (low.min(value), high.max(value)));
+    let meet = |a: (i64, i64), b: (i64, i64)| a.0 <= b.1 && b.0 <= a.1;
+    zone.layers.contains(&track.layer)
+        && meet(span(&mut zone.points.iter().map(|at| at.x_nm)), span(&mut [track.start.x_nm, track.end.x_nm].into_iter()))
+        && meet(span(&mut zone.points.iter().map(|at| at.y_nm)), span(&mut [track.start.y_nm, track.end.y_nm].into_iter()))
 }
 
 /// How the selected rows may change, from the request.
@@ -920,14 +1040,14 @@ struct Policy<'a> {
     partial: bool,
     widen: Option<&'a Widen>,
     whole: bool,
-    subject: &'static str,
     /// The board the request started from.
     snapshot: &'a Project,
+    target: BoardTarget,
 }
 
 /// Plan all rows until nothing objects. A row without a legal width keeps its original one, a row
-/// that breaks a whole-board rule gets a cap, and the others are planned again from the start
-/// around it. Starting over makes the result one that a repeated request leaves alone.
+/// that breaks a whole-board rule gets a cap or keeps its original width too, and the others are
+/// planned again from the start around it. Starting over makes the result one that a repeated request leaves alone.
 /// Every pass but the last [`MAX_LIMIT_PASSES`] holds another row, so there are at most
 /// [`MAX_SELECTION`] + [`MAX_LIMIT_PASSES`] + 1 of them.
 async fn plan(
@@ -974,15 +1094,16 @@ async fn plan(
                 continue;
             }
         }
-        let Some(next) = candidate(policy.snapshot, rows)? else { return Ok(None) };
-        let limits = gate_limits(gate, &next, rows, policy.subject).await?;
+        let Some(next) = candidate(policy.snapshot, rows, |i| rows[i].width_nm)? else { return Ok(None) };
+        let limits = gate_limits(gate, &next, rows, targets, policy).await?;
         if limits.is_empty() {
             return Ok(Some(next));
         }
         for (i, width_nm, stop) in limits {
-            match width_nm {
-                Some(width_nm) => rows[i].limit(width_nm, stop, targets[i].as_ref(), last),
-                None => rows[i].fixed = Some(stop),
+            if width_nm == rows[i].track.width_nm {
+                rows[i].fixed = Some(stop);
+            } else {
+                rows[i].limit(width_nm, stop, targets[i].as_ref(), last);
             }
         }
     }
@@ -1203,13 +1324,12 @@ async fn prepare(
         rows.push(row);
         targets.push(target_rule);
     }
-    let dry_run = params["dry_run"] == true;
     let policy = Policy {
         partial,
         widen: spec.as_ref(),
         whole: params["widen_scope"] == "whole_track",
-        subject: if dry_run { "Retracing" } else { "Reviewed set" },
         snapshot,
+        target,
     };
     let mut guard = ParallelGuard::new(source, query).await?;
     let mut gate = DesignGate::new(source, canceled, host, "Retracing was canceled.");
@@ -1251,17 +1371,15 @@ async fn prepare(
     let candidate = if changed.len() == proposed {
         planned
     } else {
-        let subset = candidate(snapshot, &rows)?;
+        let subset = candidate(snapshot, &rows, |i| rows[i].width_nm)?;
         if let Some(next) = &subset {
-            let mut unsafe_message = match &mut guard {
-                Some(guard) => guard.violation(&rows).await?,
-                None => None,
-            };
-            if unsafe_message.is_none() {
-                unsafe_message = gate.new_findings(next, policy.subject).await?.into_iter().next().map(|finding| finding.message);
-            }
-            if let Some(message) = unsafe_message {
+            if let Some(guard) = &mut guard
+                && let Some(message) = guard.violation(&rows).await?
+            {
                 return Err(CommandError::InvalidParams(format!("Reviewed set is unsafe: {message}")));
+            }
+            if let Some(finding) = gate.new_findings(next).await?.first() {
+                return Err(finding.refusal("Reviewed set"));
             }
         }
         subset

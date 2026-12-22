@@ -162,7 +162,9 @@ impl CheckJob {
     pub(in crate::board) fn planned(source: CheckSource, fill: Option<std::sync::Arc<super::super::fill::Fill>>) -> Self {
         let zone_problems = fill.as_ref().map(|fill| fill.problems.clone());
         let checker = super::super::fill::CheckerFill { authority: source.fill_authority.clone(), stamp: None, ready: fill, worker: None };
-        Self { zone_problems, ..Self::from_source(source, Page::default(), checker) }
+        // Findings are compared one by one, so list as many as a check retains.
+        let page = Page { limit: MAX_RETAINED, ..Page::default() };
+        Self { zone_problems, ..Self::from_source(source, page, checker) }
     }
 
     /// Capture analytic zone checking for an isolated browser worker. Remaining checker
@@ -269,9 +271,7 @@ impl CheckJob {
                 for footprint in &footprints {
                     silk.footprint(view, footprint);
                 }
-                if !self.source.effective.hole_spacing.is_empty() {
-                    self.holes.extend(footprints.iter().flat_map(super::holes::footprint_holes));
-                }
+                self.holes.extend(footprints.iter().flat_map(super::holes::footprint_holes));
                 self.lands.extend(lands_from_footprints(footprints.into_iter()));
                 self.work = self.work.saturating_add(budget.min(32));
                 if self.work < self.source.snapshot.board.footprints.len() {
@@ -699,6 +699,7 @@ mod tests {
         let mut findings = Findings::default();
         for x in (0..10_000).rev() {
             findings.push(Violation {
+                origin: Default::default(),
                 kind: Kind::Clearance,
                 message: format!("{x}"),
                 at: Point { x_nm: x, y_nm: 0 },
@@ -729,6 +730,7 @@ mod tests {
         let mut findings = Findings::new(page);
         for index in (0..count).rev() {
             findings.push(Violation {
+                origin: Default::default(),
                 kind: Kind::Clearance,
                 message: format!("{index}"),
                 at: Point { x_nm: (index % 7) as i64, y_nm: 0 },
