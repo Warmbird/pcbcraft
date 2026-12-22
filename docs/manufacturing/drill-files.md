@@ -45,6 +45,10 @@ A tangent, corner, lost binding, failed material intersection or press-fit hole 
 be exported as a castellation. Include copper, mask, profile and drill together;
 IPC-2581 output is not supported for these contacts.
 
+Routes meet a bound pad on the plated copper left inside the board, with room for the track
+and the edge clearance, not at the hole centre. A pad without that room is refused by name,
+with the clearance; use a narrower track or a longer pad.
+
 ### Blind and buried vias
 
 A [blind or buried via](../automation/headless-mcp.md#blind-and-buried-vias) is
