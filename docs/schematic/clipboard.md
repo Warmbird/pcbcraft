@@ -252,7 +252,12 @@ Mixed Delete and Cut are one undo step and retain schematic components.
 
 Track/via lock flags survive Copy, Duplicate and Paste on the new object IDs.
 Existing source copper remains protected, and Cut/Delete refuse the whole
-selection if removing a locked track or via would be required. Without swap
+selection if removing a locked track or via would be required. A board fragment
+with a through via that references a
+[named via type](../formats/native-project-storage.md#named-via-constructions)
+uses `pcbcraft-clipboard/18`, ahead of every other board version. It requires such
+a via and can carry every record that `/17` can, each optional, swap groups
+included. Without such a via, the version follows the rules below. Without swap
 groups, QR codes, circular copper arcs, curved drawings, filled or text
 silkscreen drawings, pinned holes or slots, or device supply ranges, board
 fragments with locked copper use `pcbcraft-clipboard/3`; fragments with explicit
@@ -336,7 +341,8 @@ Pinned footprint geometry, device supply ranges and symbol swap groups select
 the clipboard format below. The schematic column assumes all retained STEP files
 are UTF-8; otherwise `/16` takes precedence. For the hole and rating rows, the
 board column assumes no swap groups, QR codes, circular copper arcs, curved
-drawings, standalone silkscreen text or filled silkscreen polygons.
+drawings, standalone silkscreen text or filled silkscreen polygons. Every row
+before the last assumes that no copied via references a named via type.
 
 | Copied features | Schematic | Board |
 | --- | --- | --- |
@@ -345,10 +351,16 @@ drawings, standalone silkscreen text or filled silkscreen polygons.
 | Device supply ranges, with optional circular non-plated holes | `pcbcraft-clipboard/8` | `pcbcraft-clipboard/9` |
 | Device supply ranges and plated slots, with optional circular non-plated holes | `pcbcraft-clipboard/10` | `pcbcraft-clipboard/11` |
 | Pinned symbols with swap groups, with or without the above records (board fragments may also carry QR codes, drawings, or copper arcs when no holes or ratings are present) | `pcbcraft-clipboard/17` | `pcbcraft-clipboard/17` |
+| Through vias that reference a named via type (`via_type_id`), with or without the above records, QR codes, drawings, or copper arcs when no holes or ratings are present | Not carried | `pcbcraft-clipboard/18` |
 
 Paste restores holes, device ratings and swap groups on the copied definitions.
 The swap-group envelopes require a grouped symbol in the copied content. Lock
 and hierarchy rules are unchanged.
+
+A through via with a `via_type_id` selects `pcbcraft-clipboard/18` whatever else is
+copied, and no other version accepts that field. Blind and buried vias are refused
+in every version. Without a `via_type_id`, the other copied records select the
+version as follows.
 
 Without swap groups, a board fragment with a [QR code](../pcb/qr-codes.md) uses
 `pcbcraft-clipboard/15`, which can carry track/via locks, explicit via
@@ -363,16 +375,16 @@ filled drawings; filled drawings without text keep `pcbcraft-clipboard/12`.
 When a copied symbol has swap groups, `pcbcraft-clipboard/17` takes precedence
 over `/12`, `/13`, `/14` and `/15` (and does not require a QR code or curved
 geometry). Combining circular copper arcs with pinned footprint holes (including
-plated slots) or device supply ranges is refused, including in `/15` and `/17`;
-circular copper arcs combined with swap groups alone are accepted in `/17`, and
-curved drawings without copper arcs keep pinned holes and ratings in `/14`,
-`/15` or `/17`. Paste transforms curved-drawing arc centers with the paste
+plated slots) or device supply ranges is refused, including in `/15`, `/17` and
+`/18`; circular copper arcs combined with swap groups alone are accepted in `/17`
+and `/18`, and curved drawings without copper arcs keep pinned holes and ratings in
+`/14`, `/15`, `/17` or `/18`. Paste transforms curved-drawing arc centers with the paste
 position and rotation. Engine and MCP paste rotate copper arcs in exact integer
 quarter turns. PCB Layout can display and route around copper arcs. Canvas
 picking and pasting remain unavailable on copper-arc boards. Native decoding
 rejects a saved board containing both copper arcs and teardrops. Schematic
 formats are unchanged by board drawings or arcs. Older readers refuse `/14`,
-`/15` and `/17`.
+`/15`, `/17` and `/18`.
 
 Ordinary PCB paste duplicates logical and physical objects together. It takes
 `text`, `x_nm`, `y_nm`, `board`, `expected_revision`, and a `schematic_targets`

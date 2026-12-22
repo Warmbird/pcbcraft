@@ -88,7 +88,9 @@ fn a_blind_via_keeps_drill_limits() {
     let mut earlier = saved.clone();
     let text = String::from_utf8(saved[&path].clone()).unwrap().replace("pcbcraft-board/99", "pcbcraft-board/98");
     earlier.insert(path.clone(), text.into_bytes());
-    assert!(decode_documents(&earlier).err().unwrap().contains("blind and buried vias require board format pcbcraft-board/99"));
+    assert!(decode_documents(&earlier).err().unwrap().contains(
+        "blind and buried vias require board format pcbcraft-board/99, pcbcraft-board/100, pcbcraft-board/101 or pcbcraft-board/102, and pcbcraft-board/99 requires one"
+    ));
     let id = vias(&s)[0].id;
     run(&mut s, SET_VIA_SPAN, json!({"vias": [id], "span": null})).unwrap();
     let without = encode_documents(s.snapshot().unwrap()).unwrap();
