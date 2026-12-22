@@ -217,34 +217,45 @@ fn hierarchical_ports_join_authored_names_without_adding_a_name() {
     assert_eq!(placements, [("CHILD_SIG", child), ("PARENT_SIG", sheet)]);
 }
 
-/// Coincident child ports touch a through-wire but not one another or a bare output by position.
+/// Coincident child ports touch a through-wire or a bare pin at their anchor, but not one
+/// another when placed on an empty point.
 #[test]
 fn child_ports_contact_the_middle_of_a_route_only_when_present() {
-    let bare = coincident_ports(false);
-    assert_eq!(bare.net_names().unwrap().total_findings, 0);
-    assert_eq!(bare.pin_conflict().unwrap().total_findings, 0);
-    let report = coincident_ports(true);
+    let empty = coincident_ports(None);
+    assert_eq!(empty.net_names().unwrap().total_findings, 0);
+    assert_eq!(empty.pin_conflict().unwrap().total_findings, 0);
+    let bare_pin = coincident_ports(Some(false));
+    let bare_names = bare_pin.net_names().unwrap();
+    assert_eq!(bare_names.total_findings, 1);
+    assert_eq!(bare_names.findings[0].names.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["B", "C"]);
+    assert_eq!(bare_pin.pin_conflict().unwrap().total_findings, 2);
+    let report = coincident_ports(Some(true));
     let names = report.net_names().unwrap();
     assert_eq!(names.total_findings, 1);
     assert_eq!(names.findings[0].names.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["A", "B", "C"]);
 }
 
-fn coincident_ports(through_wire: bool) -> erc::Report {
+fn coincident_ports(contact: Option<bool>) -> erc::Report {
     let mut s = session();
     let parent = s.project().unwrap().sheet_target();
     apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":parent.id(),"name":"Child","x_nm":0,"y_nm":0}));
     let child = s.project().unwrap().sheets().nth(1).unwrap().target;
-    let at = if through_wire {
-        // Draw first so the wire command cannot split the route at an existing pin.
-        let (left, _) = label(&mut s, child, "A", "local", point(-10 * G, 0));
-        let (right, _) = label(&mut s, child, "A", "local", point(10 * G, 0));
-        wire(&mut s, child, &left, &right);
-        point(0, 0)
-    } else {
-        apply(&mut s, PLACE_SYMBOL, json!({"sheet":child.id(),"definition":"op-amp","x_nm":0,"y_nm":0}));
-        let view = s.project().unwrap().for_sheet(child).unwrap();
-        let output = view.symbols()[0].terminals().into_iter().find(|pin| pin.number() == "OUT").unwrap();
-        view.terminal_position(output).unwrap()
+    let through_wire = contact == Some(true);
+    let at = match contact {
+        Some(true) => {
+            // Draw first so the wire command cannot split the route at an existing pin.
+            let (left, _) = label(&mut s, child, "A", "local", point(-10 * G, 0));
+            let (right, _) = label(&mut s, child, "A", "local", point(10 * G, 0));
+            wire(&mut s, child, &left, &right);
+            point(0, 0)
+        }
+        Some(false) => {
+            apply(&mut s, PLACE_SYMBOL, json!({"sheet":child.id(),"definition":"op-amp","x_nm":0,"y_nm":0}));
+            let view = s.project().unwrap().for_sheet(child).unwrap();
+            let output = view.symbols()[0].terminals().into_iter().find(|pin| pin.number() == "OUT").unwrap();
+            view.terminal_position(output).unwrap()
+        }
+        None => point(0, 0),
     };
     for name in ["P", "Q"] {
         apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":name,"direction":"input","x_nm":at.x_nm,"y_nm":at.y_nm}));

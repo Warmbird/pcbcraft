@@ -217,6 +217,7 @@ impl<'a> Contacts<'a> {
             }
             for label in sheet.labels.iter() {
                 meter.visit().await;
+                self.named.insert(position(si, label.at));
                 self.expressions.resolve(project, sheet_target, &observe(label).name, meter).await;
             }
             for (i, symbol) in sheet.symbols.iter().enumerate() {
@@ -481,7 +482,10 @@ async fn collect<'a>(
     for (i, rule) in RULES.iter().enumerate() {
         meter.stage.store(2 + i, Ordering::Relaxed);
         let result = match rule.kind {
-            kind if needs_screen(kind, project) || (matches!(kind, RuleKind::VoltageRating) && !project.rating_rules.is_empty()) => {
+            kind if needs_screen(kind, project)
+                || (matches!(kind, RuleKind::VoltageRating) && !project.rating_rules.is_empty())
+                || (matches!(kind, RuleKind::CapacitorPolarity) && capacitor_polarity::has_polarized_capacitors(project)) =>
+            {
                 if matches!(kind, RuleKind::NoConnect) {
                     // The usual no-connect pass also prepares the driver index.
                     for part in project.components.values() {
@@ -498,14 +502,7 @@ async fn collect<'a>(
                 meter.left.store(0, Ordering::Relaxed);
                 result
             }
-            RuleKind::VoltageRating => rule.screened(project, revision, screen),
-            RuleKind::CapacitorPolarity => {
-                meter.left.store(0, Ordering::Relaxed);
-                meter.visit().await;
-                let result = rule.screened_with(project, revision, screen, &severities);
-                meter.left.store(0, Ordering::Relaxed);
-                result
-            }
+            RuleKind::VoltageRating | RuleKind::CapacitorPolarity => rule.screened(project, revision, screen),
             RuleKind::PinConflict => {
                 let mut hierarchy = false;
                 for sheet in project.sheets.iter() {

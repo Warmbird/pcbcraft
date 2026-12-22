@@ -6842,7 +6842,11 @@ export interface CommandSignatures {
       "terminal": string;
     };
   }): unknown;
-  "schematic.run_erc"(options: Record<string, never>): unknown;
+  "schematic.run_erc"(options: {
+    "severities"?: {
+      "lone_global_label"?: ("ignore" | "warning" | "error");
+    };
+  }): unknown;
   "schematic.set_bus"(options: {
     "dry_run"?: boolean;
     "expected_revision": number;

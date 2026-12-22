@@ -393,7 +393,16 @@ impl NetNamesWork {
                 let end = WireEndpoint::Label(label.id);
                 self.route_marker(label.at, end);
                 self.endpoint_positions.insert(end, label.at);
-                self.contacts.entry((label.at.x_nm, label.at.y_nm)).or_default().push(end);
+                let key = (label.at.x_nm, label.at.y_nm);
+                let contact_len = self.contacts.get(&key).map_or(0, Vec::len);
+                for i in 0..contact_len {
+                    meter.visit().await;
+                    let other = observe(self.contacts[&key][i]);
+                    if matches!(other, WireEndpoint::Terminal(_)) {
+                        self.link(end, other);
+                    }
+                }
+                self.contacts.entry(key).or_default().push(end);
                 self.ensure_node(end);
                 let resolved = contacts.expressions.get(sheet_target, &label.name).into_owned();
                 self.endpoint_names.insert(end, (1, resolved.clone()));

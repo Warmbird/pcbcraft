@@ -69,6 +69,11 @@ fn roles(part: &PartInstance) -> Option<Option<[&str; 2]>> {
     }
 }
 
+/// Whether `project` contains any part declared as a polarized capacitor.
+pub(super) fn has_polarized_capacitors(project: &Project) -> bool {
+    project.components().any(|part| roles(part).is_some())
+}
+
 /// Evaluate declared polarized capacitors against signed DC potentials at their first shared
 /// reference (Earth or a common floating net). Parts with unknown roles, disconnected or ambiguous
 /// terminals, missing DC declarations, peak AC steps, circular references, or no shared reference
