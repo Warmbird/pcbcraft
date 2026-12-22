@@ -514,10 +514,7 @@ fn pad_among<'a>(pointer: Pos2, camera: &Camera, rect: Rect, footprints: impl It
     let mut best: Option<((bool, f32), Hit)> = None;
     for footprint in footprints {
         for (land, mut pad) in lands(&footprint, layer) {
-            let over = land.copper_land_on(layer).is_some_and(|land| {
-                let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
-                egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free)
-            });
+            let over = over_contact(land, layer, pointer, camera, rect);
             let distance = camera.screen(pad.center, rect).distance(pointer);
             let rank = (!over, distance);
             if (over || distance <= SNAP_PX) && best.as_ref().is_none_or(|(nearest, _)| rank < *nearest) {

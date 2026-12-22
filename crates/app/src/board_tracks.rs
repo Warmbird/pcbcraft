@@ -21,7 +21,7 @@ use pcbcraft_engine::{
         setup::{LayerPurpose, Side},
         track::replacements::Replacement,
         track::{DEFAULT_VIA_DIAMETER_NM, DEFAULT_VIA_DRILL_NM, DEFAULT_WIDTH_NM, MAX_PATH_POINTS, Track, Via},
-        view::{BoardTarget, BoardView, CopperLayers},
+        view::{BoardTarget, BoardView, CopperLayers, PadView},
     },
     schematic::Point,
 };
@@ -1313,6 +1313,27 @@ fn grid_target(pointer: Pos2, camera: &Camera, rect: Rect, snap_to_grid: bool) -
     if snap_to_grid && camera.screen(grid, rect).distance(pointer) <= GRID_SNAP_PX { grid } else { camera.unsnapped(pointer, rect) }
 }
 
+/// Whether the pointer is over copper of `pad` on `layer` that a track can join. A castellated pad
+/// has none past the board edge that cuts it.
+fn over_contact(pad: &PadView, layer: Uuid, pointer: Pos2, camera: &Camera, rect: Rect) -> bool {
+    pad.copper_land_on(layer).is_some_and(|land| {
+        let (free, corners) = (camera.unsnapped(pointer, rect), land.bounds_points().map(|corner| camera.screen(corner, rect)));
+        egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free) && pad.contact_covers(layer, free)
+    })
+}
+
+/// Move a snapped pad contact to where a track of `width_nm` can end on that pad. Only a castellated
+/// pad, which the board edge cuts, depends on the width.
+///
+/// # Errors
+/// Says when such a pad has no room for the track and the edge clearance.
+fn fit_pad(view: BoardView<'_>, layer: &str, width_nm: i64, at: Point, contact: Option<&RouteContact>) -> Result<Point, String> {
+    let (Some(RouteContact::Pad { footprint, number, .. }), Ok(layer)) = (contact, Uuid::try_parse(layer)) else { return Ok(at) };
+    let Some(placed) = view.footprints().find(|placed| placed.id == *footprint) else { return Ok(at) };
+    let Some(pad) = placed.pads.iter().find(|pad| pad.number == *number && pad.contact_on(layer) == Some(at)) else { return Ok(at) };
+    view.route_contact(footprint, pad, layer, width_nm).map(|fitted| fitted.unwrap_or(at)).map_err(|error| error.to_string())
+}
+
 /// Resolve the click target for a route. Nearby pads, track ends, circular arc ends and
 /// midpoints on its layer and through vias keep their exact positions. A new route can also
 /// start along the body of a straight track. A snapped pad returns its contact point on
@@ -1331,9 +1352,8 @@ fn route_target(
     let free = camera.unsnapped(pointer, rect);
     let pads = view.footprints().flat_map(|footprint| {
         footprint.pads.into_iter().filter_map(move |pad| {
-            let land = pad.copper_land_on(layer?)?;
-            let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
-            let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
+            pad.copper_land_on(layer?)?;
+            let over = over_contact(&pad, layer?, pointer, camera, rect);
             let center = pad.contact_on(layer?)?;
             let distance = camera.screen(center, rect).distance(pointer);
             (over || distance <= SNAP_PX).then(|| {
@@ -1390,7 +1410,6 @@ fn other_layer_pad_start(
         .iter()
         .filter(|record| record.purpose == LayerPurpose::Copper && record.id != active && !hidden.contains(&record.id.to_string()))
         .collect();
-    let free = camera.unsnapped(pointer, rect);
     let nearest = view
         .footprints()
         .flat_map(|footprint| footprint.pads.into_iter().map(move |pad| (footprint.id.clone(), pad)))
@@ -1399,9 +1418,8 @@ fn other_layer_pad_start(
             let mut distance = None::<f32>;
             let mut layers = Vec::new();
             for &record in &copper {
-                let (Some(land), Some(center)) = (pad.copper_land_on(record.id), pad.contact_on(record.id)) else { continue };
-                let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
-                let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
+                let (Some(_), Some(center)) = (pad.copper_land_on(record.id), pad.contact_on(record.id)) else { continue };
+                let over = over_contact(&pad, record.id, pointer, camera, rect);
                 let near = if over { 0. } else { camera.screen(center, rect).distance(pointer) };
                 if over || near <= SNAP_PX {
                     distance = Some(distance.map_or(near, |best| best.min(near)));
@@ -2069,6 +2087,13 @@ pub(super) fn interact(
             if let Some(pointer) = pointer {
                 let candidate = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (layer, snap_to_grid)).0;
                 let (at, contact) = state.snap_target(candidate, pointer, camera, rect, layer);
+                let at = match fit_pad(view, layer, state.width_nm, at, contact.as_ref()) {
+                    Ok(at) => at,
+                    Err(error) => {
+                        out.error = Some(error);
+                        return out;
+                    }
+                };
                 state.preview_target = Some((at, contact.is_some()));
                 state.last_preview = Some((at, contact.is_some()));
                 if let Some(draft) = &state.draft {
@@ -2104,6 +2129,13 @@ pub(super) fn interact(
             let layer = draft.layer.clone();
             let candidate = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (&layer, snap_to_grid)).0;
             let (at, contact) = state.snap_target(candidate, pointer, camera, rect, &layer);
+            let at = match fit_pad(view, &layer, state.width_nm, at, contact.as_ref()) {
+                Ok(at) => at,
+                Err(error) => {
+                    out.error = Some(error);
+                    return out;
+                }
+            };
             state.preview_target = Some((at, contact.is_some()));
             let bend = state.bend();
             let Some(draft) = &mut state.draft else { return out };
@@ -2137,7 +2169,14 @@ pub(super) fn interact(
             // The menu was opened on the canvas preview. Use the same target and
             // validation as a finishing click before adopting any displacements.
             let candidate = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (layer, snap_to_grid)).0;
-            let (at, _) = state.snap_target(candidate, pointer, camera, rect, layer);
+            let (at, contact) = state.snap_target(candidate, pointer, camera, rect, layer);
+            let at = match fit_pad(view, layer, state.width_nm, at, contact.as_ref()) {
+                Ok(at) => at,
+                Err(error) => {
+                    out.error = Some(error);
+                    return out;
+                }
+            };
             if let Some(draft) = &state.draft
                 && draft.points.last() != Some(&at)
             {
@@ -2180,6 +2219,15 @@ pub(super) fn interact(
         }
         let ((at, contact), _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (layer, snap_to_grid));
         let (at, contact) = state.snap_target((at, contact), pointer, camera, rect, layer);
+        // A new route takes its width from the pad's net first, so `new_draft` places its start.
+        let fitted = if state.draft.is_some() { fit_pad(view, layer, state.width_nm, at, contact.as_ref()) } else { Ok(at) };
+        let at = match fitted {
+            Ok(at) => at,
+            Err(error) => {
+                out.error = Some(error);
+                return out;
+            }
+        };
         match state.draft.take() {
             None => {
                 // A click on a pad with copper only on another layer starts there and makes
@@ -3207,6 +3255,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
             let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
             let (candidate, middle) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (&layer, snap_to_grid));
             let (at, contact) = state.snap_target(candidate, pointer, camera, rect, &layer);
+            let at = fit_pad(view, &layer, state.width_nm, at, contact.as_ref()).unwrap_or(at);
             state.preview_target = Some((at, contact.is_some()));
             state.lined_up = middle.filter(|_| contact.is_none());
             state.last_preview = Some((at, contact.is_some()));
@@ -3489,7 +3538,7 @@ pub(super) fn paint_draft(
             let snap_to_grid = !painter.ctx().input(|input| input.modifiers.ctrl);
             let candidate = route_target(pointer, camera, rect, view, &layer, snap_to_grid, state.draft.is_none());
             let (at, contact) = state.snap_target(candidate, pointer, camera, rect, &layer);
-            (at, contact.is_some())
+            (fit_pad(view, &layer, state.width_nm, at, contact.as_ref()).unwrap_or(at), contact.is_some())
         });
         (pointer, at, contacted)
     });

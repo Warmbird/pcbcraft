@@ -131,6 +131,11 @@ fn barrel_contour(pad: &super::view::PadView) -> Option<Contour> {
 
 fn resolved_lands(pad: &super::view::PadView) -> Vec<(Uuid, Contour)> {
     let Some(CopperLayers::Resolved { layers, .. }) = &pad.copper_layers else { return Vec::new() };
+    if pad.contact.is_some() {
+        // The board edge cuts this pad: only the copper left on the board can be reached.
+        let pieces = |layer| pad.barrel_pieces_on(layer).into_iter().flatten().map(move |piece| (layer, piece.material.contour(pad.center)));
+        return layers.iter().flat_map(|&layer| pieces(layer)).collect();
+    }
     let barrel = barrel_contour(pad);
     layers
         .iter()

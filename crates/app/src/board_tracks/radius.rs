@@ -207,8 +207,16 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         return out;
     }
     let (Some(source), Some(layer), Some(pointer)) = (source, active, response.hover_pos()) else { return out };
-    let point = route_target(pointer, camera, response.rect, view, layer, !ui.input(|i| i.modifiers.ctrl), state.radius.start.is_none()).0;
+    let (at, contact) =
+        route_target(pointer, camera, response.rect, view, layer, !ui.input(|i| i.modifiers.ctrl), state.radius.start.is_none());
     let clicked = response.clicked_by(PointerButton::Primary);
+    let point = match fit_pad(view, layer, state.width_nm, at, contact.as_ref()) {
+        Err(error) if clicked => {
+            out.error = Some(error);
+            return out;
+        }
+        fitted => fitted.unwrap_or(at),
+    };
     let Some((captured, start_layer, start)) = state.radius.start.clone() else {
         if clicked {
             state.radius.start = Some((source, layer.to_owned(), point));

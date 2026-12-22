@@ -180,6 +180,19 @@ fn resolve(view: BoardView<'_>, query: &ClearanceQuery, key: &str, joint: &Joint
     }
 }
 
+/// Move a lane's place on a pad to where a track of `width_nm` can end. Only on a pad that the
+/// board edge cuts does it depend on the width. Refuses such a pad when its copper has no room.
+fn fit_pad(view: BoardView<'_>, joint: &Joint, layer: Uuid, width_nm: i64, resolved: &mut Resolved) -> Result<(), CommandError> {
+    let Joint::Pad(PadJoint { footprint, pad }) = joint else { return Ok(()) };
+    let Some(placed) = view.footprints().find(|candidate| candidate.id == *footprint) else { return Ok(()) };
+    for candidate in placed.pads.iter().filter(|candidate| candidate.number == *pad) {
+        if let Some(at) = view.route_contact(footprint, candidate, layer, width_nm)? {
+            resolved.at = at;
+        }
+    }
+    Ok(())
+}
+
 /// Centre to centre of the two outermost tracks of a bundle whose tracks have these widths and whose
 /// neighbours lie `gaps_nm` apart, in any order. With different widths it is a little more than the
 /// narrowest order of them needs.
@@ -737,11 +750,11 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let query = ClearanceQuery::for_source(source)?;
     let mut lanes: Vec<Lane> = Vec::with_capacity(starts.len());
     for (index, joint) in starts.iter().enumerate() {
-        let start = resolve(view, &query, &format!("starts[{index}]"), joint, layer)?;
+        let mut start = resolve(view, &query, &format!("starts[{index}]"), joint, layer)?;
         if let Some(other) = lanes.iter().position(|lane| lane.start.membership == start.membership) {
             return Err(CommandError::InvalidParams(format!("starts[{other}] and starts[{index}] are both on {}", start.label)));
         }
-        let end = match &ends {
+        let mut end = match &ends {
             Some(ends) => {
                 let key = format!("ends[{index}]");
                 let end = resolve(view, &query, &key, &ends[index], layer)?;
@@ -761,6 +774,10 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 "a {width_nm} nm track for {} is below the board's {} nm minimum track width",
                 start.label, rules.min_track_width_nm
             )));
+        }
+        fit_pad(view, joint, layer, width_nm, &mut start)?;
+        if let (Some(ends), Some(end)) = (&ends, &mut end) {
+            fit_pad(view, &ends[index], layer, width_nm, end)?;
         }
         lanes.push(Lane { start, end, width_nm });
     }

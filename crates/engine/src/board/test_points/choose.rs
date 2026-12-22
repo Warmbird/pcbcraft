@@ -225,7 +225,13 @@ impl Survey {
                     }
                     continue;
                 }
-                let copper = layer.and_then(|layer| pad.copper_land_on(layer));
+                // The board edge can cut a castellated pad; a probe needs the copper that is left.
+                let copper = layer.and_then(|layer| {
+                    let mut pieces = pad.finished_copper_on(layer);
+                    let margin = |copper: &Contour| copper.boundary_margin_nm(pad.center);
+                    pieces.sort_by(|a, b| margin(b).total_cmp(&margin(a)));
+                    pieces.into_iter().next()
+                });
                 let (Some(opening), Some(copper)) = (open(request.side), copper) else {
                     net.refuse(Reason::Covered);
                     continue;
@@ -234,7 +240,7 @@ impl Survey {
                     net.refuse(Reason::SharedNumber);
                     continue;
                 }
-                let (opening, copper) = (opening.contour(), copper.contour());
+                let (opening, copper) = (opening.contour(), copper);
                 let single = footprint.pads.len() == 1;
                 let own = request.purpose == Purpose::Assembly && !single && footprint.bottom == (request.side == Side::Back);
                 let rank = match (single, pad.through_hole) {

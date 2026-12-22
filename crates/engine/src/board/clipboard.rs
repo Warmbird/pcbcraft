@@ -1118,7 +1118,7 @@ impl BoardFragment {
                         let key = format!("{}:{}", footprint.id, pad.number);
                         if let Some(&binding) = remapped.get(&key)
                             && let Some(edge) = outline.bound_edge(&remapped, &key, pad)
-                            && super::track::clip_contact(pad, &stock, edge).is_some()
+                            && super::track::clip_contact(pad, &stock, &outline, edge).is_some()
                         {
                             validated.insert(key, binding);
                         }

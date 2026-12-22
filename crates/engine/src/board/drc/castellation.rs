@@ -1,7 +1,14 @@
 //! Board-local intent is tied to a placement, pad and addressed profile segment.
 //! Moving the outline never discovers a replacement edge implicitly.
 use super::{BoardView, Contour, Outline, Point, Session, Uuid, in_contour};
-use crate::{CommandError, Project, board::view::PadView};
+use crate::{
+    CommandError, Project,
+    board::{
+        class_rules::NetRules,
+        view::{AnalyticLand, ContactPiece, PadView},
+    },
+};
+use pcbcraft_geometry::planar::{Operation, Regions};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -146,6 +153,50 @@ impl BoardView<'_> {
         }
         Ok(any)
     }
+
+    /// Where a track of `width_nm` on `layer` can end on this pad of placement `owner`. A bound
+    /// castellation is cut by the board edge, so its contact must leave the pad net's edge
+    /// clearance beside the track; other pads give [`PadView::contact_on`]. `None` when the pad has
+    /// no contact on the layer.
+    ///
+    /// # Errors
+    /// Refuses a bound castellation whose retained copper has no such point, and unusable rules.
+    pub fn route_contact(self, owner: &str, pad: &PadView, layer: Uuid, width_nm: i64) -> Result<Option<Point>, CommandError> {
+        let nominal = pad.contact_on(layer);
+        let Some(mut pieces) = pad.barrel_pieces_on(layer) else { return Ok(nominal) };
+        let baseline = self.effective_rules();
+        let values = baseline.values;
+        let applied = match (NetRules::new(self, baseline)?, pad.net_membership) {
+            (Some(rules), Some(member)) => rules.resolve(self.project(), &[member])?,
+            _ => None,
+        };
+        let clearance_nm = applied.map_or(values, |policy| policy.hard_values(values)).edge_clearance_nm;
+        let outline = self.outline_edges();
+        let half_nm = width_nm as f64 / 2.;
+        let fits = |at: &Point| outline.allows_copper(&Contour::capsule(*at, *at, half_nm), clearance_nm);
+        if nominal.as_ref().is_some_and(fits) {
+            return Ok(nominal);
+        }
+        // Take away all copper too near a straight edge; what is left holds every possible end. A
+        // bound pad has a straight closed outline, and `fits` still measures any open arc. The
+        // extra nanometre covers rounding the point to whole nanometres.
+        let reach_nm = half_nm + clearance_nm as f64 + 1.;
+        let open = |piece: &ContactPiece| {
+            let copper = piece.material.contour(pad.center);
+            let mut rest = (*piece.material.regions).clone();
+            for edge in outline.edges.iter().filter(|edge| edge.arc.is_none() && edge.measure(&copper).0 <= reach_nm) {
+                let near = Regions::rounded_core(&[[edge.start.x_nm, edge.start.y_nm], [edge.end.x_nm, edge.end.y_nm]], reach_nm).ok()?;
+                rest = rest.boolean(&near, Operation::Difference).ok()?;
+            }
+            AnalyticLand::new(rest).contact_point(pad.center).filter(fits)
+        };
+        pieces.find_map(open).map(Some).ok_or_else(|| {
+            CommandError::InvalidParams(format!(
+                "castellated pad {owner}:{} has no copper inside the board where a {width_nm} nm track can end with the {clearance_nm} nm edge clearance; use a narrower track or a smaller edge clearance",
+                pad.number
+            ))
+        })
+    }
 }
 
 impl Session {
@@ -156,7 +207,7 @@ impl Session {
         let target = project.resolve_board(params["board"].as_str())?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         let outline = view.outline_edges();
-        let stock = outline.closed_material().ok().map(|(stock, _)| crate::board::view::AnalyticLand::new(stock));
+        let stock = outline.closed_material().ok().map(|(stock, _)| AnalyticLand::new(stock));
         let mut bindings = Bindings::new();
         for placement in view.footprints() {
             for pad in placement.pads.iter().filter(|pad| pad.castellated) {
@@ -167,7 +218,7 @@ impl Session {
                 let (binding, edge) = outline
                     .candidate(pad)
                     .ok_or_else(|| CommandError::InvalidParams(format!("Unresolved castellated pad {key}: expected one straight exterior edge.")))?;
-                if stock.as_ref().is_none_or(|stock| super::super::track::clip_contact(pad, stock, edge).is_none()) {
+                if stock.as_ref().is_none_or(|stock| super::super::track::clip_contact(pad, stock, &outline, edge).is_none()) {
                     return Err(CommandError::InvalidParams(format!(
                         "Unresolved castellated pad {key}: no barrel-connected copper remains inside the board outline."
                     )));

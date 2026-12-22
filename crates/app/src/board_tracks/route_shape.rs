@@ -87,6 +87,7 @@ impl State {
         let id = Uuid::parse_str(layer).map_err(|_| "Unknown routing layer.".to_owned())?;
         self.reduced_corners = Default::default();
         let (clearance_nm, via_rules) = self.contact_defaults(view, at, Some(id), false).map_err(|e| e.to_string())?;
+        let at = fit_pad(view, layer, self.width_nm, at, contact.as_ref())?;
         Ok(Draft {
             source,
             mode: self.mode,

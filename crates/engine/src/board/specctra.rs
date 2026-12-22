@@ -14,10 +14,10 @@ use super::{
     fabrication::{Output, file_part},
     setup::{CopperRole, LayerPurpose, Stratum},
     user_artwork::CopperOwner,
-    view::{BoardView, CopperLayers, PadLand},
+    view::{BoardView, CopperLayers, PadLand, PadView},
 };
 use crate::{CommandError, Session, net_classes::Property, schematic::Point};
-use pcbcraft_geometry::planar::Edge;
+use pcbcraft_geometry::planar::{Edge, Regions};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -225,6 +225,45 @@ fn land_shape(land: &PadLand, pin: Point, layer: &str) -> Result<String, &'stati
     }
 }
 
+/// Write the one piece that the board edge leaves of a castellated pad as a polygon relative to its
+/// pin at `pin`. Arcs become chords at most one written step away from them.
+fn cut_shape(material: &Regions, pin: Point, layer: &str) -> Result<String, &'static str> {
+    let boundaries = material.boundaries().map_err(|_| "its outline has a free-form curve")?;
+    let [boundary] = boundaries.as_slice() else { return Err("its copper has several separate regions") };
+    if !boundary.holes.is_empty() {
+        return Err("its copper has an opening");
+    }
+    let mut text = format!("(polygon {} 0", token(layer));
+    for edge in &boundary.outer {
+        let (start, arc) = match *edge {
+            Edge::Line { start_nm } => (start_nm, None),
+            Edge::Arc { start_nm, center_nm, radius_nm, sweep_rad } => (start_nm, Some((center_nm, radius_nm, sweep_rad))),
+        };
+        text.push_str(&format!(" {}", xy(grid(start), pin)));
+        let Some((center, radius, sweep)) = arc else { continue };
+        let step = 2. * (1. - NM_PER_STEP as f64 / radius).clamp(0., 1.).acos();
+        let chords = (sweep.abs() / step).ceil().clamp(1., 4096.) as u32;
+        let from = (start[1] - center[1]).atan2(start[0] - center[0]);
+        for chord in 1..chords {
+            let (sin, cos) = (from + sweep * f64::from(chord) / f64::from(chords)).sin_cos();
+            text.push_str(&format!(" {}", xy(grid([center[0] + radius * cos, center[1] + radius * sin]), pin)));
+        }
+    }
+    text.push(')');
+    Ok(text)
+}
+
+/// Where a track of `width_nm` can end on every one of `layers` of a castellated pad.
+fn cut_pin(view: BoardView<'_>, owner: &str, pad: &PadView, layers: &[Uuid], width_nm: i64) -> Result<Point, String> {
+    for &layer in layers {
+        let at = view.route_contact(owner, pad, layer, width_nm).map_err(|error| error.to_string())?;
+        if let Some(at) = at.filter(|&at| layers.iter().all(|&other| pad.contact_covers(other, at))) {
+            return Ok(at);
+        }
+    }
+    Err("its copper layers have no common point inside the board where a track can end".into())
+}
+
 /// Record that an exported name differs from the board's name for the same object.
 fn renamed(findings: &mut Vec<Value>, object: &str, original: &str, exported: &str) {
     if original != exported {
@@ -388,11 +427,27 @@ impl BoardView<'_> {
                 };
                 let mut shapes = String::new();
                 let mut unsupported = None;
+                // The board edge cuts a bound castellation, usually through its centre, so its pin
+                // and shape are those of the copper that is left.
+                let mut pin_at = pad.center;
+                if pad.contact.is_some() {
+                    let lands: Vec<Uuid> = layers.iter().map(|(id, _)| *id).filter(|id| pad.copper_land_on(*id).is_some()).collect();
+                    match cut_pin(self, &footprint.id, pad, &lands, rules.preferred_track_width_nm) {
+                        Ok(at) => pin_at = at,
+                        Err(reason) if !lands.is_empty() => unsupported = Some(reason),
+                        Err(_) => {}
+                    }
+                }
                 for (id, layer) in layers.iter().filter(|(id, _)| pad_layers.contains(id)) {
                     let Some(land) = pad.copper_land_on(*id) else { continue };
-                    match land_shape(&land, pad.center, layer) {
+                    let shape = match pad.pieces_on(*id) {
+                        Some([piece]) => cut_shape(&piece.material.regions, pin_at, layer),
+                        Some(_) => Err("the board edge cuts its copper into several pieces"),
+                        None => land_shape(&land, pin_at, layer),
+                    };
+                    match shape {
                         Ok(shape) => shapes.push_str(&format!("      (shape {shape})\n")),
-                        Err(reason) => unsupported = Some(reason),
+                        Err(reason) => unsupported = Some(reason.to_owned()),
                     }
                 }
                 if let Some(reason) = unsupported {
@@ -416,7 +471,7 @@ impl BoardView<'_> {
                 let padstack = padstacks.name(format!("pad:{shapes}"), &wanted);
                 let pin = pin_names.allocate(&pad.number, "pad");
                 renamed(&mut findings, "pin", &format!("{component}-{}", pad.number), &format!("{component}-{pin}"));
-                pins.push_str(&format!("      (pin {} {} {})\n", token(&padstack), token(&pin), xy(pad.center, footprint.position)));
+                pins.push_str(&format!("      (pin {} {} {})\n", token(&padstack), token(&pin), xy(pin_at, footprint.position)));
                 if let Some(membership) = pad.net_membership {
                     nets.entry(membership).or_insert_with(|| (pad.net.clone(), Vec::new())).1.push(format!("{component}-{pin}"));
                 }

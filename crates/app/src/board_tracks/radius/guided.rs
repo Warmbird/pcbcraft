@@ -306,7 +306,14 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         return out;
     }
     let Some((captured, _, circle)) = guide.selected.as_ref() else { return out };
-    let (point, contact) = route_target(pointer, camera, response.rect, view, layer, !ui.input(|i| i.modifiers.ctrl), true);
+    let (at, contact) = route_target(pointer, camera, response.rect, view, layer, !ui.input(|i| i.modifiers.ctrl), true);
+    let point = match fit_pad(view, layer, state.width_nm, at, contact.as_ref()) {
+        Err(error) if clicked => {
+            out.error = Some(error);
+            return out;
+        }
+        fitted => fitted.unwrap_or(at),
+    };
     // Validate text here as well as in the settings panel, which may be closed.
     let clearance = if guide.offset.is_some() {
         guide.preserved_clearance(state.width_nm)

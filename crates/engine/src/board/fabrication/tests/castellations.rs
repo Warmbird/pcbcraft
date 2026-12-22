@@ -512,15 +512,12 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
     assert!(view(&moved).fabrication_outputs().is_ok());
 }
 
-#[test]
-fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
+/// A bound module at the origin whose pads 1 and 2, at y = 1.9 and 3.8 mm, are the start of a saved
+/// differential pair, with the left board edge at `edge_x`. Returns the module's ID and the pair.
+fn pair_module(edge_x: i64) -> (Session, String, Uuid) {
     use crate::{
-        ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, ROUTE_PAIR,
-        SET_RULES,
-        board::{
-            definition::basic_components, geometry::Contour, power::resolve_net_membership, rules::Values, setup::LayerPurpose,
-            track::bundle_route::ROUTE_BUNDLE,
-        },
+        ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR,
+        board::{definition::basic_components, power::resolve_net_membership, setup::LayerPurpose},
         nets::{CREATE_PAIR, ClassTarget, PROMOTE, State, new_pair_id},
     };
     let item = module_with_pads(true, |pad| pad.center.y_nm = (pad.center.y_nm / 1_270_000) * 1_900_000);
@@ -572,25 +569,15 @@ fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
         crate::ADD_DRAWING,
         &json!({
             "layer":outline_layer,"closed":true,
-            "points":[{"x_nm":200_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":22_000_000},{"x_nm":200_000,"y_nm":22_000_000}],
+            "points":[{"x_nm":edge_x,"y_nm":0},{"x_nm":20_000_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":22_000_000},{"x_nm":edge_x,"y_nm":22_000_000}],
             "expected_revision":s.revision()
         }),
     )
     .unwrap();
     let board = view(&s).target.board;
     s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
-    let front = copper_layers(&s)[0];
-    let fp = view(&s).footprints().find(|f| f.position == Point { x_nm: 0, y_nm: 0 }).unwrap();
-    let fp_id = fp.id.clone();
-    let pad1 = fp.pads.iter().find(|pad| pad.number == "1").unwrap();
-    let pad2 = fp.pads.iter().find(|pad| pad.number == "2").unwrap();
-    let c1 = pad1.contact_on(front).expect("offset castellation pad 1 has an on-board contact");
-    let c2 = pad2.contact_on(front).expect("offset castellation pad 2 has an on-board contact");
-    assert!(c1.x_nm > 200_000 && c2.x_nm > 200_000, "contacts must lie on retained material: {c1:?} {c2:?}");
-    assert!(pad1.contact_contour_on(front, Some(c1)).unwrap().touches(&Contour::capsule(c1, c1, 0.)));
-    assert!(!pad1.contact_covers(front, pad1.center), "discarded drill center is excluded from route land coverage");
+    let fp_id = view(&s).footprints().find(|f| f.position == Point { x_nm: 0, y_nm: 0 }).unwrap().id;
 
-    // Promote pads 1 and 2 into a differential pair so both bundle and pair routing exercise the offset pads.
     for terminal in ["1", "2"] {
         let rev = s.revision();
         s.apply(PROMOTE, &json!({"anchor":{"symbol":symbols[0].0,"terminal":terminal},"expected_revision":rev})).unwrap();
@@ -619,21 +606,59 @@ fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
     let (pos_net, neg_net) = (net_of(&s, "1"), net_of(&s, "2"));
     let pair = new_pair_id().unwrap();
     s.apply(CREATE_PAIR, &json!({"pair":pair,"name":"CAST_D","positive":pos_net,"negative":neg_net,"expected_revision":s.revision()})).unwrap();
+    (s, fp_id, pair)
+}
 
-    let start_pos = json!({"footprint":fp_id,"pad":"1"});
-    let start_neg = json!({"footprint":fp_id,"pad":"2"});
+/// Route pads 1 and 2 of [`pair_module`] as a bundle and then as a pair under the default rules,
+/// each time without an edge finding. Every end keeps `width_nm / 2` and 0.3 mm from the edge.
+fn route_both_ways(edge_x: i64, width_nm: i64) {
+    use crate::{ROUTE_PAIR, board::track::bundle_route::ROUTE_BUNDLE};
+    let (mut s, module, pair) = pair_module(edge_x);
+    let front = copper_layers(&s)[0];
+    let [first, second] = ["1", "2"].map(|pad| json!({"footprint":module,"pad":pad}));
+    let centerline = [Point { x_nm: 4_000_000, y_nm: 2_850_000 }, Point { x_nm: 10_000_000, y_nm: 2_850_000 }];
+    let bundle = json!({"layer":front,"starts":[first,second],"centerline":centerline,"width_nm":width_nm,"gap_nm":200_000});
+    let coupled = json!({
+        "pair":pair,"layer":front,"centerline":centerline,"width_nm":width_nm,"gap_nm":200_000,"start_positive":first,"start_negative":second
+    });
+    for (command, mut params) in [(ROUTE_BUNDLE, bundle), (ROUTE_PAIR, coupled)] {
+        params["expected_revision"] = json!(s.revision());
+        s.execute(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"));
+        let board = view(&s);
+        let inside = edge_x + 300_000 + width_nm / 2;
+        assert!(!board.tracks().is_empty());
+        assert!(board.tracks().iter().all(|track| track.start.x_nm.min(track.end.x_nm) >= inside), "{command}: {:?}", board.tracks());
+        for pad in board.footprints().find(|f| f.id == module).unwrap().pads.iter().take(2) {
+            let joined = board.tracks().iter().any(|track| [track.start, track.end].into_iter().any(|end| pad.contact_covers(front, end)));
+            assert!(joined, "{command}: a track ends on the copper left of pad {}", pad.number);
+        }
+        let report = board.check_design(Rules::default());
+        assert!(!report.counts.contains_key(&Kind::EdgeClearance), "{command}: {report:?}");
+        s.apply("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn castellated_pads_cut_through_the_hole_centre_route_at_the_default_edge_clearance() {
+    route_both_ways(0, 150_000);
+    // The usual contact is too near the edge for this width, but the copper reaches far enough.
+    route_both_ways(0, 600_000);
+}
+
+#[test]
+fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
+    use crate::{ROUTE_PAIR, board::geometry::Contour};
+    let (mut s, fp_id, pair) = pair_module(200_000);
+    let front = copper_layers(&s)[0];
+    let fp = view(&s).footprints().find(|f| f.position == Point { x_nm: 0, y_nm: 0 }).unwrap();
+    let pad1 = fp.pads.iter().find(|pad| pad.number == "1").unwrap();
+    let pad2 = fp.pads.iter().find(|pad| pad.number == "2").unwrap();
+    let c1 = pad1.contact_on(front).expect("offset castellation pad 1 has an on-board contact");
+    let c2 = pad2.contact_on(front).expect("offset castellation pad 2 has an on-board contact");
+    assert!(c1.x_nm > 200_000 && c2.x_nm > 200_000, "contacts must lie on retained material: {c1:?} {c2:?}");
+    assert!(pad1.contact_contour_on(front, Some(c1)).unwrap().touches(&Contour::capsule(c1, c1, 0.)));
+    assert!(!pad1.contact_covers(front, pad1.center), "discarded drill center is excluded from route land coverage");
     let centerline = [Point { x_nm: 3_000_000, y_nm: 2_850_000 }, Point { x_nm: 10_000_000, y_nm: 2_850_000 }];
-
-    // Under default 300 um edge clearance, routing resolves the on-board contact and enforces ordinary track edge clearance.
-    let bundle_err = s
-        .execute(
-            ROUTE_BUNDLE,
-            &json!({"layer":front,"starts":[start_pos,start_neg],"centerline":centerline,"width_nm":150_000,"gap_nm":200_000,"expected_revision":s.revision()}),
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(bundle_err.contains("edge clearance"), "expected ordinary edge clearance refusal, got: {bundle_err}");
-    assert!(!bundle_err.contains("beside the pad's own point"), "contact must resolve on clipped piece: {bundle_err}");
 
     // An explicit "at" point in the discarded material is rejected by route land resolution.
     let discarded_err = s
@@ -642,44 +667,72 @@ fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
             &json!({
                 "pair":pair,"layer":front,"centerline":centerline,"width_nm":150_000,"gap_nm":200_000,
                 "start_positive":{"footprint":fp_id,"pad":"1","at":{"x_nm":0,"y_nm":1_900_000}},
-                "start_negative":start_neg,"expected_revision":s.revision()
+                "start_negative":{"footprint":fp_id,"pad":"2"},"expected_revision":s.revision()
             }),
         )
         .unwrap_err()
         .to_string();
     assert!(discarded_err.contains("has no copper on this layer"), "{discarded_err}");
+    route_both_ways(200_000, 150_000);
+}
 
-    // With 50 um edge clearance, both bundle routing and pair fan-out succeed from the retained clipped copper
-    // and pass DRC with ordinary track clearance enforced.
-    let tight = Values { edge_clearance_nm: 50_000, min_track_width_nm: 100_000, ..Values::default() };
-    s.apply(SET_RULES, &json!({"board":board,"rules":tight,"expected_revision":s.revision()})).unwrap();
-    let bundle_reply = s
-        .execute(
-            ROUTE_BUNDLE,
-            &json!({"layer":front,"starts":[start_pos,start_neg],"centerline":centerline,"width_nm":100_000,"gap_nm":200_000,"expected_revision":s.revision()}),
-        )
-        .unwrap();
-    assert_eq!(bundle_reply["route_bundle"]["nets"].as_array().unwrap().len(), 2);
-    assert!(!view(&s).tracks().is_empty());
-    assert!(view(&s).tracks().iter().all(|track| track.start.x_nm > 200_000 && track.end.x_nm > 200_000));
-    let bundle_drc = view(&s).check_design(Rules { edge_clearance_nm: 50_000, min_track_width_nm: 100_000, ..Default::default() });
-    assert!(!bundle_drc.counts.contains_key(&Kind::EdgeClearance), "{bundle_drc:?}");
+/// A pad without room is named with the clearance, and nothing is routed.
+#[test]
+fn castellated_pad_without_room_for_the_track_is_refused_by_name() {
+    use crate::{ROUTE_PAIR, board::track::bundle_route::ROUTE_BUNDLE};
+    let (mut s, module, pair) = pair_module(0);
+    let front = copper_layers(&s)[0];
+    let [first, second] = ["1", "2"].map(|pad| json!({"footprint":module,"pad":pad}));
+    let centerline = [Point { x_nm: 4_000_000, y_nm: 2_850_000 }, Point { x_nm: 10_000_000, y_nm: 2_850_000 }];
+    // Half of 1 mm and the 0.3 mm clearance end 0.8 mm inside the edge; the copper ends at 0.75 mm.
+    let bundle = json!({"layer":front,"starts":[first,second],"centerline":centerline,"width_nm":1_000_000,"gap_nm":200_000});
+    let coupled = json!({
+        "pair":pair,"layer":front,"centerline":centerline,"width_nm":1_000_000,"gap_nm":200_000,"start_positive":first,"start_negative":second
+    });
+    for (command, mut params) in [(ROUTE_BUNDLE, bundle), (ROUTE_PAIR, coupled)] {
+        params["expected_revision"] = json!(s.revision());
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains(&format!("castellated pad {module}:1 ")) && error.contains("300000 nm edge clearance"), "{command}: {error}");
+        assert!(view(&s).tracks().is_empty());
+    }
+}
 
-    s.apply("edit.undo", &json!({})).unwrap();
-    let pair_reply = s
-        .execute(
-            ROUTE_PAIR,
-            &json!({
-                "pair":pair,"layer":front,"centerline":centerline,"width_nm":100_000,"gap_nm":200_000,
-                "start_positive":start_pos,"start_negative":start_neg,"expected_revision":s.revision()
-            }),
-        )
-        .unwrap();
-    assert!(!pair_reply["route_pair"]["positive"]["track_ids"].as_array().unwrap().is_empty());
-    assert!(!pair_reply["route_pair"]["negative"]["track_ids"].as_array().unwrap().is_empty());
-    assert!(view(&s).tracks().iter().all(|track| track.start.x_nm > 200_000 && track.end.x_nm > 200_000));
-    let pair_drc = view(&s).check_design(Rules { edge_clearance_nm: 50_000, min_track_width_nm: 100_000, ..Default::default() });
-    assert!(!pair_drc.counts.contains_key(&Kind::EdgeClearance), "{pair_drc:?}");
+/// Pre-route, Specctra and test points read the copper the board edge leaves, not the whole land.
+#[test]
+fn castellated_readers_use_only_the_copper_left_on_the_board() {
+    let (mut s, module, _) = pair_module(0);
+    let front = copper_layers(&s)[0];
+    let board = view(&s);
+    let placed = board.footprints().find(|f| f.id == module).unwrap();
+    for pad in &placed.pads {
+        let copper = pad.finished_copper_on(front);
+        assert_eq!(copper.len(), 1);
+        assert!(copper[0].bounds()[0] >= -1., "{:?}", copper[0].bounds());
+        assert!(copper[0].boundary_margin_nm(pad.center) <= 1., "no probe fits at a centre on the edge");
+        let contact = pad.contact_on(front).unwrap();
+        assert!(copper[0].boundary_margin_nm(contact) > 0.);
+    }
+    let report = crate::board::preroute::evaluate_preroute(board, s.revision(), None).unwrap();
+    assert!(!report.findings.iter().any(|finding| finding.object_ids.iter().any(|id| id.starts_with(&module))), "{:?}", report.findings);
+
+    // Every module pin is a point where a default track can end, with its copper relative to it.
+    let export = board.specctra_dsn().unwrap();
+    assert!(!export.findings.iter().any(|finding| finding["kind"] == "unsupported_pad_shape"), "{:?}", export.findings);
+    let text = &export.file.contents;
+    let pins: Vec<f64> = text
+        .lines()
+        .filter(|line| line.trim_start().starts_with("(pin Round_1500 "))
+        .map(|line| line.trim().trim_end_matches(')').split(' ').nth(3).unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(pins, vec![562.5; 10], "{text}");
+    let shape = text.lines().find(|line| line.contains("(shape (polygon ")).unwrap();
+    let numbers: Vec<f64> = shape.split([' ', ')']).filter_map(|word| word.parse().ok()).skip(1).collect();
+    let (left, right) = numbers.chunks_exact(2).fold((f64::MAX, f64::MIN), |(left, right), at| (left.min(at[0]), right.max(at[0])));
+    assert!(left == -562.5 && (187.3..=187.5).contains(&right), "the polygon runs from the board edge to the end of the pad: {shape}");
+
+    let params = json!({"purpose":"fabrication","side":"top","spacing_nm":100_000,"land_nm":100_000,"expected_revision":s.revision()});
+    s.execute(crate::CHOOSE_TEST_POINTS, &params).unwrap();
+    assert!(view(&s).placement(&module).unwrap().test_points.is_empty(), "a probe at the hole centre has no copper round it");
 }
 
 #[test]

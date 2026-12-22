@@ -165,13 +165,14 @@ struct Member {
 
 /// Resolve one pad parameter to its contact on `layer`, its address and its copper. The address
 /// must identify copper on that layer with the expected membership. A plated barrel without a
-/// layer land uses the contact contour from the clearance query.
+/// layer land uses the contact contour from the clearance query. On a castellated pad the contact
+/// leaves room for a track of `width_nm`.
 fn pad_on_net(
     view: BoardView<'_>,
     query: &ClearanceQuery,
     params: &Value,
     key: &str,
-    layer: Uuid,
+    (layer, width_nm): (Uuid, i64),
     (role, membership, net_name): (&str, usize, &str),
 ) -> Result<(Point, Value, PadContour), CommandError> {
     let input = params.get(key).ok_or_else(|| CommandError::InvalidParams(format!("A {key} pad is required.")))?;
@@ -201,7 +202,9 @@ fn pad_on_net(
         return Err(CommandError::InvalidParams(format!("{key}: pad {number} of {reference} is on {on}, not the pair's {role} net {net_name}")));
     }
     // The copper of this very pad: another one with the same number has its own outline.
-    let at = contact.ok_or_else(|| CommandError::InvalidParams(format!("{key}: pad {number} of {reference} has no copper a track can end on")))?;
+    let at = view
+        .route_contact(footprint_id, pad, layer, width_nm)?
+        .ok_or_else(|| CommandError::InvalidParams(format!("{key}: pad {number} of {reference} has no copper a track can end on")))?;
     Ok((at, params[key].clone(), pad.contact_contour_on(layer, Some(at)).unwrap_or_else(|| object.contour.clone())))
 }
 
@@ -687,9 +690,9 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
     for (role, net, membership, name) in
         [("positive", pair.positive, positive_membership, positive_name), ("negative", pair.negative, negative_membership, negative_name)]
     {
-        let (at, address, land) = pad_on_net(view, &query, params, &format!("start_{role}"), layer, (role, membership, &name))?;
+        let (at, address, land) = pad_on_net(view, &query, params, &format!("start_{role}"), (layer, width_nm), (role, membership, &name))?;
         let end_key = format!("end_{role}");
-        let end = params.get(&end_key).map(|_| pad_on_net(view, &query, params, &end_key, end_layer, (role, membership, &name))).transpose()?;
+        let end = params.get(&end_key).map(|_| pad_on_net(view, &query, params, &end_key, (end_layer, width_nm), (role, membership, &name))).transpose()?;
         let (end, end_land) = end.map(|(at, address, land)| ((at, address), land)).unzip();
         members.push(Member { role, net, name, membership, start: (at, address), end, lands: [Some(land), end_land] });
     }

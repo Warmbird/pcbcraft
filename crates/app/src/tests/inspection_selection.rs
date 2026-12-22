@@ -1087,9 +1087,9 @@ fn routing_ctrl_bypass_does_not_steal_bound_ctrl_shortcuts() {
     assert_eq!(h.state().views.active.board.active_layer, layer_before);
 }
 
-/// Placed castellated pads stay read-only with an explanation in both the inspector and modal.
-#[test]
-fn castellated_placed_pad_properties_are_read_only_in_inspector_and_modal() {
+/// A board in PCB Layout with one resistor whose two castellated pads lie on `y = 0`, 2.54 mm apart
+/// from the origin on, with the top copper active.
+pub(super) fn castellated_board<'a>() -> Harness<'a, PcbApp> {
     use pcbcraft_engine::{
         authoring::{Action, Item, Kind, Primitive, Session as AuthoringSession},
         board::definition::{CopperBinding, PadShape, RectPad},
@@ -1154,7 +1154,13 @@ fn castellated_placed_pad_properties_are_read_only_in_inspector_and_modal() {
     h.query_all_by_label("Fit board").next().unwrap().click();
     h.run();
     click(&mut h, "Activate layer Top");
+    h
+}
 
+/// Placed castellated pads stay read-only with an explanation in both the inspector and modal.
+#[test]
+fn castellated_placed_pad_properties_are_read_only_in_inspector_and_modal() {
+    let mut h = castellated_board();
     let view = h.state().views.active.id();
     h.state_mut().set_selection_filters(view, &json!({"pads":true})).unwrap();
     h.run();

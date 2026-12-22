@@ -820,7 +820,13 @@ pub(super) fn lands_from_footprints<'a>(footprints: impl Iterator<Item = super::
 /// entire pad unresolved, with ordinary DRC and no fabrication exemption. Each retained
 /// planar component is tracked separately so detached lobes cannot connect through removed
 /// material.
-pub(super) fn clip_contact(pad: &super::view::PadView, stock: &super::view::AnalyticLand, edge: usize) -> Option<Box<super::view::Castellation>> {
+pub(super) fn clip_contact(
+    pad: &super::view::PadView,
+    stock: &super::view::AnalyticLand,
+    outline: &super::drc::Outline,
+    edge: usize,
+) -> Option<Box<super::view::Castellation>> {
+    let cut = outline.edges.get(edge).map(|edge| [edge.start, edge.end])?;
     let diameter = pad.drill_nm?;
     let barrel = pcbcraft_geometry::planar::Regions::circle([pad.center.x_nm, pad.center.y_nm], diameter).ok()?;
     let retained_barrel = barrel.boolean(&stock.regions, pcbcraft_geometry::planar::Operation::Intersection).ok()?;
@@ -841,7 +847,7 @@ pub(super) fn clip_contact(pad: &super::view::PadView, stock: &super::view::Anal
         let mut pieces = Vec::new();
         for island in clipped.islands() {
             let gap = island.material_gap_nm(&retained_barrel).ok()??;
-            pieces.push(super::view::ContactPiece { material: super::view::AnalyticLand::new(island), barrel_connected: gap <= 0.0 });
+            pieces.push(super::view::ContactPiece::new(super::view::AnalyticLand::new(island), gap <= 0.0, pad.center, cut));
         }
         if !pieces.iter().any(|piece| piece.barrel_connected) {
             return None;

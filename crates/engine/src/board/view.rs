@@ -123,6 +123,18 @@ pub struct PadView {
 pub(super) struct ContactPiece {
     pub material: AnalyticLand,
     pub barrel_connected: bool,
+    /// Where a track meets this piece: set back from the cut, see [`ContactPiece::new`].
+    contact: Option<Point>,
+}
+
+impl ContactPiece {
+    /// Place the contact straight inside the cut `edge` from the hole, at three quarters of the
+    /// copper's depth there, so a track end has room for the edge clearance on one side and copper
+    /// on the other. Where that spot is bare, use the middle of the piece's largest triangle.
+    pub(super) fn new(material: AnalyticLand, barrel_connected: bool, hole: Point, edge: [Point; 2]) -> Self {
+        let contact = if barrel_connected { material.set_back(hole, edge).or_else(|| material.contact_point(hole)) } else { None };
+        Self { material, barrel_connected, contact }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,6 +206,25 @@ impl AnalyticLand {
         let middle = [0, 1].map(|axis| largest.iter().map(|corner| corner[axis]).sum::<f64>() / 3.);
         let whole = |[x, y]: [f64; 2]| Point { x_nm: x.round() as i64, y_nm: y.round() as i64 };
         std::iter::once(middle).chain(largest).map(whole).find(|point| self.contains_point(preferred, *point))
+    }
+
+    /// The covered point at three quarters of the depth of this copper, measured square to the cut
+    /// `edge` from the foot of `hole` on it. All of this copper is on one side of the edge there.
+    fn set_back(&self, hole: Point, [a, b]: [Point; 2]) -> Option<Point> {
+        let (dx, dy) = (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
+        let length = (dx as f64).hypot(dy as f64);
+        if length == 0. {
+            return None;
+        }
+        let along = ((hole.x_nm - a.x_nm) as f64 * dx as f64 + (hole.y_nm - a.y_nm) as f64 * dy as f64) / (length * length);
+        let foot = [a.x_nm as f64 + along * dx as f64, a.y_nm as f64 + along * dy as f64];
+        let (depth, [nx, ny]) = [[-dy, dx], [dy, -dx]]
+            .into_iter()
+            .filter_map(|normal| Some((self.regions.last_ray_contact_nm(foot, normal).ok()??, normal)))
+            .max_by(|a, b| a.0.total_cmp(&b.0))?;
+        let step = depth * 0.75 / length;
+        let point = Point { x_nm: (foot[0] + nx as f64 * step).round() as i64, y_nm: (foot[1] + ny as f64 * step).round() as i64 };
+        self.contains_point(hole, point).then_some(point)
     }
 
     /// Transform the cached profile about its old anchor. Failure to place or transform it invalidates the preview land.
@@ -360,30 +391,40 @@ impl PadView {
         }
     }
 
-    fn barrel_pieces_on(&self, layer: Uuid) -> Option<impl Iterator<Item = &AnalyticLand>> {
+    /// All pieces of a bound castellation that remain on `layer`; `None` for an unbound pad.
+    pub(super) fn pieces_on(&self, layer: Uuid) -> Option<&[ContactPiece]> {
         let contact = self.contact.as_ref()?;
-        let group = self.contact_group_on(layer)?;
-        let pieces = contact.groups.get(&group)?;
-        Some(pieces.iter().filter(|piece| piece.barrel_connected).map(|piece| &piece.material))
+        contact.groups.get(&self.contact_group_on(layer)?).map(Vec::as_slice)
     }
 
-    /// Where a track on `layer` meets this pad: for an active bound castellation, an on-board
-    /// point on its retained barrel-connected copper (the hole centre when still on-board);
-    /// otherwise the hole of a through-hole pad, or a point on the pad's copper there.
+    /// The retained pieces that the plated barrel joins on `layer`; `None` for an unbound pad.
+    pub(super) fn barrel_pieces_on(&self, layer: Uuid) -> Option<impl Iterator<Item = &ContactPiece>> {
+        Some(self.pieces_on(layer)?.iter().filter(|piece| piece.barrel_connected))
+    }
+
+    /// The copper of this pad's land on `layer` that is on the finished board and conducts to the
+    /// pad: the whole land, or the barrel-connected pieces of a bound castellation. Empty when the
+    /// layer has no land.
+    pub(super) fn finished_copper_on(&self, layer: Uuid) -> Vec<super::geometry::Contour> {
+        let Some(land) = self.copper_land_on(layer) else { return Vec::new() };
+        match self.barrel_pieces_on(layer) {
+            Some(pieces) => pieces.map(|piece| piece.material.contour(self.center)).collect(),
+            None => vec![land.contour()],
+        }
+    }
+
+    /// Where a track on `layer` meets this pad: for an active bound castellation, a point on its
+    /// retained barrel-connected copper, set back from the cut (preferring a piece that covers the
+    /// hole centre). [`BoardView::route_contact`] also checks the edge clearance of a track there.
+    /// For other pads, the hole of a through-hole pad, or a point on the pad's copper there.
     /// A plated barrel remains a contact even when the land is omitted.
     /// Returns `None` if the layer has no copper or no usable contact point.
     pub fn contact_on(&self, layer: Uuid) -> Option<Point> {
         if let Some(pieces) = self.barrel_pieces_on(layer) {
-            let mut fallback = None;
-            for piece in pieces {
-                if piece.contains_point(self.center, self.center) {
-                    return Some(self.center);
-                }
-                if fallback.is_none() {
-                    fallback = piece.contact_point(self.center);
-                }
-            }
-            return fallback;
+            return pieces
+                .filter_map(|piece| Some((!piece.material.contains_point(self.center, self.center), piece.contact?)))
+                .min_by_key(|(bare, _)| *bare)
+                .map(|(_, contact)| contact);
         }
         if self.through_hole {
             let CopperLayers::Resolved { layers, .. } = self.copper_layers.as_ref()? else { return None };
@@ -398,7 +439,7 @@ impl PadView {
     /// (preferring one covering `at`); otherwise the pad's copper land.
     pub(crate) fn contact_contour_on(&self, layer: Uuid, at: Option<Point>) -> Option<super::geometry::Contour> {
         if let Some(pieces) = self.barrel_pieces_on(layer) {
-            let pieces: Vec<_> = pieces.collect();
+            let pieces: Vec<_> = pieces.map(|piece| &piece.material).collect();
             let chosen = at
                 .and_then(|point| pieces.iter().copied().find(|piece| piece.contains_point(self.center, point)))
                 .or_else(|| pieces.iter().copied().find(|piece| piece.contains_point(self.center, self.center)))
@@ -410,9 +451,9 @@ impl PadView {
 
     /// Whether `at` lies on this pad's electrical contact copper on `layer` (clipped to the
     /// retained barrel-connected material for an active bound castellation).
-    pub(crate) fn contact_covers(&self, layer: Uuid, at: Point) -> bool {
+    pub fn contact_covers(&self, layer: Uuid, at: Point) -> bool {
         if let Some(mut pieces) = self.barrel_pieces_on(layer) {
-            return pieces.any(|piece| piece.contains_point(self.center, at));
+            return pieces.any(|piece| piece.material.contains_point(self.center, at));
         }
         self.copper_land_on(layer).is_some_and(|land| land.contour().touches(&super::geometry::Contour::capsule(at, at, 0.)))
     }
@@ -1070,7 +1111,7 @@ impl<'a> BoardView<'a> {
                     if let Some(stock) = stock
                         && let Some(index) = outline.bound_edge(&self.project.board.castellations, &key, placed_pad)
                     {
-                        placed_pad.contact = super::track::clip_contact(placed_pad, stock, index);
+                        placed_pad.contact = super::track::clip_contact(placed_pad, stock, outline, index);
                     }
                 }
             }

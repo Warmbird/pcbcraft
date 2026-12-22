@@ -19,12 +19,11 @@ pub struct ProbeFaces {
 }
 
 /// Whether the solder mask opening of `pad` on `side` reaches its copper there. An opening moved
-/// off the copper leaves nothing to probe. `layer` is the outer copper layer of that side.
+/// off the copper leaves nothing to probe, nor does copper that the board edge cuts off. `layer` is the outer copper layer of that side.
 pub(super) fn exposed(pad: &PadView, side: Side, layer: Option<Uuid>) -> bool {
-    match (pad.solder_mask_opening(side, layer), layer.and_then(|layer| pad.copper_land_on(layer))) {
-        (Some(opening), Some(copper)) => opening.contour().touches(&copper.contour()),
-        _ => false,
-    }
+    let (Some(opening), Some(layer)) = (pad.solder_mask_opening(side, layer), layer) else { return false };
+    let opening = opening.contour();
+    pad.finished_copper_on(layer).iter().any(|copper| opening.touches(copper))
 }
 
 impl<'a> BoardView<'a> {

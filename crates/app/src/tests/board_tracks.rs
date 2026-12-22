@@ -1073,6 +1073,63 @@ fn routing_crosshair_follows_the_mouse_between_grid_points() {
     assert!(tracks(&h).is_empty());
 }
 
+/// The board edge runs through the hole centre of a castellated pad. A click there starts or finishes
+/// a track on the copper left inside, clear of the edge; with no room for the track it is refused.
+#[test]
+fn routes_meet_a_castellated_pad_clear_of_the_board_edge() {
+    use pcbcraft_engine::{ADD_DRAWING, BIND_CASTELLATIONS, SET_RULES, board::setup::LayerPurpose};
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut h = super::inspection_selection::castellated_board();
+    let run = |h: &mut Harness<'_, PcbApp>, command: &str, mut params: serde_json::Value| {
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().run(command, &params);
+        assert_eq!(h.state().message, None, "{command}");
+    };
+    let (board, outline) = {
+        let view = h.state().session.project().unwrap().boards().next().unwrap();
+        (view.target.board, view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id)
+    };
+    let corners = [p(-5_000_000, 0), p(10_000_000, 0), p(10_000_000, 15_000_000), p(-5_000_000, 15_000_000)];
+    run(&mut h, ADD_DRAWING, json!({"layer":outline,"closed":true,"points":corners}));
+    run(&mut h, BIND_CASTELLATIONS, json!({"board":board}));
+    h.state_mut().views.active.camera.center_on(p(1_270_000, 3_000_000));
+    h.run();
+    let width_nm = h.state().session.project().unwrap().boards().next().unwrap().effective_rules().values.preferred_track_width_nm;
+
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, p(0, 0));
+    click_route(&mut h, p(0, 5_080_000));
+    h.key_press(Key::Enter);
+    h.run_steps(100);
+    assert_eq!(h.state().message, None);
+    let started = tracks(&h).len();
+    assert!(started > 0, "the route from pad 1 is placed");
+    click_route(&mut h, p(2_540_000, 5_080_000));
+    click_route(&mut h, p(2_540_000, 0));
+    h.run_steps(100);
+    assert_eq!(h.state().message, None);
+    let placed = tracks(&h);
+    assert!(placed.len() > started, "a click on pad 2 finishes the route");
+    assert!(placed.iter().all(|track| track.start.y_nm.min(track.end.y_nm) >= 300_000 + width_nm / 2), "{placed:?}");
+    let project = h.state().session.project().unwrap();
+    let view = project.boards().next().unwrap();
+    for pad in view.footprints().next().unwrap().pads {
+        assert!(placed.iter().any(|track| [track.start, track.end].into_iter().any(|end| pad.contact_covers(track.layer, end))), "pad {}", pad.number);
+    }
+    let report = serde_json::to_value(view.check_design(Default::default())).unwrap();
+    assert!(!report.to_string().contains("edge_clearance\""), "{report:#}");
+
+    let mut rules = view.effective_rules().values;
+    rules.edge_clearance_nm = 2_000_000;
+    run(&mut h, SET_RULES, json!({"board":board,"rules":rules}));
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, p(0, 0));
+    let message = h.state().message.clone().map(|message| format!("{message:?}")).unwrap_or_default();
+    assert!(message.contains("castellated pad") && message.contains("2000000 nm edge clearance"), "{message}");
+}
+
 /// Near the horizontal line through the pad it can end on, a route's free point moves onto that line,
 /// so the last run enters the pad straight. Ctrl, Snap to grid off and points away from the line leave it alone.
 #[test]

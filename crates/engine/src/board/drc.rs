@@ -478,9 +478,8 @@ pub struct Report {
 /// unique and matches the synchronous stable sort.
 type Key = (Kind, i64, i64, Vec<String>, usize);
 
-/// Count every finding while retaining at most [`Page::retained`] of them: the smallest keys,
-/// or in cursor mode the smallest keys after the cursor. Memory for listed detail is therefore
-/// bounded by [`MAX_RETAINED`] whatever the board's finding count or the requested position.
+/// The worst crossing of another edge by one castellated pad, held until all its layer groups
+/// are measured.
 #[derive(Clone, Debug)]
 struct PendingCrossing {
     name: String,
@@ -490,6 +489,9 @@ struct PendingCrossing {
     limit_nm: i64,
 }
 
+/// Count every finding while retaining at most [`Page::retained`] of them: the smallest keys,
+/// or in cursor mode the smallest keys after the cursor. Memory for listed detail is therefore
+/// bounded by [`MAX_RETAINED`] whatever the board's finding count or the requested position.
 #[derive(Default)]
 struct Findings {
     listed: BTreeMap<Key, Violation>,
