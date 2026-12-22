@@ -1050,10 +1050,7 @@ fn unpromoted_derived_shield_target_promotes_working_registry_and_fences_cleanly
     let before_records = original.net_registry.records.len();
     assert_eq!(before_records, 1, "only the zone's signal net should be promoted before fencing");
     let (mut working, _) = original.with_via_target(&derived_shield).unwrap();
-    assert!(
-        !Arc::ptr_eq(&original.net_registry, &working.net_registry),
-        "unpromoted derived shield anchor must allocate a new working net_registry"
-    );
+    assert!(!Arc::ptr_eq(&original.net_registry, &working.net_registry), "unpromoted derived shield anchor must allocate a new working net_registry");
     assert_eq!(working.net_registry.records.len(), before_records + 1);
     working.board_fill = original.board_fill.clone();
     let working_arc = Arc::new(working);
