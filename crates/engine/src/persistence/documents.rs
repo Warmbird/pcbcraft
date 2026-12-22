@@ -2462,7 +2462,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     }
     if let Some(marker) = board.pad_override_format {
         if !reference_format && !curved_vocabulary && !relations_format {
-            return Err("board.json: pad_override_format is a board format 83–101 record".into());
+            return Err("board.json: pad_override_format is a board format 83–102 record".into());
         }
         if !marker {
             return Err("board.json: pad_override_format must be true when present".into());
@@ -3691,10 +3691,10 @@ fn check_project_field(format: &str, field: &str, required: bool, present: bool)
 fn parse_pinned_symbol(documents: &Documents, path: &str) -> Result<serde_json::Value, String> {
     let bytes = documents.get(path).ok_or_else(|| format!("{path}: missing project document"))?;
     let value = crate::library::parse_symbol_json(bytes).or_else(|error| {
-        refuse_newer_tag(path, bytes, crate::library::SWAP_GROUP_FORMAT)?;
+        refuse_newer_tag(path, bytes, crate::library::SYMBOL_FORMAT_V13)?;
         Err(format!("{path}: {error}"))
     })?;
-    refuse_newer_format(path, value["format"].as_str().unwrap_or_default(), crate::library::SWAP_GROUP_FORMAT)?;
+    refuse_newer_format(path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V13)?;
     Ok(value)
 }
 

@@ -420,7 +420,7 @@ impl BoardView<'_> {
         }
         let spacing = HoleSpacing { hole_to_hole_nm: get(Limit::HoleToHole), hole_to_copper_nm: None };
         if !spacing.is_empty() {
-            let mut drills = holes::HoleCheck::new(self, &geometry, holes::board_holes(self, &spacing), &spacing);
+            let mut drills = holes::HoleCheck::new(self, &geometry, holes::board_holes(self), &spacing);
             while !drills.step(&geometry, 4096, &mut found) {}
         }
         let wanted = |kind: Kind| Limit::found_by(kind).filter(|limit| get(*limit).is_some());
@@ -559,19 +559,17 @@ impl BoardView<'_> {
         if vias().next().is_none() {
             return;
         }
-        let Some(blind) = capabilities.and_then(|vias| vias.blind_buried.as_ref()) else {
+        let Some((capabilities, blind)) = capabilities.and_then(|vias| Some((vias, vias.blind_buried.as_ref()?))) else {
             outcome.leave_open(Limit::BlindVias, "The board has blind or buried vias, and the profile does not say whether they are supported.");
             return;
         };
         let stack: Vec<Uuid> = self.setup().map(|setup| setup.copper_stack().map(|copper| copper.layer).collect()).unwrap_or_default();
-        let index = |layer: Uuid| stack.iter().position(|other| *other == layer).map(|index| index + 1);
-        let micro = capabilities.and_then(|vias| vias.microvia.as_ref()).map_or(&[][..], |microvia| &microvia.permitted_spans);
+        let index = |layer: Uuid| stack.iter().position(|other| *other == layer).and_then(|index| u16::try_from(index + 1).ok());
         for (via, span) in vias() {
-            let ends = (index(span.start()), index(span.end()));
-            let offers = |spans: &[ViaLayerSpan]| {
-                spans.iter().any(|span| (Some(usize::from(span.start_copper_index)), Some(usize::from(span.end_copper_index))) == ends)
-            };
-            if !offers(&blind.permitted_spans) && offers(micro) {
+            let ends = index(span.start())
+                .zip(index(span.end()))
+                .map(|(start_copper_index, end_copper_index)| ViaLayerSpan { start_copper_index, end_copper_index });
+            if ends.is_some_and(|span| capabilities.offers_for_microvias_only(span)) {
                 for limit in [Limit::BlindVias, Limit::BlindSpans, Limit::BlindHole, Limit::BlindLand, Limit::BlindRing] {
                     outcome.leave_open(limit, "Vias between layers the profile offers for microvias only are not compared.");
                 }
@@ -582,7 +580,8 @@ impl BoardView<'_> {
                 push(Limit::BlindVias, "Blind and buried vias are not supported by this profile".to_owned());
                 continue;
             }
-            if let ((Some(start), Some(end)), false) = (ends, offers(&blind.permitted_spans)) {
+            if let Some(span) = ends.filter(|span| !blind.permitted_spans.contains(span)) {
+                let (start, end) = (span.start_copper_index, span.end_copper_index);
                 push(Limit::BlindSpans, format!("Vias between copper layers {start} and {end} are not offered by this profile"));
             }
             for (limit, what, size, least) in [

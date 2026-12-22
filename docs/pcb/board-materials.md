@@ -75,8 +75,9 @@ instead of `via_types`. Review candidate IDs and missing, ambiguous or incompati
 mappings. A failed mapping blocks the entire replacement. **Process JSON**
 (`profile`) checks an independent process. Supplied profiles are compared by
 default; `enforce: true` blocks explicit conflicts for this operation. Unknown
-capabilities and requirements needing confirmation are unverified. No profile
-is attached or changed, and no board rule is imported.
+capabilities and requirements needing confirmation are unverified, and so is a span
+that the profile offers for microvias only. No profile is attached or changed, and
+no board rule is imported.
 
 ### Physical stackup view
 
