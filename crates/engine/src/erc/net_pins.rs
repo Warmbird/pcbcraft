@@ -47,6 +47,7 @@ struct Repeat<'a> {
 }
 
 /// One deduplicated logical terminal on a resolved net.
+#[derive(Clone, Copy)]
 pub(super) struct LogicalPin<'a> {
     part: &'a PartInstance,
     pin_number: &'a str,
@@ -74,6 +75,9 @@ impl LogicalPin<'_> {
 }
 
 type Order = (u64, usize);
+
+/// Where each of the wanted terminals is drawn, with the sheet and symbol it is ordered by.
+type Locations = BTreeMap<Order, Vec<(SheetTarget, u64, no_connect::Appearance)>>;
 
 pub(super) struct Net {
     pub key: String,
