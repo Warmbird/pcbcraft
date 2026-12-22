@@ -719,7 +719,9 @@ fn removed_corner_stub_length_is_included_in_loop_report() {
         let spans = found[0]["track_spans"].as_array().expect("track_spans array");
         assert!(
             spans.iter().any(|span| {
-                span["track"].as_str() == Some(&stub.to_string()) && span["start"] == at(20 * MM - step, 0) && span["end"] == at(20 * MM, step)
+                span["track"].as_str() == Some(&stub.to_string())
+                    && span["start"] == json!(at(20 * MM - step, 0))
+                    && span["end"] == json!(at(20 * MM, step))
             }),
             "removed straight corner stub must appear in track_spans: {found:?}"
         );
