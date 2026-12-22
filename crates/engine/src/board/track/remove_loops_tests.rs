@@ -716,6 +716,13 @@ fn removed_corner_stub_length_is_included_in_loop_report() {
         let found = loops(&report);
         assert_eq!(found.len(), 1, "{report}");
         assert_eq!(ids(&found[0]["tracks"]), BTreeSet::from([leg1, stub, leg2]));
+        let spans = found[0]["track_spans"].as_array().expect("track_spans array");
+        assert!(
+            spans.iter().any(|span| {
+                span["track"].as_str() == Some(&stub.to_string()) && span["start"] == at(20 * MM - step, 0) && span["end"] == at(20 * MM, step)
+            }),
+            "removed straight corner stub must appear in track_spans: {found:?}"
+        );
         assert_eq!(found[0]["arcs"], json!([]));
         let stub_len = (step as f64).hypot(step as f64).round() as i64;
         let expected_len = 2 * (16 * MM - step) + stub_len;

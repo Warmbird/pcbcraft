@@ -333,14 +333,27 @@ impl IslandContext<'_> {
                 }
                 row_subs.entry(track_id).or_default().insert(sub_idx);
             }
-            for (track_id, removed_indices) in row_subs {
+            for (&track_id, removed_indices) in &row_subs {
                 let Some(&local_ti) = straight_local.get(&track_id) else { continue };
                 let Some(sub_pts) = track_sub_edges.get(local_ti) else { continue };
-                row.track_spans.extend(merge_sub_spans(track_id, sub_pts, &removed_indices));
+                row.track_spans.extend(merge_sub_spans(track_id, sub_pts, removed_indices));
                 if removed_indices.len() < sub_pts.len() {
                     let surviving_indices: BTreeSet<usize> =
                         (0..sub_pts.len()).filter(|sub_idx| !removed.get(&local_ti).is_some_and(|subs| subs.contains_key(sub_idx))).collect();
                     row.tail_spans.extend(merge_sub_spans(track_id, sub_pts, &surviving_indices));
+                }
+            }
+            let mut seen_stub = BTreeSet::new();
+            for &track_id in &row.tracks {
+                if row_subs.contains_key(&track_id) || !seen_stub.insert(track_id) {
+                    continue;
+                }
+                let Some(&local_ti) = straight_local.get(&track_id) else { continue };
+                let Some(&ti) = self.island_tracks.get(local_ti) else { continue };
+                if let Some(Strand::Straight(line)) = self.tracks.get(ti)
+                    && line.start != line.end
+                {
+                    row.track_spans.push(TrackSpan { track: track_id, start: line.start, end: line.end });
                 }
             }
             let span_bytes = row.track_spans.len().saturating_add(row.tail_spans.len()).saturating_mul(128);

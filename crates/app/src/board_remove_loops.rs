@@ -35,8 +35,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-/// Shared modal identifier used for `shell::form_dialog_width` and `shell::dialog_rect`.
-pub(super) const DIALOG_ID: &str = "remove_loops_dialog";
+/// Identifier for the non-modal floating Remove Loops review card.
+const DIALOG_ID: &str = "remove_loops_dialog";
 /// Maximum height of the candidate loops list before scrolling.
 const CANDIDATES_HEIGHT: f32 = 256.0;
 /// Fixed virtualized row height for each candidate loop card.
@@ -214,6 +214,8 @@ pub(super) struct Edit {
     preview: Option<Preview>,
     cache: OverlayCache,
     error: Option<String>,
+    /// Last rendered screen rectangle of the floating review card, for uncovered-canvas framing.
+    pub(super) rect: Rect,
 }
 
 impl std::fmt::Debug for Edit {
@@ -392,34 +394,37 @@ fn build_overlay_cache(preview: &Preview, board: BoardView<'_>, unit: Unit) -> O
             }
         }
 
-        // Proposed removed straight spans (or whole tracks if span geometry is absent).
-        if !row.track_spans.is_empty() {
-            for &span in &row.track_spans {
-                let key = canonical_span_key(span.track, span.start, span.end);
+        // Proposed removed straight spans, plus any straight track in `row.tracks` not covered by
+        // `row.track_spans` (such as collapsed corner stubs or reports without span geometry).
+        let mut spanned_tracks = BTreeSet::new();
+        for &span in &row.track_spans {
+            spanned_tracks.insert(span.track);
+            let key = canonical_span_key(span.track, span.start, span.end);
+            if loop_rem_spans.insert(key)
+                && let Some(path) = cached_straight(board, span.track, span.start, span.end)
+            {
+                extend_bounds(&mut lo.bounds, path.min, path.max);
+                if seen_rem_spans.insert(key) {
+                    cache.overview_removed_paths.push(path.clone());
+                }
+                lo.removed_paths.push(path);
+            }
+        }
+        for &id in &row.tracks {
+            if spanned_tracks.contains(&id) {
+                continue;
+            }
+            if let Ok(idx) = board.tracks().binary_search_by_key(&id, |t| t.id) {
+                let track = &board.tracks()[idx];
+                let key = canonical_span_key(id, track.start, track.end);
                 if loop_rem_spans.insert(key)
-                    && let Some(path) = cached_straight(board, span.track, span.start, span.end)
+                    && let Some(path) = cached_straight(board, id, track.start, track.end)
                 {
                     extend_bounds(&mut lo.bounds, path.min, path.max);
                     if seen_rem_spans.insert(key) {
                         cache.overview_removed_paths.push(path.clone());
                     }
                     lo.removed_paths.push(path);
-                }
-            }
-        } else {
-            for &id in &row.tracks {
-                if let Ok(idx) = board.tracks().binary_search_by_key(&id, |t| t.id) {
-                    let track = &board.tracks()[idx];
-                    let key = canonical_span_key(id, track.start, track.end);
-                    if loop_rem_spans.insert(key)
-                        && let Some(path) = cached_straight(board, id, track.start, track.end)
-                    {
-                        extend_bounds(&mut lo.bounds, path.min, path.max);
-                        if seen_rem_spans.insert(key) {
-                            cache.overview_removed_paths.push(path.clone());
-                        }
-                        lo.removed_paths.push(path);
-                    }
                 }
             }
         }
@@ -451,6 +456,10 @@ fn build_overlay_cache(preview: &Preview, board: BoardView<'_>, unit: Unit) -> O
         cache.loops.push(lo);
     }
 
+    let layer_names: BTreeMap<Uuid, String> =
+        board.setup().map(|setup| setup.layers().iter().map(|layer| (layer.id, layer.name.clone())).collect()).unwrap_or_default();
+    let layer_label = |id: Uuid| layer_names.get(&id).map(String::as_str).unwrap_or("unknown layer");
+
     for (&id, reason) in &preview.exclusions {
         let mut paths = Vec::new();
         let mut vias = Vec::new();
@@ -464,7 +473,7 @@ fn build_overlay_cache(preview: &Preview, board: BoardView<'_>, unit: Unit) -> O
                 anchor = path_midpoint(&path);
                 paths.push(path);
             }
-            format!("Track on {} ({len}): {reason}", track.layer)
+            format!("Track on {} ({len}): {reason}", layer_label(track.layer))
         } else if let Ok(idx) = board.arc_tracks().binary_search_by_key(&id, |a| a.id) {
             let arc = &board.arc_tracks()[idx];
             if let Some(path) = cached_arc(board, id) {
@@ -472,7 +481,7 @@ fn build_overlay_cache(preview: &Preview, board: BoardView<'_>, unit: Unit) -> O
                 anchor = path_midpoint(&path);
                 paths.push(path);
             }
-            format!("Arc on {}: {reason}", arc.layer)
+            format!("Arc on {}: {reason}", layer_label(arc.layer))
         } else if let Some(via) = cached_via(board, id) {
             let x = units::label(via.at.x_nm, unit);
             let y = units::label(via.at.y_nm, unit);
@@ -840,6 +849,7 @@ impl PcbApp {
             preview: None,
             cache: OverlayCache::default(),
             error: None,
+            rect: Rect::NOTHING,
         }));
         self.repaint_editors(ctx);
         Ok(())
@@ -940,209 +950,264 @@ impl PcbApp {
         let selected_count = edit.selected.len();
         let can_apply = current && !busy && selected_count > 0;
         let mut actions = DialogActions { action: None, cancel: false };
+        let state = &mut actions;
+        let prev_rect = edit.rect;
+        let viewport = ctx.content_rect();
+        let margin = 12.0;
+        let width = 620.0_f32.min((viewport.width() - 2.0 * margin).max(240.0));
+        let max_height = (viewport.height() - 2.0 * margin).max(160.0);
+        let default_pos = Pos2::new((viewport.right() - width - margin).max(viewport.left() + margin), viewport.top() + 56.0);
+        let mut header_close = false;
 
-        let closing = shell::form_dialog_width(
-            ctx,
-            DIALOG_ID,
-            "Remove Loops",
-            620.0,
-            &mut actions,
-            |ui, state| {
-                let net_scope = match edit.nets.as_ref().and_then(Value::as_array) {
-                    Some(nets) => format!("{} selected net{}", nets.len(), if nets.len() == 1 { "" } else { "s" }),
-                    None => "All nets".to_owned(),
-                };
-                let keep_note =
-                    if edit.keep_tracks.is_empty() { "no keep_tracks set".to_owned() } else { format!("keep_tracks: {}", edit.keep_tracks.len()) };
-                ui.label(format!("Revision {} · {net_scope} · {keep_note}", edit.snapshot.revision()));
-                ui.label(shell::dim(
-                    "Canvas: solid = retained/staying, dashed = proposed removal, solid ring = retained via, dashed × = removed via.",
-                ));
-                if let Some(preview) = &edit.preview {
-                    ui.label(format!(
-                        "Selected: {selected_count} of {eligible} eligible · Split tracks: {} · Removed teardrops: {}",
-                        preview.split_tracks.len(),
-                        preview.removed_teardrops.len(),
-                    ));
-                }
-
-                if !canvas_copper.is_empty() || !edit.keep_tracks.is_empty() || edit.focus.is_some() {
-                    ui.horizontal_wrapped(|ui| {
-                        if !canvas_copper.is_empty()
-                            && controls::named_button(ui, current && !busy, "Use canvas selection as keep_tracks", format!("{scope}:use_selection"))
-                                .clicked()
-                        {
-                            state.action = Some(Action::UseCanvasSelection);
-                        }
-                        if !edit.keep_tracks.is_empty()
-                            && controls::named_button(ui, current && !busy, "Clear keep_tracks", format!("{scope}:clear_keep")).clicked()
-                        {
-                            state.action = Some(Action::ClearKeep);
-                        }
-                        if edit.focus.is_some() && controls::named_button(ui, true, "Show all loops", format!("{scope}:show_all")).clicked() {
-                            state.action = Some(Action::Focus(None));
-                        }
+        let area_response = egui::Area::new(egui::Id::unique(DIALOG_ID))
+            .order(egui::Order::Foreground)
+            .default_pos(default_pos)
+            .movable(true)
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::window(ui.style()).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+                    ui.set_width((width - 32.0).max(200.0));
+                    ui.set_max_height(max_height);
+                    ui.horizontal(|ui| {
+                        ui.strong("Remove Loops");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if controls::named_button(ui, true, "×", format!("{scope}:close")).clicked() {
+                                header_close = true;
+                            }
+                        });
                     });
-                }
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("remove_loops_body")
+                        .max_height((max_height - 104.0).max(120.0))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let net_scope = match edit.nets.as_ref().and_then(Value::as_array) {
+                                Some(nets) => format!("{} selected net{}", nets.len(), if nets.len() == 1 { "" } else { "s" }),
+                                None => "All nets".to_owned(),
+                            };
+                            let keep_note = if edit.keep_tracks.is_empty() {
+                                "no keep_tracks set".to_owned()
+                            } else {
+                                format!("keep_tracks: {}", edit.keep_tracks.len())
+                            };
+                            ui.label(format!("Revision {} · {net_scope} · {keep_note}", edit.snapshot.revision()));
+                            ui.label(shell::dim(
+                                "Canvas: solid = retained/staying, dashed = proposed removal, solid ring = retained via, dashed × = removed via.",
+                            ));
+                            if let Some(preview) = &edit.preview {
+                                ui.label(format!(
+                                    "Selected: {selected_count} of {eligible} eligible · Split tracks: {} · Removed teardrops: {}",
+                                    preview.split_tracks.len(),
+                                    preview.removed_teardrops.len(),
+                                ));
+                            }
 
-                if !current {
-                    ui.label(shell::error(STALE));
-                }
-                if busy {
-                    let status = match edit.pending {
-                        Some((_, PendingKind::Apply)) => "Applying selected loops…",
-                        _ => "Searching for loops…",
-                    };
-                    ui.label(status);
-                    let fraction = edit.queue.progress().map_or(0.0, |progress| progress.completed as f32 / progress.total.max(1) as f32);
-                    controls::progress(ui, "remove_loops", fraction);
-                }
-                if let Some(error) = &edit.error {
-                    ui.label(shell::error(error.as_str()));
-                }
+                            if !canvas_copper.is_empty() || !edit.keep_tracks.is_empty() || edit.focus.is_some() {
+                                ui.horizontal_wrapped(|ui| {
+                                    if !canvas_copper.is_empty()
+                                        && controls::named_button(
+                                            ui,
+                                            current && !busy,
+                                            "Use canvas selection as keep_tracks",
+                                            format!("{scope}:use_selection"),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.action = Some(Action::UseCanvasSelection);
+                                    }
+                                    if !edit.keep_tracks.is_empty()
+                                        && controls::named_button(ui, current && !busy, "Clear keep_tracks", format!("{scope}:clear_keep")).clicked()
+                                    {
+                                        state.action = Some(Action::ClearKeep);
+                                    }
+                                    if edit.focus.is_some()
+                                        && controls::named_button(ui, true, "Show all loops", format!("{scope}:show_all")).clicked()
+                                    {
+                                        state.action = Some(Action::Focus(None));
+                                    }
+                                });
+                            }
 
-                if let Some(preview) = &edit.preview {
-                    ui.add_space(4.0);
-                    if preview.loops.is_empty() {
-                        ui.label("No redundant loops found.");
-                    } else {
-                        egui::ScrollArea::vertical()
-                            .id_salt("remove_loops_candidates")
-                            .max_height(CANDIDATES_HEIGHT)
-                            .auto_shrink([false, true])
-                            .show_rows(ui, LOOP_ROW_HEIGHT, preview.loops.len(), |ui, rows| {
-                                for index in rows {
-                                    let row = &preview.loops[index];
-                                    let net = row.net.as_deref().unwrap_or("No net");
-                                    let focused = edit.focus == Some(Focus::Loop(index));
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(ui.available_width(), LOOP_ROW_HEIGHT),
-                                        egui::Layout::top_down(egui::Align::Min),
-                                        |ui| {
-                                            ui.group(|ui| {
-                                                ui.horizontal(|ui| {
-                                                    if let Some(selection_id) = row.selection {
-                                                        let mut checked = edit.selected.contains(&selection_id);
-                                                        ui.add_enabled_ui(current && !busy, |ui| {
-                                                            if controls::named_checkbox(
-                                                                ui,
-                                                                &mut checked,
-                                                                &format!("Loop {} · {net}", index + 1),
-                                                                format!("{scope}:select:{index}"),
-                                                            )
-                                                            .changed()
-                                                            {
-                                                                if checked {
-                                                                    edit.selected.insert(selection_id);
-                                                                } else {
-                                                                    edit.selected.remove(&selection_id);
+                            if !current {
+                                ui.label(shell::error(STALE));
+                            }
+                            if busy {
+                                let status = match edit.pending {
+                                    Some((_, PendingKind::Apply)) => "Applying selected loops…",
+                                    _ => "Searching for loops…",
+                                };
+                                ui.label(status);
+                                let fraction = edit.queue.progress().map_or(0.0, |progress| progress.completed as f32 / progress.total.max(1) as f32);
+                                controls::progress(ui, "remove_loops", fraction);
+                            }
+                            if let Some(error) = &edit.error {
+                                ui.label(shell::error(error.as_str()));
+                            }
+
+                            if let Some(preview) = &edit.preview {
+                                ui.add_space(4.0);
+                                if preview.loops.is_empty() {
+                                    ui.label("No redundant loops found.");
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("remove_loops_candidates")
+                                        .max_height(CANDIDATES_HEIGHT)
+                                        .auto_shrink([false, true])
+                                        .show_rows(ui, LOOP_ROW_HEIGHT, preview.loops.len(), |ui, rows| {
+                                            for index in rows {
+                                                let row = &preview.loops[index];
+                                                let net = row.net.as_deref().unwrap_or("No net");
+                                                let focused = edit.focus == Some(Focus::Loop(index));
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(ui.available_width(), LOOP_ROW_HEIGHT),
+                                                    egui::Layout::top_down(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.group(|ui| {
+                                                            ui.horizontal(|ui| {
+                                                                if let Some(selection_id) = row.selection {
+                                                                    let mut checked = edit.selected.contains(&selection_id);
+                                                                    ui.add_enabled_ui(current && !busy, |ui| {
+                                                                        if controls::named_checkbox(
+                                                                            ui,
+                                                                            &mut checked,
+                                                                            &format!("Loop {} · {net}", index + 1),
+                                                                            format!("{scope}:select:{index}"),
+                                                                        )
+                                                                        .changed()
+                                                                        {
+                                                                            if checked {
+                                                                                edit.selected.insert(selection_id);
+                                                                            } else {
+                                                                                edit.selected.remove(&selection_id);
+                                                                            }
+                                                                        }
+                                                                    });
+                                                                    let focus_label = if focused { "Showing" } else { "Show on board" };
+                                                                    if controls::named_button(ui, true, focus_label, format!("{scope}:focus:{index}"))
+                                                                        .clicked()
+                                                                    {
+                                                                        state.action = Some(Action::Focus(if focused {
+                                                                            None
+                                                                        } else {
+                                                                            Some(Focus::Loop(index))
+                                                                        }));
+                                                                    }
+                                                                } else if ui
+                                                                    .selectable_label(
+                                                                        focused,
+                                                                        egui::RichText::new(format!("Loop {} · {net}", index + 1)).strong(),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    state.action =
+                                                                        Some(Action::Focus(if focused { None } else { Some(Focus::Loop(index)) }));
                                                                 }
+                                                            });
+                                                            if let Some(selection_id) = row.selection {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(format!("Selection ID: {selection_id}")).monospace(),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                            }
+                                                            let retained_len = units::label(row.retained.length_nm as i64, edit.unit);
+                                                            let removed_len = units::label(row.length_nm as i64, edit.unit);
+                                                            ui.add(
+                                                                egui::Label::new(format!(
+                                                                    "Retained (solid): {retained_len} ({})",
+                                                                    item_summary(
+                                                                        row.retained.tracks.len(),
+                                                                        row.retained.arcs.len(),
+                                                                        row.retained.vias.len()
+                                                                    )
+                                                                ))
+                                                                .truncate(),
+                                                            );
+                                                            ui.add(
+                                                                egui::Label::new(format!(
+                                                                    "Proposed removal (dashed): {removed_len} ({})",
+                                                                    item_summary(row.tracks.len(), row.arcs.len(), row.vias.len())
+                                                                ))
+                                                                .truncate(),
+                                                            );
+                                                            if let Some(reason) = &row.exclusion {
+                                                                ui.add(egui::Label::new(shell::error(format!("Excluded: {reason}"))).truncate());
+                                                            }
+                                                            let has_retained = !row.retained.tracks.is_empty() || !row.retained.arcs.is_empty();
+                                                            let has_alternate = !row.tracks.is_empty() || !row.arcs.is_empty();
+                                                            if has_retained || has_alternate {
+                                                                ui.horizontal(|ui| {
+                                                                    if has_retained
+                                                                        && controls::named_button(
+                                                                            ui,
+                                                                            current && !busy,
+                                                                            "Keep retained path",
+                                                                            format!("{scope}:keep_retained:{index}"),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        state.action = Some(Action::KeepRetained(index));
+                                                                    }
+                                                                    if has_alternate
+                                                                        && controls::named_button(
+                                                                            ui,
+                                                                            current && !busy,
+                                                                            "Keep alternate path",
+                                                                            format!("{scope}:keep_alternate:{index}"),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        state.action = Some(Action::KeepAlternate(index));
+                                                                    }
+                                                                });
                                                             }
                                                         });
-                                                        let focus_label = if focused { "Showing" } else { "Show on board" };
-                                                        if controls::named_button(ui, true, focus_label, format!("{scope}:focus:{index}")).clicked() {
-                                                            state.action = Some(Action::Focus(if focused { None } else { Some(Focus::Loop(index)) }));
-                                                        }
-                                                    } else if ui
-                                                        .selectable_label(
-                                                            focused,
-                                                            egui::RichText::new(format!("Loop {} · {net}", index + 1)).strong(),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        state.action = Some(Action::Focus(if focused { None } else { Some(Focus::Loop(index)) }));
-                                                    }
-                                                });
-                                                if let Some(selection_id) = row.selection {
-                                                    ui.add(
-                                                        egui::Label::new(egui::RichText::new(format!("Selection ID: {selection_id}")).monospace())
-                                                            .truncate(),
-                                                    );
-                                                }
-                                                let retained_len = units::label(row.retained.length_nm as i64, edit.unit);
-                                                let removed_len = units::label(row.length_nm as i64, edit.unit);
-                                                ui.add(
-                                                    egui::Label::new(format!(
-                                                        "Retained (solid): {retained_len} ({})",
-                                                        item_summary(row.retained.tracks.len(), row.retained.arcs.len(), row.retained.vias.len())
-                                                    ))
-                                                    .truncate(),
+                                                    },
                                                 );
-                                                ui.add(
-                                                    egui::Label::new(format!(
-                                                        "Proposed removal (dashed): {removed_len} ({})",
-                                                        item_summary(row.tracks.len(), row.arcs.len(), row.vias.len())
-                                                    ))
-                                                    .truncate(),
-                                                );
-                                                if let Some(reason) = &row.exclusion {
-                                                    ui.add(egui::Label::new(shell::error(format!("Excluded: {reason}"))).truncate());
-                                                }
-                                                let has_retained = !row.retained.tracks.is_empty() || !row.retained.arcs.is_empty();
-                                                let has_alternate = !row.tracks.is_empty() || !row.arcs.is_empty();
-                                                if has_retained || has_alternate {
-                                                    ui.horizontal(|ui| {
-                                                        if has_retained
-                                                            && controls::named_button(
-                                                                ui,
-                                                                current && !busy,
-                                                                "Keep retained path",
-                                                                format!("{scope}:keep_retained:{index}"),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            state.action = Some(Action::KeepRetained(index));
-                                                        }
-                                                        if has_alternate
-                                                            && controls::named_button(
-                                                                ui,
-                                                                current && !busy,
-                                                                "Keep alternate path",
-                                                                format!("{scope}:keep_alternate:{index}"),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            state.action = Some(Action::KeepAlternate(index));
-                                                        }
-                                                    });
-                                                }
-                                            });
-                                        },
-                                    );
+                                            }
+                                        });
                                 }
-                            });
-                    }
 
-                    if !edit.cache.exclusions.is_empty() {
-                        ui.add_space(6.0);
-                        ui.strong(format!("Exclusions ({})", edit.cache.exclusions.len()));
-                        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
-                        egui::ScrollArea::vertical()
-                            .id_salt("remove_loops_exclusions")
-                            .max_height(EXCLUSIONS_HEIGHT)
-                            .auto_shrink([false, true])
-                            .show_rows(ui, row_height, edit.cache.exclusions.len(), |ui, rows| {
-                                for index in rows {
-                                    let excl = &edit.cache.exclusions[index];
-                                    let focused = edit.focus == Some(Focus::Exclusion(index));
-                                    if ui.add(egui::Button::selectable(focused, excl.label.as_str()).truncate()).on_hover_text(&excl.label).clicked()
-                                    {
-                                        state.action = Some(Action::Focus(if focused { None } else { Some(Focus::Exclusion(index)) }));
-                                    }
+                                if !edit.cache.exclusions.is_empty() {
+                                    ui.add_space(6.0);
+                                    ui.strong(format!("Exclusions ({})", edit.cache.exclusions.len()));
+                                    let row_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("remove_loops_exclusions")
+                                        .max_height(EXCLUSIONS_HEIGHT)
+                                        .auto_shrink([false, true])
+                                        .show_rows(ui, row_height, edit.cache.exclusions.len(), |ui, rows| {
+                                            for index in rows {
+                                                let excl = &edit.cache.exclusions[index];
+                                                let focused = edit.focus == Some(Focus::Exclusion(index));
+                                                if ui
+                                                    .add(egui::Button::selectable(focused, excl.label.as_str()).truncate())
+                                                    .on_hover_text(&excl.label)
+                                                    .clicked()
+                                                {
+                                                    state.action = Some(Action::Focus(if focused { None } else { Some(Focus::Exclusion(index)) }));
+                                                }
+                                            }
+                                        });
                                 }
-                            });
-                    }
-                }
-            },
-            |ui, state| {
-                ui.horizontal(|ui| {
-                    if controls::named_button(ui, can_apply, "Apply", format!("{scope}:apply")).clicked() {
-                        state.action = Some(Action::Apply);
-                    }
-                    state.cancel = controls::named_button(ui, true, "Cancel", dismiss_target.clone()).clicked();
+                            }
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if controls::named_button(ui, can_apply, "Apply", format!("{scope}:apply")).clicked() {
+                            state.action = Some(Action::Apply);
+                        }
+                        state.cancel = controls::named_button(ui, true, "Cancel", dismiss_target.clone()).clicked();
+                    });
                 });
-            },
-        );
+            });
+        edit.rect = area_response.response.rect;
+        if edit.rect != prev_rect {
+            ctx.request_repaint();
+        }
+        let closing = header_close || ctx.input(|input| input.key_pressed(egui::Key::Escape));
 
         // Even on the frame Apply finishes, dismissal wins over publication.
         if closing || actions.cancel {

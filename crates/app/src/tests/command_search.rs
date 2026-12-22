@@ -659,6 +659,8 @@ fn command_search_remove_loops_reviews_selects_cancels_and_applies_with_undo() {
     assert!(h.query_all_by_label_contains("Retained (solid):").next().is_some());
     assert!(h.query_all_by_label_contains("Proposed removal (dashed):").next().is_some());
     assert!(h.query_all_by_label_contains("locked track").next().is_some(), "protected copper exclusions must be shown");
+    assert!(h.query_all_by_label_contains("Track on Top (").next().is_some(), "exclusion rows must show human-readable layer names");
+    assert!(h.query_all_by_label_contains(&top).next().is_none(), "exclusion rows must not expose raw layer UUIDs");
     assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
     {
         let Dialog::RemoveLoops(edit) = &h.state().dialog else { panic!("Remove Loops dialog is open") };
@@ -858,24 +860,48 @@ fn command_search_remove_loops_focuses_offscreen_ambiguous_loop_and_keeps_dialog
     h.run();
     wait_for_label(&mut h, "Selected: 0 of 0 eligible");
 
-    // Clicking the board outside the dialog must not dismiss the review.
-    let dialog_rect = pcbcraft_chrome::shell::dialog_rect(&h.ctx, "remove_loops_dialog").expect("dialog rect recorded");
-    let outside = egui::pos2((dialog_rect.left() * 0.5).max(10.0), (dialog_rect.top() * 0.5).max(10.0));
-    h.input_mut().events.push(egui::Event::PointerMoved(outside));
-    h.input_mut().events.push(egui::Event::PointerButton {
-        pos: outside,
-        button: egui::PointerButton::Primary,
-        pressed: true,
-        modifiers: egui::Modifiers::NONE,
-    });
-    h.input_mut().events.push(egui::Event::PointerButton {
-        pos: outside,
-        button: egui::PointerButton::Primary,
-        pressed: false,
+    // Clicking, zooming, and panning the uncovered board must work and keep the review open.
+    let dialog_rect = {
+        let Dialog::RemoveLoops(edit) = &h.state().dialog else { panic!("Remove Loops dialog is open") };
+        assert!(edit.rect.is_positive(), "floating review card rect recorded");
+        edit.rect
+    };
+    let outside = egui::pos2((dialog_rect.left() * 0.5).max(120.0), full_rect.center().y);
+    h.hover_at(outside);
+    h.run();
+    h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::RemoveLoops(_)), "clicking the board must not discard the review");
+
+    let zoom_before = h.state().views.active.camera.zoom();
+    h.hover_at(outside);
+    h.event(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 2.0),
+        phase: egui::TouchPhase::Move,
         modifiers: egui::Modifiers::NONE,
     });
     h.run();
-    assert!(matches!(h.state().dialog, Dialog::RemoveLoops(_)), "clicking the board must not discard the review");
+    assert!(
+        (h.state().views.active.camera.zoom() - zoom_before).abs() > 1e-4,
+        "wheel zoom on uncovered board canvas must work while Remove Loops is open"
+    );
+    assert!(matches!(h.state().dialog, Dialog::RemoveLoops(_)), "zooming the board must keep the review open");
+
+    let origin_before = h.state().views.active.camera.screen(Point { x_nm: 0, y_nm: 0 }, full_rect);
+    let drag_end = outside + egui::vec2(60.0, 40.0);
+    h.hover_at(outside);
+    h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.run();
+    h.hover_at(drag_end);
+    h.run();
+    h.event(egui::Event::PointerButton { pos: drag_end, button: egui::PointerButton::Middle, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run();
+    let origin_after = h.state().views.active.camera.screen(Point { x_nm: 0, y_nm: 0 }, full_rect);
+    assert!(origin_after.distance(origin_before) > 10.0, "middle-drag panning on uncovered board canvas must work while Remove Loops is open");
+    assert!(matches!(h.state().dialog, Dialog::RemoveLoops(_)), "panning the board must keep the review open");
 
     let (all_ret, all_rem, _, _) = {
         let Dialog::RemoveLoops(edit) = &h.state().dialog else { panic!("Remove Loops dialog is open") };
@@ -948,6 +974,58 @@ fn command_search_remove_loops_deduplicates_shared_retained_route_in_overlay() {
         let (retained_painted, removed_painted, _, _) = edit.visible_counts(board, &BTreeSet::new());
         assert_eq!(retained_painted, 1, "shared retained spine must be de-duplicated to 1 painted segment across all 6 loops");
         assert_eq!(removed_painted, 18, "6 loops * 3 segments each");
+    }
+    h.get_by_label("Cancel").click();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+}
+
+/// A loop whose removal deletes a collapsed straight corner stub includes that stub in the
+/// dashed removal overlay so no segment is deleted without being painted in the preview.
+#[test]
+fn command_search_remove_loops_draws_removed_straight_corner_stub_span() {
+    use pcbcraft_engine::schematic::Point;
+    let mut h = harness();
+    h.set_size(egui::vec2(1400.0, 900.0));
+    h.state_mut().run("project.new", &json!({"create_board": true}));
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": rev}));
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let top = super::board_tracks::layer_named(&h, "Top");
+    let target = h.state().session.project().unwrap().board_target().unwrap().board;
+    let p = |x_nm: i64, y_nm: i64| json!({"x_nm": x_nm, "y_nm": y_nm});
+    let add = |h: &mut Harness<'_, PcbApp>, points: Vec<Value>| {
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board": target, "layer": top, "width_nm": 250_000, "points": points, "expected_revision": rev}),
+        );
+    };
+    let mm = 1_000_000_i64;
+    let step = 250_000_i64 / 4;
+    add(&mut h, vec![p(0, 0), p(20 * mm - step, 0)]);
+    add(&mut h, vec![p(20 * mm - step, 0), p(20 * mm, step)]);
+    add(&mut h, vec![p(20 * mm, step), p(20 * mm, 20 * mm)]);
+    let before_alt: BTreeSet<_> = super::board_tracks::tracks(&h).into_iter().map(|t| t.id).collect();
+    add(&mut h, vec![p(4 * mm, 0), p(4 * mm, 16 * mm), p(20 * mm, 16 * mm)]);
+    let alt: Vec<_> = super::board_tracks::tracks(&h).into_iter().map(|t| t.id).filter(|id| !before_alt.contains(id)).collect();
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::SET_COPPER_LOCKED, &json!({"board": target, "tracks": alt, "locked": true, "expected_revision": rev}));
+    h.run();
+
+    search(&mut h, &format!("{} {}", pcbcraft_engine::REMOVE_LOOPS, json!({"keep_tracks": alt})));
+    h.key_press(Key::Enter);
+    h.run();
+    wait_for_label(&mut h, "Selected: 0 of 1 eligible");
+
+    let canon = |(a, b): (Point, Point)| if (a.x_nm, a.y_nm) <= (b.x_nm, b.y_nm) { (a, b) } else { (b, a) };
+    let stub_seg = canon((Point { x_nm: 20 * mm - step, y_nm: 0 }, Point { x_nm: 20 * mm, y_nm: step }));
+    {
+        let Dialog::RemoveLoops(edit) = &h.state().dialog else { panic!("Remove Loops dialog is open") };
+        let removed: Vec<_> = edit.removed_span_segments(&BTreeSet::new()).into_iter().map(canon).collect();
+        assert!(removed.contains(&stub_seg), "dashed overlay must include the removed straight corner stub: {removed:?}");
     }
     h.get_by_label("Cancel").click();
     h.run();
