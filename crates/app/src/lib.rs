@@ -1384,7 +1384,7 @@ impl PcbApp {
 
     /// The live agent source for an edit starting on this call, if any: either the currently
     /// dispatching MCP/Assistant request or an active frame of queued `ui.*` synthetic input.
-    pub(super) fn current_edit_source(&self) -> Option<pcbcraft_engine::edits::EditSource> {
+    fn current_edit_source(&self) -> Option<pcbcraft_engine::edits::EditSource> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.live_edit_source.or_else(|| self.active_ui_edit_source())

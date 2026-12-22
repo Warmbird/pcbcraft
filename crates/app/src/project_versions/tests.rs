@@ -229,7 +229,7 @@ fn a_refused_restore_keeps_the_running_one() {
     };
     let (release, prepared) = stalled(&h);
     let path = h.state().versions_source().unwrap();
-    let restoring = Restoring { id: 1, commit: commits[0].clone(), prepared };
+    let restoring = Restoring { id: 1, commit: commits[0].clone(), source: None, prepared };
     let project = h.state().session.project().unwrap().id();
     let edit = Edit {
         tab: Tab::Git,

@@ -9344,7 +9344,7 @@ impl HistoryEntry {
     fn project(&self) -> Option<&Arc<Project>> {
         match self {
             Self::Project { snapshot, .. } => snapshot.as_ref(),
-            Self::Local(_) => None,
+            Self::Local { .. } => None,
         }
     }
 
@@ -9361,7 +9361,7 @@ impl HistoryEntry {
                         _ => false,
                     }
             }
-            (Self::Local(a), Self::Local(b)) => Arc::ptr_eq(a, b),
+            (Self::Local { edit: a, label: la }, Self::Local { edit: b, label: lb }) => la == lb && Arc::ptr_eq(a, b),
             _ => false,
         }
     }
