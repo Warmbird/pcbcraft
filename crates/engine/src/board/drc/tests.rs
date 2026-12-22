@@ -250,13 +250,13 @@ fn pinned_via_drill_uses_finished_hole_not_tool_drill_and_floors_hole_minimums()
         "process": "2-layer",
         "version_date": "2026-12-01",
         "provenance": {"document": "Spec", "revision": "r1", "locator": "https://example.invalid/fab"},
-        "units": {"length": "nm", "ratio": "decimal"},
+        "units": {"length": "nm", "ratio": "1"},
         "constraints": {
             "holes": {
                 "min_finished_plated_hole_nm": 200_000,
                 "min_tool_drill_plated_nm": 250_000,
                 "min_finished_unplated_hole_nm": 300_000,
-                "min_tool_drill_unplated_nm": 250_000
+                "min_tool_drill_unplated_nm": 300_000
             }
         }
     });
@@ -294,7 +294,7 @@ fn pinned_floor_contradicting_board_maximum_is_refused_across_paths() {
         "process": "2-layer",
         "version_date": "2026-12-01",
         "provenance": {"document": "Spec", "revision": "r1", "locator": "https://example.invalid/fab"},
-        "units": {"length": "nm", "ratio": "decimal"},
+        "units": {"length": "nm", "ratio": "1"},
         "constraints": {"holes": {"min_via_land_diameter_nm": 700_000}}
     });
     s.apply(crate::SET_FABRICATION_PROFILE, &json!({"expected_revision":s.revision(),"profile":profile_id,"content":profile})).unwrap();
@@ -352,7 +352,7 @@ fn pinned_floor_contradicting_board_maximum_is_refused_across_paths() {
         "process": "2-layer",
         "version_date": "2026-12-01",
         "provenance": {"document": "Spec", "revision": "r2", "locator": "https://example.invalid/fab"},
-        "units": {"length": "nm", "ratio": "decimal"},
+        "units": {"length": "nm", "ratio": "1"},
         "constraints": {"holes": {"min_annular_ring_nm": 160_000}}
     });
     s.apply(crate::SET_FABRICATION_PROFILE, &json!({"expected_revision":s.revision(),"profile":profile_id,"content":ring_profile})).unwrap();
