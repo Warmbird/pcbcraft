@@ -1362,7 +1362,11 @@ fn worker_matches_headless_on_unbaselined_variable_net_names() {
     // Ensure the sheet has paper so sheet parameters can be set via the command path.
     if s.project().unwrap().page().is_none() {
         let rev = s.revision();
-        s.apply(crate::sheets::page::SET, &json!({"sheet":sheet.id(),"size":"A4","expected_revision":rev})).unwrap();
+        s.apply(
+            crate::sheets::page::SET_PAGE,
+            &json!({"sheet":sheet.id(),"paper":"a4","orientation":"landscape","expected_revision":rev}),
+        )
+        .unwrap();
     }
     let rev = s.revision();
     s.apply(crate::parameters::SET, &json!({"scope":"project","name":"RAIL","value":"VCC","expected_revision":rev})).unwrap();
