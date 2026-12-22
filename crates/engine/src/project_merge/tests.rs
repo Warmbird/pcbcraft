@@ -634,6 +634,54 @@ fn deleting_the_last_directives_on_both_sides_omits_the_lists() {
     }
 }
 
+/// The base holds an unaccepted directive with a differential pair and a design rule. Both
+/// copies run Update PCB and each adds its own track. Because directive transfer derives
+/// repeatable identities, the merge succeeds with exactly one pair, one rule, and both tracks.
+#[test]
+fn both_copies_accept_the_same_directive_pair_and_rule() {
+    let seed = edited(&base(), |session| {
+        let second = session.project().unwrap().symbols()[1].id();
+        let third = resistor(session, 2);
+        connect(session, &second, "2", &third, "1");
+        update_board(session);
+    });
+    let (project_id, net_a, net_b) = {
+        let session = open(&seed);
+        let project = session.project().unwrap();
+        let terminals = project.persistent_terminal_nets().unwrap();
+        let components: Vec<_> = project.symbols.iter().map(|s| s.component).collect();
+        (project.id(), terminals[&(components[0], "2".into())], terminals[&(components[1], "2".into())])
+    };
+    let directive = json!({
+        "id": uuid::Uuid::from_u128(11),
+        "net": net_a,
+        "entries": [
+            {"kind": "rule", "property": "clearance_nm", "value_nm": 250_000, "priority": 7},
+            {"kind": "pair", "negative": net_b, "name": "Link", "gap_nm": 150_000}
+        ]
+    });
+    let base_docs = edited(&seed, |session| {
+        apply(session, crate::directives::SET, json!({"project": project_id, "directives": [directive]}));
+    });
+    let ours = edited(&base_docs, |session| {
+        update_board(session);
+        add_track(session, 4_000_000);
+    });
+    let theirs = edited(&base_docs, |session| {
+        update_board(session);
+        add_track(session, 8_000_000);
+    });
+    let merged = merge(&base_docs, &ours, &theirs, None).unwrap();
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(project.differential_pairs().len(), 1);
+    assert_eq!(project.differential_pairs()[0].positive, net_a);
+    assert_eq!(project.differential_pairs()[0].negative, net_b);
+    assert_eq!(project.differential_pairs()[0].name, "Link");
+    assert_eq!(project.design_rules().len(), 1);
+    assert_eq!(project.design_rules()[0].value_nm, 250_000);
+    assert_eq!(project.boards().next().unwrap().tracks().len(), 2);
+}
+
 /// One copy adds a Simulation setup, saved as project format 74, which claims it without a
 /// field; the other adds class thermal settings, saved as format 75 without a setup. The merged
 /// project needs format 75 with `simulation_setup` set, and keeps both edits.

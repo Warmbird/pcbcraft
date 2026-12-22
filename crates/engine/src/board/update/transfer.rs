@@ -8,11 +8,26 @@ use crate::{
     nets::{ClassBinding, Pair},
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 use uuid::Uuid;
+
+/// Derive a repeatable UUID v8 from a fixed domain and stable inputs so two copies accepting
+/// the same directive produce the same rule or pair identity.
+fn derived_uuid(domain: &[u8], update: impl FnOnce(&mut Sha256)) -> Uuid {
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    update(&mut hash);
+    let digest = hash.finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
 
 /// Native and command views share the same messages and exact candidate identities.
 #[derive(Debug, Default, Serialize)]
@@ -67,7 +82,7 @@ impl DirectiveReview {
                         self.membership(next, directive.net, *class);
                     }
                     Entry::Pair { negative, name, gap_nm } => {
-                        self.pair(next, directive.net, *negative, name, *gap_nm)?;
+                        self.pair(next, proposed.board, directive, *negative, name, *gap_nm)?;
                         self.electrical(&mut requested, &mut electrical, "pair", entry);
                     }
                     Entry::Reference { net } => {
@@ -238,7 +253,17 @@ impl DirectiveReview {
         } else if next.design_rules().len() >= design_rules::MAX_RULES {
             self.conflicts.push(format!("{net}: no space for another design rule."));
         } else {
-            let id = crate::fresh_id()?;
+            let candidate = derived_uuid(b"pcbcraft:directive-rule:1\0", |hash| {
+                hash.update(next.id().as_bytes());
+                hash.update(board.as_bytes());
+                hash.update(directive.id.as_bytes());
+                hash.update(net.as_bytes());
+                hash.update(kind.as_str().as_bytes());
+                hash.update(b"\0");
+                hash.update(value_nm.to_le_bytes());
+                hash.update(priority.to_le_bytes());
+            });
+            let id = if next.design_rules().binary_search_by_key(&candidate, |r| r.id).is_ok() { crate::fresh_id()? } else { candidate };
             let name = format!("Schematic {} {}", directive.id, kind.as_str());
             let rule = Rule { id, revision: 1, name, kind, scope, value_nm, priority, enabled: Enabled { live: true, full: true } };
             let rules = Arc::make_mut(&mut next.design_rules);
@@ -267,7 +292,8 @@ impl DirectiveReview {
         }
     }
 
-    fn pair(&mut self, next: &mut Project, positive: Uuid, negative: Uuid, name: &str, gap: i64) -> Result<(), CommandError> {
+    fn pair(&mut self, next: &mut Project, board: Uuid, directive: &Directive, negative: Uuid, name: &str, gap: i64) -> Result<(), CommandError> {
+        let positive = directive.net;
         let members = [positive, negative];
         if let Some(pair) = next.differential_pairs().iter().find(|p| members.contains(&p.positive) || members.contains(&p.negative)) {
             if pair.positive != positive || pair.negative != negative || pair.name != name {
@@ -276,7 +302,16 @@ impl DirectiveReview {
                 self.messages.push(format!("Keep pair {name} {} (+{positive}, −{negative}); target gap {gap} nm.", pair.id));
             }
         } else {
-            let id = crate::nets::new_pair_id()?;
+            let candidate = derived_uuid(b"pcbcraft:directive-pair:1\0", |hash| {
+                hash.update(next.id().as_bytes());
+                hash.update(board.as_bytes());
+                hash.update(directive.id.as_bytes());
+                hash.update(positive.as_bytes());
+                hash.update(negative.as_bytes());
+            });
+            let collision = next.net_registry.record(candidate).is_some()
+                || next.differential_pairs().binary_search_by_key(&candidate, |p| p.id).is_ok();
+            let id = if collision { crate::nets::new_pair_id()? } else { candidate };
             let pairs = Arc::make_mut(&mut Arc::make_mut(&mut next.net_registry).pairs);
             let pair = Pair { id, positive, negative, name: name.into(), state: Default::default() };
             pairs.insert(pairs.partition_point(|p| p.id < id), Arc::new(pair));
