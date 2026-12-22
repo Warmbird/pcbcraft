@@ -782,6 +782,36 @@ fn mcp_batch_marks_annotate_preview_display_only_and_refuses_annotate_apply() {
     assert_eq!(apply["structuredContent"]["error"]["details"]["steps"][0]["error"]["details"]["reason"], "not_allowed_in_batch");
 }
 
+/// The output with each distinct lowercase UUID replaced by `<uuid N>`, numbered by first
+/// appearance. Every other byte is kept, and so is which UUIDs are the same.
+#[cfg(not(target_arch = "wasm32"))]
+fn number_uuids(output: &[u8]) -> String {
+    const LEN: usize = 36;
+    let is_uuid = |text: &[u8]| {
+        text.iter().enumerate().all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => *byte == b'-',
+            _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+        })
+    };
+    let mut seen: Vec<&[u8]> = Vec::new();
+    let mut numbered = Vec::with_capacity(output.len());
+    let mut at = 0;
+    while at < output.len() {
+        if let Some(id) = output.get(at..at + LEN).filter(|text| is_uuid(text)) {
+            let number = seen.iter().position(|known| *known == id).unwrap_or_else(|| {
+                seen.push(id);
+                seen.len() - 1
+            });
+            numbered.extend_from_slice(format!("<uuid {number}>").as_bytes());
+            at += LEN;
+        } else {
+            numbered.push(output[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(numbered).unwrap()
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn batch_timing_is_byte_identical_records_phases_and_steps_and_parses_legacy_records() {
@@ -846,7 +876,8 @@ fn batch_timing_is_byte_identical_records_phases_and_steps_and_parses_legacy_rec
     let mut timed = Vec::new();
     Server::new(Box::new(Headless::with_project(project))).with_timing(sink).serve(Cursor::new(&input), &mut timed).unwrap();
 
-    assert_eq!(timed, untimed, "enabling timing must not alter any byte of batch output");
+    // Each server places its own symbol and gives it a random permanent UUID.
+    assert_eq!(number_uuids(&timed), number_uuids(&untimed), "enabling timing must not alter any other byte of batch output");
 
     let records = captured.lock().unwrap().clone();
     assert_eq!(records.len(), transcript.len());

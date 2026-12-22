@@ -339,8 +339,7 @@ impl Session {
     /// MCP read surface: check the captured scope before resolving its permanent symbol ID.
     pub fn inspect_command_counterparts(&self, source: &Value, expected_revision: u64) -> Result<Value, String> {
         let address = serde_json::from_value::<Address>(source.clone()).map_err(|error| error.to_string())?;
-        let empty =
-            |status: Status| json!({"format":"pcbcraft-counterparts/1","source":source,"status":status,"component":null,"terminals":[],"pads":[]});
+        let empty = |status: Status| json!({"format":"pcbcraft-counterparts/1","source":source,"status":status,"component":null,"terminals":[],"symbol_uuids":[],"pads":[]});
         let common = || {
             if expected_revision != self.revision() {
                 return Err(Status::Stale);

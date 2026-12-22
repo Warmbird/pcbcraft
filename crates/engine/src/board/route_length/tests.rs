@@ -49,7 +49,7 @@ fn nm(value: &Value) -> i64 {
 /// UUID, and measures the same copper as the net's saved identity.
 #[test]
 fn the_report_echoes_a_uuid_net_target() {
-    let (mut session, _, _, _, persistent) = routed_path();
+    let (mut session, _, _, persistent, _) = routed_path();
     let target = derived_uuid_target(&session, &persistent);
     let expected = measure(&mut session, &persistent, None).unwrap()["route_length"].clone();
     session.set_address_mode(crate::identity::AddressMode::UuidOnly);

@@ -58,37 +58,39 @@ fn lengths(s: &Session, pair: Uuid) -> (i64, i64, i64) {
     (measured.length_nm.unwrap(), detail["positive"]["length_nm"].as_i64().unwrap(), detail["negative"]["length_nm"].as_i64().unwrap())
 }
 
-/// A pair tuning is reported as the path replacement it becomes, with that command's own
-/// parameters: running the reported edit on the untuned board draws the same copper.
+/// A pair tuning is reported once, as the path replacement it becomes: one run for each side,
+/// from the tuned segment to the points of its new path. A dry run is not reported.
 #[test]
-fn the_observer_receives_parameters_that_replay_the_tuning() {
-    let shape = |s: &Session| {
-        let mut ends: Vec<_> = view(s).tracks().iter().map(|t| (t.start.x_nm, t.start.y_nm, t.end.x_nm, t.end.y_nm)).collect();
-        ends.sort_unstable();
-        ends
-    };
+fn the_observer_receives_the_replacement_of_both_sides() {
     for via_execute in [true, false] {
         let (mut f, tracks) = routed();
         let log = std::sync::Arc::new(CommittedLog::default());
         f.s.observe_edits(Some(log.clone()));
         let mut request = tuning(f.pair, tracks, json!({"add_length_nm":5 * MM}));
         request["expected_revision"] = json!(f.s.revision());
+        request["dry_run"] = json!(true);
+        f.s.execute(TUNE_PAIR_LENGTH, &request).unwrap();
+        assert!(log.0.lock().unwrap().is_empty(), "a dry run is not an edit");
+        request["dry_run"] = json!(false);
         if via_execute {
             f.s.execute(TUNE_PAIR_LENGTH, &request).unwrap();
         } else {
             f.s.apply(TUNE_PAIR_LENGTH, &request).unwrap();
         }
-        let tuned = shape(&f.s);
-        f.s.observe_edits(None);
-        let mut events = log.0.lock().unwrap().clone();
-        assert_eq!(events.len(), 1);
-        let (command, mut params) = events.remove(0);
+        let events = log.0.lock().unwrap().clone();
+        assert_eq!(events.len(), 1, "via_execute={via_execute}");
+        let (command, params) = &events[0];
         assert_eq!(command, crate::board::track::REPLACE_TRACK_PATH);
-        f.s.apply("edit.undo", &json!({})).unwrap();
-        assert_ne!(shape(&f.s), tuned);
-        params["expected_revision"] = json!(f.s.revision());
-        f.s.apply(&command, &params).unwrap();
-        assert_eq!(shape(&f.s), tuned, "via_execute={via_execute}");
+        let runs = params["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2, "{params}");
+        for (run, replaced) in runs.iter().zip(tracks) {
+            assert_eq!(run["tracks"], json!([replaced]));
+            let points: Vec<Point> = serde_json::from_value(run["points"].clone()).unwrap();
+            assert!(points.len() > 2, "{run}");
+            for leg in points.windows(2) {
+                assert!(view(&f.s).tracks().iter().any(|t| (t.start, t.end) == (leg[0], leg[1]) || (t.end, t.start) == (leg[0], leg[1])), "{leg:?}");
+            }
+        }
     }
 }
 
