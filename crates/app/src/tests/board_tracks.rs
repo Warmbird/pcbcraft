@@ -1079,7 +1079,7 @@ fn routing_crosshair_follows_the_mouse_between_grid_points() {
 fn routes_meet_a_castellated_pad_clear_of_the_board_edge() {
     use pcbcraft_engine::{ADD_DRAWING, BIND_CASTELLATIONS, SET_RULES, board::setup::LayerPurpose};
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
-    let mut h = super::inspection_selection::castellated_board();
+    let mut h = super::inspection_selection::castellated_board_with(true);
     let run = |h: &mut Harness<'_, PcbApp>, command: &str, mut params: serde_json::Value| {
         params["expected_revision"] = json!(h.state().session.revision());
         h.state_mut().run(command, &params);
@@ -1100,17 +1100,13 @@ fn routes_meet_a_castellated_pad_clear_of_the_board_edge() {
     h.run();
     click_route(&mut h, p(0, 0));
     click_route(&mut h, p(0, 5_080_000));
-    h.key_press(Key::Enter);
-    h.run_steps(100);
-    assert_eq!(h.state().message, None);
-    let started = tracks(&h).len();
-    assert!(started > 0, "the route from pad 1 is placed");
     click_route(&mut h, p(2_540_000, 5_080_000));
+    assert!(tracks(&h).is_empty(), "free clicks only fix vertices");
     click_route(&mut h, p(2_540_000, 0));
     h.run_steps(100);
     assert_eq!(h.state().message, None);
     let placed = tracks(&h);
-    assert!(placed.len() > started, "a click on pad 2 finishes the route");
+    assert!(!placed.is_empty(), "a click on pad 2 finishes the route");
     assert!(placed.iter().all(|track| track.start.y_nm.min(track.end.y_nm) >= 300_000 + width_nm / 2), "{placed:?}");
     let project = h.state().session.project().unwrap();
     let view = project.boards().next().unwrap();

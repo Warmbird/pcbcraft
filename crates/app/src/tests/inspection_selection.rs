@@ -1090,6 +1090,11 @@ fn routing_ctrl_bypass_does_not_steal_bound_ctrl_shortcuts() {
 /// A board in PCB Layout with one resistor whose two castellated pads lie on `y = 0`, 2.54 mm apart
 /// from the origin on, with the top copper active.
 pub(crate) fn castellated_board<'a>() -> Harness<'a, PcbApp> {
+    castellated_board_with(false)
+}
+
+/// The castellated board, with both pads on one accepted net when `joined`.
+pub(crate) fn castellated_board_with<'a>(joined: bool) -> Harness<'a, PcbApp> {
     use pcbcraft_engine::{
         authoring::{Action, Item, Kind, Primitive, Session as AuthoringSession},
         board::definition::{CopperBinding, PadShape, RectPad},
@@ -1134,6 +1139,15 @@ pub(crate) fn castellated_board<'a>() -> Harness<'a, PcbApp> {
         .unwrap();
     let revision = h.state().session.revision();
     h.state_mut().run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    if joined {
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::CONNECT_PINS,
+            &json!({"from":{"symbol":symbol,"terminal":"1"},"to":{"symbol":symbol,"terminal":"2"},"expected_revision":revision}),
+        );
+        assert_eq!(h.state().message, None);
+    }
     let component = h.state().session.project().unwrap().components().next().unwrap().id();
     let revision = h.state().session.revision();
     h.state_mut().run(
