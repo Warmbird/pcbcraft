@@ -39,6 +39,9 @@ pub(super) struct Review {
     bridge: bool,
     queue: Queue<RoutingJob>,
     apply_queue: Queue<RoutingApplyJob>,
+    next_id: u64,
+    review_id: Option<u64>,
+    apply_id: Option<u64>,
     preview: Option<Preview>,
     error: Option<String>,
 }
@@ -52,6 +55,9 @@ impl Default for Review {
             bridge: false,
             queue: Queue::default(),
             apply_queue: Queue::default(),
+            next_id: 0,
+            review_id: None,
+            apply_id: None,
             preview: None,
             error: None,
         }
@@ -79,8 +85,12 @@ impl Review {
         let runtime_ms = run.runtime_ms;
         let job = session.routing_job(proposal.clone(), run).map_err(|e| e.to_string())?;
         self.apply_queue.cancel();
+        self.apply_id = None;
+        self.next_id += 1;
+        let id = self.next_id;
+        self.review_id = Some(id);
         self.preview = Some(Preview { proposal, nets, selected: None, runtime_ms, report: None });
-        self.queue.submit(Request { id: 1, job });
+        self.queue.submit(Request { id, job });
         Ok(())
     }
 
@@ -89,30 +99,39 @@ impl Review {
         if self.preview.as_ref().is_some_and(|p| Some(p.proposal.authority().target()) != target || !p.proposal.is_current(session)) {
             self.queue.cancel();
             self.apply_queue.cancel();
+            self.review_id = None;
+            self.apply_id = None;
             self.preview = None;
             self.error = Some("Board changed. Preview again before applying.".into());
         }
     }
 
     /// Render the view-scoped routing review controls and poll background preview/apply jobs.
-    fn controls(&mut self, ui: &mut Ui, session: &Session, target: BoardTarget, view_id: u64) -> ControlAction {
+    fn controls(&mut self, ui: &mut Ui, session: &Session, target: BoardTarget, view_id: u64, enabled: bool) -> ControlAction {
         let scope = format!("routing_review:{view_id}");
         self.invalidate(session, Some(target));
         if let Some(done) = self.queue.poll()
-            && let Some(preview) = &mut self.preview
+            && self.review_id == Some(done.id)
         {
-            match done.report.and_then(|result| result.ok_or_else(|| "Review canceled".to_owned())).and_then(|r| r.map_err(|e| e.to_string())) {
-                Ok(report) => preview.report = Some(report),
-                Err(error) => self.error = Some(error),
+            self.review_id = None;
+            if let Some(preview) = &mut self.preview {
+                match done.report.and_then(|result| result.ok_or_else(|| "Review canceled".to_owned())).and_then(|r| r.map_err(|e| e.to_string())) {
+                    Ok(report) => preview.report = Some(report),
+                    Err(error) => self.error = Some(error),
+                }
             }
         }
         let mut ready_apply = None;
-        if let Some(done) = self.apply_queue.poll()
-            && self.preview.is_some()
+        if enabled
+            && let Some(done) = self.apply_queue.poll()
+            && self.apply_id == Some(done.id)
         {
-            match done.report.and_then(|result| result.ok_or_else(|| "Apply canceled".to_owned())).and_then(|r| r.map_err(|e| e.to_string())) {
-                Ok(prepared) => ready_apply = Some(prepared),
-                Err(error) => self.error = Some(error),
+            self.apply_id = None;
+            if self.preview.is_some() {
+                match done.report.and_then(|result| result.ok_or_else(|| "Apply canceled".to_owned())).and_then(|r| r.map_err(|e| e.to_string())) {
+                    Ok(prepared) => ready_apply = Some(prepared),
+                    Err(error) => self.error = Some(error),
+                }
             }
         }
         if self.busy() {
@@ -160,11 +179,13 @@ impl Review {
             let (tracks, vias) = proposal.items_for_net(&preview.nets[i]);
             ui.label(format!("Showing {} tracks and {} vias", tracks.len(), vias.len()));
         }
-        if let Some(progress) = self.apply_queue.progress().or_else(|| self.queue.progress()) {
+        let apply_progress = self.apply_id.and_then(|id| self.apply_queue.progress_for(id));
+        let review_progress = self.review_id.and_then(|id| self.queue.progress_for(id));
+        if let Some(progress) = apply_progress.or(review_progress) {
             ui.label(format!("{} · {}/{}", progress.stage, progress.completed, progress.total));
         }
         let mut start_apply = false;
-        let applying = self.apply_queue.busy() || ready_apply.is_some();
+        let applying = self.apply_id.is_some() || ready_apply.is_some();
         if let Some(report) = &preview.report
             && let Some(drc) = report.drc()
         {
@@ -204,18 +225,20 @@ impl Review {
         }
         let discard_label = if applying {
             "Cancel apply"
-        } else if self.queue.busy() {
+        } else if self.review_id.is_some() {
             "Cancel review"
         } else {
             "Discard preview"
         };
         // Even on the frame apply preparation finishes, dismissal wins over publication.
         if controls::named_button(ui, true, discard_label, format!("{scope}:discard")).clicked() {
-            self.queue.cancel();
             self.apply_queue.cancel();
+            self.apply_id = None;
             if applying {
                 self.error = Some("Apply canceled".into());
             } else {
+                self.queue.cancel();
+                self.review_id = None;
                 self.preview = None;
                 self.error = None;
             }
@@ -268,7 +291,7 @@ impl PcbApp {
             .vscroll(true)
             .show(ui.ctx(), |ui| {
                 ui.add_enabled_ui(enabled, |ui| {
-                    action = review.controls(ui, &self.session, target, id.0);
+                    action = review.controls(ui, &self.session, target, id.0, enabled);
                 });
             });
         if open && enabled {
@@ -279,7 +302,10 @@ impl PcbApp {
                         match report.prepare_apply(&self.session) {
                             Ok(job) => {
                                 review.error = None;
-                                review.apply_queue.submit(Request { id: 2, job });
+                                review.next_id += 1;
+                                let apply_id = review.next_id;
+                                review.apply_id = Some(apply_id);
+                                review.apply_queue.submit(Request { id: apply_id, job });
                                 ui.ctx().request_repaint();
                             }
                             Err(error) => review.error = Some(error.to_string()),

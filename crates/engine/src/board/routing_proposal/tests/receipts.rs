@@ -388,22 +388,27 @@ fn incremental_review_and_apply_job_support_browser_zones_and_commit() {
     use crate::board::zones::ADD_ZONE;
 
     let mut fixture = routing_fixture();
-    let points = [(-4_000_000, -4_000_000), (16_000_000, -4_000_000), (16_000_000, 4_000_000), (-4_000_000, 4_000_000)]
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let initial = fixture.session.clearance_query(target, 200_000).unwrap();
+    let pad_idx = RoutingProposal::source_index_at(&initial, fixture.front, fixture.pad_a).unwrap();
+    let pad_name = &initial.objects()[pad_idx].name;
+    let net_target = fixture.session.project().unwrap().board_view(target).unwrap().net_class_target_for_copper(pad_name).unwrap().unwrap();
+    let points = [(-9_000_000, -9_000_000), (-5_000_000, -9_000_000), (-5_000_000, -5_000_000), (-9_000_000, -5_000_000)]
         .map(|(x, y)| json!({"x_nm": x, "y_nm": y}));
     fixture
         .session
         .apply(
             ADD_ZONE,
             &json!({
+                "board": fixture.board,
                 "layer": fixture.back,
-                "target": fixture.net_name,
+                "target": net_target,
                 "points": points,
                 "expected_revision": fixture.session.revision(),
             }),
         )
         .unwrap();
 
-    let target = fixture.session.project().unwrap().board_target().unwrap();
     let query = fixture.session.clearance_query(target, 200_000).unwrap();
     let proposal = build_five_track_proposal(&fixture, &query);
     let run = example_run(RoutingJobOutcome::Finished);
