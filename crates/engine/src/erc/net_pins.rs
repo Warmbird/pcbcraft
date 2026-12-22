@@ -9,7 +9,6 @@ use super::{
     undriven_input::{MAX_FINDINGS, MAX_PINS_PER_FINDING},
     waivers::{self, Screen},
 };
-};
 use crate::{
     Project, SheetTarget,
     instances::{ComponentInstance, Instances},
