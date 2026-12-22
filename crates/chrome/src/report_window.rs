@@ -46,6 +46,8 @@ pub fn show<T>(
     let id = Id::unique(id);
     let footer_key = id.with("footer_height");
     let screen = ctx.content_rect();
+    // Leave half of a narrow screen to the canvas, so a finding can be shown beside the report.
+    let size = vec2(DEFAULT_SIZE.x.min(screen.width() / 2.0).max(MIN_SIZE.x), DEFAULT_SIZE.y);
     let (mut close, mut sizing) = (false, false);
     let window = egui::Window::new(format!("{title} report"))
         .id(id)
@@ -56,8 +58,8 @@ pub fn show<T>(
         .enabled(enabled)
         .frame(kit::navigation_popup_frame().inner_margin(0))
         .min_size(MIN_SIZE)
-        .default_size(DEFAULT_SIZE)
-        .default_pos(pos2(screen.right() - DEFAULT_SIZE.x - t.space_24, screen.top() + t.control_height * 6.0))
+        .default_size(size)
+        .default_pos(pos2(screen.right() - size.x - t.space_24, screen.top() + t.control_height * 6.0))
         .show(ctx, |ui| {
             sizing = ui.is_sizing_pass() || !ui.is_visible();
             if ui.is_sizing_pass() {
