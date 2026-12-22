@@ -1457,14 +1457,8 @@ fn long_arc_cut_pour_with_internally_tangent_limit_disk_passes_and_flags_above()
         "direction": "clockwise"
     });
     s.apply(crate::board::arc::SET_ARCS, &json!({"board": board, "expected_revision": s.revision(), "arcs": [arc]})).unwrap();
-    let pts = [
-        [ox, oy],
-        [ox + 160 * MM, oy],
-        [ox + 160 * MM, oy + 80_000],
-        [ox + 100_000, oy + 80_000],
-        [ox + 100_000, oy + 120_000],
-        [ox, oy + 120_000],
-    ];
+    let pts =
+        [[ox, oy], [ox + 160 * MM, oy], [ox + 160 * MM, oy + 80_000], [ox + 100_000, oy + 80_000], [ox + 100_000, oy + 120_000], [ox, oy + 120_000]];
     add_zone(
         &mut s,
         top,

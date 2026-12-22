@@ -302,10 +302,7 @@ fn fixtures() -> Vec<Report> {
         &mut super::mask_tests::report_board(),
         json!({"min_mask_sliver_nm":100_000,"hole_to_hole_nm":500_000,"hole_to_copper_nm":500_000}),
     ));
-    reports.push(report(
-        &mut super::copper_feature_tests::report_board(),
-        json!({"min_connection_width_nm":150_000,"min_copper_sliver_nm":100_000}),
-    ));
+    reports.push(report(&mut super::copper_feature_tests::report_board(), json!({"min_connection_width_nm":150_000,"min_copper_sliver_nm":100_000})));
     // Intentionally missing class: do not ask persistence to save this invalid snapshot.
     let parallel = super::parallel_tests::report_board();
     reports.push(view(&parallel).check_design(Rules::default()));
