@@ -886,10 +886,15 @@ fn drawn_bus_wire_pairs_sheet_pin_with_parent_label_mismatch_undo_and_reopen() {
         s.execute(clipboard::blocks::CAPTURE, &json!({"name":"WholeSheetBus","sheet":parent.id(),"expected_revision":s.revision()})).is_ok()
     );
 
+    let erc_rule = |report: &Value, name: &str| {
+        report["erc_report"]["rules"].as_array().unwrap().iter().find(|r| r["rule"] == name).unwrap().clone()
+    };
+
     // Changing HOST{DP DM} to HOST{DP} on the far end of the drawn bus gives one ERC finding.
     apply(&mut s, SET, json!({"sheet":parent.id(),"id":host_label_id,"name":"HOST{DP}","style":"bus","x_nm":far.x_nm,"y_nm":far.y_nm}));
-    let erc = s.execute("schematic.run_erc", &json!({})).unwrap();
-    let pairing: Vec<_> = erc["hierarchy_pairing"]["findings"]
+    let erc = s.execute(crate::erc::RUN, &json!({})).unwrap();
+    let pairing_rule = erc_rule(&erc, "hierarchy_pairing");
+    let pairing: Vec<_> = pairing_rule["result"]["hierarchy_pairing"]["findings"]
         .as_array()
         .unwrap()
         .iter()
@@ -897,8 +902,8 @@ fn drawn_bus_wire_pairs_sheet_pin_with_parent_label_mismatch_undo_and_reopen() {
         .collect();
     assert_eq!(pairing.len(), 1, "{erc}");
     s.apply("edit.undo", &Value::Null).unwrap();
-    let erc_clean = s.execute("schematic.run_erc", &json!({})).unwrap();
-    assert_eq!(erc_clean["hierarchy_pairing"]["total_findings"], 0, "{erc_clean}");
+    let erc_clean = s.execute(crate::erc::RUN, &json!({})).unwrap();
+    assert_eq!(erc_rule(&erc_clean, "hierarchy_pairing")["total_findings"], 0, "{erc_clean}");
 
     // Deleting the bus breaks HOST pairing and reconciles nets; Undo restores HOST pairing.
     apply(&mut s, buses::DELETE, json!({"sheet":parent.id(),"id":bus_id}));
@@ -917,8 +922,8 @@ fn drawn_bus_wire_pairs_sheet_pin_with_parent_label_mismatch_undo_and_reopen() {
     let unlabeled_graph = s.project().unwrap().electrical_connectivity();
     assert_eq!(unlabeled_graph.net_for(usb_dp).unwrap(), unlabeled_graph.net_for(c_dp).unwrap());
     assert_eq!(unlabeled_graph.net_for(usb_dm).unwrap(), unlabeled_graph.net_for(c_dm).unwrap());
-    let erc_detached = s.execute("schematic.run_erc", &json!({})).unwrap();
-    assert_eq!(erc_detached["hierarchy_pairing"]["total_findings"], 0, "{erc_detached}");
+    let erc_detached = s.execute(crate::erc::RUN, &json!({})).unwrap();
+    assert_eq!(erc_rule(&erc_detached, "hierarchy_pairing")["total_findings"], 0, "{erc_detached}");
 }
 
 /// Drawn buses touching a child bus hierarchical label `USB{DP DM}` take child-local members
@@ -1003,8 +1008,12 @@ fn drawn_bus_from_bus_port_and_sheet_pin_checks_entries_and_dangling() {
     assert!(!parent_dangling.contains(&pin_at), "bus end at bus sheet pin is joined: {parent_dangling:?}");
     assert!(parent_dangling.contains(&parent_far), "open far end stays dangling: {parent_dangling:?}");
 
-    let erc_ok = s.execute("schematic.run_erc", &json!({})).unwrap();
-    assert_eq!(erc_ok["buses"]["total_findings"], 0, "{erc_ok}");
+    let bus_rule = |report: &Value| {
+        report["erc_report"]["rules"].as_array().unwrap().iter().find(|r| r["rule"] == "bus").unwrap().clone()
+    };
+
+    let erc_ok = s.execute(crate::erc::RUN, &json!({})).unwrap();
+    assert_eq!(bus_rule(&erc_ok)["total_findings"], 0, "{erc_ok}");
 
     // An entry on wire XX in the child produces bus_entry_not_member.
     let bad_pin = resistor(&mut s, child, 30 * G);
@@ -1016,13 +1025,16 @@ fn drawn_bus_from_bus_port_and_sheet_pin_checks_entries_and_dangling() {
         DRAW_WIRE,
         json!({"sheet":child.id(),"from":{"x_nm":bad_at.x_nm,"y_nm":-18*G},"to":bad_pin.inspect(),"bends":[]}),
     );
-    let erc_bad = s.execute("schematic.run_erc", &json!({})).unwrap();
-    let rules: Vec<_> = erc_bad["buses"]["findings"].as_array().unwrap().iter().map(|f| f["rule"].as_str().unwrap()).collect();
+    let erc_bad = s.execute(crate::erc::RUN, &json!({})).unwrap();
+    let bad_bus = bus_rule(&erc_bad);
+    let rules: Vec<_> = bad_bus["result"]["bus_check"]["findings"].as_array().unwrap().iter().map(|f| f["rule"].as_str().unwrap()).collect();
     assert_eq!(rules, ["bus_entry_not_member"], "{erc_bad}");
 
     // Adding a conflicting bus net label on the child bus reports bus_label_conflict.
     apply(&mut s, ADD, json!({"sheet":child.id(),"name":"USB{DP DM}","style":"bus","x_nm":child_bus_end.x_nm,"y_nm":child_bus_end.y_nm}));
-    let erc_conflict = s.execute("schematic.run_erc", &json!({})).unwrap();
-    let conflict_rules: Vec<_> = erc_conflict["buses"]["findings"].as_array().unwrap().iter().map(|f| f["rule"].as_str().unwrap()).collect();
+    let erc_conflict = s.execute(crate::erc::RUN, &json!({})).unwrap();
+    let conflict_bus = bus_rule(&erc_conflict);
+    let conflict_rules: Vec<_> =
+        conflict_bus["result"]["bus_check"]["findings"].as_array().unwrap().iter().map(|f| f["rule"].as_str().unwrap()).collect();
     assert!(conflict_rules.contains(&"bus_label_conflict"), "{erc_conflict}");
 }
