@@ -125,7 +125,9 @@ fn preview_matches_real_steps_and_discards_changes_and_tokens() {
             "junction":{"created":0,"changed":0,"deleted":0},
             "no_connect_end":{"created":0,"changed":0,"deleted":0},
             "net":{"created":0,"changed":0,"deleted":0},
-            "pair":{"created":0,"changed":0,"deleted":0}
+            "pair":{"created":0,"changed":0,"deleted":0},
+            "track":{"created":0,"changed":0,"deleted":0},
+            "via":{"created":0,"changed":0,"deleted":0}
         })
     );
     for dry_run in [true, false] {
@@ -849,4 +851,42 @@ fn timed_batch_denials_sum_step_durations_and_preflight_stays_zero() {
     let err = execute_batch_timed(&mut session, &json!({"steps": []}), &mut timings).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidParams);
     assert_eq!(timings, BatchTimings::default());
+}
+
+#[test]
+fn property_edits_batch_into_one_undo_and_preview_by_kind() {
+    use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let point = |x_nm| crate::schematic::Point { x_nm, y_nm: 30_000_000 };
+    route(&mut session, layer, &[point(0), point(2_000_000), point(4_000_000)]).unwrap();
+    let at = crate::schematic::Point { x_nm: 0, y_nm: 40_000_000 };
+    session.execute(crate::ADD_VIA, &json!({"at":at,"expected_revision":session.revision()})).unwrap();
+    let tracks: Vec<_> = view(&session).tracks().iter().map(|track| track.id).collect();
+    let via = view(&session).vias()[0].id;
+    let step = |ids: Value, property: &str, value: Value| json!({"command":SET_PROPERTY,"args":{"ids":ids,"property":property,"value":value}});
+    let before = SnapshotState::capture(&session);
+    let mut params = json!({"dry_run":true,"steps":[
+        step(json!(tracks), "width_nm", json!(400_000)),
+        step(json!([via, tracks[0]]), "locked", json!(true)),
+    ]});
+
+    let preview = execute_batch(&mut session, &params).unwrap().changes.unwrap();
+    before.assert_unchanged(&session);
+    assert_eq!(preview["track"], json!({"created":0,"changed":2,"deleted":0}));
+    assert_eq!(preview["via"], json!({"created":0,"changed":1,"deleted":0}));
+
+    params["dry_run"] = json!(false);
+    assert!(execute_batch(&mut session, &params).unwrap().committed);
+    assert_eq!(session.undo.len(), before.undo + 1);
+    assert!(view(&session).tracks().iter().all(|track| track.width_nm == 400_000));
+    assert!(view(&session).vias()[0].locked);
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_same_content(&before.project, &session.snapshot().unwrap());
+
+    // The second step names a via, which has no width, so the first step is rolled back too.
+    let before = SnapshotState::capture(&session);
+    let failing = json!({"steps":[step(json!(tracks), "width_nm", json!(400_000)), step(json!([via]), "width_nm", json!(400_000))]});
+    assert!(execute_batch(&mut session, &failing).is_err());
+    before.assert_unchanged(&session);
 }

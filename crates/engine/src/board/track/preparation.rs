@@ -38,6 +38,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | crate::board::radius_route::ROUTE_RADIUS
             | crate::board::circular_guide::ROUTE_GUIDE
             | SET_TRACK_WIDTH
+            | SET_PROPERTY
             | SET_VIA_SIZE
             | SET_VIA_SPAN
             | DELETE_TRACKS
@@ -654,6 +655,7 @@ impl CopperEditJob {
             self.command,
             ESCAPE_PADS
                 | REPLACE_TRACK_PATH
+                | SET_PROPERTY
                 | super::straighten::STRAIGHTEN_TRACKS
                 | super::pair_route::ROUTE_PAIR
                 | super::bundle_route::ROUTE_BUNDLE
@@ -1380,6 +1382,7 @@ impl CopperEditJob {
                 | RESHAPE_TRACKS
                 | REPLACE_TRACK_PATH
                 | SET_TRACK_WIDTH
+                | SET_PROPERTY
                 | SET_VIA_SIZE
                 | SET_VIA_SPAN
                 | super::super::via_nets::SET_VIA_NET
