@@ -1089,6 +1089,9 @@ impl BoardFragment {
         if !self.arcs.is_empty() {
             Arc::make_mut(&mut next.board).arcs.sort_by_key(|a| a.id);
         }
+        if nets_reconciled {
+            next.follow_retired_nets(&destination.net_registry);
+        }
         let mut tracks = next.board.tracks.clone();
         let mut vias = next.board.vias.clone();
         super::track::validate(&next, &mut tracks, &mut vias).map_err(invalid)?;

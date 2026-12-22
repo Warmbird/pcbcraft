@@ -59,7 +59,7 @@ impl Project {
     /// removals stay as they are and keep their review findings. Runs inside the edit's
     /// preparation, so the change shares its history step and Undo restores both together.
     /// Leaves the board shared and untouched when nothing refers to a retired identity.
-    pub(super) fn follow_retired_nets(&mut self, before: &Registry) {
+    pub(crate) fn follow_retired_nets(&mut self, before: &Registry) {
         let successors = self.net_registry.retired_successors(before);
         if successors.is_empty() {
             return;

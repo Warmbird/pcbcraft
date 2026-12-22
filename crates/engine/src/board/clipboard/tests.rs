@@ -326,6 +326,100 @@ fn duplicated_circuit_joining_pair_nets_flags_review_in_preview_and_apply() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after_docs);
 }
 
+/// Pasting a duplicated circuit with assigned vias onto an accepted board when the paste merges
+/// their net retargets unlocked pasted vias to the active successor while keeping locked pasted
+/// vias on the retired net, across preview and apply, and Undo restores the earlier project.
+#[test]
+fn duplicated_circuit_joining_nets_retargets_unlocked_pasted_vias_and_keeps_locked() {
+    let mut s = fixture();
+    let probe = BoardFragment::capture(s.project().unwrap(), &all(&s), false).unwrap().to_text().unwrap();
+    s.apply(PASTE, &paste_params(&s, &probe)).unwrap();
+    let copies = &s.project().unwrap().symbols()[2..];
+    let (a, b) = (copies[0].pins()[1], copies[1].pins()[0]);
+    s.apply("edit.undo", &Value::Null).unwrap();
+
+    let mut label_ids = Vec::new();
+    for (name, at) in [("A", a), ("B", b)] {
+        s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}))
+            .unwrap();
+        let (label_id, object_id) = {
+            let label = s.project().unwrap().net_labels().last().unwrap();
+            (label.id, label.object_id())
+        };
+        label_ids.push(label_id);
+        s.apply(crate::nets::PROMOTE, &json!({"anchor":{"net_label":object_id},"expected_revision":s.revision()})).unwrap();
+    }
+    let record_for = |project: &Project, label: u64| {
+        project
+            .net_registry
+            .records
+            .iter()
+            .find(|r| {
+                matches!(r.state, crate::nets::State::Active {}) && r.primary.kind == crate::nets::AnchorKind::Label && r.primary.object == label
+            })
+            .unwrap()
+            .id
+    };
+    let (net_a, net_b) = (record_for(s.project().unwrap(), label_ids[0]), record_for(s.project().unwrap(), label_ids[1]));
+    let review = s.execute(crate::PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap();
+    if let Some(token) = review["board_update_preview"]["plan_token"].as_str() {
+        s.apply(crate::APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":s.revision()})).unwrap();
+    }
+
+    let (project_id, scope) = {
+        let p = s.project().unwrap();
+        (p.id, p.net_scope())
+    };
+    let target_a = json!({"kind":"persistent","project":project_id,"scope":scope,"net":net_a});
+    s.apply(crate::ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":5_000_000},"target":target_a,"expected_revision":s.revision()})).unwrap();
+    let unlocked_via = s.project().unwrap().board.vias.last().unwrap().id;
+    s.apply(crate::ADD_VIA, &json!({"at":{"x_nm":5_000_000,"y_nm":5_000_000},"target":target_a,"expected_revision":s.revision()})).unwrap();
+    let locked_via = s.project().unwrap().board.vias.last().unwrap().id;
+    s.apply(crate::SET_COPPER_LOCKED, &json!({"vias":[locked_via],"locked":true,"expected_revision":s.revision()})).unwrap();
+
+    let before = s.snapshot().unwrap();
+    let text = BoardFragment::capture(&before, &all(&s), false).unwrap().to_text().unwrap();
+    let fragment = BoardFragment::from_text(&text).unwrap();
+    let sheet = before.sheet_target().id();
+    let targets: BTreeMap<_, _> =
+        fragment.circuits().iter().map(|c| (c.source_sheet, SchematicDestination { sheet, at: Point { x_nm: 0, y_nm: 30 * GRID_NM } })).collect();
+    let options = BoardPasteOptions { schematic_targets: targets, ..Default::default() };
+
+    let assert_vias = |project: &Project| {
+        let successor = |id| match &project.net_registry.record(id).unwrap().state {
+            crate::nets::State::Retired { reason: crate::nets::Retirement::Merged, successors, .. } => {
+                assert_eq!(successors.len(), 1);
+                successors[0]
+            }
+            other => panic!("expected merged retirement for {id}, got {other:?}"),
+        };
+        let merged = successor(net_a);
+        assert_eq!(merged, successor(net_b));
+        assert!(![net_a, net_b].contains(&merged));
+        assert_eq!(project.board.vias.len(), 4);
+        let pasted_unlocked = project.board.vias.iter().find(|v| !v.locked && v.id != unlocked_via).unwrap();
+        let pasted_locked = project.board.vias.iter().find(|v| v.locked && v.id != locked_via).unwrap();
+        assert_eq!(pasted_unlocked.net_assignment.unwrap().net, merged);
+        assert_eq!(project.inactive_net_detail(pasted_unlocked.net_assignment.unwrap().net), "active");
+        assert_eq!(pasted_locked.net_assignment.unwrap().net, net_a);
+        assert!(project.inactive_net_detail(pasted_locked.net_assignment.unwrap().net).starts_with("retired:"));
+    };
+
+    let preview = fragment.preview(&before, s.next_object_id().unwrap(), &options).unwrap();
+    let ghost = preview.at(Point { x_nm: 0, y_nm: 10_000_000 }, 0).unwrap();
+    assert_vias(&ghost);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    s.apply(PASTE, &paste_params(&s, &text)).unwrap();
+    let after_paste = s.snapshot().unwrap();
+    assert_vias(&after_paste);
+    let after_docs = encode_documents(after_paste).unwrap();
+    assert_eq!(encode_documents(decode_documents(&after_docs).unwrap()).unwrap(), after_docs);
+
+    s.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before, &s.snapshot().unwrap());
+}
+
 /// Unknown targets/identities, stale revisions, reuse of placed objects and reference conflicts
 /// preserve the complete snapshot and history, including accepted capture identity.
 #[test]
