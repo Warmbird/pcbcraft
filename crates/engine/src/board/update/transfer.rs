@@ -309,8 +309,8 @@ impl DirectiveReview {
                 hash.update(positive.as_bytes());
                 hash.update(negative.as_bytes());
             });
-            let collision = next.net_registry.record(candidate).is_some()
-                || next.differential_pairs().binary_search_by_key(&candidate, |p| p.id).is_ok();
+            let collision =
+                next.net_registry.record(candidate).is_some() || next.differential_pairs().binary_search_by_key(&candidate, |p| p.id).is_ok();
             let id = if collision { crate::nets::new_pair_id()? } else { candidate };
             let pairs = Arc::make_mut(&mut Arc::make_mut(&mut next.net_registry).pairs);
             let pair = Pair { id, positive, negative, name: name.into(), state: Default::default() };
