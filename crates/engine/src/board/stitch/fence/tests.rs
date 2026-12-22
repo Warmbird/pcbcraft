@@ -1012,34 +1012,35 @@ fn unpromoted_derived_shield_target_promotes_working_registry_and_fences_cleanly
     add_track(&mut s, copper[0], pt(8_000_000, 0), pt(3_000_000, 0));
     let sig_leg = add_track(&mut s, copper[0], pt(0, 0), pt(3_000_000, 0));
 
-    // Reopen as a supported pre-numbering snapshot (as board::zones::tests::legacy_fixture does)
-    // so the derived shield anchor is genuinely unpromoted despite eager net numbering.
-    let mut project = s.snapshot().unwrap().as_ref().clone();
-    project.net_registry = Arc::default();
-    project.named_graph = Arc::default();
-    for sheet in Arc::make_mut(&mut project.sheets) {
-        sheet.connectivity = Arc::default();
-    }
-    let documents = encode_documents(Arc::new(project)).unwrap();
-    s.open_snapshot(decode_documents(&documents).unwrap());
-    assert!(s.project().unwrap().net_registry.records.is_empty(), "pre-numbering snapshot must start with an empty net_registry");
-
-    let derived_shield = serde_json::to_value(view(&s).net_class_target_for_copper(&format!("{}:1", fps[0])).unwrap().unwrap()).unwrap();
-    let derived_sig = serde_json::to_value(view(&s).net_class_target_for_copper(&format!("{}:1", fps[2])).unwrap().unwrap()).unwrap();
-
-    // Add a remote zone on the signal net (promoting only fps[2]:1) so the board is zoned and its
-    // fill cache is warm while derived_shield (fps[0]:1) remains unpromoted.
+    // Add a remote zone on the signal net (fps[2]:1) so the board is zoned.
+    let sig_target = serde_json::to_value(view(&s).net_class_target_for_copper(&format!("{}:1", fps[2])).unwrap().unwrap()).unwrap();
     s.apply(
         ADD_ZONE,
         &json!({
             "layer": copper[1],
-            "target": derived_sig,
+            "target": sig_target,
             "points": rect_mm(12, 12, 24, 24),
             "options": ZoneOptions::default(),
             "expected_revision": s.revision(),
         }),
     )
     .unwrap();
+    let zone_net = s.project().unwrap().board.zones[0].net;
+
+    // Reopen as a supported partial-registry snapshot keeping only the zone's net record so the
+    // derived shield anchor (fps[0]:1) is genuinely unpromoted despite eager net numbering.
+    let mut project = s.snapshot().unwrap().as_ref().clone();
+    let mut registry = (*project.net_registry).clone();
+    Arc::make_mut(&mut registry.records).retain(|record| record.id == zone_net);
+    project.net_registry = Arc::new(registry);
+    project.named_graph = Arc::default();
+    for sheet in Arc::make_mut(&mut project.sheets) {
+        sheet.connectivity = Arc::default();
+    }
+    let documents = encode_documents(Arc::new(project)).unwrap();
+    s.open_snapshot(decode_documents(&documents).unwrap());
+
+    let derived_shield = serde_json::to_value(view(&s).net_class_target_for_copper(&format!("{}:1", fps[0])).unwrap().unwrap()).unwrap();
 
     // Precondition: warm the live fill cache and prove that promoting the unpromoted derived
     // shield anchor replaces `net_registry` and misses `Cache::matches`.
