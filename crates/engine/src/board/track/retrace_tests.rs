@@ -955,7 +955,8 @@ fn retrace_holds_tracks_without_a_legal_width_and_continues_with_the_others() {
     let held = add(&mut s, b, l, 600_000, &[(0, 0), (5_000_000, 0)])[0];
     let branch = add(&mut s, b, l, 200_000, &[(2_000_000, 350_000), (2_000_000, 2_000_000)])[0];
     let free = add(&mut s, b, l, 600_000, &[(0, 10_000_000), (5_000_000, 10_000_000)])[0];
-    let shown = apply_and_undo(&mut s, b, &basic(&s, b, &[held, free]));
+    let params = basic(&s, b, &[held, free]);
+    let shown = apply_and_undo(&mut s, b, &params);
     assert_eq!(segment(&shown, held)["new_width_nm"], 600_000);
     assert_eq!(segment(&shown, held)["stop"], json!({"reason":"attachment","blocker":branch}));
     assert_eq!(segment(&shown, free)["new_width_nm"], 250_000);
@@ -1009,7 +1010,8 @@ fn retrace_plans_neighbours_again_around_a_held_track() {
     add(&mut s, b, l, 200_000, &[(2_000_000, -350_000), (2_000_000, -2_000_000)]);
     // 0.63 mm pitch: 0.20 mm beside 0.60 mm copper leaves 0.23 mm.
     let near = add(&mut s, b, l, 200_000, &[(0, 630_000), (5_000_000, 630_000)])[0];
-    let shown = apply_and_undo(&mut s, b, &basic(&s, b, &[held, near]));
+    let params = basic(&s, b, &[held, near]);
+    let shown = apply_and_undo(&mut s, b, &params);
     assert_eq!(segment(&shown, held)["stop"]["reason"], "attachment");
     assert_eq!(segment(&shown, near)["new_width_nm"], 400_000);
 
@@ -1017,7 +1019,8 @@ fn retrace_plans_neighbours_again_around_a_held_track() {
     let held = add(&mut s, b, l, 600_000, &[(0, 0), (5_000_000, 0)])[0];
     add(&mut s, b, l, 200_000, &[(2_000_000, -350_000), (2_000_000, -2_000_000)]);
     let near = add(&mut s, b, l, 200_000, &[(0, 580_000), (5_000_000, 580_000)])[0];
-    let shown = apply_and_undo(&mut s, b, &basic(&s, b, &[held, near]));
+    let params = basic(&s, b, &[held, near]);
+    let shown = apply_and_undo(&mut s, b, &params);
     assert_eq!(segment(&shown, held)["new_width_nm"], 600_000);
     assert_eq!(segment(&shown, near)["new_width_nm"], 300_000, "0.58 - 0.30 - 0.13 mm leaves a 0.15 mm half width");
     assert_eq!(segment(&shown, near)["stop"], json!({"reason":"clearance","blocker":held}));
