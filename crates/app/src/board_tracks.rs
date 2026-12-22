@@ -3990,7 +3990,7 @@ mod tests {
         let target = session.project().unwrap().boards().next().unwrap().target;
         session
             .apply(
-                "pcb.set_layer_count",
+                "pcb.initialize_board_setup",
                 &json!({"copper_layers": 4, "expected_revision": session.revision()}),
             )
             .unwrap();
