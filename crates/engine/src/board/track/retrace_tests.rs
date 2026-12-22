@@ -1541,7 +1541,7 @@ fn parted_names_pads_and_vias_that_only_one_board_joins() {
 fn thermal_pads(s: &mut Session, front: Uuid) -> [(String, Point); 2] {
     let (_, pads, target) = crate::board::power::tests::command::drop_command::net_pads(s);
     let outline = [(-3, -4), (25, -4), (25, 8), (-3, 8)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
-    let options = Options { connection: Connection::Thermal, clearance_nm: Some(200_000), ..Options::default() };
+    let options = Options { connection: Connection::Thermal, clearance_nm: Some(200_000), ..Options::new_zone() };
     s.apply(ADD_ZONE, &json!({"layer":front,"target":target,"points":outline,"options":options,"expected_revision":s.revision()})).unwrap();
     let board = view(s).target.board;
     [0, 1].map(|index| {

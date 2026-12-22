@@ -160,11 +160,10 @@ impl CheckJob {
     /// Check a planned board that no session holds, or the snapshot it was planned from. `fill` is
     /// the material already calculated for that board; without it active zones count as unfilled.
     pub(in crate::board) fn planned(source: CheckSource, fill: Option<std::sync::Arc<super::super::fill::Fill>>) -> Self {
-        let zone_problems = fill.as_ref().map(|fill| fill.problems.clone());
         let checker = super::super::fill::CheckerFill { authority: source.fill_authority.clone(), stamp: None, ready: fill, worker: None };
         // Findings are compared one by one, so list as many as a check retains.
         let page = Page { limit: MAX_RETAINED, ..Page::default() };
-        Self { zone_problems, ..Self::from_source(source, page, checker) }
+        Self::from_source(source, page, checker)
     }
 
     /// Capture analytic zone checking for an isolated browser worker. Remaining checker
@@ -360,6 +359,9 @@ impl CheckJob {
                             Ok(None) => super::super::fill::unavailable(view, "Copper fill changed during design check.".into()),
                             Err(message) => super::super::fill::unavailable(view, message),
                         }
+                    } else if let Some(fill) = &self.zone_fill {
+                        // Planned checks supply the fill already made for the candidate board.
+                        super::super::fill::diagnostics_for_fill(view, g, rules, fill)
                     } else {
                         // No job was captured for empty or explicitly unfilled boards.
                         super::super::fill::unavailable(view, "Copper pours are removed. Use Pour copper to fill zones.".into())
