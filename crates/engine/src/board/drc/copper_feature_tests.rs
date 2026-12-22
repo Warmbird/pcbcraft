@@ -1437,15 +1437,17 @@ fn long_arc_cut_pour_with_internally_tangent_limit_disk_passes_and_flags_above()
     let (mut s, target) = board_with_net_sized(200 * MM, 40 * MM);
     let top = copper_layers(&s)[0];
     let board = s.project().unwrap().board_target().unwrap().board;
-    // Foreign arc track of radius 290_000 (20-21-29 triple × 10_000), width 200_000, zone clearance 90_000
-    // leaves an exact inner clearance arc of center (ox + 20_000, oy + 10_000) and radius 100_000.
+    set_rules(&mut s, json!(Rules { clearance_nm: 50_000, min_track_width_nm: 50_000, ..Rules::default() }), None).unwrap();
+    // Foreign arc track of radius 175_000 (3-4-5 triple × 35_000), width 50_000, clearance 50_000
+    // leaves an exact inner clearance arc of center (ox + 20_000, oy + 10_000) and radius 100_000
+    // while keeping a 40_000 nm bridge above y = oy into the 160 mm tail.
     let arc = json!({
         "id": Uuid::from_u128(0xa11c_0001),
         "layer": top,
-        "width_nm": 200_000,
+        "width_nm": 50_000,
         "center": {"x_nm": ox + 20_000, "y_nm": oy + 10_000},
-        "start": {"x_nm": ox + 230_000, "y_nm": oy + 210_000},
-        "end": {"x_nm": ox - 180_000, "y_nm": oy + 220_000},
+        "start": {"x_nm": ox + 160_000, "y_nm": oy + 115_000},
+        "end": {"x_nm": ox - 85_000, "y_nm": oy + 150_000},
         "direction": "counterclockwise"
     });
     s.apply(crate::board::arc::SET_ARCS, &json!({"board": board, "expected_revision": s.revision(), "arcs": [arc]})).unwrap();
@@ -1463,13 +1465,7 @@ fn long_arc_cut_pour_with_internally_tangent_limit_disk_passes_and_flags_above()
         &target,
         &pts,
         &[],
-        Options {
-            connection: Connection::Solid,
-            clearance_nm: Some(90_000),
-            min_island_area_nm2: 0,
-            min_width_nm: 0,
-            ..Options::default()
-        },
+        Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() },
     );
     for (limit_nm, expected) in [(100_000_i64, 0_usize), (100_001_i64, 1_usize)] {
         let params = json!({"min_copper_sliver_nm": limit_nm});

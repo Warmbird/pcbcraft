@@ -3153,15 +3153,7 @@ mod medial_solver_tests {
     fn medial_ccc_finds_internally_tangent_arc_disk_non_collinear_and_collinear() {
         let mut out = Vec::new();
         // Non-collinear centers: disk at (50_000, 50_000), r = 50_000.
-        medial_ccc(
-            [20_000.0, 10_000.0],
-            100_000.0,
-            [50_000.0, -10_000.0],
-            10_000.0,
-            [-10_000.0, 50_000.0],
-            10_000.0,
-            &mut out,
-        );
+        medial_ccc([20_000.0, 10_000.0], 100_000.0, [50_000.0, -10_000.0], 10_000.0, [-10_000.0, 50_000.0], 10_000.0, &mut out);
         assert!(has_candidate(&out, [50_000.0, 50_000.0], 50_000.0), "non-collinear got {out:?}");
 
         // Collinear centers on y = 0: disk at (0, 40) with r = 30 is internally tangent
