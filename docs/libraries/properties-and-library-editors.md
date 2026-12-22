@@ -379,8 +379,14 @@ and reviewed updates to placed components remain follow-up scope under #78/#79.
 In the footprint editor, select a circular through-hole pad and check **Castellated**.
 Apply the edit to record the intent. Switching to a surface pad or plated slot
 clears the mark. Placed castellated pads are read-only in Pad Properties; edit
-the library definition instead. This mark does not authorize edge clearance
-exceptions or change fabrication files.
+the library definition instead.
+
+The mark alone grants no edge clearance exception. On the board, bind the marked pads to
+the straight exterior edges that cross their holes: use **Manufacture › Drill map… › Bind
+castellated pads to current edges**, or run `pcb.bind_castellations`. Until every marked pad
+is bound, the design check reports it and fabrication export is refused. Bound pads and holes
+get their own functions in the fabrication files; see
+[Castellated holes](../manufacturing/drill-files.md#castellated-holes).
 
 ## Pin type labels
 

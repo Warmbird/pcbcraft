@@ -31,7 +31,8 @@ impl Drills {
         }
         let mut owners = BTreeMap::<_, Vec<usize>>::new();
         for (index, item) in query.objects().iter().enumerate() {
-            if matches!(item.kind, ObjectKind::Pad | ObjectKind::Via) {
+            // Copper cut off a castellated pad's barrel does not own the pad's hole, as in DRC.
+            if matches!(item.kind, ObjectKind::Pad | ObjectKind::Via) && !item.piece.detached {
                 owners.entry(item.name.as_str()).or_default().push(index);
             }
         }

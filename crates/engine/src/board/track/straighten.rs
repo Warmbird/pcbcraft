@@ -562,7 +562,8 @@ impl Reserved {
                 Member::Net { net } => reserved.matched.extend(membership(net)),
                 Member::Path { from, to } => {
                     let (from, to) = (from.geometry_name(), to.geometry_name());
-                    let ends = query.objects().iter().filter(|object| object.name == from || object.name == to);
+                    // Copper cut off a castellated end pad can sit on an unrelated net.
+                    let ends = query.objects().iter().filter(|object| !object.piece.detached && (object.name == from || object.name == to));
                     reserved.matched.extend(ends.flat_map(|object| object.intended_nets.iter().copied()));
                     // Also when the board no longer settles which chain the path takes.
                     let Some(placed) = &footprints else { continue };

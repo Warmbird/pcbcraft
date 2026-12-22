@@ -482,7 +482,8 @@ impl RoutingProposal {
         let check = |contour: Contour, layers: &[Uuid]| {
             for index in source.candidates_within(&contour, layers, 0.)? {
                 let item = &source.objects()[index];
-                if item.kind == super::clearance::ObjectKind::Pad && item.intended_nets.is_empty() && contour.touches(&item.contour) {
+                // Copper cut off a castellated pad carries no net and is not the pad.
+                if item.kind == ObjectKind::Pad && !item.piece.detached && item.intended_nets.is_empty() && contour.touches(&item.contour) {
                     return Err(CommandError::InvalidParams(format!("Routing proposal contacts unassigned pad {}.", item.name)));
                 }
             }

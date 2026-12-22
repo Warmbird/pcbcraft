@@ -906,7 +906,7 @@ features, including format 96 for reference-only dimensions when no higher-prior
 
 ### Via spans
 
-Boards with a blind or buried via use `pcbcraft-board/99` unless a jumper waiver or drill-map symbols require format 100 or 101. The via's record has a `span` with the
+Boards with a blind or buried via use `pcbcraft-board/99` unless a jumper waiver requires format 100, or drill-map symbols or castellation bindings require format 101. The via's record has a `span` with the
 UUIDs of its first and last copper layer, `start` being the one nearer the top:
 
 ```json
@@ -954,7 +954,7 @@ and returns to format 85 with the arcs unchanged when its last stitch group is
 removed. A board where a dimension stores a slanted edge saves the arcs under
 format 87 (88 with a [solder mask rule](#solder-mask-rules), 89 with a
 [matching-group path member](#matching-group-path-members), 90 with
-[Keep layout](#dimension-follow-setting), 91 with a [code](#code-drawings), 92 with [parallel run limits](#parallel-run-limits), 93 with [a pair member or pair skew limit](#matching-group-pair-members), 94 with [readable text](#silkscreen-text-readability), 95 with [a hatched zone](#hatched-zones), 97 with [waived findings](#waivers), 98 with [drill and slot limits](#drill-and-slot-limits), 99 with [a blind or buried via](#via-spans), 100 with [a jumper waiver](#jumper-waivers), or 101 with [drill-map symbols](#drill-map-symbols)). Empty `arcs` arrays and drawing arcs under headers other than 85 to 95 and 97–101
+[Keep layout](#dimension-follow-setting), 91 with a [code](#code-drawings), 92 with [parallel run limits](#parallel-run-limits), 93 with [a pair member or pair skew limit](#matching-group-pair-members), 94 with [readable text](#silkscreen-text-readability), 95 with [a hatched zone](#hatched-zones), 97 with [waived findings](#waivers), 98 with [drill and slot limits](#drill-and-slot-limits), 99 with [a blind or buried via](#via-spans), 100 with [a jumper waiver](#jumper-waivers), or 101 with [drill-map symbols or castellation bindings](#drill-map-symbols)). Empty `arcs` arrays and drawing arcs under headers other than 85 to 95 and 97–101
 are refused.
 Without a slanted edge, removing
 all drawing arcs restores format 84 (with exact reference review lineage), 83 (with

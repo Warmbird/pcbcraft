@@ -1394,25 +1394,75 @@ fn castellated_drill_map_package_records_its_origin() {
     assert_eq!(package.origin_record, Some(view(&s).placement_origin().unwrap().record().unwrap()));
 }
 
-/// A proposal may route a split pad's plated part; its loose pieces carry no net to protect.
+/// A loose piece on another net does not own its pad's hole: signal escape refuses the spot that
+/// DRC reports for hole-to-copper spacing.
+#[test]
+fn castellated_loose_piece_does_not_lend_its_net_to_the_hole() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (mut s, module) = split_castellation(true);
+    let board = view(&s).target.board;
+    let front = copper_layers(&s)[0];
+    let r3 = view(&s).footprints().find(|f| f.position == p(10_000_000, 5_000_000)).unwrap().id;
+    s.apply(
+        crate::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":r3,"x_nm":3_000_000,"y_nm":19_000_000,"rotation":0,"side":"front","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    // Pad 1 shares the net of R3 pad 1. Its track ends on the piece cut off pad 10.
+    let loop_to_piece =
+        [p(600_000, 1_900_000), p(8_000_000, 1_900_000), p(8_000_000, 24_000_000), p(1_200_000, 24_000_000), p(1_200_000, 22_000_000)];
+    add_tracks(&mut s, front, &loop_to_piece);
+    let escape = |s: &mut Session| {
+        let params = json!({
+            "board":board,"pads":[{"footprint":r3,"pad":"1"}],"direction":"left","width_nm":150_000,"dry_run":true,"expected_revision":s.revision()
+        });
+        s.execute(crate::ESCAPE_PADS, &params).unwrap()["escape"].clone()
+    };
+    let plain = escape(&mut s);
+    assert_eq!(plain["refused"], json!([]), "copper clearance alone allows the escape");
+    let stub = plain["escaped"][0]["tracks"][0].clone();
+
+    let rules = view(&s).effective_rules().values;
+    s.apply(crate::SET_RULES, &json!({"board":board,"rules":rules,"hole_spacing":{"hole_to_copper_nm":1_600_000},"expected_revision":s.revision()}))
+        .unwrap();
+    let hole = format!("{module}:10");
+    let refused = escape(&mut s);
+    assert_eq!(refused["escaped"], json!([]), "{refused}");
+    let blocked = &refused["refused"][0]["blocked"];
+    assert_eq!((&blocked["rule"], &blocked["other"]), (&json!("hole_to_copper"), &json!(hole)), "{refused}");
+
+    let before: Vec<_> = view(&s).tracks().iter().map(|track| track.id).collect();
+    let ends = [&stub["start"], &stub["end"]].map(|at| serde_json::from_value::<Point>(at.clone()).unwrap());
+    add_tracks(&mut s, front, &ends);
+    let added = view(&s).tracks().iter().find(|track| !before.contains(&track.id)).unwrap().id.to_string();
+    let report = s.check_design(&json!({})).unwrap();
+    let reported = report["violations"].as_array().unwrap().iter().any(|v| {
+        let items = v["items"].as_array().unwrap();
+        v["kind"] == "hole_to_copper" && items.contains(&json!(hole)) && items.contains(&json!(added))
+    });
+    assert!(reported, "DRC reports the same spot: {report:#}");
+}
+
+/// A proposal may route a split pad's plated part and its loose pieces, which carry no net to protect.
 #[test]
 fn castellated_split_pad_accepts_a_routing_proposal() {
     use crate::board::routing_proposal::RoutingProposal;
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     let (mut s, _) = split_castellation(true);
     let layer = copper_layers(&s)[0];
+    let r2 = view(&s).footprints().find(|f| f.position == p(5_000_000, 22_000_000)).unwrap();
+    let land = r2.pads.iter().find(|pad| pad.number == "1").unwrap().center;
     let query = s.clearance_query(view(&s).target, 200_000).unwrap();
+    // Pad 10 and R2 pad 1 share a net, so the second track is on the net of the pad it was cut from.
+    let from = query.objects().iter().position(|object| object.name == format!("{}:1", r2.id)).unwrap();
     let mut proposal = RoutingProposal::new(&query);
-    let track = track::Track {
-        id: Uuid::from_u128(0x7261),
-        locked: false,
-        layer,
-        width_nm: 150_000,
-        start: p(600_000, 19_000_000),
-        end: p(3_000_000, 19_000_000),
-    };
-    proposal.add_track(track, None, None).unwrap();
+    for (id, start, end, intended_from) in
+        [(0x7261, p(600_000, 19_000_000), p(3_000_000, 19_000_000), None), (0x7262, p(1_200_000, 22_000_000), land, Some(from))]
+    {
+        let track = track::Track { id: Uuid::from_u128(id), locked: false, layer, width_nm: 150_000, start, end };
+        proposal.add_track(track, intended_from, None).unwrap();
+    }
     proposal.check_drc().unwrap();
     s.apply_routing_proposal(&proposal).unwrap();
-    assert_eq!(view(&s).tracks().len(), 1);
+    assert_eq!(view(&s).tracks().len(), 2);
 }

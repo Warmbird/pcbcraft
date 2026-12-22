@@ -180,8 +180,12 @@ The editable draft uses `pcbcraft-library-item/19`. Earlier formats reject the
 flag. Removing the last mark restores the format selected by the remaining data.
 
 The role records intent only. It does not bind a pad to an edge, waive any
-board checks, change connectivity or identify a castellation in fabrication
-files. Board-local overrides cannot add or replace a castellated pad.
+board checks or change connectivity. Fabrication export refuses a board with a
+marked pad until `pcb.bind_castellations`, or the desktop
+[Bind button](properties-and-library-editors.md#mark-a-castellated-hole), binds it
+to a board edge. The export then marks the pad and its drill as
+[castellated](../manufacturing/drill-files.md#castellated-holes).
+Board-local overrides cannot add or replace a castellated pad.
 
 ## Filled silkscreen artwork
 
