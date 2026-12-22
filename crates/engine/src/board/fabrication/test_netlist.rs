@@ -509,20 +509,29 @@ impl BoardView<'_> {
         let order = self.copper_order();
         for via in self.vias() {
             let via_faces = [self.via_on_face(via, false), self.via_on_face(via, true)];
+            if via_faces == [false, false] {
+                continue;
+            }
+            let front_land = via_faces[0].then(|| faces[0].and_then(|layer| via.copper_diameter_on(&order, layer))).flatten();
+            let back_land = via_faces[1].then(|| faces[1].and_then(|layer| via.copper_diameter_on(&order, layer))).flatten();
             // A blind via is a land on the one face it reaches, with no hole through the board; a
-            // buried via has nothing on either face to probe.
-            let access = match via_faces {
-                [true, true] => Access::Both,
-                [true, false] => Access::Front,
-                [false, true] => Access::Back,
-                [false, false] => continue,
+            // buried via has nothing on either face to probe. A through via whose pad stack omits
+            // one outer copper land is probed only from the remaining copper face.
+            let access = match (front_land.is_some(), back_land.is_some()) {
+                (true, true) => Access::Both,
+                (true, false) => Access::Front,
+                (false, true) => Access::Back,
+                (false, false) => match via_faces {
+                    [true, true] => Access::Both,
+                    [true, false] => Access::Front,
+                    [false, true] => Access::Back,
+                    [false, false] => unreachable!(),
+                },
             };
             let covered = [
                 !(via_faces[0] && self.via_solder_mask_diameter_nm(via, Side::Front).is_some()),
                 !(via_faces[1] && self.via_solder_mask_diameter_nm(via, Side::Back).is_some()),
             ];
-            let front_land = faces[0].and_then(|layer| via.copper_diameter_on(&order, layer));
-            let back_land = faces[1].and_then(|layer| via.copper_diameter_on(&order, layer));
             let diameter_nm = match access {
                 Access::Front => front_land.unwrap_or(via.drill_nm),
                 Access::Back => back_land.unwrap_or(via.drill_nm),
@@ -535,7 +544,7 @@ impl BoardView<'_> {
                     reference: String::new(),
                     pin: String::new(),
                     at: (via.at.x_nm, via.at.y_nm),
-                    hole: (access == Access::Both).then_some(Hole { diameter_nm: via.drill_nm, plated: true }),
+                    hole: (via_faces == [true, true]).then_some(Hole { diameter_nm: via.drill_nm, plated: true }),
                     access,
                     size_nm: (diameter_nm, 0),
                     rotation: 0,

@@ -478,7 +478,11 @@ impl Footprint {
                     {
                         record["copper_overrides"] = json!(stack.copper);
                     }
-                    if let Some(resolved_layers) = inner_resolution.and_then(|res| res.pad_layers(&fp_id, pad.as_str())) {
+                    let has_inner_layers = matches!(&layers, view::CopperLayers::Resolved { layers, .. } if layers.len() > 2);
+                    let plated_through_hole = physical.drill_nm.is_some() || physical.plated_slot.is_some();
+                    if (physical.pad_stack.is_some() || (has_inner_layers && plated_through_hole))
+                        && let Some(resolved_layers) = inner_resolution.and_then(|res| res.pad_layers(&fp_id, pad.as_str()))
+                    {
                         record["resolved_lands"] = json!(
                             resolved_layers
                                 .iter()
