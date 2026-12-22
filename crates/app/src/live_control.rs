@@ -2279,7 +2279,7 @@ impl PcbApp {
             self.message = None;
             self.file_notice = Some(format!("Run plugin {}", if chat { "by the Assistant" } else { "through MCP" }));
             if chat {
-                self.assistant.note("Edited: Run plugin. Undo reverts it.");
+                self.assistant.note("Edited: Run plugin. Undo reverts it.".to_owned());
             }
             self.repaint_editors(ctx);
         }

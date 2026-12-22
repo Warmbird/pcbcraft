@@ -326,7 +326,7 @@ fn run_sequential_mcp(base: &BaseFixture, ops: usize) -> Result<(TrialSample, Ca
 }
 
 fn snapshot_from_backend(backend: &mut dyn pcbcraft_mcp::Backend, expected_ops: usize) -> Result<CanonicalSnapshot> {
-    let inspected = backend.call("project.inspect", json!({})).map_err(|e| e.message)?;
+    let inspected = backend.call("project.inspect", json!({})).map_err(|e| e.message().to_owned())?;
     canonical_from_inspect(inspected, expected_ops)
 }
 
