@@ -74,7 +74,7 @@ mod grid_snap;
 mod grid_spacing;
 mod group_grab;
 pub(super) mod hierarchy;
-mod inspection_selection;
+pub(crate) mod inspection_selection;
 mod issue_report;
 #[cfg(not(target_arch = "wasm32"))]
 mod kicad_import;

@@ -362,6 +362,8 @@ impl PadView {
     pub fn transform_default_land(&mut self, map: impl Fn(Point) -> Point, turn: u16, flip: bool) {
         let center = map(self.center);
         self.analytic = self.analytic.as_ref().and_then(|material| material.preview_at(self.center, center, turn, flip));
+        // Only the placed pad is known to lie on its board edge.
+        self.contact = None;
         self.center = center;
         self.copper = self.copper.map(|corners| corners.map(&map));
         self.shape = self.shape.map_polygon(map);
@@ -411,6 +413,43 @@ impl PadView {
             Some(pieces) => pieces.map(|piece| piece.material.contour(self.center)).collect(),
             None => vec![land.contour()],
         }
+    }
+
+    /// [`finished_copper_on`](Self::finished_copper_on) for every distinct land of this pad.
+    pub(crate) fn finished_copper(&self) -> Vec<super::geometry::Contour> {
+        match &self.contact {
+            Some(contact) => {
+                let pieces = contact.groups.values().flatten().filter(|piece| piece.barrel_connected);
+                pieces.map(|piece| piece.material.contour(self.center)).collect()
+            }
+            None => self.copper_lands().map(|land| land.contour()).collect(),
+        }
+    }
+
+    /// Whether the board edge cuts this pad, as a bound castellation.
+    pub fn is_cut(&self) -> bool {
+        self.contact.is_some()
+    }
+
+    /// This pad's land on `layer` as it is on the finished board: the whole land, or everything
+    /// that the board edge leaves of a bound castellation, loose pieces included.
+    pub fn board_land_on(&self, layer: Uuid) -> Option<PadLand> {
+        self.cut_land_on(layer, |_| true)
+    }
+
+    /// The part of [`board_land_on`](Self::board_land_on) that conducts to the pad.
+    pub fn joined_land_on(&self, layer: Uuid) -> Option<PadLand> {
+        self.cut_land_on(layer, |piece| piece.barrel_connected)
+    }
+
+    fn cut_land_on(&self, layer: Uuid, keep: impl Fn(&ContactPiece) -> bool) -> Option<PadLand> {
+        let mut land = self.copper_land_on(layer)?;
+        if let Some(pieces) = self.pieces_on(layer) {
+            let kept: Vec<_> = pieces.iter().filter(|piece| keep(piece)).map(|piece| (*piece.material.regions).clone()).collect();
+            let copper = pcbcraft_geometry::planar::Regions::union_all(&kept).ok().filter(|copper| !copper.is_empty())?;
+            land.analytic = Some(AnalyticLand::new(copper));
+        }
+        Some(land)
     }
 
     /// Where a track on `layer` meets this pad: for an active bound castellation, a point on its

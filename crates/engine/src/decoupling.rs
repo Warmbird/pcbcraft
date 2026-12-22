@@ -368,13 +368,14 @@ fn pads<'p>(placed: &'p Placed<'_, '_, '_>, pins: &[String]) -> Vec<(String, &'p
 }
 
 /// The copper a distance is measured to: every effective land of the pad, so a pad-stack override
-/// that replaces the shared land counts instead of it, or its centre for a legacy marker. A
-/// physical pad whose copper is omitted on every layer has none, so it is not measured.
+/// that replaces the shared land counts instead of it, or its centre for a legacy marker. Of a
+/// castellated pad only the plated copper left on the board counts. A physical pad whose copper is
+/// omitted on every layer has none, so it is not measured.
 fn lands(pad: &PadView) -> Vec<Contour> {
     if pad.copper.is_none() {
         return vec![Contour::capsule(pad.center, pad.center, 0.)];
     }
-    pad.copper_lands().map(|land| land.contour()).collect()
+    pad.finished_copper()
 }
 
 /// The least edge-to-edge gap between any land of `a` and any land of `b`, never below zero.

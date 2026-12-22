@@ -17,8 +17,12 @@ pub(super) fn check_tie(footprint: &FootprintView<'_>, group: &Group, copper_lay
         .pads
         .iter()
         .map(|pad| {
-            let conductor = copper_layers.iter().filter_map(|&layer| Some((layer, pad.copper_land_on(layer)?.contour()))).collect::<Conductor>();
-            (group.pads.contains(&pad.number), conductor)
+            // A castellated member joins the tie only through copper its barrel still reaches. Any
+            // copper of another pad that is left on the board may not touch the tie.
+            let member = group.pads.contains(&pad.number);
+            let land_on = |layer| if member { pad.joined_land_on(layer) } else { pad.board_land_on(layer) };
+            let conductor = copper_layers.iter().filter_map(|&layer| Some((layer, land_on(layer)?.contour()))).collect::<Conductor>();
+            (member, conductor)
         })
         .partition(|(member, _)| *member);
     let related_artwork = |path: &UserGraphicView| matches!(&path.copper_owner, Some(CopperOwner::NetTie { id }) if *id == group.id);
@@ -51,7 +55,7 @@ pub(super) fn touching(a: &Contour, b: &Contour) -> bool {
 
 pub(super) fn touches_footprint(conductors: &[Conductor], footprint: &FootprintView<'_>) -> bool {
     conductors.iter().flatten().any(|(layer, contour)| {
-        footprint.pads.iter().filter_map(|pad| pad.copper_land_on(*layer)).any(|land| touching(contour, &land.contour()))
+        footprint.pads.iter().filter_map(|pad| pad.board_land_on(*layer)).any(|land| touching(contour, &land.contour()))
             || footprint
                 .user_graphics
                 .iter()

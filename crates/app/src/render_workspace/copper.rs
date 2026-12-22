@@ -196,6 +196,15 @@ pub(super) fn visit(
                 }
                 Ok(())
             };
+            // The board edge cuts a castellated pad, so nothing of it shows outside the board.
+            if let Some(CopperLayers::Resolved { layers, .. }) = pad.copper_layers.as_ref().filter(|_| pad.is_cut()) {
+                for layer in layers {
+                    if let (Some(land), Some(face)) = (pad.board_land_on(*layer), faces.get(layer)) {
+                        emit_land(land, std::slice::from_ref(face))?;
+                    }
+                }
+                continue;
+            }
             emit_land(base, &sides)?;
             for (layer, land) in overrides {
                 if let (Some(land), Some(face)) = (land, faces.get(layer)) {
@@ -397,6 +406,51 @@ fn visit_face(mesh: &DisplayMesh, face: Face, emit: &mut impl FnMut(Option<uuid:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 3D view shows, and picks, only the copper of a castellated pad that is on the board.
+    #[test]
+    fn castellated_pad_copper_ends_at_the_board_edge() {
+        use crate::render_workspace::pick;
+        use pcbcraft_engine::{ADD_DRAWING, BIND_CASTELLATIONS, board::setup::LayerPurpose};
+        use serde_json::json;
+        use solidcraft_viewport::vec::Bounds;
+        let mut h = crate::tests::inspection_selection::castellated_board();
+        let session = &mut h.state_mut().session;
+        let (board, outline) = {
+            let view = session.project().unwrap().boards().next().unwrap();
+            (view.target.board, view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id)
+        };
+        let corners = [(-5_000_000, 0), (10_000_000, 0), (10_000_000, 15_000_000), (-5_000_000, 15_000_000)];
+        let points = corners.map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+        let revision = session.revision();
+        session.apply(ADD_DRAWING, &json!({"layer":outline,"closed":true,"points":points,"expected_revision":revision})).unwrap();
+        // The highest copper in board/1 millimetres, whose Y points up from the board edge at 0.
+        let top = |session: &pcbcraft_engine::Session| {
+            let board = session.project().unwrap().boards().next().unwrap();
+            let (mut top, mut count) = (f64::MIN, 0);
+            visit(board, 1_600_000, RASTER_OFFSET_MM, CHORD_NM, u128::MAX, Visibility::ALL, |_, points, _| {
+                count += 1;
+                top = points.iter().fold(top, |top, point| top.max(point.y));
+            })
+            .unwrap();
+            assert!(count > 0);
+            top
+        };
+        let picked = |session: &pcbcraft_engine::Session, y: f64| {
+            let board = session.project().unwrap().boards().next().unwrap();
+            let stock = Bounds { min: Vec3::new(-5., -15., -1.6), max: Vec3::new(10., 0., 0.) };
+            let ids = board.footprint_ids().collect();
+            let pads = pick::pad_faces(board, &stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &Default::default(), &ids);
+            let openings = pick::Openings::new(board);
+            pick::pick(Vec3::new(-2.5, y + 7.5, 100.), Vec3::new(0., 0., -1.), None, &pads, None, &openings).is_some()
+        };
+        assert!(top(session) > 0.7, "an unbound pad keeps its whole land");
+        assert!(picked(session, 0.6) && picked(session, -0.6));
+        let revision = session.revision();
+        session.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":revision})).unwrap();
+        assert!(top(session).abs() < 1e-3, "{}", top(session));
+        assert!(!picked(session, 0.6) && picked(session, -0.6));
+    }
 
     /// Every copper category leaves a slot owned by a different footprint open.
     #[test]

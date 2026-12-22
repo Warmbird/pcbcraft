@@ -1089,7 +1089,7 @@ fn routing_ctrl_bypass_does_not_steal_bound_ctrl_shortcuts() {
 
 /// A board in PCB Layout with one resistor whose two castellated pads lie on `y = 0`, 2.54 mm apart
 /// from the origin on, with the top copper active.
-pub(super) fn castellated_board<'a>() -> Harness<'a, PcbApp> {
+pub(crate) fn castellated_board<'a>() -> Harness<'a, PcbApp> {
     use pcbcraft_engine::{
         authoring::{Action, Item, Kind, Primitive, Session as AuthoringSession},
         board::definition::{CopperBinding, PadShape, RectPad},

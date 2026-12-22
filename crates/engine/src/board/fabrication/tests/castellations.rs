@@ -697,7 +697,8 @@ fn castellated_pad_without_room_for_the_track_is_refused_by_name() {
     }
 }
 
-/// Pre-route, Specctra and test points read the copper the board edge leaves, not the whole land.
+/// Pre-route, Specctra, test points and the drawn finished land read the copper the board edge
+/// leaves, not the whole land. The ring stays the one that was plated.
 #[test]
 fn castellated_readers_use_only_the_copper_left_on_the_board() {
     let (mut s, module, _) = pair_module(0);
@@ -711,7 +712,17 @@ fn castellated_readers_use_only_the_copper_left_on_the_board() {
         assert!(copper[0].boundary_margin_nm(pad.center) <= 1., "no probe fits at a centre on the edge");
         let contact = pad.contact_on(front).unwrap();
         assert!(copper[0].boundary_margin_nm(contact) > 0.);
+        for land in [pad.board_land_on(front), pad.joined_land_on(front)] {
+            assert_eq!(land.unwrap().contour().bounds().map(|value| value.round()), copper[0].bounds().map(|value| value.round()));
+        }
+        assert_eq!(pad.finished_copper().len(), 1, "both layers share one land");
+        let mut moved = pad.clone();
+        moved.transform_default_land(|at| Point { x_nm: at.x_nm + 5_000_000, ..at }, 0, false);
+        assert!(!moved.is_cut(), "a preview away from its place is not cut by the old edge");
+        assert_eq!(moved.board_land_on(front), moved.copper_land_on(front));
     }
+    let smallest = s.statistics_query(&json!({})).unwrap()["smallest"]["annular_ring"]["value"]["value_nm"].as_f64().unwrap();
+    assert_eq!(smallest, 350_000.);
     let report = crate::board::preroute::evaluate_preroute(board, s.revision(), None).unwrap();
     assert!(!report.findings.iter().any(|finding| finding.object_ids.iter().any(|id| id.starts_with(&module))), "{:?}", report.findings);
 
@@ -1265,15 +1276,12 @@ fn castellated_tie_bridge_does_not_approve_a_detached_lobe() {
     s.open_snapshot(next);
     let board = view(&s).target.board;
     s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
-    let contacts = |s: &Session| -> Vec<String> {
-        let geometry = BoardGeometry::try_with_arcs(view(s)).unwrap();
-        geometry.unauthorized_tie_contacts().into_iter().map(|(_, pad)| pad.to_owned()).collect()
-    };
-    let pad10 = format!("{}:10", view(&s).footprints().next().unwrap().id);
-    assert_eq!(contacts(&s), [pad10], "the bridge touches only the lobe that profiling cut off");
+    let error = view(&s).require_pad_group_geometry_support().unwrap_err();
+    assert!(error.contains("\"tie-1\"") && error.contains("has disconnected pads"), "the bridge touches only the lobe that profiling cut off: {error}");
     // With the edge clear of the pad its copper is whole again, so the same contact is approved.
     move_edge(&mut s, -2_000_000, 0);
-    assert!(contacts(&s).is_empty());
+    view(&s).require_pad_group_geometry_support().unwrap();
+    assert!(BoardGeometry::try_with_arcs(view(&s)).unwrap().unauthorized_tie_contacts().is_empty());
 }
 
 /// Tracks on the plated part and on a loose piece both follow a moved module.

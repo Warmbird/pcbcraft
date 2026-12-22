@@ -2733,9 +2733,10 @@ fn lower_inactive_geometry(
 }
 
 /// Check exact physical-layer contact after pruning the x-sorted endpoints against each effective land's bounds.
+/// Copper cut off a castellated pad's barrel is not the pad.
 fn pad_touches_drag(pad: &PadView, ends: &BTreeMap<uuid::Uuid, Vec<Point>>) -> bool {
     ends.iter().any(|(&layer, points)| {
-        let Some(land) = pad.copper_land_on(layer) else { return false };
+        let Some(land) = pad.joined_land_on(layer) else { return false };
         // Outward rounding and a nanometre of slack retain the exact predicate's boundary tolerance.
         let [left, top, right, bottom] = land.contour().bounds();
         let (left, top) = (left.floor() as i64 - 1, top.floor() as i64 - 1);
