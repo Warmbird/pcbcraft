@@ -2037,3 +2037,66 @@ fn multi_unit_consistency_long_keys_stay_within_waiver_bounds() {
     assert_eq!(after.multi_unit_consistency().unwrap().total_findings, 0);
     assert_eq!(after.waived.len(), 2);
 }
+
+/// Cold `Input::compute` must run display-name assignment in resumable batches rather than inside
+/// one poll, and dropping the future mid-naming must leave `named_graph` unpopulated.
+#[test]
+fn cold_compute_yields_during_display_naming_and_cancels() {
+    let cold = cold_session(&scaled_labeled_project(4, 1, true, true));
+    let snapshot = cold.snapshot().unwrap();
+    assert_eq!(snapshot.components().count(), 1024);
+    assert!(snapshot.named_graph.get().is_none(), "fixture must start cold");
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut topo_batch = Batch::default();
+    let mut topo_fut = std::pin::pin!(snapshot.build_topology_batched(None, &mut topo_batch));
+    let mut topo_polls = 0usize;
+    let graph = loop {
+        topo_polls += 1;
+        if let Poll::Ready(graph) = topo_fut.as_mut().poll(&mut cx) {
+            break graph;
+        }
+    };
+    assert!(graph.nets.len() >= 1024, "expected >=1,024 distinct nets, got {}", graph.nets.len());
+
+    let run_counted = |session: &Session| -> (Prepared, usize) {
+        let mut fut = std::pin::pin!(session.prepare_erc(&json!({})).unwrap().compute());
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut polls = 0usize;
+        let prepared = loop {
+            polls += 1;
+            if let Poll::Ready(prepared) = fut.as_mut().poll(&mut cx) {
+                break prepared;
+            }
+        };
+        (prepared, polls)
+    };
+
+    let (cold_prepared, cold_polls) = run_counted(&cold);
+    assert!(snapshot.named_graph.get().is_none(), "cold compute must not populate shared named_graph");
+
+    // Drop the future past topology construction (inside display naming) and confirm no cache write.
+    {
+        let mut fut = std::pin::pin!(cold.prepare_erc(&json!({})).unwrap().compute());
+        for step in 0..(topo_polls + 10) {
+            assert!(
+                matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+                "cold compute must remain cancellable inside display naming at poll {step}"
+            );
+        }
+    }
+    assert!(cold.erc_report().is_none());
+    assert!(snapshot.named_graph.get().is_none(), "cancelled cold naming must leave named_graph empty");
+
+    // Warm the cache via synchronous `run`, then compare poll counts: cold minus (topo + warm)
+    // isolates the batched display-naming pass.
+    let sync = run(&snapshot, cold.revision());
+    assert!(snapshot.named_graph.get().is_some());
+    assert_eq!(serde_json::to_vec(&cold_prepared.report).unwrap(), serde_json::to_vec(&sync).unwrap());
+    let (warm_prepared, warm_polls) = run_counted(&cold);
+    assert_eq!(serde_json::to_vec(&warm_prepared.report).unwrap(), serde_json::to_vec(&sync).unwrap());
+    assert!(
+        cold_polls >= topo_polls + warm_polls + 50,
+        "expected cold display naming to add >=50 batched polls (cold={cold_polls}, topo={topo_polls}, warm={warm_polls})"
+    );
+}

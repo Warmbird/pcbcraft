@@ -322,3 +322,48 @@ fn export_runs_a_saved_recipe_with_poured_zones() {
     let taken = run(dir.path(), &["export", "board.pc", "Fab", "by-id.zip"]);
     assert!(text(&taken.stderr).contains("export output already exists"), "{}", text(&taken.stderr));
 }
+
+/// Multi-unit consistency findings are listed in `pcbcraft-cli check` output with exit status 3
+/// and without a spurious "not listed in detail" line.
+#[test]
+fn multi_unit_consistency_finding_is_listed_and_exits_3() {
+    use pcbcraft_engine::{PLACE_UNIT, net_labels};
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": false})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source": "cli-erc-mu", "documents": {
+            "library.json": include_str!("../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json": include_str!("../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let found = s.execute("library.search", &json!({"query": "dual-amplifier", "kind": "symbol"})).unwrap();
+    let digest = found[0]["digest"].as_str().unwrap().to_owned();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"library": "parts-demo", "definition": "dual-amplifier", "definition_revision": 1, "definition_digest": digest, "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let part_id = s.project().unwrap().components().next().unwrap().id();
+    s.apply(PLACE_UNIT, &json!({"component": part_id, "unit": "b", "x_nm": 50_800_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let (pin_a, pin_b) = {
+        let project = s.project().unwrap();
+        let symbols = project.symbols();
+        let a = symbols[0].terminals().into_iter().find(|t| t.number() == "3").unwrap();
+        let b = symbols[1].terminals().into_iter().find(|t| t.number() == "3").unwrap();
+        (project.terminal_position(a).unwrap(), project.terminal_position(b).unwrap())
+    };
+    s.apply(net_labels::ADD, &json!({"name": "VCC", "style": "global", "x_nm": pin_a.x_nm, "y_nm": pin_a.y_nm, "expected_revision": s.revision()}))
+        .unwrap();
+    s.apply(net_labels::ADD, &json!({"name": "GND", "style": "global", "x_nm": pin_b.x_nm, "y_nm": pin_b.y_nm, "expected_revision": s.revision()}))
+        .unwrap();
+    save(&s, dir.path());
+
+    let output = run(dir.path(), &["check", "board.pc", "--erc"]);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    let summary = text(&output.stdout);
+    assert!(summary.contains("  error: shared pin net conflict · U1 pin 3 (GND, VCC), sheet "), "{summary}");
+    assert!(!summary.contains("not listed in detail"), "{summary}");
+}

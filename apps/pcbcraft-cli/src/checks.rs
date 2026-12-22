@@ -302,6 +302,38 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
     for finding in ratings.into_iter().flat_map(|report| &report.findings) {
         add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
     }
+    for finding in report.reference_designators().into_iter().flat_map(|report| &report.findings) {
+        let name = if finding.reference.trim().is_empty() { "(empty)" } else { finding.reference.as_str() };
+        let what = match finding.rule {
+            erc::references::DUPLICATE_REFERENCE => format!("{name} ({})", counted(finding.parts.len(), "part")),
+            _ => name.to_owned(),
+        };
+        add(finding.severity, finding.rule, &what, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
+    }
+    for finding in report.multi_unit_consistency().into_iter().flat_map(|report| &report.findings) {
+        let name = if finding.reference.trim().is_empty() { "(empty)" } else { finding.reference.as_str() };
+        let what = match finding.rule {
+            erc::multi_unit::UNIT_PART_MISMATCH => format!("{name} ({})", finding.part_labels.join(" vs ")),
+            erc::multi_unit::UNIT_VALUE_MISMATCH => {
+                let values =
+                    finding.values.iter().map(|value| if value.is_empty() { "(empty)" } else { value.as_str() }).collect::<Vec<_>>().join(" vs ");
+                if finding.units.is_empty() { format!("{name} ({values})") } else { format!("{name} units {} ({values})", finding.units.join("/")) }
+            }
+            erc::multi_unit::UNIT_FOOTPRINT_MISMATCH => {
+                if finding.units.is_empty() {
+                    format!("{name} ({})", finding.footprints.join(" vs "))
+                } else {
+                    format!("{name} units {} ({})", finding.units.join("/"), finding.footprints.join(" vs "))
+                }
+            }
+            erc::multi_unit::SHARED_PIN_NET_CONFLICT => {
+                let pin = finding.terminal.as_deref().unwrap_or("?");
+                format!("{name} pin {pin} ({})", finding.nets.join(", "))
+            }
+            _ => name.to_owned(),
+        };
+        add(finding.severity, finding.rule, &what, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
+    }
     let unlisted = report.total_findings.saturating_sub(found.len());
     found.sort_by_key(|(severity, _)| *severity != "error");
     let unchecked = ratings.map_or(0, |report| report.total_not_checked);

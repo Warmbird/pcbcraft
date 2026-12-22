@@ -500,7 +500,7 @@ impl Input {
             self.project.as_ref()
         } else {
             let mut graph = self.project.build_topology_batched(None, &mut batch).await;
-            crate::nets::display::assign(&self.project, &mut graph);
+            crate::nets::display::assign_batched(&self.project, &mut graph, &mut batch).await;
             private = Project { named_graph: Arc::new(graph.into()), ..self.project.as_ref().clone() };
             &private
         };
