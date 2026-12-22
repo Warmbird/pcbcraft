@@ -1386,13 +1386,13 @@ mod tests {
         assert!(q.current(&s, Some(target)));
         assert_eq!(q.progress_for(1).unwrap().total, 4);
         let mut completion = None;
-        for _ in 0..8 {
+        for _ in 0..120 {
             if let Some(done) = q.poll() {
                 completion = Some(done);
                 break;
             }
         }
-        let completion = completion.expect("the routing review must finish within eight polls");
+        let completion = completion.expect("the routing review must finish within incremental poll budget");
         assert_eq!(completion.id, 1);
         assert!(completion.source.is_current(&s));
         let report = completion.report.unwrap().unwrap().unwrap();

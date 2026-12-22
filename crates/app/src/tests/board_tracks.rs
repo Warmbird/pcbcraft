@@ -914,6 +914,9 @@ fn routing_review_filters_the_overlay_but_applies_both_nets_as_one_edit() {
     h.step();
     assert_eq!(h.state().session.revision(), revision);
     assert!(tracks(&h).is_empty() && vias(&h).is_empty());
+    // Next frame shows Cancel apply while background preparation is in flight.
+    h.step();
+    assert_eq!(h.state().session.revision(), revision);
     assert!(h.query_by_label("Cancel apply").is_some());
     step_routing_review(&mut h, 120, |h| h.state().session.revision() == revision + 1);
     assert_eq!((tracks(&h).len(), vias(&h).len()), (6, 4));
@@ -946,6 +949,8 @@ fn routing_review_cancel_or_edit_during_apply_publishes_nothing() {
     h.get_by_label("Apply all nets").click();
     h.step();
     assert_eq!(h.state().session.revision(), revision);
+    h.step();
+    assert_eq!(h.state().session.revision(), revision);
     h.get_by_label("Cancel apply").click();
     h.run_steps(40);
     assert_eq!(h.state().session.revision(), revision);
@@ -955,6 +960,8 @@ fn routing_review_cancel_or_edit_during_apply_publishes_nothing() {
 
     // Editing the board while apply preparation runs invalidates the preview and publishes nothing.
     h.get_by_label("Apply all nets").click();
+    h.step();
+    assert_eq!(h.state().session.revision(), revision);
     h.step();
     assert_eq!(h.state().session.revision(), revision);
     h.state_mut().run("project.rename", &json!({"name":"Changed during apply"}));
