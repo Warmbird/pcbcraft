@@ -57,6 +57,7 @@ fn drag(h: &mut Harness<'_, PcbApp>, from: egui::Pos2, to: egui::Pos2) {
     h.run();
 }
 
+/// Turn the wheel and wait for the smooth scroll or zoom to end.
 fn wheel(h: &mut Harness<'_, PcbApp>, at: egui::Pos2, unit: egui::MouseWheelUnit, y: f32) {
     h.hover_at(at);
     h.run();
@@ -67,6 +68,7 @@ fn wheel(h: &mut Harness<'_, PcbApp>, at: egui::Pos2, unit: egui::MouseWheelUnit
         phase: egui::TouchPhase::Move,
         modifiers: Modifiers::NONE,
     });
+    h.run_steps(16);
     h.run();
 }
 
@@ -194,7 +196,7 @@ fn erc_report_stays_open_while_findings_on_two_sheets_are_inspected() {
     same_frame_click(&mut h, at);
     let at = reach(&mut h, &format!("Warnings ({warnings})")).center();
     same_frame_click(&mut h, at);
-    let folded = |h: &Harness<'_, PcbApp>| h.query_all_by_label_contains("· Unconnected pin").all(|node| node.rect().left() < window(h).left());
+    let folded = |h: &Harness<'_, PcbApp>| h.get_by_label_contains("Warnings (").accesskit_node().data().is_expanded() == Some(false);
     for (index, finding) in conflicts.iter().enumerate() {
         let (summary, detail) = inspect(&mut h, &format!("Show pin conflict {}", index + 1), places[index]);
         assert!(summary.contains(&finding.net), "{summary}");
