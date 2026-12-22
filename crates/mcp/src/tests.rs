@@ -4673,6 +4673,10 @@ fn assembly_files_match_through_headless_and_live_mcp() {
     let mut editor = OpenEditor(live);
     let request = json!({"method":"engine.execute","params":{"command":EXPORT_ASSEMBLY,"params":{},"inspect":false}});
     assert_eq!(call_editor(&mut editor, &request).unwrap()["assembly"], result["assembly"]);
+    // This board has no setup, so its Gerbers cannot be compared.
+    let origin_check = &result["assembly"]["origin_check"];
+    assert_eq!(origin_check["status"], "unverified");
+    assert_eq!(origin_check["unverified_reasons"][0]["reason"], "Initialize the board setup before generating fabrication outputs.");
 
     // A variant made through MCP leaves R1 off its placement file, live and headless alike.
     let variant = "00000000-0000-0000-0000-000000000084";

@@ -2817,8 +2817,11 @@ fn aperture_exports_preserve_revision_storage_and_history() {
         })
         .collect();
     assert!(direct.drill_census.as_ref().is_some_and(|census| census.matched));
+    // The origin check is the reply's only addition; the files and manifest stay as they were.
+    let mut reply = result["fabrication"].clone();
+    assert_eq!(reply.as_object_mut().unwrap().remove("origin_check").unwrap()["status"], "aligned");
     assert_eq!(
-        result["fabrication"],
+        reply,
         json!({
             "files": direct.files,
             "origin": direct.origin,

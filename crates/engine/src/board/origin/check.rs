@@ -3,7 +3,12 @@
 use super::{Frame, OriginRecord, Resolved, record_schema};
 use crate::{
     CommandError, Session,
-    board::fabrication::{read_manifest_from_zip, review::connectivity::MAX_TRANSPORT_BYTES},
+    board::{
+        assembly::{self, variants::Variant},
+        fabrication::{GerberSource, Manifest, read_manifest_from_zip, review::connectivity::MAX_TRANSPORT_BYTES},
+        output_recipe::Recipe,
+        view::BoardView,
+    },
 };
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -63,9 +68,124 @@ pub struct OriginCheckReport {
     pub status: &'static str,
 }
 
+/// An output whose origin could not be worked out, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct UnverifiedOutput {
+    name: String,
+    reason: String,
+}
+
+/// The origin check an export returns with its files: those files against the ones the current
+/// settings would give for the other kind of export.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ExportOriginCheck {
+    #[serde(flatten)]
+    report: OriginCheckReport,
+    /// One entry for each name in the report's `unverified`, sorted the same way.
+    unverified_reasons: Vec<UnverifiedOutput>,
+}
+
+/// A named output with its origin, or why that is unknown.
+type NamedOrigin = (String, Result<OriginRecord, String>);
+
+/// Marks an output that this export did not write.
+const NOT_GENERATED: &str = "(not generated, from current settings)";
+
+/// Run the shared origin check on the files of one export, `exported`, and on the outputs the
+/// current settings would give, `current`, whose names are marked as not generated.
+fn check_export_origins(exported: Vec<NamedOrigin>, current: Vec<NamedOrigin>) -> ExportOriginCheck {
+    let exported_count = exported.len();
+    let current = current.into_iter().map(|(name, origin)| (format!("{name} {NOT_GENERATED}"), origin));
+    let mut unverified_reasons = Vec::new();
+    let outputs: Vec<_> = exported
+        .into_iter()
+        .chain(current)
+        .map(|(name, origin)| {
+            let origin = origin.map_err(|reason| unverified_reasons.push(UnverifiedOutput { name: name.clone(), reason })).ok();
+            OutputOrigin { name, origin }
+        })
+        .collect();
+    unverified_reasons.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut report = compare(&outputs, exported_count);
+    for finding in &mut report.findings {
+        finding.message.push_str(" Files marked \"not generated\" are what the current settings would give; the others are from this export.");
+    }
+    ExportOriginCheck { report, unverified_reasons }
+}
+
+impl GerberSource<'_> {
+    /// Name the files this source would give by what it selects.
+    fn describe(self) -> String {
+        let content = match self {
+            Self::Defaults => return "default Gerber and drill files".into(),
+            Self::Configuration(content) => content,
+            Self::Recipe(recipe) => &recipe.content,
+        };
+        let files = match (content.gerber_layers.is_empty(), content.drill) {
+            (false, true) => "Gerber and drill files",
+            (false, false) => "Gerber files",
+            (true, _) => "drill files",
+        };
+        match self {
+            Self::Recipe(_) => format!("{files} of recipe \"{}\"", content.name),
+            _ => format!("{files} of this configuration"),
+        }
+    }
+}
+
+impl BoardView<'_> {
+    /// Compare generated fabrication files with the placement file `recipe` would give, or without
+    /// one with the placement file of an export without recipe or configuration.
+    pub(in crate::board) fn fabrication_origin_check(
+        self,
+        manifest: &Manifest,
+        recipe: Option<&Recipe>,
+        variant: Option<&Variant>,
+    ) -> ExportOriginCheck {
+        let exported = manifest
+            .coordinate_members()
+            .map(|(name, origin)| (name.to_owned(), origin.ok_or_else(|| "The file has no recorded origin.".to_owned())))
+            .collect();
+        let project = self.project();
+        let (stem, origin) = match recipe {
+            Some(saved) => (format!("{}{}", saved.content.file_stem, assembly::variant_suffix(project, variant)), self.recipe_assembly_origin(saved)),
+            None => (assembly::stem(project, variant), self.placement_origin()),
+        };
+        check_export_origins(exported, vec![(format!("{stem}-Placement.csv"), origin.and_then(Resolved::record))])
+    }
+
+    /// Compare a placement file with the Gerber and drill files `source` would give. Without a
+    /// source, compare it with the default files and with those of each saved recipe of this
+    /// board; a valid recipe always selects Gerber or drill files.
+    pub(in crate::board) fn assembly_origin_check(
+        self,
+        placement: String,
+        origin: Result<OriginRecord, String>,
+        source: Option<GerberSource<'_>>,
+    ) -> ExportOriginCheck {
+        let sources = match source {
+            Some(source) => vec![source],
+            None => {
+                let recipes = self.project().output_recipes().iter().filter(|recipe| recipe.content.board == self.target.board);
+                std::iter::once(GerberSource::Defaults).chain(recipes.map(GerberSource::Recipe)).collect()
+            }
+        };
+        let current = sources.iter().map(|source| source.describe()).zip(self.gerber_origins(&sources)).collect();
+        check_export_origins(vec![(placement, origin)], current)
+    }
+}
+
 /// Group by the resolved physical origin, not the name used to select it. Break
 /// equal-size ties by board X then Y; sort names inside each group for stable warnings.
 pub fn check_output_origins(outputs: &[OutputOrigin]) -> OriginCheckReport {
+    compare(outputs, 0)
+}
+
+/// [`check_output_origins`], with the group that holds the first `exported` outputs as the
+/// reference whatever its size, so every finding names the files an export wrote. The files of
+/// one export share one origin; with none, the largest group is the reference.
+fn compare(outputs: &[OutputOrigin], exported: usize) -> OriginCheckReport {
+    let anchor = outputs[..exported].iter().find_map(|output| Some(output.origin?.at)).map(|at| (at.x_nm, at.y_nm));
     let mut groups = BTreeMap::<_, Vec<(&str, OriginRecord)>>::new();
     let mut unverified = Vec::new();
     for output in outputs {
@@ -79,11 +199,12 @@ pub fn check_output_origins(outputs: &[OutputOrigin]) -> OriginCheckReport {
         }
     }
     unverified.sort();
-    let mut groups: Vec<_> = groups.into_values().collect();
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_by_key(|(at, group)| (Some(*at) != anchor, std::cmp::Reverse(group.len())));
+    let mut groups: Vec<_> = groups.into_iter().map(|(_, group)| group).collect();
     for group in &mut groups {
         group.sort_by_key(|&(name, origin)| (name, origin.kind));
     }
-    groups.sort_by_key(|group| std::cmp::Reverse(group.len()));
     let mut findings = Vec::new();
     if let Some((reference, others)) = groups.split_first() {
         for shifted in others {
@@ -193,16 +314,14 @@ impl Session {
                 None => "package".to_owned(),
             };
             // Exclude the two coordinate-free BOMs and bound expansion of untrusted manifests.
-            let files = manifest.files.iter().filter(|file| !file.name.ends_with("-BOM.csv") && !file.name.ends_with("-BOM_Grouped.csv"));
-            for file in files {
-                if entries.len() >= 80 || file.name.is_empty() || file.name.len() > MAX_OUTPUT_NAME {
+            for (member, origin) in manifest.coordinate_members() {
+                if entries.len() >= 80 || member.is_empty() || member.len() > MAX_OUTPUT_NAME {
                     return Err(CommandError::InvalidParams("Invalid package member name or more than 80 outputs.".into()));
                 }
-                let origin = manifest.member_origin(&file.name);
                 if let Some(record) = origin {
                     record.validate().map_err(CommandError::InvalidParams)?;
                 }
-                entries.push(OutputOrigin { name: format!("{name}/{}", file.name), origin });
+                entries.push(OutputOrigin { name: format!("{name}/{member}"), origin });
             }
             if entries.is_empty() {
                 entries.push(OutputOrigin { name, origin: None });

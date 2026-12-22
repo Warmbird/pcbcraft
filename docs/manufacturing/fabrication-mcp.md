@@ -398,3 +398,43 @@ One `mixed_origins` warning per displaced group names the reference files first
 aligned group is the reference, ties broken by increasing board X then Y. `offset`
 is the signed displacement of the same feature in the second group after normalization
 (X right, Y up, `units: "nm"`): X −1,000,000 nm and Y 0 in this example.
+
+### Origin check in export replies
+
+`pcb.export_fabrication` and `pcb.export_assembly` run the same check on the files
+they generate and return it as `fabrication.origin_check` or `assembly.origin_check`.
+One export writes all its files from one origin, so the check compares them with the
+other files you would get from the current settings:
+
+| Export | Compared with |
+| --- | --- |
+| Fabrication with `recipe` | The placement file of that recipe |
+| Fabrication with `configuration`, or with neither | The placement file of the board, exported without a recipe or configuration |
+| Assembly with `recipe` or `configuration` | The Gerber and drill files of that recipe or configuration |
+| Assembly with neither | The default Gerber and drill files, and those of each saved recipe of the board |
+
+The compared files are not generated, and their names end in
+`(not generated, from current settings)`. Names without that ending are files of this
+export. Each finding uses this export's files as the reference, so there is one warning
+per different origin. For example, a board whose placement origin is 10 mm to the
+right of the `board_zero` origin in the `configuration` gives:
+
+```json
+{"status":"warning","unverified":[],"unverified_reasons":[],"findings":[{
+  "code":"mixed_origins","severity":"warning","reference_count":2,
+  "outputs":["demo-Outline.gbr","demo-PTH.drl","Demo-Placement.csv (not generated, from current settings)"],
+  "offset":{"x_nm":-10000000,"y_nm":0},"units":"nm",
+  "message":"Demo-Placement.csv (not generated, from current settings) (placement_origin (10.000000 mm, 0.000000 mm)) relative to demo-Outline.gbr, demo-PTH.drl (board_origin (0.000000 mm, 0.000000 mm)): X -10000000 nm, Y +0 nm (top view, Y up). Files marked \"not generated\" are what the current settings would give; the others are from this export."
+}]}
+```
+
+(`outputs` and the finding's `origins` are left out here.) To fix it, pass the same
+`configuration` or `recipe` to both exports, or give both the same origin with
+`pcb.set_placement_origin` or the configuration's `origin`. Then generate both again.
+
+When the other files' origin cannot be worked out, `status` is `unverified` and
+`unverified_reasons` gives a `reason` for each `name`, for example a recipe whose
+outline layer was deleted, or one with an `assembly_profile`, which cannot generate
+Gerber and drill files. The check resolves origins only. It does not test whether
+the other export would succeed in every other respect. It never blocks an export, and
+the files, ZIP and `manifest.json` do not include its result.

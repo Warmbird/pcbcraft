@@ -24,9 +24,9 @@ use super::{
     Footprint,
     assembly_profile::AssemblyProfile,
     assignment::Assignment,
-    fabrication::{Archive, Manifest, Output, file_part, mm},
-    origin::{BottomSide, Resolved},
-    output_recipe::{Keyed, RECIPE_NAME_PATTERN, is_edge_whitespace},
+    fabrication::{Archive, GerberSource, Manifest, Output, file_part, mm},
+    origin::{BottomSide, OriginRecord, Resolved, check::ExportOriginCheck},
+    output_recipe::{Content, Keyed, RECIPE_NAME_PATTERN, Recipe, is_edge_whitespace},
     view::BoardView,
 };
 use crate::{CommandError, Project, Session, schematic::PartInstance};
@@ -235,6 +235,9 @@ pub fn archive_name_for_recipe(project: &Project, file_stem: &str, variant: Opti
 
 /// Resolved assembly export inputs for one snapshot, shared by full export and dry-run preview.
 struct ResolvedAssembly<'a> {
+    view: BoardView<'a>,
+    configuration: Option<Content>,
+    recipe: Option<&'a Recipe>,
     origin: Resolved,
     profile: Option<&'a AssemblyProfile>,
     columns: Vec<PlacementColumn>,
@@ -247,12 +250,28 @@ impl<'a> ResolvedAssembly<'a> {
     /// resolved inputs, recording the selected assembly profile's bottom-side convention or the
     /// default convention. Refuses an origin record outside the board coordinate range.
     fn files_with_manifest(&self) -> Result<(Vec<Output>, Manifest), String> {
-        let origin = self.origin.record()?;
+        let origin = self.origin_record()?;
         let files = self.tables.files(&self.stem, self.origin, self.profile, &self.columns);
         let mut manifest = Manifest::from_outputs(&files, false);
-        let bottom = self.profile.map_or_else(BottomSide::default, |profile| profile.content.bottom_side);
-        manifest.origin_record = Some(origin.with_bottom(bottom));
+        manifest.origin_record = Some(origin);
         Ok((files, manifest))
+    }
+
+    /// The placement file's origin with the selected profile's bottom-side convention.
+    fn origin_record(&self) -> Result<OriginRecord, String> {
+        let bottom = self.profile.map_or_else(BottomSide::default, |profile| profile.content.bottom_side);
+        self.origin.record().map(|record| record.with_bottom(bottom))
+    }
+
+    /// Compare the placement file with the Gerber and drill files the same recipe or configuration
+    /// would give, or without either with the default ones and those of each saved recipe.
+    fn origin_check(&self) -> ExportOriginCheck {
+        let source = self.recipe.map(GerberSource::Recipe).or_else(|| self.configuration.as_ref().map(GerberSource::Configuration));
+        self.view.assembly_origin_check(self.placement_name(), self.origin_record(), source)
+    }
+
+    fn placement_name(&self) -> String {
+        format!("{}-Placement.csv", self.stem)
     }
 
     fn preview_json(&self) -> Value {
@@ -260,7 +279,7 @@ impl<'a> ResolvedAssembly<'a> {
         let (contents, shown_rows, total_rows) = self.tables.placement_csv(self.origin, self.profile, &self.columns, limit);
         let columns: Vec<Value> = self.columns.iter().map(|column| json!({"field": column.field.key(), "title": column.header()})).collect();
         json!({
-            "name": format!("{}-Placement.csv", self.stem),
+            "name": self.placement_name(),
             "columns": columns,
             "contents": contents,
             "shown_rows": shown_rows,
@@ -314,9 +333,10 @@ impl Session {
         Archive::with_manifest(&files, &manifest).map_err(CommandError::Unavailable)
     }
 
-    /// Return the file text, resolved placement origin, ZIP manifest member records and
-    /// placement preview. With `dry_run: true`, returns only the file names, findings, origin
-    /// and placement preview without generating full file contents.
+    /// Return the file text, resolved placement origin, ZIP manifest member records, placement
+    /// preview and origin check. With `dry_run: true`, returns only the file names, findings, origin,
+    /// placement preview and the same origin check without generating full file contents. The
+    /// check never refuses the export and is no part of the files or their manifest.
     pub(crate) fn assembly_report(&self, params: &Value) -> Result<Value, CommandError> {
         let dry_run = match params.get("dry_run") {
             None => false,
@@ -325,11 +345,12 @@ impl Session {
         };
         let resolved = self.resolve_assembly(params)?;
         let placement_preview = resolved.preview_json();
+        let origin_check = resolved.origin_check();
         if dry_run {
             let files = [
                 json!({"name": format!("{}-BOM.csv", resolved.stem)}),
                 json!({"name": format!("{}-BOM_Grouped.csv", resolved.stem)}),
-                json!({"name": format!("{}-Placement.csv", resolved.stem)}),
+                json!({"name": resolved.placement_name()}),
             ];
             return Ok(json!({
                 "dry_run": true,
@@ -337,6 +358,7 @@ impl Session {
                 "findings": [],
                 "origin": resolved.origin,
                 "placement_preview": placement_preview,
+                "origin_check": origin_check,
             }));
         }
         let (files, manifest) = resolved.files_with_manifest().map_err(CommandError::Unavailable)?;
@@ -345,6 +367,7 @@ impl Session {
             "origin": resolved.origin,
             "manifest": manifest,
             "placement_preview": placement_preview,
+            "origin_check": origin_check,
         }))
     }
 
@@ -413,7 +436,7 @@ impl Session {
         };
         let tables = Tables::new(project, variant)?;
         tables.check_assembly_references()?;
-        Ok(ResolvedAssembly { origin, profile, columns, stem, tables })
+        Ok(ResolvedAssembly { view, configuration: content, recipe, origin, profile, columns, stem, tables })
     }
 }
 

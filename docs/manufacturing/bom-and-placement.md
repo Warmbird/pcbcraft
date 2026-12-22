@@ -404,6 +404,23 @@ only the selected profile layers determine the corner. If no outline layer is
 selected, the corner follows the board-wide profile. Omitting both
 keeps the board's usual placement origin.
 
+`pcb.export_assembly` checks this for you. `assembly.origin_check` compares the
+placement file with the Gerber and drill files that the same recipe or configuration
+would give or, with neither, with the default files and those of every saved recipe of
+the board. If a saved recipe "Prototype" has its origin 10 mm to the right of the
+board's placement origin, a plain export returns `status: "warning"` and one finding
+with this message:
+
+```text
+Gerber and drill files of recipe "Prototype" (not generated, from current settings) (placement_origin (10.000000 mm, 0.000000 mm)) relative to Demo-Placement.csv, default Gerber and drill files (not generated, from current settings) (board_origin (0.000000 mm, 0.000000 mm)): X -10000000 nm, Y +0 nm (top view, Y up). Files marked "not generated" are what the current settings would give; the others are from this export.
+```
+
+To fix it, export the placement file with `recipe` set to the recipe that made the
+Gerbers, or give the recipe and the board the same origin and generate both again. The
+warning never blocks the export. See
+[Origin check in export replies](fabrication-mcp.md#origin-check-in-export-replies)
+for the result's fields.
+
 When upgrading, regenerate `Placement.csv` and fabrication files together.
 Earlier versions included omitted open paths in `outline_lower_left` bounds,
 so replacing only the CSV can misalign an unchanged board even without a
@@ -429,9 +446,9 @@ unavailable, naming them. The BOM table publishes `dialog:bom:recipe` (and
 `assembly.manifest` (the records of the ZIP's `manifest.json`) and
 `assembly.placement_preview` (`name`, `columns`, `contents` holding the exact CRLF CSV
 header and first 5 placed parts produced by the placement file serializer, `shown_rows`,
-`total_rows` and `truncated`). With `dry_run: true`, `execute` returns `dry_run: true`,
-`files` (file names only, without full file `contents`), `findings`, `origin` and
-`placement_preview` without rendering the full export files; the preview bytes are a
+`total_rows` and `truncated`) and `assembly.origin_check`. With `dry_run: true`, `execute`
+returns `dry_run: true`, `files` (file names only, without full file `contents`),
+`findings`, `origin`, `placement_preview` and the same `origin_check` without rendering the full export files; the preview bytes are a
 byte-for-byte prefix of the written placement CSV. It is a read command: read-only
 sessions may run it, and `inspect: false` keeps the result.
 

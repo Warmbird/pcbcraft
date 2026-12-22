@@ -1765,6 +1765,14 @@ fn command_parity_export_fabrication_variant() {
     assert!(base["fabrication"]["manifest"].get("variant").is_none());
     assert_eq!(unfitted["fabrication"]["manifest"]["variant"], variant);
 
+    // Both hosts return the same origin warning.
+    let shifted = json!({"board":board,"name":"Shifted","units":"mm","file_stem":"shifted","gerber_layers":[outline],"drill":false,
+        "origin":{"kind":"point","x_nm":10_000_000,"y_nm":0}});
+    let warned = pair.same_reply("engine.execute", json!({"command":"pcb.export_fabrication","params":{"configuration":shifted},"inspect":false}));
+    assert_eq!(base["fabrication"]["origin_check"]["status"], "aligned");
+    assert_eq!(warned["fabrication"]["origin_check"]["status"], "warning");
+    assert_eq!(warned["fabrication"]["origin_check"]["findings"][0]["offset"], json!({"x_nm":10_000_000,"y_nm":0}));
+
     let unknown = "01234567-89ab-4cde-8fab-012345678999";
     let (headless_err, live_err) =
         pair.call("engine.execute", json!({"command":"pcb.export_fabrication","params":{"board":board,"variant":unknown},"inspect":false}));

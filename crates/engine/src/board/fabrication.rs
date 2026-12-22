@@ -125,6 +125,7 @@ pub struct Fabrication {
     pub drill_census: Option<DrillCensus>,
 }
 
+const SETUP_REQUIRED: &str = "Initialize the board setup before generating fabrication outputs.";
 const OUTLINE_REQUIRED: &str = "Draw a closed Board Outline before generating fabrication outputs.";
 
 /// Integrity of the exact bytes of one generated artifact, not a design-state identity.
@@ -179,8 +180,17 @@ impl Manifest {
     /// Return the origin recorded for one manifest member: the separate test-netlist record for
     /// IPC-D-356A outputs (without falling back to the canonical metric record if absent), or the
     /// canonical record for every other member.
-    pub(super) fn member_origin(&self, name: &str) -> Option<OriginRecord> {
+    fn member_origin(&self, name: &str) -> Option<OriginRecord> {
         if name.ends_with(test_netlist::SUFFIX) { self.test_netlist_origin } else { self.origin_record }
+    }
+
+    /// Every member that holds coordinates, with its recorded origin. The two BOMs hold none.
+    pub(super) fn coordinate_members(&self) -> impl Iterator<Item = (&str, Option<OriginRecord>)> {
+        self.files
+            .iter()
+            .map(|file| file.name.as_str())
+            .filter(|name| !name.ends_with("-BOM.csv") && !name.ends_with("-BOM_Grouped.csv"))
+            .map(|name| (name, self.member_origin(name)))
     }
 
     /// Describe the exact uncompressed bytes that are passed to the ZIP writer.
@@ -1050,6 +1060,27 @@ struct ConfiguredSelection<'a> {
     zone_fill: Option<&'a CapturedZoneFill>,
 }
 
+/// Which Gerber and drill files the current settings would give.
+#[derive(Clone, Copy)]
+pub(super) enum GerberSource<'a> {
+    /// An export with neither a recipe nor a configuration.
+    Defaults,
+    /// An inline Output Setup configuration.
+    Configuration(&'a Content),
+    /// A saved output recipe.
+    Recipe(&'a Recipe),
+}
+
+impl<'a> GerberSource<'a> {
+    fn selection(self) -> Selection<'a> {
+        match self {
+            Self::Defaults => Selection::default(),
+            Self::Configuration(content) => Selection::output_setup(Some(content)),
+            Self::Recipe(recipe) => Selection::recipe_frame(recipe),
+        }
+    }
+}
+
 /// A validated request against one board, or the legacy set of fabrication outputs.
 #[derive(Clone, Copy, Default)]
 struct Selection<'a>(Option<ConfiguredSelection<'a>>);
@@ -1068,6 +1099,16 @@ impl<'a> Selection<'a> {
             origin_source: OriginSource::Recipe { recipe: recipe.id },
             snapshot_header,
             zone_fill: Some(zone_fill),
+        }))
+    }
+
+    /// A saved recipe's selection for resolving its frame only: no snapshot header or frozen pours.
+    fn recipe_frame(recipe: &'a Recipe) -> Self {
+        Self(Some(ConfiguredSelection {
+            content: &recipe.content,
+            origin_source: OriginSource::Recipe { recipe: recipe.id },
+            snapshot_header: "",
+            zone_fill: None,
         }))
     }
 
@@ -1158,12 +1199,7 @@ impl BoardView<'_> {
 
     /// Resolve the coordinate frame a saved output recipe uses without generating its files.
     pub(super) fn recipe_origin(self, recipe: &Recipe) -> Result<Resolved, String> {
-        let selection = Selection(Some(ConfiguredSelection {
-            content: &recipe.content,
-            origin_source: OriginSource::Recipe { recipe: recipe.id },
-            snapshot_header: "",
-            zone_fill: None,
-        }));
+        let selection = Selection::recipe_frame(recipe);
         let layers = self.layers();
         Self::validate_selection(selection, &layers)?;
         self.selected_profile(selection, &layers).map(|(origin, _)| origin)
@@ -1174,17 +1210,30 @@ impl BoardView<'_> {
     /// recipe that selects no outline layer uses the board-wide profile.
     pub(super) fn recipe_assembly_origin(self, recipe: &Recipe) -> Result<Resolved, String> {
         let layers = self.layers();
-        let selection = Selection(Some(ConfiguredSelection {
-            content: &recipe.content,
-            origin_source: OriginSource::Recipe { recipe: recipe.id },
-            snapshot_header: "",
-            zone_fill: None,
-        }));
+        let selection = Selection::recipe_frame(recipe);
         if !selection.purpose(&layers, LayerPurpose::Outline, None) {
             let configured = recipe.content.origin.map(|anchor| (anchor, OriginSource::Recipe { recipe: recipe.id }));
             return self.resolve_output_origin(configured, None);
         }
         self.selected_profile(selection, &layers).map(|(origin, _)| origin)
+    }
+
+    /// The origin each source's Gerber and drill files would be written from, in order, without
+    /// generating them. A source whose board setup, layers, units, profile or outline would refuse
+    /// the export gives that reason. All sources share one reading of the layers and profile.
+    pub(super) fn gerber_origins(self, sources: &[GerberSource<'_>]) -> Vec<Result<OriginRecord, String>> {
+        let layers = self.layers();
+        let profile = self.profile_drawings();
+        sources
+            .iter()
+            .map(|source| {
+                self.setup().ok_or(SETUP_REQUIRED)?;
+                let selection = source.selection();
+                Self::validate_selection(selection, &layers)?;
+                let profile = profile.as_ref().map_err(String::clone)?;
+                self.select_profile(selection, &layers, profile)?.0.record()
+            })
+            .collect()
     }
 
     fn validate_selection(selection: Selection<'_>, layers: &[Layer]) -> Result<(), String> {
@@ -1209,16 +1258,20 @@ impl BoardView<'_> {
 
     /// Only the closed contours plotted in the profile file can move its lower-left anchor.
     fn selected_profile(self, selection: Selection<'_>, layers: &[Layer]) -> Result<(Resolved, Option<Vec<Drawing>>), String> {
+        self.select_profile(selection, layers, &self.profile_drawings()?)
+    }
+
+    /// [`Self::selected_profile`] over an already resolved board `profile`. Without a selected
+    /// outline layer, the board-wide closed contours locate a lower-left anchor and none are returned.
+    fn select_profile(self, selection: Selection<'_>, layers: &[Layer], profile: &[Drawing]) -> Result<(Resolved, Option<Vec<Drawing>>), String> {
         let selected = selection.purpose(layers, LayerPurpose::Outline, None);
-        let mut profile = self.profile_drawings()?;
-        profile.retain(|drawing| drawing.closed && selection.layer(drawing.layer));
+        let profile: Vec<_> = profile.iter().filter(|drawing| drawing.closed && (!selected || selection.layer(drawing.layer))).cloned().collect();
         if selected && profile.is_empty() {
             return Err(OUTLINE_REQUIRED.into());
         }
-        let profile = selected.then_some(profile);
         let configured_origin = selection.0.and_then(|configured| configured.content.origin.map(|anchor| (anchor, configured.origin_source)));
-        let origin = self.resolve_output_origin(configured_origin, profile.as_deref())?;
-        Ok((origin, profile))
+        let origin = self.resolve_output_origin(configured_origin, (!profile.is_empty()).then_some(profile.as_slice()))?;
+        Ok((origin, selected.then_some(profile)))
     }
 
     /// [`Self::fabrication_selection`], also adding what each Gerber layer draws to `plots`, so
@@ -1259,7 +1312,7 @@ impl BoardView<'_> {
         }
         let etched_copper = if has_copper { self.etched_footprint_copper()? } else { Vec::new() };
         let board = &self.project().board;
-        let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
+        let setup = self.setup().ok_or(SETUP_REQUIRED)?;
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
         let order = copper_order(setup);
         // Copper export visits only the setup's copper layers. Edits and open keep arcs on them;
@@ -2037,10 +2090,16 @@ impl Session {
 
     /// Return file text, resolved origin, the drill chart, the drill census, the outline view and the same member
     /// records as the ZIP manifest. Saved recipe runs also return their captured run record.
+    /// `origin_check` compares the files with the placement file the current settings would give.
+    /// It never refuses the export and is no part of the files or their manifest.
     pub(crate) fn fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
         if let Some(recipe) = requested_recipe(params)? {
             let generated = self.generate_fabrication_recipe(params, recipe, true)?;
             let record = generated.record();
+            let (view, _) = self.output_board(params)?;
+            let project = view.project();
+            let saved = project.output_recipes().iter().find(|saved| saved.id == recipe);
+            let origin_check = view.fabrication_origin_check(&record.manifest, saved, project.selected_variant(params)?);
             return Ok(json!({
                 "files": generated.files(),
                 "origin": record.origin,
@@ -2049,9 +2108,12 @@ impl Session {
                 "outline": generated.outline(),
                 "manifest": record.manifest,
                 "run": record,
+                "origin_check": origin_check,
             }));
         }
         let Captured { fabrication, manifest, .. } = self.fabrication(params, true)?;
+        let (view, _) = self.output_board(params)?;
+        let origin_check = view.fabrication_origin_check(&manifest, None, view.project().selected_variant(params)?);
         Ok(json!({
             "files": fabrication.files,
             "origin": fabrication.origin,
@@ -2059,6 +2121,7 @@ impl Session {
             "drill_census": fabrication.drill_census,
             "outline": fabrication.outline,
             "manifest": manifest,
+            "origin_check": origin_check,
         }))
     }
 
