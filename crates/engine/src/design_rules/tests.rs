@@ -409,6 +409,14 @@ fn routing_layers_schematic_only_logical_intent_survives_save_board_update_mappi
     assert!(edit(&mut s, layers::SET, json!({"project":project,"kind":"region","owner":Uuid::from_u128(1),"logical_layers":["outer"]})).is_err());
     assert!(edit(&mut s, layers::SET, json!({"project":project,"kind":"net","owner":net,"layers":[Uuid::from_u128(2)]})).is_err());
 
+    // Names are limited to 64 characters, not bytes, as in the published schema.
+    let named = |length: usize| json!({"project":project,"kind":"net_class","owner":class_id,"logical_layers":["層".repeat(length)]});
+    assert!(edit(&mut s, layers::SET, named(65)).is_err());
+    edit(&mut s, layers::SET, named(64)).unwrap();
+    let long = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&long).unwrap()).unwrap(), long);
+    s.apply("edit.undo", &Value::Null).unwrap();
+
     // Author logical intent on both net and net_class before a board exists.
     edit(&mut s, layers::SET, json!({"project":project,"kind":"net","owner":net,"logical_layers":["outer","inner_1"]})).unwrap();
     edit(&mut s, layers::SET, json!({"project":project,"kind":"net_class","owner":class_id,"logical_layers":["outer"]})).unwrap();
@@ -566,7 +574,14 @@ fn routing_layers_intersect_preserve_intent_and_recheck_endpoints() {
     // Simulate the persisted fingerprint of an earlier endpoint set under the same net ID.
     let mut historical = docs;
     let mut entry: Value = serde_json::from_slice(&historical[ENTRY_POINT]).unwrap();
-    entry["routing_layers_v1"][0]["endpoints"] = json!(vec![0_u8; 32]);
+    // Only 64 lowercase hex digits are a fingerprint.
+    for bad in [json!(vec![0_u8; 32]), json!("0".repeat(63)), json!("A".repeat(64)), json!(null)] {
+        let mut invalid = historical.clone();
+        entry["routing_layers_v1"][0]["endpoints"] = bad;
+        invalid.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+        assert!(decode_documents(&invalid).is_err());
+    }
+    entry["routing_layers_v1"][0]["endpoints"] = json!("0".repeat(64));
     historical.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
     s.open_snapshot(decode_documents(&historical).unwrap());
     let review = s.execute(layers::INSPECT, &query).unwrap();

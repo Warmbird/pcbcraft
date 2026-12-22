@@ -1645,10 +1645,25 @@ recipes; project/47 and /57 refuse pin functions.
 
 `pcbcraft-project/68` and its supported extensions (including `/69` for
 assembly variants) accept `routing_layers_v1` in `project.json`.
-Omit it when empty. The list has at most 1024 entries ordered by board UUID,
-owner kind (`net`, `net_class`, `region` in that order) and owner UUID. Each
-key appears once with 1–64 distinct ascending copper UUIDs in `layers`.
-Net entries also store `endpoints`: the 32 SHA-256 bytes of the concatenated
+Omit it when empty. The list has at most 1024 entries. Each has a `kind`
+(`net`, `net_class` or `region`) and the `owner` UUID, and takes one of two forms:
+
+| Form | `board` | `layers` | `logical_layers` | Owner kinds |
+| --- | --- | --- | --- | --- |
+| Unmapped | omitted | omitted | required | `net`, `net_class` |
+| Mapped | required | required | optional | `net`, `net_class`, `region` |
+
+`board` is the UUID of a board in this project. `layers` holds 1–64 distinct
+copper UUIDs in ascending order. `logical_layers` holds 1–64 distinct names in
+ascending order of their UTF-8 bytes. A name has 1–64 characters (Unicode scalar
+values, not bytes), no control characters and no surrounding white space. An
+empty list is omitted, never `null`.
+
+Entries are ordered by board, with entries without a board first, then by owner
+kind in the order above and then by owner UUID. Each combination of board, kind
+and owner appears once.
+Net entries of both forms also store `endpoints`, and other kinds never do. It is
+the SHA-256 digest, as 64 lowercase hexadecimal digits, of the concatenated
 compact JSON tuples `[kind,occurrence,object,terminal]` in anchor order.
 This detects changes even when a net UUID survives, without saving a second
 connectivity graph. Missing or changed references stay inspectable for review;

@@ -859,4 +859,27 @@ fn net_rules_ui_inspects_routing_layers_and_agrees_with_mcp() {
     assert!(h.query_by_label("Routing layer conflict").is_some());
     assert!(status_shown(&h, &format!("Routing layer source: Region · Isolation: {} · Conflicting", copper[1].name)));
     assert!(status_shown(&h, &format!("Routing layer source: Class · OuterClass: {} · Conflicting", copper[0].name)));
+
+    // Idle frames show the stored report instead of inspecting the project again: a marker put
+    // into it stays visible until the selected rule areas or the captured project change.
+    let mark = |h: &mut Harness<'_, PcbApp>| {
+        let Dialog::Rules(edit) = &mut h.state_mut().dialog else { panic!("Rules is open") };
+        edit.layer_report.as_mut().unwrap().result.as_mut().unwrap()["evaluation"] = json!("stored");
+        for _ in 0..3 {
+            h.step();
+        }
+        assert!(status_shown(h, "Routing layer evaluation: stored"));
+    };
+    mark(&mut h);
+    h.get_by_role_and_label(egui::Role::CheckBox, "Rule area Isolation").click();
+    h.run();
+    assert!(status_shown(&h, "Routing layer evaluation: Not evaluated (authoring target only)"));
+    assert!(status_shown(&h, &format!("Allowed layers: {}", copper[0].name)));
+    mark(&mut h);
+    let project = h.state().session.snapshot().unwrap();
+    let Dialog::Rules(edit) = &mut h.state_mut().dialog else { panic!("Rules is open") };
+    let source = edit.source();
+    edit.context_after_owned_command(source, project);
+    h.run();
+    assert!(status_shown(&h, "Routing layer evaluation: Not evaluated (authoring target only)"));
 }

@@ -35,6 +35,8 @@ text conflict. This command matches objects by their saved numbers, gives collid
   groups by position, merge as a whole.
 - Decoupling ties, matched by their capacitor, and the project's default longest distance. Two
   different ties for one capacitor are a conflict.
+- [Allowed routing layers](../pcb/design-rules.md#allowed-routing-layers), matched by board, owner
+  kind and owner. Two different policies for one owner are a conflict.
 - Different fields of one part, symbol or footprint: one person changes the value, another moves the
   footprint. A position with its rotation and side counts as one field.
 - [Review comments](../review-comments.md), each matched by its ID. Replies that both copies wrote to

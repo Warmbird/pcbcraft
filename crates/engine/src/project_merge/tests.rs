@@ -1101,3 +1101,96 @@ fn decoupling_ties_merge_one_by_one() {
     let merged = merge(&added, &edit(&added, json!({"remove":[ids[0]]})), &edit(&added, json!({"remove":[ids[1]]})), None).unwrap();
     assert!(decode_documents(&merged.documents).unwrap().decoupling().is_empty());
 }
+
+/// The first net with a saved identity.
+fn saved_net(session: &Session) -> Value {
+    let registry = session.project().unwrap().inspect_net_registry().unwrap();
+    registry["nets"].as_array().unwrap().iter().map(|net| &net["id"]).find(|id| id.is_string()).unwrap().clone()
+}
+
+fn set_layers(session: &mut Session, kind: &str, owner: &Value, layers: Value) {
+    let project = session.project().unwrap().id();
+    let mut params = json!({"project":project,"kind":kind,"owner":owner});
+    for (key, value) in layers.as_object().unwrap() {
+        params[key] = value.clone();
+    }
+    apply(session, crate::design_rules::layers::SET, params);
+}
+
+/// Routing layer policies survive a merge in which both copies add parts. The endpoint fingerprint
+/// and the authored layer names never count as object numbers, whatever the counters are.
+#[test]
+fn routing_layer_policies_survive_colliding_additions() {
+    // Assigning a class gives the net a saved identity, which the policy needs.
+    let base = edited(&base(), |session| {
+        apply(session, crate::net_classes::CREATE, json!({"name":"Outer","rules":{}}));
+        let class = session.project().unwrap().net_classes().definitions[0].id;
+        let anchor = session.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+        apply(session, crate::nets::SET_CLASSES, json!({"target":{"kind":"derived","anchor":anchor},"classes":[class]}));
+        let net = saved_net(session);
+        set_layers(session, "net", &net, json!({"logical_layers":["symbol-300","outer"]}));
+    });
+    let policies = |documents: &Documents| parse(documents).unwrap()[ENTRY_POINT]["routing_layers_v1"].clone();
+    let saved = policies(&base);
+    assert_eq!(saved[0]["endpoints"].as_str().unwrap().len(), 64);
+    // Every number a digest byte or the authored name could be mistaken for is a moving one.
+    let mut entry = parse(&base).unwrap()[ENTRY_POINT].clone();
+    let everything = Renumber { after: 0, last: 1_000, shift: 5 };
+    let mut list = json!({"routing_layers_v1":entry["routing_layers_v1"].take()});
+    everything.document(ENTRY_POINT, &mut list).unwrap();
+    assert_eq!(list["routing_layers_v1"], saved);
+
+    let add = |name: &'static str, column: i64| {
+        edited(&base, move |session| {
+            let part = resistor(session, column);
+            rename(session, &part, name);
+            update_board(session);
+        })
+    };
+    let merged = merge(&base, &add("R50", 3), &add("R60", 4), None).unwrap();
+    assert!(merged.renumbered > 0 && merged.settled.is_empty());
+    assert_eq!(policies(&merged.documents), saved);
+    assert_eq!(save(&open(&merged.documents)), merged.documents);
+}
+
+/// Policies merge by board, owner kind and owner, in the order in which they are saved. Two
+/// different policies for one owner are a conflict that names it, and removals that leave none
+/// omit the list.
+#[test]
+fn routing_layer_policies_merge_one_by_one() {
+    let mut session = open(&base());
+    for name in ["First", "Second"] {
+        apply(&mut session, crate::net_classes::CREATE, json!({"name":name,"rules":{}}));
+    }
+    let classes: Vec<Value> = session.project().unwrap().net_classes().definitions.iter().map(|class| json!(class.id)).collect();
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let layer = session.project().unwrap().boards().next().unwrap().setup().unwrap().copper_stack().next().unwrap().layer;
+    let empty = save(&session);
+    let set = |from: &Documents, class: usize, layers: Value| edited(from, |session| set_layers(session, "net_class", &classes[class], layers));
+    let mapped = json!({"board":board,"layers":[layer]});
+    let owners = |documents: &Documents| -> Vec<Value> {
+        let rows = parse(documents).unwrap()[ENTRY_POINT]["routing_layers_v1"].clone();
+        rows.as_array().into_iter().flatten().map(|row| row["owner"].clone()).collect()
+    };
+
+    // The policy without a board comes first, whichever copy added it.
+    let (first, second) = (set(&empty, 0, mapped), set(&empty, 1, json!({"logical_layers":["outer"]})));
+    for (ours, theirs) in [(&first, &second), (&second, &first)] {
+        let both = merge(&empty, ours, theirs, None).unwrap().documents;
+        assert_eq!(owners(&both), [classes[1].clone(), classes[0].clone()]);
+        assert_eq!(save(&open(&both)), both);
+    }
+
+    let (ours, theirs) = (set(&empty, 0, json!({"logical_layers":["outer"]})), set(&empty, 0, json!({"logical_layers":["inner"]})));
+    let found = conflicts(merge(&empty, &ours, &theirs, None));
+    let name = format!("The allowed routing layers of net_class {}", classes[0].as_str().unwrap());
+    assert!(found.len() == 1 && found[0].contains(&name), "{found:?}");
+    let settled = merge(&empty, &ours, &theirs, Some(Side::Theirs)).unwrap().documents;
+    assert_eq!(parse(&settled).unwrap()[ENTRY_POINT]["routing_layers_v1"][0]["logical_layers"], json!(["inner"]));
+
+    let both = merge(&empty, &first, &second, None).unwrap().documents;
+    let without = |class: usize, layers: Value| set(&both, class, layers);
+    let (no_first, no_second) = (without(0, json!({"board":board,"layers":[]})), without(1, json!({"logical_layers":[]})));
+    let none = merge(&both, &no_first, &no_second, None).unwrap().documents;
+    assert!(parse(&none).unwrap()[ENTRY_POINT].get("routing_layers_v1").is_none());
+}

@@ -29,8 +29,9 @@ pub(crate) struct Policy {
     layers: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     logical_layers: Vec<String>,
+    /// Lowercase SHA-256 hex. Text, because a project merge reads saved numbers as object numbers.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
-    endpoints: Option<[u8; 32]>,
+    endpoints: Option<String>,
 }
 
 impl Policy {
@@ -43,8 +44,13 @@ impl Policy {
     }
 }
 
+/// Up to 64 characters, counted as the published `maxLength` counts them.
 fn valid_logical_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 64 && name.trim() == name && !name.chars().any(char::is_control)
+    !name.is_empty() && name.chars().count() <= 64 && name.trim() == name && !name.chars().any(char::is_control)
+}
+
+fn valid_fingerprint(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub(crate) fn decode(value: Value) -> Result<Vec<Policy>, String> {
@@ -68,6 +74,7 @@ pub(crate) fn decode(value: Value) -> Result<Vec<Policy>, String> {
                 || p.logical_layers.iter().any(|name| !valid_logical_name(name))
                 || p.logical_layers.windows(2).any(|pair| pair[0] >= pair[1])
                 || (p.kind == Kind::Net) != p.endpoints.is_some()
+                || p.endpoints.as_deref().is_some_and(|text| !valid_fingerprint(text))
         })
     {
         return Err("Invalid or noncanonical routing policy.".into());

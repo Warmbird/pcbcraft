@@ -33,6 +33,7 @@ const TEXT_FIELDS: &[&str] = &[
     "value",
     "name",
     "names",
+    "logical_layers",
     "display_name",
     "text",
     "author",

@@ -144,6 +144,15 @@ struct VoltageDraft {
     report: Value,
 }
 
+/// The routing layer inspection of the captured project for one net and set of rule areas. It
+/// builds the net graph of the whole project, so frames reuse it until either one changes.
+#[derive(Debug)]
+struct LayerReport {
+    net: Option<Uuid>,
+    regions: BTreeSet<Uuid>,
+    result: Result<Value, String>,
+}
+
 /// A modal owns one view/revision and immutable inspection snapshot. No idle-frame graph work.
 #[derive(Debug)]
 pub(super) struct Edit {
@@ -161,6 +170,7 @@ pub(super) struct Edit {
     original_classes: BTreeSet<Uuid>,
     bindings: Vec<ClassBinding>,
     layer_regions: BTreeSet<Uuid>,
+    layer_report: Option<LayerReport>,
     scope: Value,
     owners: Vec<Owner>,
     references: Vec<(Uuid, String)>,
@@ -375,6 +385,7 @@ impl Edit {
             original_classes: BTreeSet::new(),
             bindings: Vec::new(),
             layer_regions: BTreeSet::new(),
+            layer_report: None,
             scope,
             owners,
             references,
@@ -411,6 +422,17 @@ impl Edit {
         self.selection_error = None;
         self.error = None;
         Ok(())
+    }
+    /// Inspect the allowed routing layers again only when the net or the chosen rule areas differ
+    /// from the stored report. A changed project drops the report where it is replaced.
+    fn refresh_layer_report(&mut self, net: Option<Uuid>) {
+        if self.layer_report.as_ref().is_some_and(|report| report.net == net && report.regions == self.layer_regions) {
+            return;
+        }
+        let regions: Vec<Uuid> = self.layer_regions.iter().copied().collect();
+        let board = self.project.board_target().map(|target| target.board);
+        let result = self.project.inspect_routing_layers(board, net, &regions).map_err(|error| error.to_string());
+        self.layer_report = Some(LayerReport { net, regions: self.layer_regions.clone(), result });
     }
     /// Read one owner's requirement through the same inspection path as `electrical_intent.inspect`.
     fn load_voltage(&mut self, index: usize) -> Result<(), String> {
@@ -802,13 +824,15 @@ fn routing_layers_inspection(ui: &mut egui::Ui, edit: &mut Edit, scope: &str, pr
                 }
             });
         }
-        let regions: Vec<Uuid> = edit.layer_regions.iter().copied().collect();
-        let report = match edit.project.inspect_routing_layers(board_id, persistent_net, &regions) {
-            Ok(report) => report,
-            Err(error) => {
-                ui.label(shell::error(error.to_string()));
+        edit.refresh_layer_report(persistent_net);
+        let edit = &*edit;
+        let report = match edit.layer_report.as_ref().map(|report| &report.result) {
+            Some(Ok(report)) => report,
+            Some(Err(error)) => {
+                ui.label(shell::error(error));
                 return;
             }
+            None => return,
         };
         let conflict = report["conflict"].as_bool() == Some(true);
         let requires_review = report["requires_review"].as_bool() == Some(true);
@@ -1107,6 +1131,7 @@ impl Edit {
     pub(super) fn context_after_owned_command(&mut self, source: ViewInput, project: Arc<Project>) {
         self.source = source;
         self.project = project;
+        self.layer_report = None;
     }
     /// Render into the caller's scroll owner. A host with a board target can open its net palette.
     pub(super) fn show(&mut self, ui: &mut egui::Ui, current: bool, color_board: Option<BoardTarget>) -> Actions {
