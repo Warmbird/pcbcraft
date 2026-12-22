@@ -866,7 +866,9 @@ fn command_search_remove_loops_focuses_offscreen_ambiguous_loop_and_keeps_dialog
         assert!(edit.rect.is_positive(), "floating review card rect recorded");
         edit.rect
     };
-    let outside = egui::pos2((dialog_rect.left() * 0.5).max(120.0), full_rect.center().y);
+    let canvas_rect = h.get_by_label("PCB canvas").rect();
+    let outside = egui::pos2((canvas_rect.left() + dialog_rect.left().min(canvas_rect.right())) * 0.5, canvas_rect.center().y);
+    assert!(canvas_rect.contains(outside) && !dialog_rect.contains(outside), "test point must lie on uncovered PCB canvas");
     h.hover_at(outside);
     h.run();
     h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
@@ -876,6 +878,7 @@ fn command_search_remove_loops_focuses_offscreen_ambiguous_loop_and_keeps_dialog
 
     let zoom_before = h.state().views.active.camera.zoom();
     h.hover_at(outside);
+    h.run();
     h.event(egui::Event::MouseWheel {
         source: egui::MouseWheelSource::Unknown,
         unit: egui::MouseWheelUnit::Line,

@@ -1744,7 +1744,6 @@ impl PcbApp {
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
             Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
             Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
-            Dialog::RemoveLoops(edit) => self.views.owner(edit.view),
             Dialog::Fanout(edit) => self.views.owner(edit.source.view()),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
@@ -1766,6 +1765,7 @@ impl PcbApp {
                 Dialog::ReplaceText(edit) => self.views.owner(edit.source.view()),
                 Dialog::LabelPins(edit) => self.views.owner(edit.source.view()),
                 Dialog::ViewPreset(edit) => self.views.owner(edit.view),
+                Dialog::RemoveLoops(edit) => self.views.owner(edit.view),
                 _ => None,
             })
             .or_else(|| self.copper_pour_host())
@@ -4973,7 +4973,7 @@ impl PcbApp {
             && self.window_dialog_host().is_none()
             && self.arrangement_dialog_host().is_none()
             && self.rule_dialog_host().is_none();
-        self.app_bar(ui, enabled);
+        self.app_bar(ui, enabled && !matches!(self.dialog, Dialog::RemoveLoops(_)));
         let overlay_rect = ui
             .add_enabled_ui(enabled, |ui| {
                 let (overlay_rect, workspace) = if self.home && main {
