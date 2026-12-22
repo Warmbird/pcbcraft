@@ -20,7 +20,8 @@
   OpenAI-/Anthropic-compatible model endpoints, running the same commands with SolidCraft's
   permission modes and approvals.
 - **File → Undo History** identifies the local MCP session or Assistant conversation for each
-  live authored edit, without storing that attribution in the project.
+  live edit (project commands, version restores, board color commands, and queued UI input),
+  without storing that attribution in the project.
 - Endpoint keys in the system keychain.
 - [Review comments](../review-comments.md) pinned to schematic and board objects, with replies and an open
   or resolved state, through `comment.*` commands. In the editor, the Comments card lists them and markers show them on

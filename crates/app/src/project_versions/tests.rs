@@ -109,6 +109,10 @@ fn a_version_is_chosen_and_restored() {
     h.run_steps(2);
     assert_eq!(settle(&mut h), Value::Null, "the dialog closes after the restore");
     assert_eq!(parts(&h), 1);
+    assert_eq!(
+        h.state().session.undo_labels().next(),
+        Some(pcbcraft_engine::edits::HistoryLabel { title: "Restore Version", source: None }),
+    );
     assert!(h.state().file_notice.as_deref().unwrap().starts_with("Restored First layout (v1), "));
     assert!(h.state().files.dirty(&h.state().session));
     assert_eq!(git(folder.path(), &["status", "--porcelain"]), "");
@@ -412,4 +416,37 @@ fn copies_are_named_after_the_project_and_version() {
     assert_eq!(unused(&first).unwrap(), taken.path().join("Board (earlier version 01234567) 2.pc"));
     assert_eq!(age(0, 59_000), "less than a minute ago");
     assert_eq!(age(0, 2 * 86_400_000), "2 d ago");
+}
+
+/// Live MCP and Assistant `file.restore_version` edits carry their session label and the
+/// "Restore Version" title in undo history through Undo and Redo.
+#[test]
+fn live_and_assistant_version_restores_are_labelled_in_undo_history() {
+    use pcbcraft_engine::edits::{EditSource, HistoryLabel};
+    use std::time::{Duration, Instant};
+
+    let (mut h, _folder, commits) = opened();
+    let ctx = h.ctx.clone();
+    let body = |commit: &str| json!({"method":"engine.execute","params":{"command":"file.restore_version","params":{"commit":commit}}});
+
+    let (request, reply) = crate::live_control::Request::local(body(&commits[0]), Instant::now() + Duration::from_secs(10), 1);
+    h.state_mut().run_live_request(&ctx, request);
+    assert!(reply.recv_timeout(Duration::from_secs(2)).unwrap().get("result").is_some());
+    assert_eq!(settle(&mut h), Value::Null);
+    assert_eq!(parts(&h), 1);
+    let mcp_label = HistoryLabel { title: "Restore Version", source: Some(EditSource::Mcp(42)) };
+    assert_eq!(h.state().session.undo_labels().next(), Some(mcp_label));
+
+    let (request, reply) = crate::live_control::Request::local(body(&commits[1]), Instant::now() + Duration::from_secs(10), 1);
+    h.state_mut().run_chat_request(&ctx, request);
+    assert!(reply.recv_timeout(Duration::from_secs(2)).unwrap().get("result").is_some());
+    assert_eq!(settle(&mut h), Value::Null);
+    assert_eq!(parts(&h), 2);
+    let assistant_label = HistoryLabel { title: "Restore Version", source: Some(EditSource::Assistant(42)) };
+    assert_eq!(h.state().session.undo_labels().take(2).collect::<Vec<_>>(), [assistant_label, mcp_label]);
+
+    h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(h.state().session.undo_labels().next(), Some(mcp_label));
+    h.state_mut().session.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(h.state().session.undo_labels().next(), Some(assistant_label));
 }

@@ -9305,7 +9305,7 @@ impl Project {
 #[cfg_attr(test, derive(Clone))]
 enum HistoryEntry {
     Project { snapshot: Option<Arc<Project>>, committed_at: u64, label: edits::HistoryLabel, retained: usize },
-    Local(Arc<dyn std::any::Any + Send + Sync>),
+    Local { edit: Arc<dyn std::any::Any + Send + Sync>, label: edits::HistoryLabel },
 }
 
 impl HistoryEntry {
@@ -9313,7 +9313,7 @@ impl HistoryEntry {
     fn project_mut(&mut self) -> Option<&mut Option<Arc<Project>>> {
         match self {
             Self::Project { snapshot, .. } => Some(snapshot),
-            Self::Local(_) => None,
+            Self::Local { .. } => None,
         }
     }
 
@@ -9321,7 +9321,7 @@ impl HistoryEntry {
     fn retained_bytes(&self) -> usize {
         match self {
             Self::Project { retained, .. } => *retained,
-            Self::Local(_) => 0,
+            Self::Local { .. } => 0,
         }
     }
 }
@@ -11346,8 +11346,7 @@ impl Session {
     /// The available undo steps, most recent first, without exposing their snapshots.
     pub fn undo_labels(&self) -> impl ExactSizeIterator<Item = edits::HistoryLabel> + '_ {
         self.undo.iter().rev().map(|entry| match entry {
-            HistoryEntry::Project { label, .. } => *label,
-            HistoryEntry::Local(_) => edits::HistoryLabel { title: "Local preference", source: None },
+            HistoryEntry::Project { label, .. } | HistoryEntry::Local { label, .. } => *label,
         })
     }
 
@@ -11355,7 +11354,7 @@ impl Session {
     fn current_edit_label(&mut self) -> Option<&mut edits::HistoryLabel> {
         let (committed_at, label) = self.undo.iter_mut().rev().find_map(|entry| match entry {
             HistoryEntry::Project { committed_at, label, .. } => Some((*committed_at, label)),
-            HistoryEntry::Local(_) => None,
+            HistoryEntry::Local { .. } => None,
         })?;
         (committed_at == self.revision).then_some(label)
     }
@@ -11376,7 +11375,10 @@ impl Session {
     /// everything a journal needs, and the file itself stays out of recovery records.
     pub(crate) fn report_committed(&mut self, id: &str, params: &Value) {
         if let Some(label) = self.current_edit_label() {
-            label.title = command(id).map_or("Edit", |command| command.title);
+            label.title = match id {
+                version_restore::RESTORE_VERSION => "Restore Version",
+                _ => command(id).map_or("Edit", |command| command.title),
+            };
         }
         if let (Some(observer), Some(project)) = (&self.observer, &self.project) {
             let mut params = params.clone();
@@ -13585,7 +13587,13 @@ impl Session {
     /// record only effective changes. Recording an edit discards redo and leaves the authored
     /// snapshot, revision, recovery journal and file dirty state alone.
     pub fn record_local_edit(&mut self, edit: impl std::any::Any + Send + Sync) {
-        self.new_history_entry(HistoryEntry::Local(Arc::new(edit)));
+        self.record_local_edit_with_label(edit, edits::HistoryLabel { title: "Local preference", source: None });
+    }
+
+    /// Order a successful host preference edit with an explicit undo history label, such as a
+    /// live agent's session attribution. Leaves the authored snapshot and revision unchanged.
+    pub fn record_local_edit_with_label(&mut self, edit: impl std::any::Any + Send + Sync, label: edits::HistoryLabel) {
+        self.new_history_entry(HistoryEntry::Local { edit: Arc::new(edit), label });
     }
 
     /// Read the local action from the last Undo or Redo. Hosts apply it before dispatching another
@@ -13635,9 +13643,9 @@ impl Session {
         self.local_history_step = None;
         let (from, to) = if forward { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
         match from.pop() {
-            Some(HistoryEntry::Local(edit)) => {
+            Some(HistoryEntry::Local { edit, label }) => {
                 self.local_history_step = Some(edits::LocalHistoryStep { edit: edit.clone(), forward });
-                to.push(HistoryEntry::Local(edit));
+                to.push(HistoryEntry::Local { edit, label });
             }
             Some(HistoryEntry::Project { snapshot, committed_at, label, .. }) => {
                 self.update_plan = None;

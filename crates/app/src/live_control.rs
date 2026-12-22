@@ -651,7 +651,9 @@ impl LiveControl {
 
     /// Retain revocation identity for queued input even if a replacement listener reuses its port.
     pub(super) fn automation_owner(&self, chat: bool, generation: u64) -> crate::ui_automation::Owner {
-        crate::ui_automation::Owner { port: self.port, generation, chat, stopped: self.stop.clone() }
+        let session = self.identity.session.load(Ordering::Acquire);
+        let source = if chat { EditSource::Assistant(session) } else { EditSource::Mcp(session) };
+        crate::ui_automation::Owner { port: self.port, generation, chat, stopped: self.stop.clone(), source }
     }
 
     /// The endpoint's port, for a bridge the app configures itself.
@@ -2147,7 +2149,7 @@ impl PcbApp {
     /// Run one chat request through the live dispatcher and answer it. An expired request is
     /// dropped unrun: its caller has already given up. An edit that leaves a named net
     /// unlabelled shows its `net_names_lost` status warning, as an editor edit does.
-    fn run_chat_request(&mut self, ctx: &egui::Context, request: Request) {
+    pub(super) fn run_chat_request(&mut self, ctx: &egui::Context, request: Request) {
         if request.expired() {
             return;
         }
@@ -2173,9 +2175,13 @@ impl PcbApp {
             return;
         }
         let revision = self.session.revision();
+        let source = request.edit_source(true);
+        self.live_edit_source = Some(source);
         let result = request.dispatch(self, ctx);
-        self.session.attribute_edit(revision, request.edit_source(true));
-        if let Some(owner) = self.assistant.automation_owner(request.generation()) {
+        self.live_edit_source = None;
+        self.session.attribute_edit(revision, source);
+        if let Some(mut owner) = self.assistant.automation_owner(request.generation()) {
+            owner.source = source;
             self.automation.authorize(owner);
         }
         if self.session.revision() != revision {

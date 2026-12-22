@@ -615,6 +615,8 @@ pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     live_control: Option<live_control::LiveControl>,
     #[cfg(not(target_arch = "wasm32"))]
+    live_edit_source: Option<pcbcraft_engine::edits::EditSource>,
+    #[cfg(not(target_arch = "wasm32"))]
     startup_live_mcp: Option<std::path::PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
     remote_check: live_control::RemoteCheck,
@@ -1378,6 +1380,19 @@ impl PcbApp {
         let title = command(id).map_or(id, |c| c.title);
         let label = format!("{title}{suffix}");
         MenuItem::new(&label).named(&format!("file:{id}")).icon(icon).shortcut(shortcut).enabled(self.session.available(id)).show(ui)
+    }
+
+    /// The live agent source for an edit starting on this call, if any: either the currently
+    /// dispatching MCP/Assistant request or an active frame of queued `ui.*` synthetic input.
+    pub(super) fn current_edit_source(&self) -> Option<pcbcraft_engine::edits::EditSource> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.live_edit_source.or_else(|| self.active_ui_edit_source())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
     }
 
     /// Show available Undo steps in order without changing the open project.
@@ -4515,10 +4530,15 @@ impl PcbApp {
             return;
         }
         let revision = self.session.revision();
+        let source = request.edit_source(false);
+        self.live_edit_source = Some(source);
         let result = request.dispatch(self, ctx);
-        self.session.attribute_edit(revision, request.edit_source(false));
+        self.live_edit_source = None;
+        self.session.attribute_edit(revision, source);
         if let Some(live) = &self.live_control {
-            self.automation.authorize(live.automation_owner(false, request.generation()));
+            let mut owner = live.automation_owner(false, request.generation());
+            owner.source = source;
+            self.automation.authorize(owner);
         }
         if self.session.revision() != revision {
             self.views.sync(&self.session);

@@ -30,6 +30,7 @@ pub(super) struct Owner {
     pub(super) generation: u64,
     pub(super) chat: bool,
     pub(super) stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) source: pcbcraft_engine::edits::EditSource,
 }
 
 /// The ordinary input destination, before a step and again after its own accepted UI pass.
@@ -457,15 +458,32 @@ impl PcbApp {
             "on_canvas":on_canvas,"uncovered":uncovered,"scale":snapshot.scale}))
     }
 
+    /// The agent session behind the synthetic `ui.*` input currently running on this host, if any.
+    pub(super) fn active_ui_edit_source(&self) -> Option<pcbcraft_engine::edits::EditSource> {
+        let host = self.views.host;
+        self.automation
+            .job
+            .as_ref()
+            .filter(|job| job.host == host && job.issued)
+            .and_then(|job| job.owner.as_ref().map(|owner| owner.source))
+    }
+
     /// Snapshot each native host separately after its accepted UI pass, including definition views.
     /// Logical coordinates belong to this window; another window can publish identical names.
     /// Retire injected button ownership only after its release frame has been accepted. Queued
     /// screenshots of this window that have settled ask it for this pass's frame.
     pub(super) fn automation_painted(&mut self, ctx: &egui::Context, painted_dialog: std::mem::Discriminant<crate::Dialog>) {
+        let host = self.views.host;
+        if let Some(job) = &self.automation.job
+            && job.host == host
+            && job.issued
+            && let Some(owner) = &job.owner
+        {
+            self.session.attribute_edit(job.authority.revision, owner.source);
+        }
         if !self.automation.observing || ctx.will_discard() {
             return;
         }
-        let host = self.views.host;
         let released = self.automation.injected.as_ref().is_some_and(|(id, _, releasing)| *id == viewport(host) && *releasing);
         if let Some(reason) = self.automation.cancel_after_paint
             && self.automation.job.as_ref().is_some_and(|job| job.host == host)

@@ -652,3 +652,53 @@ fn canvas_schemes_repaint_copper_lands() {
     h.run();
     assert_eq!((lands(&h, classic.copper_front), lands(&h, realistic.copper_front)), (4, 0));
 }
+
+/// Live MCP and Assistant board color commands carry their session label through Undo/Redo
+/// without relabeling the authored edit below, while GUI color edits stay unlabelled.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_color_edits_carry_agent_labels_and_gui_color_edits_stay_unlabelled() {
+    use pcbcraft_engine::edits::{EditSource, HistoryLabel};
+    use std::time::{Duration, Instant};
+
+    let mut h = super::board_fill::board();
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    let top = layer(&h, "Top");
+    let net = {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        board.zones()[0].net
+    };
+    h.state_mut().session.apply("project.rename", &json!({"name":"Authored"})).unwrap();
+    let authored = HistoryLabel { title: "Rename Project", source: None };
+    assert_eq!(h.state().session.undo_labels().next(), Some(authored));
+
+    let mcp_body = json!({"method":"engine.execute","params":{"command":"view.set_layer_color","params":{"view":view,"layer":top,"color":"#80D484"}}});
+    let (request, reply) = crate::live_control::Request::local(mcp_body, Instant::now() + Duration::from_secs(10), 1);
+    h.state_mut().run_live_request(&ctx, request);
+    assert!(reply.recv_timeout(Duration::from_secs(2)).unwrap().get("result").is_some());
+    let mcp_color = HistoryLabel { title: "Layer Color", source: Some(EditSource::Mcp(42)) };
+    assert_eq!(h.state().session.undo_labels().take(2).collect::<Vec<_>>(), [mcp_color, authored]);
+
+    let chat_body = json!({"method":"engine.execute","params":{"command":"view.set_net_color","params":{"view":view,"net":net,"color":"#29B6C8"}}});
+    let (request, reply) = crate::live_control::Request::local(chat_body, Instant::now() + Duration::from_secs(10), 1);
+    h.state_mut().run_chat_request(&ctx, request);
+    assert!(reply.recv_timeout(Duration::from_secs(2)).unwrap().get("result").is_some());
+    let chat_color = HistoryLabel { title: "Net Color", source: Some(EditSource::Assistant(42)) };
+    assert_eq!(h.state().session.undo_labels().take(3).collect::<Vec<_>>(), [chat_color, mcp_color, authored]);
+
+    for _ in 0..2 {
+        h.state_mut().run("edit.undo", &serde_json::Value::Null);
+    }
+    assert_eq!(h.state().session.undo_labels().next(), Some(authored));
+    for _ in 0..2 {
+        h.state_mut().run("edit.redo", &serde_json::Value::Null);
+    }
+    assert_eq!(h.state().session.undo_labels().take(3).collect::<Vec<_>>(), [chat_color, mcp_color, authored]);
+
+    // A direct GUI color change stays unlabelled.
+    h.state_mut().run_window_command(&ctx, "view.set_layer_color", &json!({"view":view,"layer":top,"color":"#112233"})).unwrap();
+    let gui_color = HistoryLabel { title: "Local preference", source: None };
+    assert_eq!(h.state().session.undo_labels().take(4).collect::<Vec<_>>(), [gui_color, chat_color, mcp_color, authored]);
+}

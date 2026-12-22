@@ -140,7 +140,15 @@ fn named_bus_tools_draw_buses_and_place_entries() {
         command(&mut h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap_or_else(|error| panic!("{handle}: {error:?}"));
         assert_eq!(finish(&mut h)["state"], "completed");
         assert_eq!(h.state().session.project().unwrap().bus_entries()[0].direction, direction, "{handle}");
+        let label = h.state().session.undo_labels().next().unwrap();
+        assert!(matches!(label.source, Some(pcbcraft_engine::edits::EditSource::Mcp(_))), "{handle}: {label:?}");
     }
+    // A direct (non-synthetic) edit stays unlabelled while earlier `ui.*` edits keep their label.
+    h.state_mut().session.apply("project.rename", &json!({"name":"Human edit"})).unwrap();
+    let top = h.state().session.undo_labels().take(2).collect::<Vec<_>>();
+    assert_eq!(top[0].source, None);
+    assert!(matches!(top[1].source, Some(pcbcraft_engine::edits::EditSource::Mcp(_))));
+    h.state_mut().run("edit.undo", &json!({}));
     for _ in 0..3 {
         h.state_mut().run("edit.undo", &json!({}));
     }

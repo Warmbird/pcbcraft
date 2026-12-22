@@ -140,6 +140,16 @@ mod tests {
             assert_eq!(session.take_local_history_step().unwrap().edit.downcast_ref::<u64>(), Some(&42));
         }
         assert_eq!(session.undo_labels().take(2).collect::<Vec<_>>(), [local, authored]);
+
+        let agent_local = HistoryLabel { title: "Layer Color", source: Some(EditSource::Mcp(9)) };
+        session.record_local_edit_with_label(99_u64, agent_local);
+        assert_eq!(session.revision(), authored_revision);
+        assert_eq!(session.undo_labels().take(3).collect::<Vec<_>>(), [agent_local, local, authored]);
+        for command in ["edit.undo", "edit.redo"] {
+            session.apply(command, &Value::Null).unwrap();
+            assert_eq!(session.take_local_history_step().unwrap().edit.downcast_ref::<u64>(), Some(&99));
+        }
+        assert_eq!(session.undo_labels().take(3).collect::<Vec<_>>(), [agent_local, local, authored]);
     }
 
     /// Settings require an edit session, and recovery only sees effective changes.

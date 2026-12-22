@@ -9,7 +9,7 @@
 
 use crate::{Dialog, PcbApp};
 use pcbcraft_chrome::{controls, library_sources, properties, shell};
-use pcbcraft_engine::{CommandError, Project, version_restore::PreparedRestore};
+use pcbcraft_engine::{CommandError, Project, edits::EditSource, version_restore::PreparedRestore};
 use pcbcraft_storage::{
     history::{Entry, Store},
     versions::{History, MAX_VERSIONS, Version, Versions},
@@ -102,6 +102,7 @@ struct Restoring {
     /// Its ID in [`Restores`].
     id: u64,
     commit: String,
+    source: Option<EditSource>,
     prepared: Pending<PreparedRestore>,
 }
 
@@ -381,7 +382,15 @@ impl Edit {
 
     /// Read `commit` and prepare it as an edit of `current`, as restore `id`. Refused, and nothing
     /// started, for a project that is not saved or while every worker is busy.
-    fn restore(&mut self, id: u64, commit: String, current: Arc<Project>, workers: &Workers, ctx: &egui::Context) -> Result<(), String> {
+    fn restore(
+        &mut self,
+        id: u64,
+        commit: String,
+        current: Arc<Project>,
+        source: Option<EditSource>,
+        workers: &Workers,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
         let (path, wanted) = (self.path.clone().ok_or(SAVE_FIRST)?, commit.clone());
         let prepared = Pending::start(workers, ctx, move || {
             let version = History::open(&path)?.read(&wanted)?;
@@ -389,7 +398,7 @@ impl Edit {
         })?;
         self.error = None;
         self.selected = Some(commit.clone());
-        self.restoring = Some(Restoring { id, commit, prepared });
+        self.restoring = Some(Restoring { id, commit, source, prepared });
         Ok(())
     }
 
@@ -478,7 +487,8 @@ impl PcbApp {
         let mut edit = Edit::open(current.id(), Some(path), &self.version_workers, ctx)?;
         edit.tab = Tab::Git;
         let id = self.version_restores.next();
-        edit.restore(id, commit.to_owned(), current, &self.version_workers, ctx)?;
+        let source = self.current_edit_source();
+        edit.restore(id, commit.to_owned(), current, source, &self.version_workers, ctx)?;
         self.dialog = Dialog::Versions(Box::new(edit));
         self.version_restores.begin(id, commit);
         Ok(())
@@ -552,13 +562,14 @@ impl PcbApp {
             }
         }
         if let Some(result) = edit.restoring.as_ref().and_then(|restoring| restoring.prepared.take())
-            && let Some(Restoring { id, commit, .. }) = edit.restoring.take()
+            && let Some(Restoring { id, commit, source, .. }) = edit.restoring.take()
         {
             changed = true;
             let name = edit.version(&commit).map_or_else(
                 || commit.get(..10).unwrap_or(&commit).to_owned(),
                 |version| format!("{}, {}", title(version), short_date(&version.date)),
             );
+            let before = self.session.revision();
             let published = match result {
                 Ok(prepared) if !prepared.is_effectful() => Err("The project already has the content of this version.".to_owned()),
                 Ok(prepared) => self.session.restore_version(prepared, &commit).map_err(|error| match error {
@@ -569,6 +580,9 @@ impl PcbApp {
             };
             match published {
                 Ok(revision) => {
+                    if let Some(source) = source {
+                        self.session.attribute_edit(before, source);
+                    }
                     self.version_restores.end(id, "done", None, Some(revision));
                     self.dialog = Dialog::None;
                     self.views.sync(&self.session);
@@ -622,7 +636,8 @@ impl PcbApp {
             && let (Some(commit), Some(current)) = (edit.selected.clone(), self.session.snapshot())
         {
             let id = self.version_restores.next();
-            match edit.restore(id, commit.clone(), current, &self.version_workers, ctx) {
+            let source = self.current_edit_source();
+            match edit.restore(id, commit.clone(), current, source, &self.version_workers, ctx) {
                 Ok(()) => self.version_restores.begin(id, &commit),
                 Err(error) => edit.error = Some(error),
             }

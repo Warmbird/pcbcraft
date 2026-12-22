@@ -620,8 +620,18 @@ impl PcbApp {
     fn edit_color(&mut self, address: ColorAddress, after: Option<[u8; 3]>) -> Result<(), String> {
         let before = self.board_appearance.override_at(&address);
         if before != after {
+            let title = match address.target {
+                ColorTarget::Layer(_) => "Layer Color",
+                ColorTarget::Net(_) => "Net Color",
+            };
             self.board_appearance.set_color(&address, after)?;
-            self.session.record_local_edit(ColorChange { address, before, after });
+            match self.current_edit_source() {
+                Some(source) => self.session.record_local_edit_with_label(
+                    ColorChange { address, before, after },
+                    pcbcraft_engine::edits::HistoryLabel { title, source: Some(source) },
+                ),
+                None => self.session.record_local_edit(ColorChange { address, before, after }),
+            }
         }
         Ok(())
     }

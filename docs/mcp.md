@@ -377,7 +377,8 @@ editor and the agent share one undo history and the status bar names each edit
 `net_names_lost` also shows the editor's
 [last-label warning](schematic/net-labels.md#removing-the-last-label) there.
 **File → Undo History** shows the
-available steps, newest first. Edits made by live project commands carry a
+available steps, newest first. Edits made by live commands (including project
+commands, version restores, board color commands, and queued UI input) carry a
 local MCP session number (shared by clients of the same enabled endpoint) or
 Assistant conversation number. These numbers are not credentials, do not come
 from request parameters, and are not saved in project files. Read-only calls,
