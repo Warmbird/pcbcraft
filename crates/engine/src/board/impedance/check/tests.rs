@@ -1411,6 +1411,7 @@ fn worker_matches_headless_on_unbaselined_variable_net_names() {
     let symbols: Vec<_> =
         s.project().unwrap().symbols().iter().map(|sym| (sym.ordinal, sym.terminals()[0], sym.terminals().get(1).copied())).collect();
     let r1_p1_at = s.project().unwrap().terminal_position(symbols[0].1).unwrap();
+    let r1_p2_at = s.project().unwrap().terminal_position(symbols[0].2.unwrap()).unwrap();
     let r2_p1_at = s.project().unwrap().terminal_position(symbols[1].1).unwrap();
     let r2_p2_at = s.project().unwrap().terminal_position(symbols[1].2.unwrap()).unwrap();
 
@@ -1454,6 +1455,15 @@ fn worker_matches_headless_on_unbaselined_variable_net_names() {
             style: crate::net_labels::Style::Local,
             shape: None,
             at: r2_p2_at,
+            rotation: 0,
+            text: None,
+        });
+        net_labels.push(crate::net_labels::Label {
+            id: 904,
+            name: "${TITLE}".into(),
+            style: crate::net_labels::Style::Local,
+            shape: None,
+            at: r1_p2_at,
             rotation: 0,
             text: None,
         });
