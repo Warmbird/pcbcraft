@@ -1373,8 +1373,7 @@ fn worker_matches_headless_on_unbaselined_variable_net_names() {
     let rev = s.revision();
     s.apply(crate::parameters::SET, &json!({"scope":"project","name":"PWR_RAIL","value":"VDD_3V3","expected_revision":rev})).unwrap();
     let rev = s.revision();
-    s.apply(crate::parameters::SET, &json!({"scope":"sheet","sheet":sheet.id(),"name":"SHEET_RAIL","value":"DATA_0","expected_revision":rev}))
-        .unwrap();
+    s.apply(crate::parameters::SET, &json!({"scope":"sheet","sheet":sheet.id(),"name":"Title","value":"DATA_0","expected_revision":rev})).unwrap();
 
     // Place a power symbol whose value uses `${PWR_RAIL}` on a fresh net wired to R3:2.
     let pwr_def = s.libraries().latest_symbol("power", "vcc").unwrap();
@@ -1451,7 +1450,7 @@ fn worker_matches_headless_on_unbaselined_variable_net_names() {
         });
         net_labels.push(crate::net_labels::Label {
             id: 903,
-            name: "${SHEET_RAIL}".into(),
+            name: "${TITLE}".into(),
             style: crate::net_labels::Style::Local,
             shape: None,
             at: r2_p2_at,
@@ -1462,6 +1461,8 @@ fn worker_matches_headless_on_unbaselined_variable_net_names() {
     }
     Arc::make_mut(&mut project.board).baseline = None;
     project.named_graph = Arc::default();
+    project.net_registry = Arc::default();
+    project.net_records_proof = Default::default();
     s.open_snapshot(Arc::new(project));
 
     // Route the joined `${RAIL}` <-> `VCC` net between R1:1 and R2:1, plus stubs on DATA_0 and VDD_3V3.
