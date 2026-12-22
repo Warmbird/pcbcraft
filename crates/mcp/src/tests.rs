@@ -8050,7 +8050,7 @@ fn erc_differential_pair_missing_member_is_reported_through_mcp() {
     assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(ran["status"], "current");
     assert_eq!(ran["erc_report"]["total_findings"], 1);
-    let dp_rule = &ran["erc_report"]["rules"][7];
+    let dp_rule = &ran["erc_report"]["rules"][8];
     assert_eq!(dp_rule["rule"], "differential_pair");
     assert_eq!(dp_rule["total_findings"], 1);
     let finding = &dp_rule["result"]["differential_pair_check"]["findings"][0];
