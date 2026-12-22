@@ -149,13 +149,12 @@ fn unknown_and_ambiguous_names_refuse_the_whole_query() {
 #[test]
 fn a_query_term_accepts_the_scope_id_limit_and_refuses_one_more() {
     let mut session = board_fixture();
+    let root = session.project().unwrap().sheet_target().id();
     edit(&mut session, crate::hierarchy::CREATE_CHILD, json!({"name":"Extra","x_nm":0,"y_nm":25_400_000})).unwrap();
     let extra = session.project().unwrap().sheets().nth(1).unwrap().target.id();
     for index in 0..=MAX_SCOPE_IDS {
-        let mut params = json!({"name":format!("N{index}"),"style":"global","x_nm":index as i64 * 2_540_000,"y_nm":0});
-        if index == MAX_SCOPE_IDS {
-            params["sheet"] = json!(extra);
-        }
+        let sheet = if index == MAX_SCOPE_IDS { extra } else { root };
+        let params = json!({"sheet":sheet,"name":format!("N{index}"),"style":"global","x_nm":index as i64 * 2_540_000,"y_nm":0});
         edit(&mut session, crate::net_labels::ADD, params).unwrap();
     }
     let text = |count: usize| (0..count).map(|index| format!("net = \"N{index}\"")).collect::<Vec<_>>().join(" or ");
