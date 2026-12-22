@@ -1123,9 +1123,7 @@ fn impedance_profiles_merge_and_omit_when_both_sides_delete_the_last_two() {
 #[test]
 fn impedance_profiles_become_stale_when_merged_with_a_changed_stackup() {
     use crate::board::impedance::SET;
-    let setup_base = edited(&base(), |session| {
-        apply(session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 4}));
-    });
+    let setup_base = base();
     let copper: Vec<_> = decode_documents(&setup_base).unwrap().board_setup().unwrap().copper_stack().map(|row| row.layer).collect();
     let profile = |name: &str| {
         json!({

@@ -361,18 +361,14 @@ pub(crate) fn reconcile_merged_staleness(
         let in_ours = ours.0.iter().find(|p| p.id == profile.id);
         let in_theirs = theirs.0.iter().find(|p| p.id == profile.id);
         let check_ours = match (in_ours, in_theirs) {
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (Some(o), Some(t)) if o != t => profile == o,
-            (Some(_), Some(_)) => true,
-            (None, None) => false,
+            (Some(o), Some(t)) if o != t => profile != t,
+            (Some(_), _) => true,
+            (None, _) => false,
         };
         let check_theirs = match (in_ours, in_theirs) {
-            (Some(_), None) => false,
-            (None, Some(_)) => true,
-            (Some(o), Some(t)) if o != t => profile == t,
-            (Some(_), Some(_)) => true,
-            (None, None) => false,
+            (Some(o), Some(t)) if o != t => profile != o,
+            (_, Some(_)) => true,
+            (_, None) => false,
         };
         let differs = |source_setup: Option<&BoardSetup>| match source_setup {
             Some(before) => !affected_profiles(std::slice::from_ref(profile), before, after).is_empty(),

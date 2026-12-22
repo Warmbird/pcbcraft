@@ -229,7 +229,8 @@ fn bound_calculation_tracks_stack_fingerprint_and_relevant_stack_edits() {
     let path = test_board_path(&saved);
     let board_doc: Value = serde_json::from_slice(&saved[&path]).unwrap();
     assert_eq!(board_doc["format"], STALE_IMPEDANCE_BOARD_FORMAT);
-    let fp = board_doc["impedance_profiles"][0]["layers"][0]["calculation"]["stack_fingerprint"].as_str().unwrap().to_string();
+    let row = board_doc["impedance_profiles"][0]["layers"].as_array().unwrap().iter().find(|r| r["signal"] == json!(copper[0])).unwrap();
+    let fp = row["calculation"]["stack_fingerprint"].as_str().unwrap().to_string();
     assert_eq!(fp.len(), 64);
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
 
