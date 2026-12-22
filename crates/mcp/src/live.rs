@@ -682,7 +682,8 @@ impl Backend for Remote {
             let mut request = request;
             request["plugin_run_id"] = json!(run_id);
             let port = self.port;
-            let token = self.token.clone();
+            let token = Token::parse(self.token.secret())
+                .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("Could not copy control token: {error}")))?;
             let cancel = Arc::clone(&context.cancelled);
             let done = Arc::new(AtomicBool::new(false));
             let done_watch = Arc::clone(&done);

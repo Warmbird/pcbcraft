@@ -481,7 +481,8 @@ impl Server {
             let mut out = SharedWriter(Arc::clone(shared_out));
             self.batch_transport = Some((Arc::clone(cancellations), Arc::clone(shared_out)));
             let result = if self.timing.is_some() {
-                self.handle_line_timed(&line, started, stdio_read_ns, Some(&mut out)).map(|_| ())
+                let queue_wait_ns = elapsed_ns(started.instant).saturating_sub(stdio_read_ns);
+                self.handle_line_timed(&line, started, stdio_read_ns, queue_wait_ns, Some(&mut out)).map(|_| ())
             } else if let Some(reply) = self.handle_line_untimed(&line) {
                 write_frame(&mut out, reply.as_bytes())
             } else {
