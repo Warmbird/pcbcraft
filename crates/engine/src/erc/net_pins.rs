@@ -158,7 +158,6 @@ fn circuit(names: &[String], pins: &BTreeMap<Order, LogicalPin<'_>>) -> Vec<Stri
 
 /// nets and component instances come from its resolved netlist; names, the wired-or-named
 /// scope and drawings still come from the definition net each resolved net was copied from.
-pub(super) fn findings<'a, C, F>(
 pub(super) fn findings<'a, C: Clone, F: Into<waivers::Finding>>(
     project: &'a Project,
     expansion: Option<&Expansion<'a>>,
@@ -183,7 +182,6 @@ pub(super) fn findings<'a, C: Clone, F: Into<waivers::Finding>>(
         }
     }
     let owners: BTreeMap<_, _> = project.all_symbols().map(|symbol| (symbol.ordinal, symbol.component)).collect();
-    let mut total_findings = 0;
     let native = project.occurrence_instances();
     let mut native_paths = native.occurrence_paths();
     let sheet_paths: BTreeMap<_, _> =
@@ -235,7 +233,7 @@ pub(super) fn findings<'a, C: Clone, F: Into<waivers::Finding>>(
                         appearances,
                     }
                 })
-                .collect();
+                .collect()
     };
     let (mut total_findings, mut total_errors) = (0, 0);
     let mut ranked: BTreeMap<(Order, String, usize), Candidate<'a, C>> = BTreeMap::new();
@@ -328,7 +326,6 @@ pub(super) fn findings<'a, C: Clone, F: Into<waivers::Finding>>(
             }
         }
     }
-
 
     // Drawings belong to the definition pin; a repeated use reuses them in its own occurrence.
     let locations = locate(ranked.values().flat_map(|c| c.selected.iter().map(|(order, pin)| (pin.part.ordinal, order.1))).collect());
