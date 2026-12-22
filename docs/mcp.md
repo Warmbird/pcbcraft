@@ -238,9 +238,9 @@ everything but reads with `stale_revision`, because the new session may hold a
 different project or revision. This refusal carries `details.session_changed`
 set to `true` and no `current_revision`: a revision of the earlier session means
 nothing in the new one. A preview that replaces a pending review
-(`pcb.preview_board_setup`, `pcb.preview_update`, `annotate.preview`) waits for
-the inspection like an edit, so a request made for the earlier session cannot
-displace a proposal under review in the new one. A read of the
+(`pcb.preview_board_setup`, `pcb.preview_stackup_ipc2581`, `pcb.preview_update`,
+`annotate.preview`) waits for the inspection like an edit, so a request made for
+the earlier session cannot displace a proposal under review in the new one. A read of the
 `pcbcraft://project` resource is a project inspection too. Send the inspection on its own and build the next edit from its
 answer; an edit placed after it in the same batch runs without that check. An
 edit or save cut off by the restart ends in

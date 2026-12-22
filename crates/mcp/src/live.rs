@@ -610,13 +610,20 @@ fn reads_only(method: &str, params: &Value) -> bool {
 }
 
 /// Whether a read command replaces a review proposal the editor session holds for Apply: the
-/// Board Setup preview, the board update preview and the annotation preview. Sent for an earlier
-/// session, one of these would displace the proposal a reviewer is about to apply in the new
-/// one, so it waits for an inspection like an edit. The Cancel commands stay reads: they need the
-/// token of the proposal they cancel, which an earlier session never held.
+/// Board Setup preview, the IPC-2581 stackup preview, the board update preview and the annotation
+/// preview. Sent for an earlier session, one of these would displace the proposal a reviewer is
+/// about to apply in the new one, so it waits for an inspection like an edit. The Cancel commands
+/// stay reads: they need the token of the proposal they cancel, which an earlier session never
+/// held.
 #[cfg(not(target_arch = "wasm32"))]
 fn replaces_pending_review(command: &str) -> bool {
-    matches!(command, pcbcraft_engine::PREVIEW_BOARD_SETUP | pcbcraft_engine::PREVIEW_UPDATE | pcbcraft_engine::annotation::PREVIEW)
+    matches!(
+        command,
+        pcbcraft_engine::PREVIEW_BOARD_SETUP
+            | pcbcraft_engine::PREVIEW_STACKUP_IPC2581
+            | pcbcraft_engine::PREVIEW_UPDATE
+            | pcbcraft_engine::annotation::PREVIEW
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
