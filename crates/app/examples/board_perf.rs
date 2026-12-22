@@ -106,6 +106,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output)?;
             std::io::Write::write_all(&mut file, rendered.as_bytes())?;
         }
+        [command, _artifact, metadata, iterations, output] if command == "plugin_bench" => {
+            let environment: Environment = serde_json::from_slice(&std::fs::read(metadata)?)?;
+            let report = pcbcraft_app::performance::plugin_bench::run_suite(
+                &pcbcraft_app::performance::plugin_bench::WORKFLOW_SIZES,
+                iterations.parse()?,
+                &environment.hardware,
+            )?;
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output)?;
+            std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(&report)?)?;
+        }
         [command, artifact, metadata, iterations, output] if command == "run" => {
             let environment: Environment = serde_json::from_slice(&std::fs::read(metadata)?)?;
             let report = run(&std::fs::read_to_string(artifact)?, environment, iterations.parse()?)?;

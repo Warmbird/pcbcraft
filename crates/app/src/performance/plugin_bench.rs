@@ -160,8 +160,9 @@ fn build_base_fixture() -> Result<BaseFixture> {
         .execute(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": rev}))
         .map_err(|e| e.to_string())?;
     let snap = session.snapshot().ok_or_else(|| "base fixture missing snapshot".to_owned())?;
-    session.open_snapshot(snap);
-    let project = session.snapshot().ok_or_else(|| "reopened fixture missing snapshot".to_owned())?;
+    let mut fresh = Session::with_scope(SessionScope::Edit);
+    fresh.open_snapshot(snap);
+    let project = fresh.snapshot().ok_or_else(|| "reopened fixture missing snapshot".to_owned())?;
     let front_layer = project
         .board_setup()
         .ok_or_else(|| "missing board setup".to_owned())?
@@ -170,7 +171,7 @@ fn build_base_fixture() -> Result<BaseFixture> {
         .find(|layer| layer.purpose == LayerPurpose::Copper)
         .ok_or_else(|| "missing copper layer".to_owned())?
         .id;
-    Ok(BaseFixture { project, base_revision: session.revision(), front_layer })
+    Ok(BaseFixture { project, base_revision: fresh.revision(), front_layer })
 }
 
 fn step_spec(i: usize, base_revision: u64, front_layer: Uuid, include_expected_revision: bool) -> (&'static str, Value) {
