@@ -7,8 +7,8 @@ use crate::board::definition::{self, FootprintDefinition, RectPad};
 use crate::board::identity::{Ownership, Registration};
 use crate::board::impedance::{Layer as ProfileLayer, Target as ProfileTarget};
 use crate::board::local_nets::{LocalNets, Row as LocalNetRow};
-use crate::board::padstack::{CopperOverride, OffsetLand, PadStack};
-use crate::board::setup::{BoardSetup, Layer as SetupLayer, Stackup, Stratum};
+use crate::board::padstack::{CopperOverride, LayerFeature, OffsetLand, PadStack};
+use crate::board::setup::{BoardSetup, Layer as SetupLayer, Stackup, Stratum, ThicknessBasis};
 use crate::board::track::{Track, Via};
 use crate::board::update::{Baseline, NetOrigin, NetState, PartInstanceState, SourceCapture, TerminalKey};
 use crate::board::{Board, Footprint};
@@ -20,6 +20,10 @@ use std::ops::Bound;
 /// Stream channel key carried over the existing chunked worker transport.
 const STREAM: &str = "width";
 /// Maximum atomic input units encoded on the editor thread in one poll step.
+/// Pad-stack copper overrides and paste openings are emitted one per record and charged by their
+/// nested polygon/compound point weight; a single atomic `PadShape::Compound` land has a schema
+/// ceiling of 64 primitives * 64 points = 4,096 points (`compound_pad.rs`) and occupies a step on
+/// its own when it exceeds `STEP_ITEMS`, so one step never multiplies that ceiling by `STEP_ITEMS`.
 const STEP_ITEMS: usize = 32;
 /// Maximum UTF-8 bytes copied across the worker boundary in one poll step.
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -27,7 +31,8 @@ const CHUNK_BYTES: usize = 64 * 1024;
 type SymDefKey = (String, String, u32);
 
 /// Input preparation yields after at most `STEP_ITEMS` atomic items (including individual
-/// footprint pads and symbol pins) and sends at most `CHUNK_BYTES` per call.
+/// footprint pads, pad-stack overrides and symbol pins; at most one compound land of up to 4,096
+/// points when a single atomic land exceeds `STEP_ITEMS`) and sends at most `CHUNK_BYTES` per call.
 pub struct Upload {
     project: Arc<Project>,
     phase: u8,
@@ -149,12 +154,15 @@ impl Upload {
         let mut budget = STEP_ITEMS;
         while budget > 0 && self.pending.len() < CHUNK_BYTES && !self.done {
             let (cost, pads) = self.encode_one(budget)?;
-            let used = cost.max(1);
-            debug_assert!(used <= budget, "worker upload step exceeded remaining budget: used={used}, budget={budget}");
-            budget = budget.saturating_sub(used);
+            if cost == 0 {
+                debug_assert!(budget < STEP_ITEMS, "worker upload deferred without making progress");
+                break;
+            }
+            debug_assert!(cost <= budget, "worker upload step exceeded remaining budget: used={cost}, budget={budget}");
+            budget = budget.saturating_sub(cost);
             #[cfg(test)]
             {
-                self.last_step_units += used;
+                self.last_step_units += cost;
                 self.last_step_pads += pads;
             }
             let _ = pads;
@@ -398,17 +406,29 @@ impl Upload {
                 _ => {
                     if let Some(pad) = def.pads.get(stream.index) {
                         if let Some(ps) = stream.pad_stream.as_mut() {
-                            if let Some(stack) = pad.pad_stack.as_deref()
-                                && let Some((chunk, cost)) = next_pad_stack_chunk(stack, ps, budget)
-                            {
-                                self.current_fp_def = Some(stream);
-                                self.push_record(&WireRecord::FootprintDefPadStack(chunk))?;
-                                return Ok((cost, 0));
+                            if let Some(stack) = pad.pad_stack.as_deref() {
+                                match next_pad_stack_chunk(stack, ps, budget) {
+                                    PadChunk::Emit(chunk, cost) => {
+                                        self.current_fp_def = Some(stream);
+                                        self.push_record(&WireRecord::FootprintDefPadStack(chunk))?;
+                                        return Ok((cost, 0));
+                                    }
+                                    PadChunk::Defer => {
+                                        self.current_fp_def = Some(stream);
+                                        return Ok((0, 0));
+                                    }
+                                    PadChunk::Done => {}
+                                }
                             }
                             stream.pad_stream = None;
                             stream.index += 1;
                             self.current_fp_def = Some(stream);
                             return Ok((1, 0));
+                        }
+                        let weight = pad_weight(pad);
+                        if weight > budget && budget < STEP_ITEMS {
+                            self.current_fp_def = Some(stream);
+                            return Ok((0, 0));
                         }
                         let (stripped, has_more) = strip_pad_stack(pad);
                         if has_more {
@@ -418,7 +438,7 @@ impl Upload {
                         }
                         self.current_fp_def = Some(stream);
                         self.push_record(&WireRecord::FootprintDefPad(Box::new(stripped)))?;
-                        return Ok((1, 1));
+                        return Ok((weight.min(budget), 1));
                     }
                     return Ok((1, 0));
                 }
@@ -441,18 +461,28 @@ impl Upload {
                         board: baseline.board,
                         source: baseline.source.clone(),
                     });
-                    let setup_stackup_id = self.project.board.setup.as_ref().map(|setup| setup.stackup().id);
+                    let setup_meta = self.project.board.setup.as_ref().map(|setup| {
+                        let stackup = setup.stackup();
+                        WireSetupMeta {
+                            stackup_id: stackup.id,
+                            finished_thickness_nm: stackup.finished_thickness_nm,
+                            finished_thickness_tolerance_nm: stackup.finished_thickness_tolerance_nm,
+                            declared_minimum_thickness_nm: stackup.declared_minimum_thickness_nm,
+                        }
+                    });
+                    let has_setup = setup_meta.is_some();
                     let record = WireRecord::Header(Box::new(WireHeader {
+                        project_name: self.project.name.clone(),
                         project_id: self.project.id,
                         root_sheet_id: self.project.sheets.first().map_or_else(Uuid::nil, |sheet| sheet.sheet_id),
                         ownership,
-                        setup_stackup_id,
+                        setup_meta,
                         circuit_use: self.project.circuit_use,
                         baseline_meta,
                     }));
                     self.push_record(&record)?;
                     self.needs_intent = !self.project.board.local_nets.is_empty();
-                    if setup_stackup_id.is_some() {
+                    if has_setup {
                         self.subphase = 1;
                         self.sub_index = 0;
                     } else {
@@ -492,8 +522,17 @@ impl Upload {
                         let chunk: Vec<WireStratum> = strata[self.sub_index..end]
                             .iter()
                             .map(|stratum| match stratum {
-                                Stratum::Copper { layer, .. } => WireStratum::Copper(*layer),
-                                Stratum::Dielectric { id, .. } => WireStratum::Dielectric(*id),
+                                Stratum::Copper { layer, thickness_nm, thickness_tolerance_nm, thickness_basis, .. } => WireStratum::Copper {
+                                    layer: *layer,
+                                    thickness_nm: *thickness_nm,
+                                    thickness_tolerance_nm: *thickness_tolerance_nm,
+                                    thickness_basis: *thickness_basis,
+                                },
+                                Stratum::Dielectric { id, thickness_nm, thickness_tolerance_nm, .. } => WireStratum::Dielectric {
+                                    id: *id,
+                                    thickness_nm: *thickness_nm,
+                                    thickness_tolerance_nm: *thickness_tolerance_nm,
+                                },
                             })
                             .collect();
                         let cost = chunk.len().max(1);
@@ -650,15 +689,23 @@ impl Upload {
                         if let Some((pad_number, pad)) = next_str_entry(&footprint.pad_overrides, self.key_cursor.as_deref()) {
                             let pad_number = pad_number.clone();
                             if let Some(ps) = self.override_pad_stream.as_mut() {
-                                if let Some(stack) = pad.pad_stack.as_deref()
-                                    && let Some((chunk, cost)) = next_pad_stack_chunk(stack, ps, budget)
-                                {
-                                    self.push_record(&WireRecord::FootprintPadOverrideStack { pad_number, chunk })?;
-                                    return Ok((cost, 0));
+                                if let Some(stack) = pad.pad_stack.as_deref() {
+                                    match next_pad_stack_chunk(stack, ps, budget) {
+                                        PadChunk::Emit(chunk, cost) => {
+                                            self.push_record(&WireRecord::FootprintPadOverrideStack { pad_number, chunk })?;
+                                            return Ok((cost, 0));
+                                        }
+                                        PadChunk::Defer => return Ok((0, 0)),
+                                        PadChunk::Done => {}
+                                    }
                                 }
                                 self.override_pad_stream = None;
                                 self.key_cursor = Some(pad_number);
                                 return Ok((1, 0));
+                            }
+                            let weight = pad_weight(pad);
+                            if weight > budget && budget < STEP_ITEMS {
+                                return Ok((0, 0));
                             }
                             let (stripped, has_more) = strip_pad_stack(pad);
                             let record =
@@ -669,7 +716,7 @@ impl Upload {
                             } else {
                                 self.key_cursor = Some(pad_number);
                             }
-                            Ok((1, 1))
+                            Ok((weight.min(budget), 1))
                         } else {
                             self.index += 1;
                             self.subphase = 0;
@@ -774,10 +821,19 @@ impl Upload {
                     Ok((1, 0))
                 }
             }
-            // Phase 7: net registry records (for unbaselined boards or explicit via assignments),
-            // streaming ambiguous branches and retired successors within the remaining budget.
+            // Phase 7: net registry records (streaming ambiguous branches and retired successors
+            // within budget), then project parameters for `${...}` net-name resolution.
             7 => {
-                if (self.needs_intent || self.project.board.baseline.is_none())
+                if !(self.needs_intent || self.project.board.baseline.is_none()) {
+                    self.phase = 8;
+                    self.index = 0;
+                    self.subphase = 0;
+                    self.sub_index = 0;
+                    self.id_cursor = None;
+                    self.key_cursor = None;
+                    return Ok((1, 0));
+                }
+                if self.subphase < 2
                     && let Some(rec) = self.project.net_registry.records.get(self.index)
                 {
                     if self.subphase == 0 {
@@ -828,19 +884,52 @@ impl Upload {
                         Ok((cost, 0))
                     }
                 } else {
-                    self.phase = 8;
-                    self.index = 0;
-                    self.subphase = 0;
-                    self.sub_index = 0;
-                    self.id_cursor = None;
+                    if self.subphase < 2 {
+                        self.subphase = 2;
+                        self.key_cursor = None;
+                    }
+                    if let Some((name, value)) = next_str_entry(&self.project.parameters, self.key_cursor.as_deref()) {
+                        let name = name.clone();
+                        let record = WireRecord::ProjectParameter { name: name.clone(), value: value.clone() };
+                        self.push_record(&record)?;
+                        self.key_cursor = Some(name);
+                    } else {
+                        self.phase = 8;
+                        self.index = 0;
+                        self.subphase = 0;
+                        self.sub_index = 0;
+                        self.id_cursor = None;
+                        self.key_cursor = None;
+                    }
                     Ok((1, 0))
                 }
             }
-            // Phase 8: schematic components (only for unbaselined boards or explicit via assignments).
+            // Phase 8: schematic components and custom fields (only for unbaselined boards or
+            // explicit via assignments).
             8 => {
+                if self.subphase == 1 {
+                    if let Some(part) = self.id_cursor.and_then(|id| self.project.components.get(&id))
+                        && let Some((id, field)) = next_str_entry(&part.metadata.fields, self.key_cursor.as_deref())
+                    {
+                        let id = id.clone();
+                        let record = WireRecord::ComponentField { id: id.clone(), name: field.name.clone(), value: field.value.clone() };
+                        self.push_record(&record)?;
+                        self.key_cursor = Some(id);
+                    } else {
+                        self.subphase = 0;
+                        self.key_cursor = None;
+                    }
+                    return Ok((1, 0));
+                }
                 if let Some((&ordinal, part)) = next_u64_entry(&self.project.components, self.id_cursor) {
                     let key = (part.definition.library.clone(), part.definition.id.clone(), part.definition.revision());
                     self.wanted_sym_defs.entry(key).or_insert_with(|| part.definition.clone());
+                    let value = if part.definition.power_terminal().is_some() {
+                        part.value.clone()
+                    } else {
+                        part.display_value().into_owned()
+                    };
+                    let has_fields = !part.metadata.fields.is_empty();
                     let record = WireRecord::Component(Box::new(WireComponent {
                         ordinal,
                         library: part.definition.library.clone(),
@@ -848,12 +937,18 @@ impl Upload {
                         revision: part.definition.revision(),
                         reference_number: part.reference_number,
                         reference: part.reference.clone(),
-                        value: part.value.clone(),
+                        value,
                     }));
                     self.push_record(&record)?;
                     self.id_cursor = Some(ordinal);
+                    if has_fields {
+                        self.subphase = 1;
+                        self.key_cursor = None;
+                    }
                 } else {
                     self.phase = 9;
+                    self.subphase = 0;
+                    self.key_cursor = None;
                 }
                 Ok((1, 0))
             }
@@ -1027,15 +1122,29 @@ impl Upload {
                         }
                         Ok((1, 0))
                     }
-                    _ => {
+                    6 => {
                         if let Some(subsheet) = sheet.subsheets.get(self.sub_index) {
                             let record = WireRecord::SheetSubsheet(Box::new(subsheet.clone()));
                             self.push_record(&record)?;
                             self.sub_index += 1;
                         } else {
+                            self.subphase = 7;
+                            self.sub_index = 0;
+                            self.key_cursor = None;
+                        }
+                        Ok((1, 0))
+                    }
+                    _ => {
+                        if let Some((name, value)) = next_str_entry(&sheet.parameters, self.key_cursor.as_deref()) {
+                            let name = name.clone();
+                            let record = WireRecord::SheetParameter { name: name.clone(), value: value.clone() };
+                            self.push_record(&record)?;
+                            self.key_cursor = Some(name);
+                        } else {
                             self.index += 1;
                             self.subphase = 0;
                             self.sub_index = 0;
+                            self.key_cursor = None;
                         }
                         Ok((1, 0))
                     }
@@ -1043,6 +1152,39 @@ impl Upload {
             }
         }
     }
+}
+
+fn shape_weight(shape: &definition::PadShape) -> usize {
+    match shape {
+        definition::PadShape::Polygon { points, .. } => points.len().max(1),
+        definition::PadShape::Compound { geometry, .. } => geometry
+            .primitives
+            .iter()
+            .map(|primitive| match primitive {
+                crate::board::compound_pad::Primitive::Polygon { points, .. } => points.len().max(1),
+                _ => 1,
+            })
+            .sum::<usize>()
+            .max(1),
+        _ => 1,
+    }
+}
+
+fn feature_weight(feature: &LayerFeature) -> usize {
+    match feature {
+        LayerFeature::Omitted => 1,
+        LayerFeature::Shape { land } => shape_weight(&land.geometry.shape),
+    }
+}
+
+fn pad_weight(pad: &RectPad) -> usize {
+    let mut weight = shape_weight(&pad.shape);
+    if let Some(stack) = pad.pad_stack.as_deref() {
+        for feature in [&stack.mounting_mask, &stack.opposite_mask, &stack.mounting_paste, &stack.opposite_paste].into_iter().flatten() {
+            weight = weight.saturating_add(feature_weight(feature));
+        }
+    }
+    weight.max(1)
 }
 
 fn strip_pad_stack(pad: &RectPad) -> (RectPad, bool) {
@@ -1057,42 +1199,51 @@ fn strip_pad_stack(pad: &RectPad) -> (RectPad, bool) {
     (stripped, has_more)
 }
 
-fn next_pad_stack_chunk(stack: &PadStack, stream: &mut PadStream, budget: usize) -> Option<(WirePadStackChunk, usize)> {
+enum PadChunk {
+    Emit(WirePadStackChunk, usize),
+    Defer,
+    Done,
+}
+
+fn next_pad_stack_chunk(stack: &PadStack, stream: &mut PadStream, budget: usize) -> PadChunk {
     loop {
         match stream.stage {
             1 => {
-                if stream.offset < stack.copper.len() {
-                    let end = (stream.offset + budget).min(stack.copper.len());
-                    let chunk = stack.copper[stream.offset..end].to_vec();
-                    let cost = chunk.len();
-                    stream.offset = end;
-                    return Some((WirePadStackChunk::Copper(chunk), cost));
+                if let Some(item) = stack.copper.get(stream.offset) {
+                    let weight = feature_weight(&item.feature);
+                    if weight > budget && budget < STEP_ITEMS {
+                        return PadChunk::Defer;
+                    }
+                    stream.offset += 1;
+                    return PadChunk::Emit(WirePadStackChunk::Copper(Box::new(item.clone())), weight.min(budget));
                 }
                 stream.stage = 2;
                 stream.offset = 0;
             }
             2 => {
-                if stream.offset < stack.mounting_paste_openings.len() {
-                    let end = (stream.offset + budget).min(stack.mounting_paste_openings.len());
-                    let chunk = stack.mounting_paste_openings[stream.offset..end].to_vec();
-                    let cost = chunk.len();
-                    stream.offset = end;
-                    return Some((WirePadStackChunk::MountingPasteOpenings(chunk), cost));
+                if let Some(item) = stack.mounting_paste_openings.get(stream.offset) {
+                    let weight = shape_weight(&item.geometry.shape);
+                    if weight > budget && budget < STEP_ITEMS {
+                        return PadChunk::Defer;
+                    }
+                    stream.offset += 1;
+                    return PadChunk::Emit(WirePadStackChunk::MountingPasteOpening(Box::new(item.clone())), weight.min(budget));
                 }
                 stream.stage = 3;
                 stream.offset = 0;
             }
             3 => {
-                if stream.offset < stack.opposite_paste_openings.len() {
-                    let end = (stream.offset + budget).min(stack.opposite_paste_openings.len());
-                    let chunk = stack.opposite_paste_openings[stream.offset..end].to_vec();
-                    let cost = chunk.len();
-                    stream.offset = end;
-                    return Some((WirePadStackChunk::OppositePasteOpenings(chunk), cost));
+                if let Some(item) = stack.opposite_paste_openings.get(stream.offset) {
+                    let weight = shape_weight(&item.geometry.shape);
+                    if weight > budget && budget < STEP_ITEMS {
+                        return PadChunk::Defer;
+                    }
+                    stream.offset += 1;
+                    return PadChunk::Emit(WirePadStackChunk::OppositePasteOpening(Box::new(item.clone())), weight.min(budget));
                 }
-                return None;
+                return PadChunk::Done;
             }
-            _ => return None,
+            _ => return PadChunk::Done,
         }
     }
 }
@@ -1100,9 +1251,9 @@ fn next_pad_stack_chunk(stack: &PadStack, stream: &mut PadStream, budget: usize)
 fn apply_pad_stack_chunk(pad: &mut RectPad, chunk: WirePadStackChunk) -> Result<(), String> {
     let stack = pad.pad_stack.as_deref_mut().ok_or("pad stack chunk without pad stack")?;
     match chunk {
-        WirePadStackChunk::Copper(items) => stack.copper.extend(items),
-        WirePadStackChunk::MountingPasteOpenings(items) => stack.mounting_paste_openings.extend(items),
-        WirePadStackChunk::OppositePasteOpenings(items) => stack.opposite_paste_openings.extend(items),
+        WirePadStackChunk::Copper(item) => stack.copper.push(*item),
+        WirePadStackChunk::MountingPasteOpening(item) => stack.mounting_paste_openings.push(*item),
+        WirePadStackChunk::OppositePasteOpening(item) => stack.opposite_paste_openings.push(*item),
     }
     Ok(())
 }
@@ -1130,19 +1281,37 @@ struct BaselineMeta {
 }
 
 #[derive(Serialize, Deserialize)]
+struct WireSetupMeta {
+    stackup_id: Uuid,
+    finished_thickness_nm: Option<i64>,
+    finished_thickness_tolerance_nm: Option<i64>,
+    declared_minimum_thickness_nm: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize)]
 struct WireHeader {
+    project_name: String,
     project_id: Uuid,
     root_sheet_id: Uuid,
     ownership: Option<Option<Registration>>,
-    setup_stackup_id: Option<Uuid>,
+    setup_meta: Option<WireSetupMeta>,
     circuit_use: Option<Uuid>,
     baseline_meta: Option<BaselineMeta>,
 }
 
 #[derive(Serialize, Deserialize)]
 enum WireStratum {
-    Copper(Uuid),
-    Dielectric(Uuid),
+    Copper {
+        layer: Uuid,
+        thickness_nm: Option<i64>,
+        thickness_tolerance_nm: Option<i64>,
+        thickness_basis: Option<ThicknessBasis>,
+    },
+    Dielectric {
+        id: Uuid,
+        thickness_nm: Option<i64>,
+        thickness_tolerance_nm: Option<i64>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1170,9 +1339,9 @@ struct WirePadOverride {
 
 #[derive(Serialize, Deserialize)]
 enum WirePadStackChunk {
-    Copper(Vec<CopperOverride>),
-    MountingPasteOpenings(Vec<OffsetLand>),
-    OppositePasteOpenings(Vec<OffsetLand>),
+    Copper(Box<CopperOverride>),
+    MountingPasteOpening(Box<OffsetLand>),
+    OppositePasteOpening(Box<OffsetLand>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1341,7 +1510,9 @@ enum WireRecord {
     BaselineNetTerminal { component: u64, terminal: String },
     NetRecord(Box<WireNetRecord>),
     NetRecordHistory(Vec<Uuid>),
+    ProjectParameter { name: String, value: String },
     Component(Box<WireComponent>),
+    ComponentField { id: String, name: String, value: String },
     SymDefHeader(Box<WireSymDefHeader>),
     SymDefPin(Box<WirePin>),
     SymDefUnitHeader { unit: String },
@@ -1351,9 +1522,15 @@ enum WireRecord {
     SheetWireHeader(Box<WireSheetWireHeader>),
     SheetWireBends(Vec<Point>),
     SheetJunction { id: u64, at: Point },
+    SheetParameter { name: String, value: String },
     SheetLabel(Box<crate::hierarchy::Label>),
     SheetNetLabel(Box<crate::net_labels::Label>),
     SheetSubsheet(Box<crate::hierarchy::SheetSymbol>),
+}
+
+struct PendingComponent {
+    part: WireComponent,
+    fields: BTreeMap<String, crate::schematic::fields::Field>,
 }
 
 struct PendingSheet {
@@ -1361,6 +1538,7 @@ struct PendingSheet {
     sheet_name: String,
     occurrence_id: Option<Uuid>,
     symbols: Vec<PendingSymbol>,
+    parameters: crate::parameters::Parameters,
     wires: Vec<Wire>,
     junctions: BTreeMap<u64, Point>,
     labels: Vec<crate::hierarchy::Label>,
@@ -1381,7 +1559,8 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
     let mut by_component = BTreeMap::new();
     let mut fp_defs: Vec<(definition::Key, FootprintDefinition)> = Vec::new();
     let mut net_records = Vec::new();
-    let mut raw_components: Vec<WireComponent> = Vec::new();
+    let mut project_parameters = crate::parameters::Parameters::new();
+    let mut raw_components: Vec<PendingComponent> = Vec::new();
     let mut raw_sym_defs: Vec<(SymDefKey, SymbolDefinition)> = Vec::new();
     let mut raw_sheets: Vec<PendingSheet> = Vec::new();
 
@@ -1410,16 +1589,16 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
             WireRecord::SetupLayers(layers) => setup_layers.extend(layers),
             WireRecord::SetupStrata(strata) => {
                 setup_strata.extend(strata.into_iter().map(|stratum| match stratum {
-                    WireStratum::Copper(layer) => Stratum::Copper {
+                    WireStratum::Copper { layer, thickness_nm, thickness_tolerance_nm, thickness_basis } => Stratum::Copper {
                         layer,
-                        thickness_nm: None,
+                        thickness_nm,
                         role: None,
                         base_copper: None,
-                        thickness_tolerance_nm: None,
-                        thickness_basis: None,
+                        thickness_tolerance_nm,
+                        thickness_basis,
                     },
-                    WireStratum::Dielectric(id) => {
-                        Stratum::Dielectric { id, material: None, construction: None, thickness_tolerance_nm: None, thickness_nm: None }
+                    WireStratum::Dielectric { id, thickness_nm, thickness_tolerance_nm } => {
+                        Stratum::Dielectric { id, material: None, construction: None, thickness_tolerance_nm, thickness_nm }
                     }
                 }));
             }
@@ -1639,7 +1818,14 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                     crate::nets::State::Active {} => return Err("net record history on active net record".into()),
                 }
             }
-            WireRecord::Component(part) => raw_components.push(*part),
+            WireRecord::ProjectParameter { name, value } => {
+                project_parameters.insert(name, value);
+            }
+            WireRecord::Component(part) => raw_components.push(PendingComponent { part: *part, fields: BTreeMap::new() }),
+            WireRecord::ComponentField { id, name, value } => {
+                let part = raw_components.last_mut().ok_or("component field without component header")?;
+                part.fields.insert(id, crate::schematic::fields::Field { name, value });
+            }
             WireRecord::SymDefHeader(h) => {
                 let h = *h;
                 let key = (h.library.clone(), h.id.clone(), h.revision);
@@ -1684,6 +1870,7 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                     sheet_name,
                     occurrence_id,
                     symbols: Vec::new(),
+                    parameters: crate::parameters::Parameters::new(),
                     wires: Vec::new(),
                     junctions: BTreeMap::new(),
                     labels: Vec::new(),
@@ -1727,6 +1914,10 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                 let sheet = raw_sheets.last_mut().ok_or("sheet subsheet without sheet header")?;
                 sheet.subsheets.push(*subsheet);
             }
+            WireRecord::SheetParameter { name, value } => {
+                let sheet = raw_sheets.last_mut().ok_or("sheet parameter without sheet header")?;
+                sheet.parameters.insert(name, value);
+            }
         }
     }
 
@@ -1738,7 +1929,8 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
     let definitions: BTreeMap<_, _> = fp_defs.into_iter().map(|(key, def)| (key, Arc::new(def))).collect();
     let sym_defs: BTreeMap<_, _> = raw_sym_defs.into_iter().map(|(key, def)| (key, Arc::new(def))).collect();
     let mut components = BTreeMap::new();
-    for part in raw_components {
+    for pending in raw_components {
+        let part = pending.part;
         let key = (part.library, part.def_id, part.revision);
         let definition = sym_defs.get(&key).ok_or("missing symbol definition in width-check stream")?.clone();
         components.insert(
@@ -1750,7 +1942,7 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                 reference: part.reference,
                 value: part.value,
                 designator_locked: false,
-                metadata: Default::default(),
+                metadata: crate::schematic::fields::Metadata { fields: pending.fields, attributes: Default::default() },
                 simulation_source: None,
                 part: None,
                 no_connects: BTreeMap::new(),
@@ -1788,13 +1980,23 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                 labels: Arc::new(raw.labels),
                 net_labels: Arc::new(raw.net_labels),
                 subsheets: Arc::new(raw.subsheets),
+                parameters: Arc::new(raw.parameters),
                 ..SchematicSheet::empty(raw.sheet_id, raw.sheet_name)
             });
         }
         out
     };
 
-    let setup = header.setup_stackup_id.map(|id| BoardSetup::from_parts(Vec::new(), setup_layers, Stackup::new(id, setup_strata))).transpose()?;
+    let setup = header
+        .setup_meta
+        .map(|meta| {
+            let mut stackup = Stackup::new(meta.stackup_id, setup_strata);
+            stackup.finished_thickness_nm = meta.finished_thickness_nm;
+            stackup.finished_thickness_tolerance_nm = meta.finished_thickness_tolerance_nm;
+            stackup.declared_minimum_thickness_nm = meta.declared_minimum_thickness_nm;
+            BoardSetup::from_parts(Vec::new(), setup_layers, stackup)
+        })
+        .transpose()?;
     let mut board = Board {
         ownership,
         baseline: baseline.map(Arc::new),
@@ -1812,7 +2014,7 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
     }
 
     Ok(Project {
-        name: String::new(),
+        name: header.project_name,
         id: header.project_id,
         numeric_id_high_water: None,
         sheets: Arc::new(sheets),
@@ -1842,7 +2044,7 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
         net_records_proof: Default::default(),
         net_classes: Arc::default(),
         design_rules: Arc::default(),
-        parameters: Arc::default(),
+        parameters: Arc::new(project_parameters),
         assembly_profiles: Arc::default(),
         local_library: Arc::default(),
         lifecycle: Arc::default(),

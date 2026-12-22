@@ -795,6 +795,50 @@ fn worker_upload_streams_oversized_records_within_step_budget() {
     assert_eq!(actual, expected);
 }
 
+fn json_shape_weight(shape: &Value) -> usize {
+    if let Some(poly) = shape.get("polygon") {
+        return poly["points"].as_array().map_or(1, Vec::len).max(1);
+    }
+    if let Some(compound) = shape.get("compound") {
+        return compound["geometry"]["primitives"]
+            .as_array()
+            .map_or(1, |primitives| {
+                primitives
+                    .iter()
+                    .map(|p| if p["kind"] == "polygon" { p["points"].as_array().map_or(1, Vec::len).max(1) } else { 1 })
+                    .sum::<usize>()
+                    .max(1)
+            });
+    }
+    1
+}
+
+fn json_feature_weight(feature: &Value) -> usize {
+    if feature["kind"] == "shape" { json_shape_weight(&feature["land"]["geometry"]["shape"]) } else { 1 }
+}
+
+fn json_pad_weight(pad: &Value) -> usize {
+    let mut weight = json_shape_weight(&pad["shape"]);
+    if let Some(stack) = pad.get("pad_stack").and_then(Value::as_object) {
+        for key in ["mounting_mask", "opposite_mask", "mounting_paste", "opposite_paste"] {
+            if let Some(feature) = stack.get(key) {
+                weight = weight.saturating_add(json_feature_weight(feature));
+            }
+        }
+    }
+    weight.max(1)
+}
+
+fn json_pad_stack_chunk_weight(chunk: &Value) -> usize {
+    if let Some(copper) = chunk.get("Copper") {
+        return json_feature_weight(&copper["feature"]);
+    }
+    if let Some(opening) = chunk.get("MountingPasteOpening").or_else(|| chunk.get("OppositePasteOpening")) {
+        return json_shape_weight(&opening["geometry"]["shape"]);
+    }
+    1
+}
+
 /// Count actual emitted wire-record members (independent of Upload's self-reported cost).
 fn wire_record_actual_members(record: &Value) -> usize {
     let Some(obj) = record.as_object() else {
@@ -827,8 +871,10 @@ fn wire_record_actual_members(record: &Value) -> usize {
         | "SheetWireBends" => payload.as_array().map_or(1, Vec::len),
         "SheetLabel" => 1 + payload["imported_aliases"].as_array().map_or(0, Vec::len),
         "FootprintMappingChunk" => payload["pads"].as_array().map_or(1, Vec::len),
-        "FootprintDefPadStack" => payload.as_object().and_then(|m| m.values().next()).and_then(Value::as_array).map_or(1, Vec::len),
-        "FootprintPadOverrideStack" => payload["chunk"].as_object().and_then(|m| m.values().next()).and_then(Value::as_array).map_or(1, Vec::len),
+        "FootprintDefPad" => json_pad_weight(payload),
+        "FootprintPadOverride" => json_pad_weight(&payload["pad"]),
+        "FootprintDefPadStack" => json_pad_stack_chunk_weight(payload),
+        "FootprintPadOverrideStack" => json_pad_stack_chunk_weight(&payload["chunk"]),
         _ => 1,
     }
 }
@@ -1225,4 +1271,327 @@ fn worker_matches_headless_on_format_1_baseline_with_unplaced_lowest_id_componen
     let job = s.prepare_impedance_width_check(&params).unwrap();
     let (_, _, _, _, _, actual) = run_worker_upload(&job);
     assert_eq!(actual.unwrap(), expected);
+}
+
+/// Complete stackup thicknesses, tolerances, thickness basis and finished board thickness
+/// stream to the browser worker so boards with supported post-machined non-plated holes or
+/// machined plated pads match headless execution instead of failing with `Unavailable`.
+#[test]
+fn worker_matches_headless_with_post_machined_npth_and_plated_pad() {
+    use crate::board::definition::{CircularNpth, CopperBinding};
+    use crate::board::post_machining::Operation;
+    use crate::board::setup::{Stratum, ThicknessBasis};
+    use crate::board::user_artwork::LocalSide;
+
+    let with_complete_stackup = |s: &mut Session| {
+        let mut project = (*s.snapshot().unwrap()).clone();
+        let board = Arc::make_mut(&mut project.board);
+        let setup = board.setup.as_ref().unwrap();
+        let mut stack = setup.stackup().clone();
+        for stratum in &mut stack.strata {
+            match stratum {
+                Stratum::Copper { thickness_nm, thickness_basis, thickness_tolerance_nm, .. } => {
+                    *thickness_nm = Some(35_000);
+                    *thickness_basis = Some(ThicknessBasis::Minimum);
+                    *thickness_tolerance_nm = None;
+                }
+                Stratum::Dielectric { thickness_nm, thickness_tolerance_nm, .. } => {
+                    *thickness_nm = Some(930_000);
+                    *thickness_tolerance_nm = Some(30_000);
+                }
+            }
+        }
+        stack.finished_thickness_nm = Some(1_000_000);
+        stack.finished_thickness_tolerance_nm = Some(50_000);
+        stack.declared_minimum_thickness_nm = Some(950_000);
+        board.setup = Some(setup.with_physical_stackup(stack, setup.materials().to_vec()).unwrap());
+        project
+    };
+
+    // Case 1: machined non-plated hole (counterbore).
+    let (mut s_npth, front, _, pad, _, _) = routed();
+    set_profiles(&mut s_npth, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+    let mut project = with_complete_stackup(&mut s_npth);
+    {
+        let board = Arc::make_mut(&mut project.board);
+        let key = board.footprints()[0].key().unwrap();
+        let def = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        def.non_plated_holes.push(CircularNpth {
+            center: Point { x_nm: 3_000_000, y_nm: 3_000_000 },
+            diameter_nm: 400_000,
+            machining: vec![Operation::Counterbore { side: LocalSide::Mounting, diameter_nm: 800_000, depth_nm: 200_000 }],
+            finished_hole: None,
+        });
+    }
+    s_npth.open_snapshot(Arc::new(project));
+    let params = json!({"bindings":[{"copper":pad,"profile":PROFILE}]});
+    let expected = s_npth.execute(CHECK_WIDTHS, &params).unwrap();
+    let job = s_npth.prepare_impedance_width_check(&params).unwrap();
+    let (_, _, _, _, _, actual) = run_worker_upload(&job);
+    assert_eq!(actual.unwrap(), expected);
+
+    // Case 2: machined plated pad (counterbore shallower than finished copper minimum).
+    let (mut s_pth, front, _, pad, _, _) = routed();
+    set_profiles(&mut s_pth, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+    let mut project = with_complete_stackup(&mut s_pth);
+    {
+        let board = Arc::make_mut(&mut project.board);
+        let key = board.footprints()[0].key().unwrap();
+        let def = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        let p = &mut def.pads[0];
+        p.copper = CopperBinding::AllCopper;
+        p.drill_nm = Some(200_000);
+        p.machining = vec![Operation::Counterbore { side: LocalSide::Mounting, diameter_nm: 300_000, depth_nm: 20_000 }];
+    }
+    s_pth.open_snapshot(Arc::new(project));
+    let params = json!({"bindings":[{"copper":pad,"profile":PROFILE}]});
+    let expected = s_pth.execute(CHECK_WIDTHS, &params).unwrap();
+    let job = s_pth.prepare_impedance_width_check(&params).unwrap();
+    let (_, _, _, _, _, actual) = run_worker_upload(&job);
+    assert_eq!(actual.unwrap(), expected);
+}
+
+/// Unbaselined boards with `${...}` net names resolve identically in headless and browser worker
+/// across project parameters, sheet parameters, power symbols, and `${RAIL}` joining literal `VCC`.
+#[test]
+fn worker_matches_headless_on_unbaselined_variable_net_names() {
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    let sheet = s.project().unwrap().sheet_target();
+
+    // Ensure the sheet has paper so sheet parameters can be set via the command path.
+    if s.project().unwrap().page().is_none() {
+        let rev = s.revision();
+        s.apply(crate::sheets::page::SET, &json!({"sheet":sheet.id(),"size":"A4","expected_revision":rev})).unwrap();
+    }
+    let rev = s.revision();
+    s.apply(crate::parameters::SET, &json!({"scope":"project","name":"RAIL","value":"VCC","expected_revision":rev})).unwrap();
+    let rev = s.revision();
+    s.apply(crate::parameters::SET, &json!({"scope":"project","name":"PWR_RAIL","value":"VDD_3V3","expected_revision":rev})).unwrap();
+    let rev = s.revision();
+    s.apply(crate::parameters::SET, &json!({"scope":"sheet","sheet":sheet.id(),"name":"SHEET_RAIL","value":"DATA_0","expected_revision":rev}))
+        .unwrap();
+
+    // Place a power symbol whose value uses `${PWR_RAIL}` on a fresh net wired to R3:2.
+    let pwr_def = s.libraries().latest_symbol("power", "vcc").unwrap();
+    let pwr_at = Point { x_nm: 80_000_000, y_nm: 80_000_000 };
+    let rev = s.revision();
+    s.apply(
+        crate::PLACE_SYMBOL,
+        &json!({
+            "sheet": sheet.id(),
+            "library": "power",
+            "definition": "vcc",
+            "definition_revision": pwr_def.revision(),
+            "definition_digest": crate::library::sources::symbol_digest(&pwr_def).unwrap(),
+            "x_nm": pwr_at.x_nm,
+            "y_nm": pwr_at.y_nm,
+            "expected_revision": rev
+        }),
+    )
+    .unwrap();
+    let pwr_sym = s.project().unwrap().symbols().last().unwrap();
+    let pwr_id = pwr_sym.id();
+    let pwr_ref = s.project().unwrap().reference(pwr_sym);
+    let rev = s.revision();
+    s.apply(
+        crate::SET_SYMBOL_FIELDS,
+        &json!({"sheet":sheet.id(),"symbol":pwr_id,"reference":pwr_ref,"value":"${PWR_RAIL}","expected_revision":rev}),
+    )
+    .unwrap();
+
+    // Drop the baseline so connectivity and display names come from the schematic + parameters,
+    // and set up labels exercising:
+    //  - `${RAIL}` (project param -> VCC) joining literal `VCC` on the first two resistors' pin 1
+    //  - `${SHEET_RAIL}` (sheet param -> DATA_0) on the second resistor's pin 2
+    //  - `${PWR_RAIL}` (power symbol -> VDD_3V3) wired to the third resistor's pin 2
+    let symbols: Vec<_> =
+        s.project().unwrap().symbols().iter().map(|sym| (sym.ordinal, sym.terminals()[0], sym.terminals().get(1).copied())).collect();
+    let r1_p1_at = s.project().unwrap().terminal_position(symbols[0].1).unwrap();
+    let r2_p1_at = s.project().unwrap().terminal_position(symbols[1].1).unwrap();
+    let r2_p2_at = s.project().unwrap().terminal_position(symbols[1].2.unwrap()).unwrap();
+
+    // Disconnect the original wires on sheet 0 and attach clean labels + power wire so each net
+    // is defined by its variable label/power symbol.
+    let mut project = (*s.snapshot().unwrap()).clone();
+    {
+        let pwr_term = project.sheets[0].symbols.last().unwrap().terminals()[0];
+        let r3_p2 = symbols[2].2.unwrap();
+        let sheet_rec = &mut Arc::make_mut(&mut project.sheets)[0];
+        Arc::make_mut(&mut sheet_rec.wires).clear();
+        Arc::make_mut(&mut sheet_rec.wires).push(crate::schematic::Wire {
+            ordinal: 900,
+            endpoints: [crate::schematic::WireEndpoint::Terminal(r3_p2), crate::schematic::WireEndpoint::Terminal(pwr_term)],
+            bends: None,
+            locked: false,
+        });
+        let net_labels = Arc::make_mut(&mut sheet_rec.net_labels);
+        net_labels.clear();
+        net_labels.push(crate::net_labels::Label {
+            id: 901,
+            name: "${RAIL}".into(),
+            style: crate::net_labels::Style::Local,
+            shape: None,
+            at: r1_p1_at,
+            rotation: 0,
+            text: None,
+        });
+        net_labels.push(crate::net_labels::Label {
+            id: 902,
+            name: "VCC".into(),
+            style: crate::net_labels::Style::Local,
+            shape: None,
+            at: r2_p1_at,
+            rotation: 0,
+            text: None,
+        });
+        net_labels.push(crate::net_labels::Label {
+            id: 903,
+            name: "${SHEET_RAIL}".into(),
+            style: crate::net_labels::Style::Local,
+            shape: None,
+            at: r2_p2_at,
+            rotation: 0,
+            text: None,
+        });
+        sheet_rec.connectivity = Arc::default();
+    }
+    Arc::make_mut(&mut project.board).baseline = None;
+    project.named_graph = Arc::default();
+    s.open_snapshot(Arc::new(project));
+
+    // Route the joined `${RAIL}` <-> `VCC` net between R1:1 and R2:1, plus stubs on DATA_0 and VDD_3V3.
+    let footprints: Vec<_> = view(&s).footprints().collect();
+    let pad_pos = |fp_idx: usize, num: &str| {
+        let fp = &footprints[fp_idx];
+        let pad = fp.pads.iter().find(|p| p.number == num).unwrap();
+        (pad.center, format!("{}:{}", fp.id, pad.number))
+    };
+    let (r1_1_pos, r1_1_addr) = pad_pos(0, "1");
+    let (r2_1_pos, _) = pad_pos(1, "1");
+    let (r2_2_pos, r2_2_addr) = pad_pos(1, "2");
+    let (r3_2_pos, r3_2_addr) = pad_pos(2, "2");
+    let y_join = r1_1_pos.y_nm.max(r2_1_pos.y_nm) + 2_000_000;
+    route(&mut s, front, &[r1_1_pos, Point { x_nm: r1_1_pos.x_nm, y_nm: y_join }, Point { x_nm: r2_1_pos.x_nm, y_nm: y_join }, r2_1_pos]).unwrap();
+    route(&mut s, front, &[r2_2_pos, Point { x_nm: r2_2_pos.x_nm, y_nm: r2_2_pos.y_nm - 2_000_000 }]).unwrap();
+    route(&mut s, front, &[r3_2_pos, Point { x_nm: r3_2_pos.x_nm, y_nm: r3_2_pos.y_nm - 2_000_000 }]).unwrap();
+
+    set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+    let params = json!({"bindings":[
+        {"copper":r1_1_addr,"profile":PROFILE},
+        {"copper":r2_2_addr,"profile":PROFILE},
+        {"copper":r3_2_addr,"profile":PROFILE}
+    ]});
+    let expected = s.execute(CHECK_WIDTHS, &params).unwrap();
+    let bindings = expected["impedance_width_check"]["bindings"].as_array().unwrap();
+    assert_eq!(bindings[0]["net"], "VCC");
+    assert_eq!(bindings[1]["net"], "DATA_0");
+    assert_eq!(bindings[2]["net"], "VDD_3V3");
+
+    let job = s.prepare_impedance_width_check(&params).unwrap();
+    let (_, _, _, _, _, actual) = run_worker_upload(&job);
+    assert_eq!(actual.unwrap(), expected);
+}
+
+/// Pad-stack copper overrides emit one override per record and charge nested polygon/compound
+/// point weight against the step budget, isolating heavy compound lands (> 32 points) in their
+/// own step while matching headless execution.
+#[test]
+fn worker_upload_bounds_compound_pad_stack_overrides() {
+    use crate::board::compound_pad::{Anchor, CompoundPad, Primitive};
+    use crate::board::definition::PadShape;
+    use crate::board::padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack};
+
+    let (mut s, front, _, pad, _, _) = routed();
+    set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+
+    let mut project = (*s.snapshot().unwrap()).clone();
+    {
+        let board = Arc::make_mut(&mut project.board);
+        let key = board.footprints()[0].key().unwrap();
+        let def = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        let ring = |radius: i64, sides: usize| -> Vec<Point> {
+            (0..sides)
+                .map(|i| {
+                    let angle = std::f64::consts::TAU * (i as f64) / (sides as f64);
+                    Point { x_nm: (radius as f64 * angle.cos()).round() as i64, y_nm: (radius as f64 * angle.sin()).round() as i64 }
+                })
+                .collect()
+        };
+        let heavy_compound = PadShape::Compound {
+            geometry: Arc::new(CompoundPad {
+                anchor: Anchor::Rectangle,
+                primitives: (0..4)
+                    .map(|k| Primitive::Polygon { points: ring(200_000 + k * 20_000, 16), stroke_nm: 0, filled: true })
+                    .collect(),
+            }),
+            offset_nm: 0,
+            paste_anchor_height_nm: None,
+        };
+        let land = OffsetLand {
+            geometry: LandGeometry { width_nm: 400_000, height_nm: 400_000, rotation: 0, shape: heavy_compound, corner_radius_nm: 0 },
+            offset: Point { x_nm: 0, y_nm: 0 },
+        };
+        def.pads[0].pad_stack = Some(Box::new(PadStack {
+            copper: vec![
+                CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land: land.clone() } },
+                CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Shape { land } },
+            ],
+            ..PadStack::default()
+        }));
+    }
+    s.open_snapshot(Arc::new(project));
+
+    let params = json!({"bindings":[{"copper":pad,"profile":PROFILE}]});
+    let expected = s.execute(CHECK_WIDTHS, &params).unwrap();
+    let job = s.prepare_impedance_width_check(&params).unwrap();
+    let (header, mut upload) = job.worker_upload();
+    let mut docs = std::collections::BTreeMap::<String, Vec<u8>>::new();
+    let mut carry = String::new();
+    let mut pad_stack_records = 0usize;
+    let mut heavy_steps = 0usize;
+    loop {
+        let mut step_bytes = Vec::new();
+        let done = upload
+            .step(|path, bytes| {
+                assert!(bytes.len() <= 64 * 1024);
+                step_bytes.extend_from_slice(bytes);
+                docs.entry(path.to_owned()).or_default().extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+        assert!(upload.last_step_units() <= 32);
+        carry.push_str(std::str::from_utf8(&step_bytes).unwrap());
+        let mut step_records = 0usize;
+        let mut step_actual = 0usize;
+        while let Some(pos) = carry.find('\n') {
+            let line = carry[..pos].to_owned();
+            carry.drain(..=pos);
+            if line.is_empty() {
+                continue;
+            }
+            let record: Value = serde_json::from_str(&line).unwrap();
+            if let Some(chunk) = record.get("FootprintDefPadStack") {
+                pad_stack_records += 1;
+                assert!(chunk.get("Copper").is_some_and(Value::is_object), "pad-stack copper override must emit one item per record");
+            }
+            step_records += 1;
+            step_actual += wire_record_actual_members(&record);
+        }
+        if step_actual > 32 {
+            assert_eq!(step_records, 1, "a heavy atomic land (> 32 points) must occupy its step alone, got {step_records} records");
+            assert!(step_actual <= 4096, "single atomic land exceeded schema ceiling 4096: {step_actual}");
+            heavy_steps += 1;
+        }
+        if done {
+            break;
+        }
+    }
+    assert!(carry.is_empty());
+    assert_eq!(pad_stack_records, 2);
+    assert_eq!(heavy_steps, 2);
+    let text: std::collections::BTreeMap<_, _> = docs.into_iter().map(|(path, bytes)| (path, String::from_utf8(bytes).unwrap())).collect();
+    let raw = worker::execute(&header, &serde_json::to_string(&text).unwrap()).unwrap();
+    let actual = job.worker_response(&raw).unwrap().unwrap();
+    assert_eq!(actual, expected);
 }
