@@ -4003,7 +4003,7 @@ mod tests {
         let [front, in1, in2, _back] = [copper_layers[0], copper_layers[1], copper_layers[2], copper_layers[3]];
 
         // Through via with `unconnected_lands: remove` (no inner track on In2).
-        let through_at = Point { x_nm: 10_000_000, y_nm: 10_000_000 };
+        let through_at = Point { x_nm: 0, y_nm: 0 };
         session
             .apply(
                 "pcb.add_via",
@@ -4017,7 +4017,7 @@ mod tests {
             )
             .unwrap();
         // Blind via spanning Front..In1 (does NOT reach In2).
-        let blind_at = Point { x_nm: 20_000_000, y_nm: 10_000_000 };
+        let blind_at = Point { x_nm: 5_000_000, y_nm: 0 };
         session
             .apply(
                 "pcb.add_via",
@@ -4036,15 +4036,23 @@ mod tests {
         let blind_id = view.vias().iter().find(|v| v.at == blind_at).unwrap().id;
 
         let mut camera = Camera::default();
-        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
-        camera.fit(rect, [0.0, 0.0, 30_000_000.0, 20_000_000.0]);
+        camera.set_zoom(4.);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 800.0));
         let hidden = BTreeSet::new();
         let in2_str = in2.to_string();
 
         // F3: Blind via stays pickable when active layer is In2 (outside its span).
         let blind_screen = camera.screen(blind_at, rect);
         assert_eq!(
-            copper_at(blind_screen, &camera, rect, view, &hidden, Kinds::default(), Some(&in2_str)),
+            copper_at(
+                blind_screen,
+                &camera,
+                rect,
+                view,
+                &hidden,
+                Kinds::from(crate::selection_filters::Filters::default()),
+                Some(&in2_str),
+            ),
             Some(blind_id),
             "blind via must remain pickable when active layer is outside its span"
         );
@@ -4058,9 +4066,9 @@ mod tests {
         let ctx = egui::Context::default();
         pcbcraft_chrome::install(&ctx);
         let scheme = pcbcraft_chrome::canvas_scheme::active();
-        let mut labels = pcbcraft_chrome::board::TrackLabels::default();
         let mut guides = Vec::new();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut labels = pcbcraft_chrome::board::TrackLabels::new(ui.painter().with_clip_rect(rect));
             paint(
                 ui,
                 rect,
@@ -4083,21 +4091,29 @@ mod tests {
                 &preview_tracks,
                 &mut guides,
             );
-            labels.finish(&ui.painter().with_clip_rect(rect));
         });
         output.textures_delta.clear();
+
+        fn collect_circles<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::CircleShape>) {
+            match shape {
+                egui::Shape::Circle(c) => out.push(c),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_circles(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut all_circles = Vec::new();
+        for clipped in &output.shapes {
+            collect_circles(&clipped.shape, &mut all_circles);
+        }
 
         let through_screen = camera.screen(through_at, rect);
         let through_drill_r = (width_px(&camera, rect, 400_000) / 2.0).max(0.5);
         let through_ring_r = width_px(&camera, rect, 1_200_000) / 2.0;
-        let through_circles: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Circle(c) if c.center.distance(through_screen) < 0.5 => Some(c),
-                _ => None,
-            })
-            .collect();
+        let through_circles: Vec<_> = all_circles.iter().copied().filter(|c| c.center.distance(through_screen) < 0.5).collect();
         assert!(
             through_circles.iter().all(|c| (c.radius - through_ring_r).abs() > 1.0),
             "removed inner land via must not paint a copper ring on In2: {through_circles:?}"
@@ -4111,14 +4127,7 @@ mod tests {
 
         let blind_drill_r = (width_px(&camera, rect, 300_000) / 2.0).max(0.5);
         let blind_ring_r = width_px(&camera, rect, 1_000_000) / 2.0;
-        let blind_circles: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Circle(c) if c.center.distance(blind_screen) < 0.5 => Some(c),
-                _ => None,
-            })
-            .collect();
+        let blind_circles: Vec<_> = all_circles.iter().copied().filter(|c| c.center.distance(blind_screen) < 0.5).collect();
         assert!(
             blind_circles.iter().any(|c| (c.radius - blind_drill_r).abs() < 0.5 && c.fill == scheme.plated_hole),
             "blind via must still paint its barrel when active layer is outside its span: {blind_circles:?}"

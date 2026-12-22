@@ -4150,32 +4150,32 @@ fn thermal_pad_with_no_spokes_stabilizes_in_land_fill_loop() {
         }),
     )
     .unwrap();
-    for (idx, (dx0, dy0, dx1, dy1)) in [
-        (750_000, -400_000, 2_200_000, 400_000),
-        (-2_200_000, -400_000, -750_000, 400_000),
-        (-400_000, 750_000, 400_000, 2_200_000),
-        (-400_000, -2_200_000, 400_000, -750_000),
-    ]
-    .into_iter()
-    .enumerate()
+    let mut project = s.snapshot().unwrap();
     {
-        s.apply(
-            "pcb.add_rule_area",
-            &json!({
-                "name": format!("block-spoke-{idx}"),
-                "layers": [in1],
-                "disallow": ["pours"],
-                "points": [
+        let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut project).board);
+        for (idx, (dx0, dy0, dx1, dy1)) in [
+            (750_000, -400_000, 2_200_000, 400_000),
+            (-2_200_000, -400_000, -750_000, 400_000),
+            (-400_000, 750_000, 400_000, 2_200_000),
+            (-400_000, -2_200_000, 400_000, -750_000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            board.pour_keepouts.push(crate::board::zones::PourKeepout {
+                name: format!("block-spoke-{idx}"),
+                layers: vec![in1],
+                points: vec![
                     pt(pad1_center.x_nm + dx0, pad1_center.y_nm + dy0),
                     pt(pad1_center.x_nm + dx1, pad1_center.y_nm + dy0),
                     pt(pad1_center.x_nm + dx1, pad1_center.y_nm + dy1),
                     pt(pad1_center.x_nm + dx0, pad1_center.y_nm + dy1),
                 ],
-                "expected_revision": s.revision(),
-            }),
-        )
-        .unwrap();
+                holes: Vec::new(),
+            });
+        }
     }
+    s.open_snapshot(project);
 
     let fill = crate::board::fill::compute(view(&s)).expect("thermal pad with zero spokes must stabilize");
     assert!(!fill.zones[0].islands.is_empty());
