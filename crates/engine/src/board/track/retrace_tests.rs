@@ -1567,8 +1567,8 @@ fn retrace_reports_zone_neck_and_thermal_limits_and_continues_with_the_others() 
     let strip = view(&s).zones()[0].id;
     let neck = add(&mut s, b, front, 200_000, &[(10_000_000, 35_000_000), (10_000_000, 40_500_000)])[0];
     let [(pad, at), _] = thermal_pads(&mut s, front);
-    // Above 0.5 mm its 0.2 mm clearance reaches the 0.3 mm thermal gap and takes the spoke.
-    let thermal = beside(&mut s, b, front, 200_000, at, -750_000);
+    // Above 0.6 mm its 0.2 mm clearance reaches the 0.3 mm thermal gap and takes the spoke.
+    let thermal = beside(&mut s, b, front, 200_000, at, -800_000);
     let free = add(&mut s, b, front, 200_000, &[(60_000_000, 60_000_000), (70_000_000, 60_000_000)])[0];
     let finding = |s: &Session| {
         let fill = crate::board::fill::compute(view(s)).unwrap();
