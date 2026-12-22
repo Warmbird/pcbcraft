@@ -75,8 +75,10 @@ fn run(command: &str, args: &[u8]) -> Result<&'static [u8], ()> {
 
 fn find_u32(data: &[u8], key: &[u8]) -> u32 {
     let mut i = 0;
-    while i + key.len() <= data.len() {
-        if &data[i..i + key.len()] == key {
+    let mut depth: i32 = 0;
+    let mut quoted = false;
+    while i < data.len() {
+        if !quoted && depth == 1 && i + key.len() <= data.len() && &data[i..i + key.len()] == key {
             let mut j = i + key.len();
             while j < data.len() && data[j] == b' ' {
                 j += 1;
@@ -89,6 +91,23 @@ fn find_u32(data: &[u8], key: &[u8]) -> u32 {
             }
             if j > start {
                 return value;
+            }
+        }
+        let byte = data[i];
+        if quoted {
+            if byte == b'\\' {
+                i += 2;
+                continue;
+            }
+            if byte == b'"' {
+                quoted = false;
+            }
+        } else {
+            match byte {
+                b'"' => quoted = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth -= 1,
+                _ => {}
             }
         }
         i += 1;

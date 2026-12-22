@@ -872,10 +872,13 @@ def build_bench_workflow_module() -> bytes:
     f_wu += b"\x20\x00"  # return dst
 
     # Func 4: find_u32(data_ptr:0, data_len:1, key_ptr:2, key_len:3) -> u32
-    # locals: 4=i, 5=j, 6=val, 7=ch
+    # Matches only at JSON depth == 1 outside quotes (ignores nested project.revision).
+    # locals: 4=i, 5=j, 6=val, 7=ch, 8=depth, 9=quoted
     f_fu = bytearray()
     f_fu += b"\x02\x40\x03\x40"  # block; loop over i
-    f_fu += b"\x20\x04\x20\x03\x6A\x20\x01\x4B\x0D\x01"  # if i + key_len > data_len br 1
+    f_fu += b"\x20\x04\x20\x01\x4F\x0D\x01"  # if i >= data_len br 1
+    # if !quoted && depth == 1 && i + key_len <= data_len
+    f_fu += b"\x20\x09\x45\x20\x08\x41\x01\x46\x71\x20\x04\x20\x03\x6A\x20\x01\x4D\x71\x04\x40"
     f_fu += b"\x41\x00\x21\x05"  # j = 0
     f_fu += b"\x02\x40\x03\x40"  # inner block; loop over j
     f_fu += b"\x20\x05\x20\x03\x4F\x0D\x01"  # if j >= key_len br 1 (matched!)
@@ -899,7 +902,26 @@ def build_bench_workflow_module() -> bytes:
     f_fu += b"\x20\x06\x41\x0A\x6C\x20\x07\x41\x30\x6B\x6A\x21\x06"  # val = val*10 + (ch-'0')
     f_fu += b"\x20\x05\x41\x01\x6A\x21\x05\x0C\x00\x0B\x0B"
     f_fu += b"\x20\x06\x0F"  # return val
-    f_fu += b"\x0B"  # end if
+    f_fu += b"\x0B"  # end if j == key_len
+    f_fu += b"\x0B"  # end if !quoted && depth == 1
+    # Update quoted / depth from ch = data[i]
+    f_fu += b"\x20\x00\x20\x04\x6A\x2D\x00\x00\x21\x07"  # ch = data[i]
+    f_fu += b"\x20\x09\x04\x40"  # if quoted
+    f_fu += b"\x20\x07\x41\x5C\x46\x04\x40"  # if ch == '\\'
+    f_fu += b"\x20\x04\x41\x02\x6A\x21\x04\x0C\x02\x0B"  # i += 2; br 2 (loop)
+    f_fu += b"\x20\x07\x41\x22\x46\x04\x40"  # if ch == '"'
+    f_fu += b"\x41\x00\x21\x09\x0B"  # quoted = 0
+    f_fu += b"\x05"  # else (!quoted)
+    f_fu += b"\x20\x07\x41\x22\x46\x04\x40"  # if ch == '"'
+    f_fu += b"\x41\x01\x21\x09"  # quoted = 1
+    f_fu += b"\x05"
+    f_fu += b"\x20\x07\x41\x7B\x46\x20\x07\x41\x5B\x46\x72\x04\x40"  # if ch == '{' || ch == '['
+    f_fu += b"\x20\x08\x41\x01\x6A\x21\x08"  # depth += 1
+    f_fu += b"\x05"
+    f_fu += b"\x20\x07\x41\x7D\x46\x20\x07\x41\x5D\x46\x72\x04\x40"  # if ch == '}' || ch == ']'
+    f_fu += b"\x20\x08\x41\x01\x6B\x21\x08"  # depth -= 1
+    f_fu += b"\x0B\x0B\x0B"  # end 3 nested ifs
+    f_fu += b"\x0B"  # end if quoted
     f_fu += b"\x20\x04\x41\x01\x6A\x21\x04\x0C\x00\x0B\x0B"  # i += 1; br 0; end; end
     f_fu += b"\x00"  # unreachable if key not found
 
@@ -1069,7 +1091,7 @@ def build_bench_workflow_module() -> bytes:
             [
                 core_func_body([(1, VAL_I32)], bytes(f_wb)),
                 core_func_body([(2, VAL_I32)], bytes(f_wu)),
-                core_func_body([(4, VAL_I32)], bytes(f_fu)),
+                core_func_body([(6, VAL_I32)], bytes(f_fu)),
                 core_func_body([(4, VAL_I32)], bytes(f_fs)),
                 core_func_body([(10, VAL_I32)], bytes(f_ex)),
             ]
