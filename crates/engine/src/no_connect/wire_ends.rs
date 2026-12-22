@@ -212,12 +212,7 @@ impl Project {
             .iter()
             .filter(|label| label.style.contact())
             .map(|label| label.at)
-            .chain(sheet.symbols.iter().filter_map(|symbol| {
-                let number = symbol.definition.power_terminal()?;
-                let index = symbol.unit_definition().pin_index(number)?;
-                self.component(symbol)?;
-                symbol.pins().get(index).copied()
-            }))
+            .chain(sheet.symbols.iter().filter_map(|symbol| self.power_terminal_marker(symbol).map(|(_, _, at)| at)))
             .chain(sheet.labels.iter().map(|label| label.at))
             .chain(sheet.subsheets.iter().flat_map(|block| self.sheet_pins(block).map(|pin| pin.at)))
             .map(|at| (at.x_nm, at.y_nm))
@@ -355,11 +350,7 @@ impl WireEndsJob {
                     if self.symbol_index < sheet.symbols.len() {
                         let end = self.symbol_index.saturating_add(remaining).min(sheet.symbols.len());
                         for symbol in &sheet.symbols[self.symbol_index..end] {
-                            if let Some(number) = symbol.definition.power_terminal()
-                                && let Some(index) = symbol.unit_definition().pin_index(number)
-                                && project.component(symbol).is_some()
-                                && let Some(&at) = symbol.pins().get(index)
-                            {
+                            if let Some((_, _, at)) = project.power_terminal_marker(symbol) {
                                 self.named.insert((at.x_nm, at.y_nm));
                             }
                         }

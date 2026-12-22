@@ -68,6 +68,7 @@ pub(super) struct ConnectivityJob {
     marker_started: bool,
     marker_contact_index: usize,
     marker_route_index: usize,
+    sheet_project: Option<Project>,
     contacts: BTreeMap<(i64, i64), Vec<WireEndpoint>>,
     endpoint_pos: BTreeMap<WireEndpoint, Point>,
     routes: Vec<(WireEndpoint, Vec<Point>)>,
@@ -105,7 +106,7 @@ impl ConnectivityJob {
                     if self.symbol_index < sheet.symbols.len() {
                         let end = self.symbol_index.saturating_add(remaining).min(sheet.symbols.len());
                         for symbol in &sheet.symbols[self.symbol_index..end] {
-                            if symbol.definition.units.len() > 1 || symbol.definition.power_terminal().is_some() {
+                            if crate::net_labels::symbol_needs_project_graph(symbol) {
                                 self.needs_named_graph = true;
                             }
                             if symbol.definition.format_version >= 7 {
@@ -156,6 +157,10 @@ impl ConnectivityJob {
                         continue;
                     }
                     let sheet = &project.sheets[self.sheet_index];
+                    if self.sheet_project.is_none() {
+                        self.sheet_project = project.for_sheet(crate::SheetTarget { project: project.id(), sheet: sheet.sheet_id });
+                    }
+                    let sheet_project = self.sheet_project.as_ref().unwrap_or(project);
                     match self.named_subphase {
                         0 => {
                             if self.symbol_index < sheet.symbols.len() {
@@ -168,12 +173,9 @@ impl ConnectivityJob {
                                         self.contacts.entry((at.x_nm, at.y_nm)).or_default().push(endpoint);
                                         self.endpoint_pos.insert(endpoint, at);
                                     }
-                                    if let Some(number) = symbol.definition.power_terminal()
-                                        && let Some(index) = symbol.unit_definition().pin_index(number)
-                                        && let Some(component) = project.component(symbol)
-                                        && let (Some(&terminal), Some(&at)) = (terminals.get(index), pins.get(index))
-                                    {
-                                        self.markers.push((WireEndpoint::Terminal(terminal), component.value().to_owned(), at, true));
+                                    if let Some((endpoint, name, at)) = sheet_project.power_terminal_marker(symbol) {
+                                        let name = sheet_project.resolved_net_name(name).into_owned();
+                                        self.markers.push((endpoint, name, at, true));
                                     }
                                 }
                                 let processed = end - self.symbol_index;
@@ -188,11 +190,11 @@ impl ConnectivityJob {
                             if self.net_label_index < sheet.net_labels.len() {
                                 let end = self.net_label_index.saturating_add(remaining).min(sheet.net_labels.len());
                                 for label in &sheet.net_labels[self.net_label_index..end] {
-                                    if label.style.contact() {
-                                        let endpoint = WireEndpoint::NetLabel(label.id);
-                                        self.contacts.entry((label.at.x_nm, label.at.y_nm)).or_default().push(endpoint);
-                                        self.endpoint_pos.insert(endpoint, label.at);
-                                        self.markers.push((endpoint, label.name.clone(), label.at, label.style.global()));
+                                    if let Some((endpoint, name, at, global)) = crate::net_labels::net_label_marker(label) {
+                                        self.contacts.entry((at.x_nm, at.y_nm)).or_default().push(endpoint);
+                                        self.endpoint_pos.insert(endpoint, at);
+                                        let name = sheet_project.resolved_net_name(name).into_owned();
+                                        self.markers.push((endpoint, name, at, global));
                                     }
                                 }
                                 let processed = end - self.net_label_index;
@@ -207,12 +209,11 @@ impl ConnectivityJob {
                             if self.hier_label_index < sheet.labels.len() {
                                 let end = self.hier_label_index.saturating_add(remaining).min(sheet.labels.len());
                                 for label in &sheet.labels[self.hier_label_index..end] {
-                                    let endpoint = WireEndpoint::Label(label.id);
-                                    self.contacts.entry((label.at.x_nm, label.at.y_nm)).or_default().push(endpoint);
-                                    self.endpoint_pos.insert(endpoint, label.at);
-                                    add_edge(&mut self.adjacency, endpoint, endpoint);
-                                    self.named_endpoints.insert(endpoint);
-                                    self.local.insert(label.name.clone(), endpoint);
+                                    let (endpoint, name, at, global) = crate::net_labels::hier_label_marker(label);
+                                    self.contacts.entry((at.x_nm, at.y_nm)).or_default().push(endpoint);
+                                    self.endpoint_pos.insert(endpoint, at);
+                                    let name = sheet_project.resolved_net_name(name).into_owned();
+                                    self.markers.push((endpoint, name, at, global));
                                 }
                                 let processed = end - self.hier_label_index;
                                 self.hier_label_index = end;
@@ -285,7 +286,7 @@ impl ConnectivityJob {
                                 {
                                     let end = self.marker_contact_index.saturating_add(remaining).min(ends.len());
                                     for &other in &ends[self.marker_contact_index..end] {
-                                        if other != endpoint {
+                                        if other != endpoint && crate::net_labels::port_contact(endpoint, other) {
                                             add_edge(&mut self.adjacency, endpoint, other);
                                         }
                                     }
@@ -324,6 +325,7 @@ impl ConnectivityJob {
                                 self.marker_started = false;
                                 self.marker_contact_index = 0;
                                 self.marker_route_index = 0;
+                                self.sheet_project = None;
                                 self.contacts.clear();
                                 self.endpoint_pos.clear();
                                 self.routes.clear();

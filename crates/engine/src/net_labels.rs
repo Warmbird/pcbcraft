@@ -162,21 +162,22 @@ impl Project {
     /// Whether names, hierarchy or multi-unit parts require project-wide electrical resolution.
     pub(crate) fn requires_project_graph(&self) -> bool {
         self.sheets.iter().any(|sheet| {
-            sheet.symbols.iter().any(|symbol| symbol.definition.units.len() > 1)
-                || !sheet.net_labels.is_empty()
-                || !sheet.labels.is_empty()
-                || sheet.symbols.iter().any(|s| s.definition.power_terminal().is_some())
+            !sheet.net_labels.is_empty() || !sheet.labels.is_empty() || sheet.symbols.iter().any(symbol_needs_project_graph)
         })
     }
+
+    /// Single-symbol power-terminal marker shared by whole-project and budgeted connectivity.
+    pub(crate) fn power_terminal_marker<'a>(&'a self, symbol: &SymbolPlacement) -> Option<(WireEndpoint, &'a str, Point)> {
+        let number = symbol.definition.power_terminal()?;
+        let index = symbol.unit_definition().pin_index(number)?;
+        let component = self.component(symbol)?;
+        Some((WireEndpoint::Terminal(*symbol.terminals().get(index)?), component.value(), *symbol.pins().get(index)?))
+    }
+
     /// Explicit definition roles name ordinary terminals from the owning component's Value.
     /// Library IDs and drawings never participate in electrical interpretation.
     pub fn power_terminals(&self) -> impl Iterator<Item = (WireEndpoint, &str, Point)> {
-        self.symbols().iter().filter_map(|symbol| {
-            let number = symbol.definition.power_terminal()?;
-            let index = symbol.unit_definition().pin_index(number)?;
-            let component = self.component(symbol)?;
-            Some((WireEndpoint::Terminal(symbol.terminals()[index]), component.value(), symbol.pins()[index]))
-        })
+        self.symbols().iter().filter_map(|symbol| self.power_terminal_marker(symbol))
     }
 
     /// Named anchors on the addressed schematic sheet.
@@ -272,13 +273,8 @@ impl Project {
     pub(crate) fn wire_markers(&self) -> impl Iterator<Item = (WireEndpoint, &str, Point, bool)> {
         self.hierarchical_labels()
             .iter()
-            .map(|label| (WireEndpoint::Label(label.id), label.name.as_str(), label.at, false))
-            .chain(
-                self.net_labels()
-                    .iter()
-                    .filter(|label| label.style.contact())
-                    .map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at, label.style.global())),
-            )
+            .map(hier_label_marker)
+            .chain(self.net_labels().iter().filter_map(net_label_marker))
             .chain(self.power_terminals().map(|(end, name, at)| (end, name, at, true)))
     }
 
@@ -461,10 +457,25 @@ impl Project {
     }
 }
 
+/// Whether a single placed symbol requires project-wide electrical resolution.
+pub(crate) fn symbol_needs_project_graph(symbol: &SymbolPlacement) -> bool {
+    symbol.definition.units.len() > 1 || symbol.definition.power_terminal().is_some()
+}
+
+/// Single text-label contact marker, omitting non-contact bus labels.
+pub(crate) fn net_label_marker(label: &Label) -> Option<(WireEndpoint, &str, Point, bool)> {
+    label.style.contact().then_some((WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at, label.style.global()))
+}
+
+/// Single hierarchical-label contact marker.
+pub(crate) fn hier_label_marker(label: &crate::hierarchy::Label) -> (WireEndpoint, &str, Point, bool) {
+    (WireEndpoint::Label(label.id), label.name.as_str(), label.at, false)
+}
+
 /// Whether `marker` contacts `other`, an endpoint at its exact point. Text labels and power
 /// terminals contact every coincident endpoint; a hierarchical label only contacts pins, so a
 /// port placed on another port or sheet pin does not join the two interfaces.
-fn port_contact(marker: WireEndpoint, other: WireEndpoint) -> bool {
+pub(crate) fn port_contact(marker: WireEndpoint, other: WireEndpoint) -> bool {
     !matches!(marker, WireEndpoint::Label(_)) || matches!(other, WireEndpoint::Terminal(_))
 }
 

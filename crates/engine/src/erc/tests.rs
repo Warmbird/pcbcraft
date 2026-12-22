@@ -860,6 +860,72 @@ fn run_job_cold_named_connectivity_and_hierarchy_matches_sync_run() {
     }
 }
 
+/// Cold [`RunJob`] matches synchronous ERC for hierarchical labels on wire midpoints, coincident
+/// port/sheet-pin anchors without a wire, and `${SHEETNAME}` net-name resolution.
+#[test]
+fn run_job_cold_port_wire_segment_and_sheet_variable_match_sync_run() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let root = s.project().unwrap().sheet_target();
+    s.apply(crate::hierarchy::CREATE_CHILD, &json!({"sheet":root.id(),"name":"Child","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()}))
+        .unwrap();
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Child").unwrap().target;
+
+    // Resistor on child with a wire from pin 1 and a hierarchical label on the wire midpoint.
+    s.apply(PLACE_SYMBOL, &json!({"sheet":child.id(),"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let child_pin1 = s.project().unwrap().for_sheet(child).unwrap().symbols()[0].terminals()[0];
+    let child_pin1_at = s.project().unwrap().for_sheet(child).unwrap().symbols()[0].pins()[0];
+    s.apply(
+        DRAW_WIRE,
+        &json!({"sheet":child.id(),"from":child_pin1.inspect(),"to":{"x_nm":child_pin1_at.x_nm - 25_400_000,"y_nm":child_pin1_at.y_nm},"bends":[],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        crate::hierarchy::ADD_LABEL,
+        &json!({"sheet":child.id(),"name":"MID_PORT","direction":"output","x_nm":child_pin1_at.x_nm - 12_700_000,"y_nm":child_pin1_at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    // A hierarchical label placed on the parent sheet pin must not join the two interfaces.
+    let sheet_pin_at = s.project().unwrap().sheet_pins(&s.project().unwrap().sheet_symbols()[0]).next().unwrap().at;
+    s.apply(
+        crate::hierarchy::ADD_LABEL,
+        &json!({"sheet":root.id(),"name":"ROOT_PORT","direction":"input","x_nm":sheet_pin_at.x_nm,"y_nm":sheet_pin_at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    // Variable-resolved local label on child matching a literal local label on the same sheet.
+    let child_pin2_at = s.project().unwrap().for_sheet(child).unwrap().symbols()[0].pins()[1];
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"sheet":child.id(),"name":"${SHEETNAME}_SIG","style":"local","x_nm":child_pin2_at.x_nm,"y_nm":child_pin2_at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"sheet":child.id(),"name":"Child_SIG","style":"local","x_nm":25_400_000,"y_nm":25_400_000,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    let snapshot = s.snapshot().unwrap();
+    for budget in [1usize, 7, 256] {
+        let mut cold_project = (*snapshot).clone();
+        cold_project.named_graph = Arc::default();
+        s.open_snapshot(Arc::new(cold_project));
+        assert!(s.project().unwrap().cached_electrical_connectivity().is_none());
+        let expected = run(&snapshot, s.libraries(), s.revision());
+        let expected_bytes = serde_json::to_vec(&expected).unwrap();
+        let mut job = s.erc_run_job().unwrap();
+        let mut steps = 0usize;
+        while !job.step(budget) {
+            steps += 1;
+            assert!(s.project().unwrap().cached_electrical_connectivity().is_none());
+            assert!(steps < 5000);
+        }
+        assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), expected_bytes, "cold budget={budget} must match sync run");
+    }
+}
+
 /// Bus entries need the shared named graph, unlike the private incremental no-connect analysis.
 /// Canceling at the last yield must avoid both the cold build and publication of a partial report.
 #[test]
