@@ -1,12 +1,14 @@
 //! Bus wires and bus entries on a schematic sheet, their shared commands and their checks.
 //!
 //! A bus is a heavy orthogonal polyline. Buses join one another where an end of one lies on
-//! another, and a bus label (see [`crate::net_labels::bus`]) whose anchor lies on a bus names
-//! every bus joined to it. A bus entry is a 45° stub from a point on a bus to a wire end.
+//! another, and a bus label (see [`crate::net_labels::bus`]), bus hierarchical label, or parent
+//! bus sheet pin whose anchor lies on a bus names every bus joined to it. A bus entry is a 45°
+//! stub from a point on a bus to a wire end.
 //!
 //! Neither is an electrical contact. Buses and entries join no pin, wire, junction or label, so
-//! a bus never merges nets: each member keeps the same-sheet net of its name, exactly as with a
-//! bus label alone. What a drawn bus adds is a checked assignment. An entry reaches the member
+//! a bus never merges nets: each member keeps the same-sheet net of its name, and on a parent
+//! sheet a bus touching a bus sheet pin pairs that pin with the bus labels lying on the bus.
+//! What a drawn bus adds is a checked assignment. An entry reaches the member
 //! whose net its wire is on, and an entry whose wire has no name, a name the bus does not carry,
 //! or several members, or whose wire end touches several nets, is reported by inspection and by the electrical rules check, as are a
 //! bus without a label and a bus whose labels name different members.
@@ -394,9 +396,15 @@ impl Project {
         Ok(())
     }
 
+    /// Whether a bus hierarchical label or parent bus sheet pin sits at `at`.
+    pub fn has_bus_interface_at(&self, at: Point) -> bool {
+        self.hierarchical_labels().iter().any(|port| port.bus && port.at == at)
+            || self.sheet_symbols().iter().flat_map(|block| self.sheet_pins(block)).any(|pin| pin.label.bus && pin.at == at)
+    }
+
     /// Indices of this sheet's buses, grouped where an end of one lies on another. Groups are
     /// ordered by their lowest index, and indices ascend within a group.
-    fn bus_groups(&self) -> Vec<Vec<usize>> {
+    pub(crate) fn bus_groups(&self) -> Vec<Vec<usize>> {
         let buses = &self.buses;
         let mut parent: Vec<usize> = (0..buses.len()).collect();
         for i in 0..buses.len() {
@@ -426,29 +434,41 @@ impl Project {
         let touching = |at: Point| -> Vec<usize> {
             indices.iter().enumerate().filter(|(_, group)| group.iter().any(|&i| self.buses[i].contains(at))).map(|(g, _)| g).collect()
         };
-        let mut labels: Vec<Vec<&crate::net_labels::Label>> = vec![Vec::new(); indices.len()];
+        let mut sources: Vec<Vec<(String, Vec<String>)>> = vec![Vec::new(); indices.len()];
         for label in self.net_labels().iter().filter(|label| label.style == Style::Bus) {
+            let Ok(members) = bus::members(&label.name) else { continue };
             for group in touching(label.at) {
-                labels[group].push(label);
+                sources[group].push((label.object_id(), members.clone()));
+            }
+        }
+        for port in self.hierarchical_labels().iter().filter(|port| port.bus) {
+            let Ok(parsed) = bus::parse(&port.name) else { continue };
+            let members: Vec<String> = parsed.members.into_iter().map(|member| member.local).collect();
+            for group in touching(port.at) {
+                sources[group].push((format!("label-{}", port.id), members.clone()));
+            }
+        }
+        for (pin_id, pin_at, _, resolved) in bus::sheet_pin_bus_members(self) {
+            if resolved.is_empty() {
+                continue;
+            }
+            for group in touching(pin_at) {
+                sources[group].push((format!("label-{pin_id}"), resolved.clone()));
             }
         }
         let groups: Vec<BusGroup> = indices
             .iter()
-            .zip(&labels)
-            .map(|(group, labels)| {
-                let sets: Vec<Vec<String>> = labels.iter().filter_map(|label| bus::members(&label.name).ok()).collect();
-                let distinct: BTreeSet<BTreeSet<&String>> = sets.iter().map(|members| members.iter().collect()).collect();
+            .zip(sources)
+            .map(|(group, sources)| {
+                let distinct: BTreeSet<BTreeSet<&String>> = sources.iter().map(|(_, members)| members.iter().collect()).collect();
                 let status = match distinct.len() {
                     0 => BusStatus::Unnamed,
                     1 => BusStatus::Named,
                     _ => BusStatus::LabelConflict,
                 };
-                BusGroup {
-                    buses: group.iter().map(|&i| self.buses[i].object_id()).collect(),
-                    labels: labels.iter().map(|label| label.object_id()).collect(),
-                    members: if status == BusStatus::Named { sets.into_iter().next().unwrap_or_default() } else { Vec::new() },
-                    status,
-                }
+                let labels = sources.iter().map(|(id, _)| id.clone()).collect();
+                let members = if status == BusStatus::Named { sources.into_iter().next().map(|(_, m)| m).unwrap_or_default() } else { Vec::new() };
+                BusGroup { buses: group.iter().map(|&i| self.buses[i].object_id()).collect(), labels, members, status }
             })
             .collect();
         if self.bus_entries.is_empty() {
@@ -570,7 +590,8 @@ impl Project {
             for end in bus.ends() {
                 let joined = self.buses.iter().enumerate().any(|(j, other)| j != i && other.contains(end))
                     || self.bus_entries.iter().any(|entry| entry.at == end)
-                    || self.net_labels().iter().any(|label| label.style == Style::Bus && label.at == end);
+                    || self.net_labels().iter().any(|label| label.style == Style::Bus && label.at == end)
+                    || self.has_bus_interface_at(end);
                 if !joined {
                     dangling.push(end);
                 }
@@ -635,8 +656,18 @@ impl Project {
                 let object = bus.object_id();
                 let at = bus.points.first().copied().unwrap_or(Point { x_nm: 0, y_nm: 0 });
                 let labels = || {
-                    let labels = view.net_labels().iter().filter(|label| group.labels.contains(&label.object_id()));
-                    group.buses.iter().cloned().chain(labels.map(|label| label.name.clone())).collect()
+                    let net_labels =
+                        view.net_labels().iter().filter(|label| group.labels.contains(&label.object_id())).map(|label| label.name.clone());
+                    let ports = view
+                        .hierarchical_labels()
+                        .iter()
+                        .filter(|port| port.bus && group.labels.contains(&format!("label-{}", port.id)))
+                        .map(|port| port.name.clone());
+                    let pins = bus::sheet_pin_bus_members(&view)
+                        .into_iter()
+                        .filter(|(id, _, _, _)| group.labels.contains(&format!("label-{id}")))
+                        .flat_map(|(_, _, name, resolved)| std::iter::once(name).chain(resolved));
+                    group.buses.iter().cloned().chain(net_labels).chain(ports).chain(pins).collect()
                 };
                 add(Finding { key: format!("{rule}/{object}"), rule, severity, sheet: sheet.target, object, at, names }, &labels);
             }
@@ -685,7 +716,9 @@ impl Session {
     /// Draw, reshape or delete a bus, or place, change or delete a bus entry, as one undo step.
     /// Unknown or foreign IDs, invalid geometry, full sheets, an entry whose wire end would land
     /// on a no-connect mark, and stale revisions leave the snapshot intact; an unchanged edit
-    /// records nothing. No wire, junction or net changes.
+    /// records nothing. No wire or junction changes, though drawing, reshaping or deleting a bus
+    /// wire touching a parent bus sheet pin can change cross-sheet member bridges and reconciles
+    /// net identities through [`Self::change`].
     pub(crate) fn edit_bus(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let mut project = self.open_project()?.clone();

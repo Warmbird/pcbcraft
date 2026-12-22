@@ -126,10 +126,14 @@ power symbol of that name exists there.
 **Bus** in the Connect group draws a bus: a heavy line with horizontal and
 vertical legs on the grid. Click a start point, then each corner; a click off
 both axes adds a horizontal-first corner. Click the last point again, press
-Enter, or click on another bus or a bus label to finish. Backspace removes the
-last point and Escape drops the chain, then leaves the tool. Buses join each
-other where the end of one lies on another, and a bus label whose anchor lies on
-a bus names every bus joined to it.
+Enter, or click on another bus, a bus label, a bus hierarchical label or a bus
+sheet pin to finish. Backspace removes the last point and Escape drops the
+chain, then leaves the tool. Buses join each other where the end of one lies on
+another, and a bus label, bus hierarchical label or parent bus sheet pin whose
+anchor lies on a bus names every bus joined to it (child bus labels supply
+child-local member names; parent bus sheet pins supply their resolved parent
+member names). On a parent sheet, a bus wire touching a bus sheet pin also pairs
+that pin with any bus labels lying on the bus.
 
 **Bus entry** places a 45° stub from a point on a bus to a wire end two grid
 steps away on each axis. R turns the next entry a quarter turn, and X and Y
@@ -146,8 +150,8 @@ electrical rules check report what does not fit:
 
 | Rule | Severity | Meaning |
 |---|---|---|
-| `bus_unnamed` | warning | No bus label lies on the bus. Its entries are not checked. |
-| `bus_label_conflict` | error | Bus labels on one bus name different members. |
+| `bus_unnamed` | warning | No bus label, bus hierarchical label or bus sheet pin lies on the bus. Its entries are not checked. |
+| `bus_label_conflict` | error | Bus labels or bus interfaces on one bus name different members. |
 | `bus_entry_unlabeled` | error | The entry's wire has no name. |
 | `bus_entry_not_member` | error | The wire's name is not a member of the bus, for example after the bus label is renamed. |
 | `bus_entry_ambiguous` | error | The wire's net carries several members of the bus. |

@@ -951,7 +951,18 @@ fn check_capture_groups(source: &Project, envelope: &Project, wrapped: bool) -> 
                 }
             }
         }
-        for (_, _, parent_name) in crate::net_labels::bus::sheet_bus_links(&copy, copy.sheet_symbols()) {
+        let copy_bus_links = crate::net_labels::bus::sheet_bus_links(&copy, copy.sheet_symbols());
+        if !before.buses().is_empty() && copy.buses().is_empty() && !copy.sheet_symbols().is_empty() {
+            let before_blocks: Vec<_> = copy
+                .sheet_symbols()
+                .iter()
+                .map(|block| before.sheet_symbols().iter().find(|candidate| candidate.id == block.id).cloned().ok_or_else(missing))
+                .collect::<Result<_, _>>()?;
+            if crate::net_labels::bus::sheet_bus_links(&before, &before_blocks) != copy_bus_links {
+                return Err(invalid("capture would lose a drawn bus link on a sheet pin; capture the whole sheet or place the bus label at the pin"));
+            }
+        }
+        for (_, _, parent_name) in copy_bus_links {
             if let Some(name) = parent_name
                 && (local.forward.contains_key(&name) || local.reverse.contains_key(&name))
             {

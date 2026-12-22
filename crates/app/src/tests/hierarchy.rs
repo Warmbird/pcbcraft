@@ -982,3 +982,54 @@ fn bus_interface_uses_literal_text_for_hit_bounds_and_parent_pin() {
     assert!(text_rect(&h, "LongChild_SIG").is_some());
     assert!(text_rect(&h, "LongChild[0..1]").is_none());
 }
+
+/// Clicking a bus sheet pin on the parent sheet or a bus hierarchical label on the child sheet
+/// finishes the Bus tool chain and commits the bus wire in one command.
+#[test]
+fn bus_tool_finishes_on_bus_port_and_sheet_pin() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = hierarchy_harness(1400.);
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::CREATE_CHILD, &json!({"name":"UsbChild","x_nm":20*grid,"y_nm":10*grid,"expected_revision":revision}));
+    h.run();
+    let block = h.state().session.project().unwrap().sheet_symbols()[0].clone();
+    let child = h.state().session.project().unwrap().child_sheet(block.id).unwrap();
+    let port_at = Point { x_nm: 0, y_nm: 0 };
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        engine::ADD_LABEL,
+        &json!({"sheet":child.id(),"name":"USB{DP DM}","direction":"bidirectional","bus":true,"x_nm":port_at.x_nm,"y_nm":port_at.y_nm,"expected_revision":revision}),
+    );
+    h.run();
+
+    // Parent sheet: draw a bus ending on the bus sheet pin.
+    let pin_at = {
+        let project = h.state().views.active.snapshot(&h.state().session).unwrap();
+        project.sheet_pins(&project.sheet_symbols()[0]).next().unwrap().at
+    };
+    let parent_start = Point { x_nm: pin_at.x_nm - 8 * grid, y_nm: pin_at.y_nm };
+    h.state_mut().begin_bus();
+    h.run();
+    point_click(&mut h, screen(&h, parent_start));
+    h.run();
+    assert!(h.state().views.active.snapshot(&h.state().session).unwrap().buses().is_empty());
+    point_click(&mut h, screen(&h, pin_at));
+    h.run();
+    let parent_buses = h.state().views.active.snapshot(&h.state().session).unwrap().buses().to_vec();
+    assert_eq!(parent_buses.len(), 1);
+    assert_eq!(parent_buses[0].points.last(), Some(&pin_at));
+
+    // Child sheet: draw a bus ending on the bus hierarchical label.
+    click(&mut h, "UsbChild");
+    let child_start = Point { x_nm: 8 * grid, y_nm: 0 };
+    h.state_mut().begin_bus();
+    h.run();
+    point_click(&mut h, screen(&h, child_start));
+    h.run();
+    assert!(h.state().views.active.snapshot(&h.state().session).unwrap().buses().is_empty());
+    point_click(&mut h, screen(&h, port_at));
+    h.run();
+    let child_buses = h.state().views.active.snapshot(&h.state().session).unwrap().buses().to_vec();
+    assert_eq!(child_buses.len(), 1);
+    assert_eq!(child_buses[0].points.last(), Some(&port_at));
+}

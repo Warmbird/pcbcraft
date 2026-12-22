@@ -802,3 +802,227 @@ fn bus_entry_inspection_validates_scope_and_errors() {
     assert!(matches!(reader.execute(bus::INSPECT_ENTRY, &json!({"sheet": parent.id(), "id": parent_bus_id})), Err(CommandError::InvalidParams(_))));
     assert!(matches!(reader.execute(bus::INSPECT_ENTRY, &json!({"sheet": parent.id(), "id": "label-999"})), Err(CommandError::NotFound(_))));
 }
+
+/// A bus wire drawn from a parent bus sheet pin `USB{DP DM}` to a parent bus label `HOST{DP DM}`
+/// pairs the pin with `HOST{DP DM}`: `HOST.DP`/`HOST.DM` join child `DP`/`DM`, an unrelated
+/// `USB.DP` stays separate, `HOST{DP}` gives one `bus_member_mismatch`, deleting the bus and
+/// Undo/Redo reconcile nets and restore both states, save/reopen preserves connectivity, an
+/// unlabeled drawn bus does not silently pair with a detached label elsewhere, and selection block
+/// capture refuses to silently drop the drawn bus link while whole-sheet capture keeps it.
+#[test]
+fn drawn_bus_wire_pairs_sheet_pin_with_parent_label_mismatch_undo_and_reopen() {
+    let mut s = session();
+    let parent = s.project().unwrap().sheet_target();
+    apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":parent.id(),"name":"UsbChild","x_nm":20*G,"y_nm":10*G}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+
+    let usb_dp = resistor(&mut s, parent, -40 * G);
+    let usb_dm = resistor(&mut s, parent, -60 * G);
+    let host_dp = resistor(&mut s, parent, -20 * G);
+    let host_dm = resistor(&mut s, parent, 0);
+    label(&mut s, parent, usb_dp, "USB.DP", "local");
+    label(&mut s, parent, usb_dm, "USB.DM", "local");
+    label(&mut s, parent, host_dp, "HOST.DP", "local");
+    label(&mut s, parent, host_dm, "HOST.DM", "local");
+
+    let c_dp = resistor(&mut s, child, 0);
+    let c_dm = resistor(&mut s, child, 20 * G);
+    label(&mut s, child, c_dp, "DP", "local");
+    label(&mut s, child, c_dm, "DM", "local");
+
+    apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"USB{DP DM}","direction":"bidirectional","x_nm":0,"y_nm":-10*G,"bus":true}));
+    let child_bus_id = format!("label-{}", s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id);
+    let block_id = format!("sheet-symbol-{}", s.project().unwrap().for_sheet(parent).unwrap().sheet_symbols()[0].id);
+    let pin_at = s
+        .project()
+        .unwrap()
+        .for_sheet(parent)
+        .unwrap()
+        .sheet_pins(&s.project().unwrap().for_sheet(parent).unwrap().sheet_symbols()[0])
+        .next()
+        .unwrap()
+        .at;
+    let far = Point { x_nm: pin_at.x_nm - 12 * G, y_nm: pin_at.y_nm };
+    apply(&mut s, buses::DRAW, json!({"sheet":parent.id(),"points":[pin_at, far]}));
+    let bus_id = s.project().unwrap().for_sheet(parent).unwrap().buses()[0].object_id();
+    apply(&mut s, ADD, json!({"sheet":parent.id(),"name":"HOST{DP DM}","style":"bus","x_nm":far.x_nm,"y_nm":far.y_nm}));
+    let host_label_id = s.project().unwrap().for_sheet(parent).unwrap().net_labels().last().unwrap().object_id();
+
+    let graph = s.project().unwrap().electrical_connectivity();
+    assert_eq!(graph.net_for(host_dp).unwrap(), graph.net_for(c_dp).unwrap());
+    assert_eq!(graph.net_for(host_dm).unwrap(), graph.net_for(c_dm).unwrap());
+    assert_ne!(graph.net_for(usb_dp).unwrap(), graph.net_for(c_dp).unwrap());
+    assert_ne!(graph.net_for(usb_dm).unwrap(), graph.net_for(c_dm).unwrap());
+
+    let inspected = s.execute(bus::INSPECT_ENTRY, &json!({"sheet":parent.id(),"id":child_bus_id})).unwrap();
+    assert_eq!(inspected["members"][0]["name"], "HOST.DP");
+    assert_eq!(inspected["members"][1]["name"], "HOST.DM");
+    assert!(inspected.get("mismatches").is_none());
+
+    // Save and reopen preserves the drawn-bus pairing.
+    let docs = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = persistence::decode_documents(&docs).unwrap();
+    let restored = reopened.electrical_connectivity();
+    assert_eq!(restored.net_for(host_dp).unwrap(), restored.net_for(c_dp).unwrap());
+    assert_eq!(restored.net_for(host_dm).unwrap(), restored.net_for(c_dm).unwrap());
+    assert_ne!(restored.net_for(usb_dp).unwrap(), restored.net_for(c_dp).unwrap());
+
+    // Selection block capture (which omits bus wires) refuses to silently lose the drawn bus link,
+    // while whole-sheet capture keeps the bus wire and succeeds.
+    let sel_err = s
+        .execute(
+            clipboard::blocks::CAPTURE,
+            &json!({
+                "name": "PartialBusSelection",
+                "sheet": parent.id(),
+                "items": {"symbols": [], "wires": [], "net_labels": [host_label_id]},
+                "objects": [block_id],
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap_err();
+    assert!(sel_err.to_string().contains("drawn bus link"), "{sel_err}");
+    assert!(
+        s.execute(clipboard::blocks::CAPTURE, &json!({"name":"WholeSheetBus","sheet":parent.id(),"expected_revision":s.revision()})).is_ok()
+    );
+
+    // Changing HOST{DP DM} to HOST{DP} on the far end of the drawn bus gives one ERC finding.
+    apply(&mut s, SET, json!({"sheet":parent.id(),"id":host_label_id,"name":"HOST{DP}","style":"bus","x_nm":far.x_nm,"y_nm":far.y_nm}));
+    let erc = s.execute("schematic.run_erc", &json!({})).unwrap();
+    let pairing: Vec<_> = erc["hierarchy_pairing"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule"] == "bus_member_mismatch")
+        .collect();
+    assert_eq!(pairing.len(), 1, "{erc}");
+    s.apply("edit.undo", &Value::Null).unwrap();
+    let erc_clean = s.execute("schematic.run_erc", &json!({})).unwrap();
+    assert_eq!(erc_clean["hierarchy_pairing"]["total_findings"], 0, "{erc_clean}");
+
+    // Deleting the bus breaks HOST pairing and reconciles nets; Undo restores HOST pairing.
+    apply(&mut s, buses::DELETE, json!({"sheet":parent.id(),"id":bus_id}));
+    let after_delete = s.project().unwrap().electrical_connectivity();
+    assert_ne!(after_delete.net_for(host_dp).unwrap(), after_delete.net_for(c_dp).unwrap());
+    assert_eq!(after_delete.net_for(usb_dp).unwrap(), after_delete.net_for(c_dp).unwrap());
+    s.apply("edit.undo", &Value::Null).unwrap();
+    let after_undo = s.project().unwrap().electrical_connectivity();
+    assert_eq!(after_undo.net_for(host_dp).unwrap(), after_undo.net_for(c_dp).unwrap());
+    assert_ne!(after_undo.net_for(usb_dp).unwrap(), after_undo.net_for(c_dp).unwrap());
+
+    // Remove HOST{DP DM} from the drawn bus and add a detached USB{DP} elsewhere on the parent:
+    // the unlabeled drawn bus touching the pin does not silently pair with the detached label.
+    apply(&mut s, DELETE, json!({"sheet":parent.id(),"id":host_label_id}));
+    apply(&mut s, ADD, json!({"sheet":parent.id(),"name":"USB{DP}","style":"bus","x_nm":-80*G,"y_nm":-40*G}));
+    let unlabeled_graph = s.project().unwrap().electrical_connectivity();
+    assert_eq!(unlabeled_graph.net_for(usb_dp).unwrap(), unlabeled_graph.net_for(c_dp).unwrap());
+    assert_eq!(unlabeled_graph.net_for(usb_dm).unwrap(), unlabeled_graph.net_for(c_dm).unwrap());
+    let erc_detached = s.execute("schematic.run_erc", &json!({})).unwrap();
+    assert_eq!(erc_detached["hierarchy_pairing"]["total_findings"], 0, "{erc_detached}");
+}
+
+/// Drawn buses touching a child bus hierarchical label `USB{DP DM}` take child-local members
+/// (`DP`, `DM`), and drawn buses touching a parent bus sheet pin take resolved parent members
+/// (`USB.DP`, `USB.DM`); entries on matching wires connect with zero findings, an entry on `XX`
+/// reports `bus_entry_not_member`, a conflicting bus label reports `bus_label_conflict`, and
+/// `bus_dangling_points` treats bus ports and bus sheet pins as joined ends.
+#[test]
+fn drawn_bus_from_bus_port_and_sheet_pin_checks_entries_and_dangling() {
+    let mut s = session();
+    let parent = s.project().unwrap().sheet_target();
+    apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":parent.id(),"name":"UsbChild","x_nm":20*G,"y_nm":10*G}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+
+    let port_at = Point { x_nm: 0, y_nm: -20 * G };
+    apply(
+        &mut s,
+        hierarchy::ADD_LABEL,
+        json!({"sheet":child.id(),"name":"USB{DP DM}","direction":"bidirectional","x_nm":port_at.x_nm,"y_nm":port_at.y_nm,"bus":true}),
+    );
+    let child_bus_end = Point { x_nm: 40 * G, y_nm: -20 * G };
+    apply(&mut s, buses::DRAW, json!({"sheet":child.id(),"points":[port_at, child_bus_end]}));
+
+    for (x, name) in [(10 * G, "DP"), (20 * G, "DM")] {
+        let pin = resistor(&mut s, child, x);
+        let pin_at = s.project().unwrap().for_sheet(child).unwrap().terminal_position(pin).unwrap();
+        label(&mut s, child, pin, name, "local");
+        apply(&mut s, buses::PLACE_ENTRY, json!({"sheet":child.id(),"x_nm":pin_at.x_nm - 2*G,"y_nm":-20*G,"direction":"down_right"}));
+        apply(
+            &mut s,
+            DRAW_WIRE,
+            json!({"sheet":child.id(),"from":{"x_nm":pin_at.x_nm,"y_nm":-18*G},"to":pin.inspect(),"bends":[]}),
+        );
+    }
+
+    let child_view = s.project().unwrap().for_sheet(child).unwrap();
+    let child_analysis = child_view.bus_analysis();
+    assert_eq!(child_analysis.groups.len(), 1);
+    assert_eq!(child_analysis.groups[0].status, buses::BusStatus::Named);
+    assert_eq!(child_analysis.groups[0].members, ["DP", "DM"]);
+    assert_eq!(
+        child_analysis.entries.iter().map(|e| (e.status, e.member.as_deref())).collect::<Vec<_>>(),
+        [(buses::EntryStatus::Connected, Some("DP")), (buses::EntryStatus::Connected, Some("DM"))]
+    );
+    let child_dangling = child_view.bus_dangling_points();
+    assert!(!child_dangling.contains(&port_at), "bus end at bus port is joined: {child_dangling:?}");
+    assert!(child_dangling.contains(&child_bus_end), "open far end stays dangling: {child_dangling:?}");
+
+    // Parent drawn bus touching the USB{DP DM} sheet pin gets resolved parent members USB.DP/USB.DM.
+    let pin_at = s
+        .project()
+        .unwrap()
+        .for_sheet(parent)
+        .unwrap()
+        .sheet_pins(&s.project().unwrap().for_sheet(parent).unwrap().sheet_symbols()[0])
+        .next()
+        .unwrap()
+        .at;
+    let parent_far = Point { x_nm: pin_at.x_nm - 40 * G, y_nm: pin_at.y_nm };
+    apply(&mut s, buses::DRAW, json!({"sheet":parent.id(),"points":[pin_at, parent_far]}));
+    for (x, name) in [(pin_at.x_nm - 10 * G, "USB.DP"), (pin_at.x_nm - 20 * G, "USB.DM")] {
+        let pin = resistor(&mut s, parent, x);
+        let term_at = s.project().unwrap().for_sheet(parent).unwrap().terminal_position(pin).unwrap();
+        label(&mut s, parent, pin, name, "local");
+        apply(&mut s, buses::PLACE_ENTRY, json!({"sheet":parent.id(),"x_nm":term_at.x_nm - 2*G,"y_nm":pin_at.y_nm,"direction":"down_right"}));
+        apply(
+            &mut s,
+            DRAW_WIRE,
+            json!({"sheet":parent.id(),"from":{"x_nm":term_at.x_nm,"y_nm":pin_at.y_nm + 2*G},"to":pin.inspect(),"bends":[]}),
+        );
+    }
+    let parent_view = s.project().unwrap().for_sheet(parent).unwrap();
+    let parent_analysis = parent_view.bus_analysis();
+    assert_eq!(parent_analysis.groups.len(), 1);
+    assert_eq!(parent_analysis.groups[0].status, buses::BusStatus::Named);
+    assert_eq!(parent_analysis.groups[0].members, ["USB.DP", "USB.DM"]);
+    assert_eq!(
+        parent_analysis.entries.iter().map(|e| (e.status, e.member.as_deref())).collect::<Vec<_>>(),
+        [(buses::EntryStatus::Connected, Some("USB.DP")), (buses::EntryStatus::Connected, Some("USB.DM"))]
+    );
+    let parent_dangling = parent_view.bus_dangling_points();
+    assert!(!parent_dangling.contains(&pin_at), "bus end at bus sheet pin is joined: {parent_dangling:?}");
+    assert!(parent_dangling.contains(&parent_far), "open far end stays dangling: {parent_dangling:?}");
+
+    let erc_ok = s.execute("schematic.run_erc", &json!({})).unwrap();
+    assert_eq!(erc_ok["buses"]["total_findings"], 0, "{erc_ok}");
+
+    // An entry on wire XX in the child produces bus_entry_not_member.
+    let bad_pin = resistor(&mut s, child, 30 * G);
+    let bad_at = s.project().unwrap().for_sheet(child).unwrap().terminal_position(bad_pin).unwrap();
+    label(&mut s, child, bad_pin, "XX", "local");
+    apply(&mut s, buses::PLACE_ENTRY, json!({"sheet":child.id(),"x_nm":bad_at.x_nm - 2*G,"y_nm":-20*G,"direction":"down_right"}));
+    apply(
+        &mut s,
+        DRAW_WIRE,
+        json!({"sheet":child.id(),"from":{"x_nm":bad_at.x_nm,"y_nm":-18*G},"to":bad_pin.inspect(),"bends":[]}),
+    );
+    let erc_bad = s.execute("schematic.run_erc", &json!({})).unwrap();
+    let rules: Vec<_> = erc_bad["buses"]["findings"].as_array().unwrap().iter().map(|f| f["rule"].as_str().unwrap()).collect();
+    assert_eq!(rules, ["bus_entry_not_member"], "{erc_bad}");
+
+    // Adding a conflicting bus net label on the child bus reports bus_label_conflict.
+    apply(&mut s, ADD, json!({"sheet":child.id(),"name":"USB{DP DM}","style":"bus","x_nm":child_bus_end.x_nm,"y_nm":child_bus_end.y_nm}));
+    let erc_conflict = s.execute("schematic.run_erc", &json!({})).unwrap();
+    let conflict_rules: Vec<_> = erc_conflict["buses"]["findings"].as_array().unwrap().iter().map(|f| f["rule"].as_str().unwrap()).collect();
+    assert!(conflict_rules.contains(&"bus_label_conflict"), "{erc_conflict}");
+}

@@ -353,8 +353,9 @@ impl PcbApp {
     }
 
     /// Apply one canvas event. Drawing adds corners until a click repeats the last point or
-    /// lands on another bus or a bus label, or the chain reaches the point limit (keeping a valid
-    /// prefix), then draws the bus in one command and stays armed.
+    /// lands on another bus, a bus label, a bus hierarchical label or a bus sheet pin, or the
+    /// chain reaches the point limit (keeping a valid prefix), then draws the bus in one command
+    /// and stays armed.
     /// Entry placement repeats; selection and moves address one item by its stable identity.
     pub(super) fn bus_event(&mut self, source: ViewInput, event: Event) {
         match (self.views.active.schematic.tool.clone(), event) {
@@ -365,6 +366,7 @@ impl PcbApp {
                     && self.views.active.snapshot(&self.session).is_some_and(|project| {
                         project.buses().iter().any(|bus| bus.contains(at))
                             || project.net_labels().iter().any(|label| label.style == pcbcraft_engine::net_labels::Style::Bus && label.at == at)
+                            || project.has_bus_interface_at(at)
                     });
                 if repeated || lands || full {
                     self.finish_bus(points, revision);

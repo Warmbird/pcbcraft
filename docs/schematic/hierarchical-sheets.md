@@ -69,11 +69,17 @@ point on the outline within half a grid step of a grid point away from its corne
 
 A hierarchical label marked as a **Bus entry** (`bus: true`) carries a vector or
 group bus such as `USB{DP DM}` or `DATA{D[0..3] CLK}` across the sheet boundary.
-On the parent sheet, a bus label placed exactly at the pin takes precedence. If
-there is none there, parent bus labels with the same group name or vector prefix
-are used. If no parent bus label matches either rule, the entry's own spelling
-supplies the qualified parent names (such as `USB.DP` and `USB.DM`). The matching
-child anchors use the local names `DP` and `DM` in those same positions.
+On the parent sheet, a bus label placed exactly at the pin takes precedence.
+Otherwise, if a drawn bus wire touches the pin, bus labels lying on that drawn
+bus (or any bus joined to it) are used; an unlabeled drawn bus touching the pin
+does not fall back to detached bus labels elsewhere on the sheet and uses the
+entry's own spelling instead. When neither a label at the pin nor a drawn bus
+touches the pin, parent bus labels with the same group name or vector prefix are
+used, or the entry's own spelling (`USB.DP` and `USB.DM`) if none match. The
+matching child anchors use the local names `DP` and `DM` in those same
+positions. A drawn bus touching a child bus hierarchical label takes its
+child-local member names (`DP`, `DM`), and a drawn bus touching a parent bus
+sheet pin takes its resolved parent member names.
 A reordered member stays disconnected and reports `position_mismatch`.
 Split declarations contribute members in order of first appearance.
 Neither the bus hierarchical label nor its parent sheet entry can end a

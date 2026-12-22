@@ -180,18 +180,37 @@ fn index(text: &str) -> Result<u32, String> {
 }
 
 /// Find parent bus net labels paired with a child bus sheet pin: first any bus label placed at
-/// the pin itself, otherwise any bus label on the parent sharing the same group or vector prefix.
+/// the pin itself; otherwise, if a drawn bus touches the pin, the bus labels lying on the drawn
+/// bus group(s) touching it (an unlabeled drawn bus at the pin does not fall back to detached
+/// labels elsewhere); otherwise any bus label on the parent sharing the same group or vector
+/// prefix.
 #[derive(Default)]
 struct ParentBuses<'a> {
     buses: Vec<(&'a Label, ParsedBus)>,
     at: BTreeMap<(i64, i64), Vec<usize>>,
     group: BTreeMap<String, Vec<usize>>,
     vector: BTreeMap<String, Vec<usize>>,
+    drawn_buses: &'a [crate::buses::Bus],
+    drawn_groups: Vec<Vec<usize>>,
+    drawn_group_labels: Vec<Vec<usize>>,
 }
 
 impl<'a> ParentBuses<'a> {
     fn new(parent: &'a Project) -> Self {
-        Self::from_labels(parent.net_labels())
+        let mut result = Self::from_labels(parent.net_labels());
+        if !parent.buses().is_empty() {
+            result.drawn_buses = parent.buses();
+            result.drawn_groups = parent.bus_groups();
+            result.drawn_group_labels = vec![Vec::new(); result.drawn_groups.len()];
+            for (i, (label, _)) in result.buses.iter().enumerate() {
+                for (g, group) in result.drawn_groups.iter().enumerate() {
+                    if group.iter().any(|&bi| result.drawn_buses[bi].contains(label.at)) {
+                        result.drawn_group_labels[g].push(i);
+                    }
+                }
+            }
+        }
+        result
     }
 
     fn from_labels(labels: &'a [Label]) -> Self {
@@ -212,9 +231,24 @@ impl<'a> ParentBuses<'a> {
     }
 
     fn paired(&self, at: Point, child: &ParsedBus) -> Vec<(&Label, &ParsedBus)> {
-        self.at
-            .get(&(at.x_nm, at.y_nm))
-            .or_else(|| child.group.as_ref().and_then(|name| self.group.get(name)))
+        if let Some(indices) = self.at.get(&(at.x_nm, at.y_nm)) {
+            return indices.iter().map(|&i| (self.buses[i].0, &self.buses[i].1)).collect();
+        }
+        let mut touches_drawn = false;
+        let mut drawn_indices = BTreeSet::new();
+        for (g, group) in self.drawn_groups.iter().enumerate() {
+            if group.iter().any(|&bi| self.drawn_buses[bi].contains(at)) {
+                touches_drawn = true;
+                drawn_indices.extend(self.drawn_group_labels[g].iter().copied());
+            }
+        }
+        if touches_drawn {
+            return drawn_indices.into_iter().map(|i| (self.buses[i].0, &self.buses[i].1)).collect();
+        }
+        child
+            .group
+            .as_ref()
+            .and_then(|name| self.group.get(name))
             .or_else(|| child.vector_prefix.as_ref().and_then(|name| self.vector.get(name)))
             .into_iter()
             .flatten()
@@ -323,6 +357,29 @@ pub(crate) fn sheet_bus_anchors(parent: &Project, blocks: &[hierarchy::SheetSymb
         }
     }
     anchors
+}
+
+/// Resolved parent member names for every bus sheet pin on `parent`: `(label_id, pin_at,
+/// label_name, resolved_parent_members)`.
+pub(crate) fn sheet_pin_bus_members(parent: &Project) -> Vec<(u64, Point, String, Vec<String>)> {
+    let mut pins = Vec::new();
+    let index = std::cell::OnceCell::new();
+    for block in parent.sheet_symbols() {
+        for pin in parent.sheet_pins(block).filter(|pin| pin.label.bus) {
+            let Ok(child_bus) = parse(&pin.label.name) else {
+                continue;
+            };
+            let paired = index.get_or_init(|| ParentBuses::new(parent)).paired(pin.at, &child_bus);
+            let candidates = parent_members(&paired, &child_bus);
+            let resolved = child_bus
+                .members
+                .iter()
+                .filter_map(|member| candidates.get(&member.local).and_then(unique_parent).map(str::to_owned))
+                .collect();
+            pins.push((pin.label.id, pin.at, pin.label.name.clone(), resolved));
+        }
+    }
+    pins
 }
 
 /// Collect `(child_sheet_id, child_local_name, unique_parent_name)` for each bus sheet pin on
