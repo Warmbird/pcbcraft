@@ -3942,13 +3942,7 @@ fn isolated_same_net_zone_connection_none_stabilizes_for_zone_net_class_and_pad(
                 layer: CopperSelector::Inner { index: 1 },
                 feature: LayerFeature::Shape {
                     land: OffsetLand {
-                        geometry: LandGeometry {
-                            width_nm: 2_400_000,
-                            height_nm: 2_400_000,
-                            rotation: 0,
-                            shape: PadShape::Circle,
-                            corner_radius_nm: 0,
-                        },
+                        geometry: LandGeometry { width_nm: 2_400_000, height_nm: 2_400_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 },
                         offset: pt(0, 0),
                     },
                 },
@@ -4011,11 +4005,7 @@ fn isolated_same_net_zone_connection_none_stabilizes_for_zone_net_class_and_pad(
         )
         .unwrap();
         let class_id = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "IsolatedInner").unwrap().id;
-        s.apply(
-            "nets.set_classes",
-            &json!({"target": pad1_net, "classes": [class_id], "expected_revision": s.revision()}),
-        )
-        .unwrap();
+        s.apply("nets.set_classes", &json!({"target": pad1_net, "classes": [class_id], "expected_revision": s.revision()})).unwrap();
         let fill = crate::board::fill::compute(view(&s)).expect("net class connection=none must stabilize");
         assert!(!fill.zones[0].islands.is_empty());
         s.execute(REFILL_ZONES, &json!({})).unwrap();
@@ -4114,13 +4104,7 @@ fn thermal_pad_with_no_spokes_stabilizes_in_land_fill_loop() {
             layer: CopperSelector::Inner { index: 1 },
             feature: LayerFeature::Shape {
                 land: OffsetLand {
-                    geometry: LandGeometry {
-                        width_nm: 2_400_000,
-                        height_nm: 2_400_000,
-                        rotation: 0,
-                        shape: PadShape::Circle,
-                        corner_radius_nm: 0,
-                    },
+                    geometry: LandGeometry { width_nm: 2_400_000, height_nm: 2_400_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 },
                     offset: pt(0, 0),
                 },
             },

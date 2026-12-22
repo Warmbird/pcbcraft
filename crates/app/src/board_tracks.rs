@@ -3988,18 +3988,8 @@ mod tests {
         let mut session = pcbcraft_engine::Session::default();
         session.apply("project.new", &json!({"create_board": true})).unwrap();
         let target = session.project().unwrap().boards().next().unwrap().target;
-        session
-            .apply(
-                "pcb.initialize_board_setup",
-                &json!({"copper_layers": 4, "expected_revision": session.revision()}),
-            )
-            .unwrap();
-        let copper_layers: Vec<Uuid> = session
-            .project()
-            .unwrap()
-            .board_view(target)
-            .unwrap()
-            .copper_order();
+        session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 4, "expected_revision": session.revision()})).unwrap();
+        let copper_layers: Vec<Uuid> = session.project().unwrap().board_view(target).unwrap().copper_order();
         let [front, in1, in2, _back] = [copper_layers[0], copper_layers[1], copper_layers[2], copper_layers[3]];
 
         // Through via with `unconnected_lands: remove` (no inner track on In2).
@@ -4044,15 +4034,7 @@ mod tests {
         // F3: Blind via stays pickable when active layer is In2 (outside its span).
         let blind_screen = camera.screen(blind_at, rect);
         assert_eq!(
-            copper_at(
-                blind_screen,
-                &camera,
-                rect,
-                view,
-                &hidden,
-                Kinds::from(crate::selection_filters::Filters::default()),
-                Some(&in2_str),
-            ),
+            copper_at(blind_screen, &camera, rect, view, &hidden, Kinds::from(crate::selection_filters::Filters::default()), Some(&in2_str)),
             Some(blind_id),
             "blind via must remain pickable when active layer is outside its span"
         );
@@ -4119,9 +4101,9 @@ mod tests {
             "removed inner land via must not paint a copper ring on In2: {through_circles:?}"
         );
         assert!(
-            through_circles.iter().any(|c| (c.radius - through_drill_r).abs() < 0.5
-                && c.fill == scheme.plated_hole
-                && c.stroke.color == scheme.selection),
+            through_circles
+                .iter()
+                .any(|c| (c.radius - through_drill_r).abs() < 0.5 && c.fill == scheme.plated_hole && c.stroke.color == scheme.selection),
             "selected barrel-only via must draw its plated hole with a selection outline: {through_circles:?}"
         );
 
