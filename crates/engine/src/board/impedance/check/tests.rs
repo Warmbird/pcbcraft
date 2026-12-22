@@ -1008,12 +1008,8 @@ fn worker_upload_streams_setup_and_strips_sheet_label_imported_aliases() {
         extra += 1;
         setup = setup.with_added_technical_layer(format!("User {extra}"), LayerPurpose::User, None).unwrap();
     }
-    let new_front = setup
-        .layers()
-        .iter()
-        .find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(crate::board::setup::Side::Front))
-        .unwrap()
-        .id;
+    let new_front =
+        setup.layers().iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(crate::board::setup::Side::Front)).unwrap().id;
     assert!(setup.layers().len() >= 40);
     assert!(setup.stackup().strata.len() >= 39);
 
@@ -1139,13 +1135,8 @@ fn worker_matches_headless_on_format_1_baseline_after_component_rename() {
     let mut s = routed_fixture();
     let front = copper_layers(&s)[0];
     let accepted_baseline = s.project().unwrap().board.baseline.clone().unwrap();
-    let unnamed = view(&s)
-        .ratsnest()
-        .unwrap()
-        .lines
-        .into_iter()
-        .find(|line| accepted_baseline.net_name(line.net).as_deref() != Some("ACCEPTED"))
-        .unwrap();
+    let unnamed =
+        view(&s).ratsnest().unwrap().lines.into_iter().find(|line| accepted_baseline.net_name(line.net).as_deref() != Some("ACCEPTED")).unwrap();
     let (from, to) = (unnamed.from.position, unnamed.to.position);
     let y = from.y_nm.max(to.y_nm) + 2_000_000;
     route(&mut s, front, &[from, Point { x_nm: from.x_nm, y_nm: y }, Point { x_nm: to.x_nm, y_nm: y }, to]).unwrap();
@@ -1193,13 +1184,8 @@ fn worker_matches_headless_on_format_1_baseline_with_unplaced_lowest_id_componen
     let mut s = routed_fixture();
     let front = copper_layers(&s)[0];
     let accepted_baseline = s.project().unwrap().board.baseline.clone().unwrap();
-    let unnamed = view(&s)
-        .ratsnest()
-        .unwrap()
-        .lines
-        .into_iter()
-        .find(|line| accepted_baseline.net_name(line.net).as_deref() != Some("ACCEPTED"))
-        .unwrap();
+    let unnamed =
+        view(&s).ratsnest().unwrap().lines.into_iter().find(|line| accepted_baseline.net_name(line.net).as_deref() != Some("ACCEPTED")).unwrap();
     let (lowest_comp, expected_net, other_pad_pos, other_pad_addr) = {
         let net = &accepted_baseline.nets[unnamed.net];
         let lowest = net.terminals.iter().min_by_key(|k| (k.component, k.terminal.len(), &k.terminal)).unwrap();
