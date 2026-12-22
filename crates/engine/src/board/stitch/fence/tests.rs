@@ -996,17 +996,15 @@ fn unpromoted_derived_shield_target_promotes_working_registry_and_fences_cleanly
     let copper: Vec<_> = view(&s).setup().unwrap().copper_stack().map(|c| c.layer).collect();
     s.apply(ADD_DRAWING, &json!({"layer":outline,"points":rect_mm(-10, -10, 30, 30),"closed":true,"expected_revision":s.revision()})).unwrap();
 
-    // No net has been promoted yet: net_registry starts empty.
     let fps: Vec<_> = view(&s).footprints().map(|fp| fp.id.clone()).collect();
-    let derived_shield = serde_json::to_value(view(&s).net_class_target_for_copper(&format!("{}:1", fps[0])).unwrap().unwrap()).unwrap();
 
-    // Route the unpromoted shield net (fps[0]:1) down to y = 0.5 mm (x = 0..3 mm).
+    // Route the shield net (fps[0]:1) down to y = 0.5 mm (x = 0..3 mm).
     let shield_pad = pad_center(&s, &fps[0], "1");
     add_track(&mut s, copper[0], shield_pad, pt(shield_pad.x_nm, 500_000));
     add_track(&mut s, copper[0], pt(shield_pad.x_nm, 500_000), pt(0, 500_000));
     let shield_leg = add_track(&mut s, copper[0], pt(0, 500_000), pt(3_000_000, 500_000));
 
-    // Route the unpromoted signal net (fps[2]:1) around x = 8 mm down to y = 0 (x = 0..3 mm).
+    // Route the signal net (fps[2]:1) around x = 8 mm down to y = 0 (x = 0..3 mm).
     let sig_pad = pad_center(&s, &fps[2], "1");
     add_track(&mut s, copper[0], sig_pad, pt(sig_pad.x_nm, 10_000_000));
     add_track(&mut s, copper[0], pt(sig_pad.x_nm, 10_000_000), pt(8_000_000, 10_000_000));
@@ -1014,16 +1012,54 @@ fn unpromoted_derived_shield_target_promotes_working_registry_and_fences_cleanly
     add_track(&mut s, copper[0], pt(8_000_000, 0), pt(3_000_000, 0));
     let sig_leg = add_track(&mut s, copper[0], pt(0, 0), pt(3_000_000, 0));
 
-    // Precondition: promoting the unpromoted derived shield anchor replaces `net_registry`.
+    // Reopen as a supported pre-numbering snapshot (as board::zones::tests::legacy_fixture does)
+    // so the derived shield anchor is genuinely unpromoted despite eager net numbering.
+    let mut project = s.snapshot().unwrap().as_ref().clone();
+    project.net_registry = Arc::default();
+    project.named_graph = Arc::default();
+    for sheet in Arc::make_mut(&mut project.sheets) {
+        sheet.connectivity = Arc::default();
+    }
+    let documents = encode_documents(Arc::new(project)).unwrap();
+    s.open_snapshot(decode_documents(&documents).unwrap());
+    assert!(s.project().unwrap().net_registry.records.is_empty(), "pre-numbering snapshot must start with an empty net_registry");
+
+    let derived_shield = serde_json::to_value(view(&s).net_class_target_for_copper(&format!("{}:1", fps[0])).unwrap().unwrap()).unwrap();
+    let derived_sig = serde_json::to_value(view(&s).net_class_target_for_copper(&format!("{}:1", fps[2])).unwrap().unwrap()).unwrap();
+
+    // Add a remote zone on the signal net (promoting only fps[2]:1) so the board is zoned and its
+    // fill cache is warm while derived_shield (fps[0]:1) remains unpromoted.
+    s.apply(
+        ADD_ZONE,
+        &json!({
+            "layer": copper[1],
+            "target": derived_sig,
+            "points": rect_mm(12, 12, 24, 24),
+            "options": ZoneOptions::default(),
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+
+    // Precondition: warm the live fill cache and prove that promoting the unpromoted derived
+    // shield anchor replaces `net_registry` and misses `Cache::matches`.
     let baseline = findings(&s);
+    assert!(view(&s).filled_zones().is_some(), "live fill cache should be warm");
     let original = s.project().unwrap();
-    assert!(original.net_registry.records.is_empty(), "fixture must start with an empty net_registry");
-    let (working, _) = original.with_via_target(&derived_shield).unwrap();
+    let before_records = original.net_registry.records.len();
+    assert_eq!(before_records, 1, "only the zone's signal net should be promoted before fencing");
+    let (mut working, _) = original.with_via_target(&derived_shield).unwrap();
     assert!(
         !Arc::ptr_eq(&original.net_registry, &working.net_registry),
         "unpromoted derived shield anchor must allocate a new working net_registry"
     );
-    assert_eq!(working.net_registry.records.len(), 1);
+    assert_eq!(working.net_registry.records.len(), before_records + 1);
+    working.board_fill = original.board_fill.clone();
+    let working_arc = Arc::new(working);
+    assert!(
+        working_arc.board_view(view(&s).target).unwrap().filled_zones().is_none(),
+        "new working net_registry must miss Cache::matches despite a warm session cache"
+    );
 
     // 1. Fencing a track on the unpromoted net with its own derived target is refused and does
     //    not mutate the session net registry.
@@ -1032,16 +1068,16 @@ fn unpromoted_derived_shield_target_promotes_working_registry_and_fences_cleanly
         matches!(&same_net_err, CommandError::InvalidParams(msg) if msg.contains("different from the fenced track")),
         "expected same-net refusal for unpromoted derived target, got {same_net_err:?}"
     );
-    assert!(s.project().unwrap().net_registry.records.is_empty());
+    assert_eq!(s.project().unwrap().net_registry.records.len(), before_records);
 
-    // 2. Fencing SIG_P on the right side with the unpromoted derived target previews without
-    //    mutating the session registry, then commits cleanly and promotes the registry.
+    // 2. Fencing the signal track on the right side with the unpromoted derived target previews
+    //    without mutating the session registry, then commits cleanly and promotes the registry.
     let preview = fence(&mut s, json!({"target": derived_shield, "tracks": [sig_leg], "sides": "right", "dry_run": true})).unwrap();
     assert_eq!(preview["fence"]["placed"], 4);
-    assert!(s.project().unwrap().net_registry.records.is_empty());
+    assert_eq!(s.project().unwrap().net_registry.records.len(), before_records);
 
     let applied = fence(&mut s, json!({"target": derived_shield, "tracks": [sig_leg], "sides": "right"})).unwrap();
     assert_eq!(applied["fence"]["placed"], 4);
-    assert!(!s.project().unwrap().net_registry.records.is_empty());
+    assert_eq!(s.project().unwrap().net_registry.records.len(), before_records + 1);
     assert_eq!(findings(&s), baseline);
 }
