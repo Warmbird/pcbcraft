@@ -907,7 +907,7 @@ def build_bench_workflow_module() -> bytes:
     # Update quoted / depth from ch = data[i]
     f_fu += b"\x20\x00\x20\x04\x6A\x2D\x00\x00\x21\x07"  # ch = data[i]
     f_fu += b"\x20\x09\x04\x40"  # if quoted
-    f_fu += b"\x20\x07\x41\x5C\x46\x04\x40"  # if ch == '\\'
+    f_fu += b"\x20\x07" + emit_i32_const(ord("\\")) + b"\x46\x04\x40"  # if ch == '\\'
     f_fu += b"\x20\x04\x41\x02\x6A\x21\x04\x0C\x02\x0B"  # i += 2; br 2 (loop)
     f_fu += b"\x20\x07\x41\x22\x46\x04\x40"  # if ch == '"'
     f_fu += b"\x41\x00\x21\x09\x0B"  # quoted = 0
@@ -915,10 +915,10 @@ def build_bench_workflow_module() -> bytes:
     f_fu += b"\x20\x07\x41\x22\x46\x04\x40"  # if ch == '"'
     f_fu += b"\x41\x01\x21\x09"  # quoted = 1
     f_fu += b"\x05"
-    f_fu += b"\x20\x07\x41\x7B\x46\x20\x07\x41\x5B\x46\x72\x04\x40"  # if ch == '{' || ch == '['
+    f_fu += b"\x20\x07" + emit_i32_const(ord("{")) + b"\x46\x20\x07" + emit_i32_const(ord("[")) + b"\x46\x72\x04\x40"  # if ch == '{' || ch == '['
     f_fu += b"\x20\x08\x41\x01\x6A\x21\x08"  # depth += 1
     f_fu += b"\x05"
-    f_fu += b"\x20\x07\x41\x7D\x46\x20\x07\x41\x5D\x46\x72\x04\x40"  # if ch == '}' || ch == ']'
+    f_fu += b"\x20\x07" + emit_i32_const(ord("}")) + b"\x46\x20\x07" + emit_i32_const(ord("]")) + b"\x46\x72\x04\x40"  # if ch == '}' || ch == ']'
     f_fu += b"\x20\x08\x41\x01\x6B\x21\x08"  # depth -= 1
     f_fu += b"\x0B\x0B\x0B"  # end 3 nested ifs
     f_fu += b"\x0B"  # end if quoted
