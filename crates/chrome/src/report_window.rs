@@ -143,7 +143,8 @@ pub struct Entry<'a> {
 pub struct ListState {
     collapsed: BTreeSet<&'static str>,
     heights: Vec<f32>,
-    measured: Option<(u64, u32, u32, Option<usize>)>,
+    measured: Option<(u64, u32, u32)>,
+    current: Option<usize>,
     focused: Option<Id>,
 }
 
@@ -182,11 +183,18 @@ pub fn list<'a>(
     egui::ScrollArea::vertical().id_salt((list.scope, "rows")).auto_shrink([false, false]).show(ui, |ui| {
         crate::workspace::describe_scroll_viewport(ui);
         let width = ui.available_width().max(0.0);
-        let key = (list.generation, width.to_bits(), ui.ctx().pixels_per_point().to_bits(), list.current);
+        let key = (list.generation, width.to_bits(), ui.ctx().pixels_per_point().to_bits());
+        let measure = |index: usize| RowLayout::new(ui, &entry(index), width, list.enabled).height;
         if state.measured != Some(key) || state.heights.len() != list.rows {
-            state.heights = (0..list.rows).map(|index| RowLayout::new(ui, &entry(index), width, list.enabled).height).collect();
+            state.heights = (0..list.rows).map(measure).collect();
             state.measured = Some(key);
+        } else if state.current != list.current {
+            // Only the rows that lose and gain the place line change height.
+            for index in [state.current, list.current].into_iter().flatten().filter(|index| *index < list.rows) {
+                state.heights[index] = measure(index);
+            }
         }
+        state.current = list.current;
         let focus = ui.ctx().memory(|memory| memory.focused());
         let focus_moved = focus != state.focused;
         state.focused = focus;
