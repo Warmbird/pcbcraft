@@ -9,13 +9,16 @@ use std::task::{Context, Poll, Waker};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::super::work::{Progress, Source, yield_unit};
 use super::super::{
     Board,
+    materials::{Construction, MaterialRef},
     setup::{BoardSetup, Stratum},
 };
+use super::{CalculationStatus, Topology};
 use crate::{CommandError, Project, Session};
 
 /// Replace the board's impedance profile catalog, optionally as a dry run.
@@ -25,6 +28,7 @@ pub const MAX_PROFILES: usize = 64;
 /// Maximum number of signal rows in a profile.
 pub const MAX_LAYERS: usize = 64;
 const MAX_NAME: usize = 80;
+const MAX_METHOD_NAME: usize = 120;
 /// Largest declared track width or gap, in nanometers.
 pub const MAX_DIMENSION_NM: u32 = 100_000_000;
 
@@ -63,12 +67,32 @@ pub struct Dimensions {
     pub gap_nm: Option<u32>,
 }
 
+/// Bound calculation summary for one signal layer row, sharing `pcb.calculate_impedance` /
+/// `pcb.estimate_impedance`'s contract (status, method, topology, reference layers and optional
+/// impedance figure) plus an engine-computed fingerprint of the relevant board stackup inputs.
+/// Binding a calculation never promotes an unverified estimate to a qualification.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct CalculationBinding {
+    pub status: CalculationStatus,
+    pub method: String,
+    pub topology: Topology,
+    pub reference_layers: Vec<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub z0_milliohm: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zdiff_milliohm: Option<u32>,
+    /// Engine-owned SHA-256 hex digest of the relevant board stackup inputs when bound.
+    pub stack_fingerprint: String,
+}
+
 /// One signal copper layer. Reference assignments belong exclusively to reference intent.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Layer {
     pub signal: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<Dimensions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calculation: Option<CalculationBinding>,
 }
 
 /// Engine-owned warning, not a measurement or a qualification.
@@ -189,12 +213,141 @@ impl BindingIndex {
     }
 }
 
+/// Collect pinned material references used by dielectric strata in sorted order.
+fn referenced_materials(strata: &[Stratum]) -> BTreeSet<MaterialRef> {
+    let mut refs = BTreeSet::new();
+    for stratum in strata {
+        if let Stratum::Dielectric { construction: Some(construction), .. } = stratum {
+            match construction {
+                Construction::Core { material: Some(mat_ref), .. } => {
+                    refs.insert(*mat_ref);
+                }
+                Construction::Core { material: None, .. } => {}
+                Construction::Prepreg { plies } => {
+                    for ply in plies {
+                        if let Some(mat_ref) = ply.material {
+                            refs.insert(mat_ref);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    refs
+}
+
+/// Compare only the stratum fields that impedance calculators read: order, identity, copper
+/// finished thickness/tolerance/basis (excluding `role` and `base_copper`), and dielectric
+/// thickness/tolerance/material/construction.
+fn relevant_stratum_changed(before: &Stratum, after: &Stratum) -> bool {
+    match (before, after) {
+        (
+            Stratum::Copper {
+                layer: l1,
+                thickness_nm: t1,
+                thickness_tolerance_nm: tol1,
+                thickness_basis: b1,
+                ..
+            },
+            Stratum::Copper {
+                layer: l2,
+                thickness_nm: t2,
+                thickness_tolerance_nm: tol2,
+                thickness_basis: b2,
+                ..
+            },
+        ) => l1 != l2 || t1 != t2 || tol1 != tol2 || b1 != b2,
+        (
+            Stratum::Dielectric {
+                id: i1,
+                material: m1,
+                construction: c1,
+                thickness_tolerance_nm: tol1,
+                thickness_nm: t1,
+            },
+            Stratum::Dielectric {
+                id: i2,
+                material: m2,
+                construction: c2,
+                thickness_tolerance_nm: tol2,
+                thickness_nm: t2,
+            },
+        ) => i1 != i2 || m1 != m2 || c1 != c2 || tol1 != tol2 || t1 != t2,
+        _ => true,
+    }
+}
+
+/// Compare only the dielectric reports of materials referenced by dielectric strata.
+fn relevant_materials_changed(before: &BoardSetup, after: &BoardSetup) -> bool {
+    let before_refs = referenced_materials(&before.stackup().strata);
+    let after_refs = referenced_materials(&after.stackup().strata);
+    if before_refs != after_refs {
+        return true;
+    }
+    before_refs.into_iter().any(|mat_ref| {
+        let old_dielectric = before.materials().iter().find(|m| m.reference() == mat_ref).map(|m| m.dielectric.as_slice());
+        let new_dielectric = after.materials().iter().find(|m| m.reference() == mat_ref).map(|m| m.dielectric.as_slice());
+        old_dielectric != new_dielectric
+    })
+}
+
+/// Deterministic SHA-256 fingerprint of the board stackup inputs relevant to `signal`:
+/// stratum order/identity, copper finished thickness/tolerance/basis, dielectric
+/// thickness/tolerance/material/construction, referenced material dielectric reports,
+/// and the corresponding surface solder mask when `signal` is an outer copper layer.
+pub(crate) fn relevant_stack_fingerprint(setup: &BoardSetup, signal: Uuid) -> String {
+    let stackup = setup.stackup();
+    let strata: Vec<Value> = stackup
+        .strata
+        .iter()
+        .map(|stratum| match stratum {
+            Stratum::Copper { layer, thickness_nm, thickness_tolerance_nm, thickness_basis, .. } => json!({
+                "kind": "copper",
+                "layer": layer,
+                "thickness_nm": thickness_nm,
+                "thickness_tolerance_nm": thickness_tolerance_nm,
+                "thickness_basis": thickness_basis,
+            }),
+            Stratum::Dielectric { id, material, construction, thickness_tolerance_nm, thickness_nm } => json!({
+                "kind": "dielectric",
+                "id": id,
+                "material": material,
+                "construction": construction,
+                "thickness_tolerance_nm": thickness_tolerance_nm,
+                "thickness_nm": thickness_nm,
+            }),
+        })
+        .collect();
+    let materials: Vec<Value> = referenced_materials(&stackup.strata)
+        .into_iter()
+        .map(|mat_ref| {
+            let dielectric = setup.materials().iter().find(|m| m.reference() == mat_ref).map(|m| &m.dielectric);
+            json!({"ref": mat_ref, "dielectric": dielectric})
+        })
+        .collect();
+    let front_mask = matches!(stackup.strata.first(), Some(Stratum::Copper { layer, .. }) if *layer == signal)
+        .then_some(&stackup.front_solder_mask);
+    let back_mask = matches!(stackup.strata.last(), Some(Stratum::Copper { layer, .. }) if *layer == signal)
+        .then_some(&stackup.back_solder_mask);
+    let payload = json!({
+        "strata": strata,
+        "materials": materials,
+        "front_solder_mask": front_mask,
+        "back_solder_mask": back_mask,
+    });
+    let bytes = serde_json::to_vec(&payload).expect("stack fingerprint payload serializes");
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 /// Reference selection is a calculation input, not owned by a profile. Without a
 /// pinned reference, a signal row can span the stack. Cover affects only its surface.
+/// Compares only fields read by impedance calculators (excluding copper role and base copper).
 pub(crate) fn affected_profiles(profiles: &[Profile], before: &BoardSetup, after: &BoardSetup) -> BTreeSet<Uuid> {
     let old = before.stackup();
     let new = after.stackup();
-    let changed = old.strata != new.strata;
+    let changed = old.strata.len() != new.strata.len()
+        || old.strata.iter().zip(&new.strata).any(|(a, b)| relevant_stratum_changed(a, b))
+        || relevant_materials_changed(before, after);
     let front = old.front_solder_mask != new.front_solder_mask;
     let back = old.back_solder_mask != new.back_solder_mask;
     profiles
@@ -202,25 +355,87 @@ pub(crate) fn affected_profiles(profiles: &[Profile], before: &BoardSetup, after
         .filter(|profile| {
             profile.layers.iter().any(|row| {
                 changed
-                    || (front && matches!(old.strata.first(), Some(Stratum::Copper {layer,..}) if *layer == row.signal))
-                    || (back && matches!(old.strata.last(), Some(Stratum::Copper {layer,..}) if *layer == row.signal))
+                    || (front && matches!(old.strata.first(), Some(Stratum::Copper { layer, .. }) if *layer == row.signal))
+                    || (back && matches!(old.strata.last(), Some(Stratum::Copper { layer, .. }) if *layer == row.signal))
             })
         })
         .map(|profile| profile.id)
         .collect()
 }
 
-/// Attach matching declared trials to the result, not a second copy of solver data.
-/// A stale declaration never promotes the calculation to a qualification.
+/// After a three-way project merge, mark any profile stale whose source copy had a different
+/// relevant stackup from the merged board, or whose bound calculation fingerprint no longer
+/// matches the merged stackup.
+pub(crate) fn reconcile_merged_staleness(
+    profiles: &mut [Profile],
+    merged_setup: Option<&BoardSetup>,
+    ours: (&[Profile], Option<&BoardSetup>),
+    theirs: (&[Profile], Option<&BoardSetup>),
+) {
+    let Some(after) = merged_setup else { return };
+    for profile in profiles.iter_mut() {
+        if profile.layers.is_empty() {
+            continue;
+        }
+        if profile.layers.iter().any(|row| {
+            row.calculation
+                .as_ref()
+                .is_some_and(|calc| calc.stack_fingerprint != relevant_stack_fingerprint(after, row.signal))
+        }) {
+            profile.mark_stale();
+            continue;
+        }
+        let in_ours = ours.0.iter().find(|p| p.id == profile.id);
+        let in_theirs = theirs.0.iter().find(|p| p.id == profile.id);
+        let check_ours = match (in_ours, in_theirs) {
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (Some(o), Some(t)) if o != t => profile == o,
+            (Some(_), Some(_)) => true,
+            (None, None) => false,
+        };
+        let check_theirs = match (in_ours, in_theirs) {
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (Some(o), Some(t)) if o != t => profile == t,
+            (Some(_), Some(_)) => true,
+            (None, None) => false,
+        };
+        let differs = |source_setup: Option<&BoardSetup>| match source_setup {
+            Some(before) => !affected_profiles(std::slice::from_ref(profile), before, after).is_empty(),
+            None => true,
+        };
+        if (check_ours && differs(ours.1)) || (check_theirs && differs(theirs.1)) {
+            profile.mark_stale();
+        }
+    }
+}
+
+/// Attach matching declared profile entries to a fresh calculation result.
+/// A fresh calculation on the current stack is not itself stale: `profile_stale` describes the
+/// stored profile declaration, and `bound_calculation_current` reports whether any bound
+/// calculation fingerprint on that row still matches the current stack.
 pub(super) fn matches_for_trial(project: &Project, signal: Uuid, width: i64, gap: Option<i64>) -> Vec<Value> {
+    let current_fp = project.board_setup().map(|setup| relevant_stack_fingerprint(setup, signal));
     project
         .impedance_profiles()
         .iter()
         .filter_map(|profile| {
             let row = profile.layers.binary_search_by_key(&signal, |row| row.signal).ok()?;
-            let dimensions = profile.layers[row].dimensions.as_ref()?;
-            (i64::from(dimensions.width_nm) == width && dimensions.gap_nm.map(i64::from) == gap)
-                .then(|| json!({"profile":profile.id,"target":profile.target,"stale":profile.is_stale()}))
+            let layer = &profile.layers[row];
+            let dimensions = layer.dimensions.as_ref()?;
+            (i64::from(dimensions.width_nm) == width && dimensions.gap_nm.map(i64::from) == gap).then(|| {
+                let mut entry = json!({
+                    "profile": profile.id,
+                    "target": profile.target,
+                    "profile_stale": profile.is_stale(),
+                });
+                if let Some(calc) = &layer.calculation {
+                    entry["bound_calculation_status"] = json!(calc.status);
+                    entry["bound_calculation_current"] = json!(current_fp.as_deref() == Some(calc.stack_fingerprint.as_str()));
+                }
+                entry
+            })
         })
         .collect()
 }
@@ -237,6 +452,11 @@ pub(crate) fn validate_bindings(profiles: &[Profile], catalog: &crate::net_class
 /// Whether any profile carries a class binding, which needs the binding board header.
 pub(crate) fn has_bindings(profiles: &[Profile]) -> bool {
     profiles.iter().any(|profile| profile.classes.is_some())
+}
+
+/// Whether any profile carries stale status or a bound calculation, which needs `board/103`.
+pub(crate) fn needs_stale_format(profiles: &[Profile]) -> bool {
+    profiles.iter().any(|profile| profile.is_stale() || profile.layers.iter().any(|row| row.calculation.is_some()))
 }
 
 /// Require the same hyphenated, non-nil UUID representation as the public schema.
@@ -296,6 +516,46 @@ impl<'de> Deserialize<'de> for Dimensions {
     }
 }
 
+fn profile_ids<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Uuid>, D::Error> {
+    struct Entry(Uuid);
+    impl<'de> Deserialize<'de> for Entry {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            profile_id(deserializer).map(Self)
+        }
+    }
+    Vec::<Entry>::deserialize(deserializer).map(|ids| ids.into_iter().map(|id| id.0).collect())
+}
+
+impl<'de> Deserialize<'de> for CalculationBinding {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            status: CalculationStatus,
+            method: String,
+            topology: Topology,
+            #[serde(deserialize_with = "profile_ids")]
+            reference_layers: Vec<Uuid>,
+            #[serde(default, deserialize_with = "crate::persistence::present")]
+            z0_milliohm: Option<u32>,
+            #[serde(default, deserialize_with = "crate::persistence::present")]
+            zdiff_milliohm: Option<u32>,
+            #[serde(default, deserialize_with = "crate::persistence::present")]
+            stack_fingerprint: Option<String>,
+        }
+        let fields: Fields = object(de)?;
+        Ok(Self {
+            status: fields.status,
+            method: fields.method,
+            topology: fields.topology,
+            reference_layers: fields.reference_layers,
+            z0_milliohm: fields.z0_milliohm,
+            zdiff_milliohm: fields.zdiff_milliohm,
+            stack_fingerprint: fields.stack_fingerprint.unwrap_or_default(),
+        })
+    }
+}
+
 impl<'de> Deserialize<'de> for Layer {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -305,9 +565,11 @@ impl<'de> Deserialize<'de> for Layer {
             signal: Uuid,
             #[serde(default, deserialize_with = "crate::persistence::present")]
             dimensions: Option<Dimensions>,
+            #[serde(default, deserialize_with = "crate::persistence::present")]
+            calculation: Option<CalculationBinding>,
         }
         let fields: Fields = object(de)?;
-        Ok(Self { signal: fields.signal, dimensions: fields.dimensions })
+        Ok(Self { signal: fields.signal, dimensions: fields.dimensions, calculation: fields.calculation })
     }
 }
 
@@ -354,21 +616,53 @@ fn integer_schema(minimum: u32, maximum: u32) -> Value {
     json!({"type":"integer","minimum":minimum,"maximum":maximum,"description":"Use an integer JSON token, not decimal or exponent notation."})
 }
 
+fn profile_uuid_schema() -> Value {
+    json!({"type":"string","format":"uuid","pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$","not":{"const":"00000000-0000-0000-0000-000000000000"}})
+}
+
+/// Schema for the optional `review_profiles` list on `pcb.set_impedance_profiles`.
+pub(crate) fn review_profiles_schema() -> Value {
+    json!({"type":"array","minItems":1,"maxItems":MAX_PROFILES,"uniqueItems":true,"items":profile_uuid_schema()})
+}
+
 /// Publish static shape and bounds. Identity uniqueness, target arithmetic and physical stack checks run in the engine.
 pub(crate) fn schema() -> Value {
-    let uuid = json!({"type":"string","format":"uuid","pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$","not":{"const":"00000000-0000-0000-0000-000000000000"}});
+    let uuid = profile_uuid_schema();
     let mut class_id = uuid.clone();
     class_id["pattern"] = json!("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$");
     class_id["maxLength"] = json!(36);
     // Match Rust's Unicode White_Space/Control classes explicitly so ECMA and Rust validators agree.
     let edge = r"[^\u0000-\u0020\u007F-\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]";
     let name = json!({"type":"string","minLength":1,"maxLength":MAX_NAME,"pattern":format!("^{edge}(?:[\\s\\S]*{edge})?$"),"not":{"pattern":r"[\u0000-\u001F\u007F-\u009F]"}});
+    let method = json!({"type":"string","minLength":1,"maxLength":MAX_METHOD_NAME,"pattern":format!("^{edge}(?:[\\s\\S]*{edge})?$"),"not":{"pattern":r"[\u0000-\u001F\u007F-\u009F]"}});
     let dimension = integer_schema(1, MAX_DIMENSION_NM);
+    let impedance_value = integer_schema(1, u32::MAX);
     let profile = |mode: &str, differential: bool| {
         let dimensions = if differential {
             json!({"type":"object","additionalProperties":false,"required":["width_nm","gap_nm"],"properties":{"width_nm":dimension,"gap_nm":dimension}})
         } else {
             json!({"type":"object","additionalProperties":false,"required":["width_nm"],"properties":{"width_nm":dimension}})
+        };
+        let calculation = if differential {
+            json!({
+                "type":"object","additionalProperties":false,"required":["status","method","topology","reference_layers"],"properties":{
+                    "status":{"type":"string","enum":["estimated","qualified","external","missing_input","unsupported"]},
+                    "method":method,
+                    "topology":{"type":"string","enum":["edge_coupled_microstrip","edge_coupled_stripline"]},
+                    "reference_layers":{"type":"array","minItems":1,"maxItems":2,"items":uuid},
+                    "zdiff_milliohm":impedance_value
+                }
+            })
+        } else {
+            json!({
+                "type":"object","additionalProperties":false,"required":["status","method","topology","reference_layers"],"properties":{
+                    "status":{"type":"string","enum":["estimated","qualified","external","missing_input","unsupported"]},
+                    "method":method,
+                    "topology":{"type":"string","enum":["surface_microstrip","embedded_microstrip","symmetric_stripline","asymmetric_stripline"]},
+                    "reference_layers":{"type":"array","minItems":1,"maxItems":2,"items":uuid},
+                    "z0_milliohm":impedance_value
+                }
+            })
         };
         json!({
             "type":"object", "additionalProperties":false, "required":["id","name","target","layers"], "properties":{
@@ -381,7 +675,8 @@ pub(crate) fn schema() -> Value {
                 "layers":{"type":"array","maxItems":MAX_LAYERS,"items":{
                     "type":"object","additionalProperties":false,"required":["signal"],"properties":{
                         "signal":uuid,
-                        "dimensions":dimensions
+                        "dimensions":dimensions,
+                        "calculation":calculation
                     }
                 }},
                 "classes":{"type":"array","minItems":1,"maxItems":crate::net_classes::MAX_CLASSES,"uniqueItems":true,"items":class_id}
@@ -449,6 +744,48 @@ pub(crate) fn validate(profiles: &[Profile], setup: Option<&BoardSetup>) -> Resu
                     })
             {
                 return Err(format!("impedance profile {name}: dimensions need a bounded positive width and a gap only for a differential pair"));
+            }
+            if let Some(calc) = &row.calculation {
+                if calc.method.is_empty()
+                    || calc.method.trim() != calc.method
+                    || calc.method.chars().count() > MAX_METHOD_NAME
+                    || calc.method.chars().any(char::is_control)
+                {
+                    return Err(format!(
+                        "impedance profile {name}: bound calculation method must be 1 to {MAX_METHOD_NAME} trimmed non-control characters"
+                    ));
+                }
+                if calc.topology.is_differential() != (target.mode == Mode::Differential) {
+                    return Err(format!("impedance profile {name}: bound calculation topology must match target mode"));
+                }
+                let expected_refs = if calc.topology.requires_two_references() { 2 } else { 1 };
+                if calc.reference_layers.len() != expected_refs
+                    || calc.reference_layers.iter().any(|r| !copper.contains(r) || *r == row.signal)
+                    || (calc.reference_layers.len() == 2 && calc.reference_layers[0] == calc.reference_layers[1])
+                {
+                    return Err(format!(
+                        "impedance profile {name}: bound calculation reference_layers must list {expected_refs} distinct copper layer(s) different from signal"
+                    ));
+                }
+                let has_number = matches!(calc.status, CalculationStatus::Estimated | CalculationStatus::Qualified | CalculationStatus::External);
+                let invalid_figure = if !has_number {
+                    calc.z0_milliohm.is_some() || calc.zdiff_milliohm.is_some()
+                } else {
+                    match target.mode {
+                        Mode::SingleEnded => calc.zdiff_milliohm.is_some() || calc.z0_milliohm == Some(0),
+                        Mode::Differential => calc.z0_milliohm.is_some() || calc.zdiff_milliohm == Some(0),
+                    }
+                };
+                if invalid_figure {
+                    return Err(format!(
+                        "impedance profile {name}: bound calculation impedance figure must match mode and be omitted when status has no number"
+                    ));
+                }
+                if calc.stack_fingerprint.len() != 64
+                    || !calc.stack_fingerprint.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(format!("impedance profile {name}: bound calculation stack_fingerprint must be 64 lowercase hexadecimal digits"));
+                }
             }
         }
         if let Some(classes) = &profile.classes
@@ -600,17 +937,60 @@ impl Session {
     }
 }
 
+/// Compare two layer lists ignoring the engine-owned `stack_fingerprint` on bound calculations.
+fn layers_match_ignoring_fingerprint(old: &[Layer], new: &[Layer]) -> bool {
+    old.len() == new.len()
+        && old.iter().zip(new).all(|(a, b)| {
+            a.signal == b.signal
+                && a.dimensions == b.dimensions
+                && match (&a.calculation, &b.calculation) {
+                    (None, None) => true,
+                    (Some(ca), Some(cb)) => {
+                        ca.status == cb.status
+                            && ca.method == cb.method
+                            && ca.topology == cb.topology
+                            && ca.reference_layers == cb.reference_layers
+                            && ca.z0_milliohm == cb.z0_milliohm
+                            && ca.zdiff_milliohm == cb.zdiff_milliohm
+                    }
+                    _ => false,
+                }
+        })
+}
+
 async fn prepare(source: Source, params: Value) -> Result<PreparedProfiles, CommandError> {
     let project = &source.snapshot;
     let value = &params["profiles"];
     let Some(rows) = value.as_array().filter(|rows| rows.len() <= MAX_PROFILES) else {
         return Err(CommandError::InvalidParams(format!("profiles must be an array with no more than {MAX_PROFILES} entries")));
     };
+    let mut review_set = BTreeSet::new();
+    if let Some(review_value) = params.get("review_profiles") {
+        let Some(ids) = review_value.as_array().filter(|ids| !ids.is_empty() && ids.len() <= MAX_PROFILES) else {
+            return Err(CommandError::InvalidParams(format!(
+                "review_profiles must be a nonempty array of at most {MAX_PROFILES} unique profile UUIDs"
+            )));
+        };
+        for entry in ids {
+            let Some(text) = entry.as_str() else {
+                return Err(CommandError::InvalidParams("review_profiles entries must be non-nil hyphenated UUIDs".into()));
+            };
+            let Ok(id) = Uuid::parse_str(text) else {
+                return Err(CommandError::InvalidParams("review_profiles entries must be non-nil hyphenated UUIDs".into()));
+            };
+            if text.len() != 36 || id.is_nil() || !review_set.insert(id) {
+                return Err(CommandError::InvalidParams("review_profiles entries must be unique non-nil hyphenated UUIDs".into()));
+            }
+        }
+    }
     let mut profiles = Vec::<Profile>::with_capacity(rows.len());
     for row in rows {
         yield_unit().await;
-        if row["layers"].as_array().is_none_or(|layers| layers.len() > MAX_LAYERS) {
+        let Some(layers) = row["layers"].as_array().filter(|layers| layers.len() <= MAX_LAYERS) else {
             return Err(CommandError::InvalidParams(format!("each profile must list no more than {MAX_LAYERS} signal layers")));
+        };
+        if layers.iter().any(|layer| layer.get("calculation").and_then(|calc| calc.get("stack_fingerprint")).is_some()) {
+            return Err(CommandError::InvalidParams("impedance profile calculation stack_fingerprint is read-only".into()));
         }
         if let Some(classes) = row.get("classes")
             && classes.as_array().is_none_or(|classes| classes.is_empty() || classes.len() > crate::net_classes::MAX_CLASSES)
@@ -625,15 +1005,36 @@ async fn prepare(source: Source, params: Value) -> Result<PreparedProfiles, Comm
         }
         profiles.push(Profile::deserialize(row).map_err(|error| CommandError::InvalidParams(error.to_string()))?);
     }
-    canonicalize(&mut profiles, project.board.setup.as_ref()).map_err(CommandError::InvalidParams)?;
-    validate_bindings(&profiles, &project.net_classes).map_err(CommandError::InvalidParams)?;
+    if review_set.iter().any(|id| !profiles.iter().any(|profile| profile.id == *id)) {
+        return Err(CommandError::InvalidParams("review_profiles must name profiles in the submitted catalog".into()));
+    }
+    let setup = project.board.setup.as_ref();
     for profile in &mut profiles {
-        if let Some(old) = project.board.impedance_profiles.iter().find(|old| old.id == profile.id)
-            && (old.is_stale() || old.layers != profile.layers || old.target != profile.target)
-        {
-            profile.mark_stale();
+        profile.layers.sort_by_key(|layer| layer.signal);
+        let reviewed = review_set.contains(&profile.id);
+        let old = project.board.impedance_profiles.iter().find(|old| old.id == profile.id);
+        let layers_changed = old.is_none_or(|old| !layers_match_ignoring_fingerprint(&old.layers, &profile.layers));
+        if layers_changed || reviewed {
+            if let Some(setup) = setup {
+                for row in &mut profile.layers {
+                    if let Some(calc) = &mut row.calculation {
+                        calc.stack_fingerprint = relevant_stack_fingerprint(setup, row.signal);
+                    }
+                }
+            }
+        } else if let Some(old) = old {
+            for (row, old_row) in profile.layers.iter_mut().zip(&old.layers) {
+                if let (Some(calc), Some(old_calc)) = (&mut row.calculation, &old_row.calculation) {
+                    calc.stack_fingerprint = old_calc.stack_fingerprint.clone();
+                }
+            }
+            if !profile.layers.is_empty() && (old.is_stale() || old.target != profile.target) {
+                profile.mark_stale();
+            }
         }
     }
+    canonicalize(&mut profiles, setup).map_err(CommandError::InvalidParams)?;
+    validate_bindings(&profiles, &project.net_classes).map_err(CommandError::InvalidParams)?;
     let changed = profiles != project.board.impedance_profiles;
     let preview = params["dry_run"].as_bool() == Some(true);
     let report = if preview {

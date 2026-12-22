@@ -950,9 +950,13 @@ the replacement cannot already belong to another profile. Removing the last
 binding restores `/101` if profiles remain and none is stale.
 
 `pcbcraft-board/103` takes precedence when at least one profile carries the
-engine-owned `"status": "stale"`. It requires such a profile and allows class
-bindings. Omit `status` otherwise; earlier formats reject the field. A warning
-is not a stored solver result. See [profile review](../automation/board-commands.md#impedance-profiles).
+engine-owned `"status": "stale"` or a layer row carries a bound `calculation`
+(`status`, `method`, `topology`, `reference_layers`, optional `z0_milliohm` or
+`zdiff_milliohm`, and engine-computed `stack_fingerprint`). It requires at least
+one stale profile or bound calculation and allows class bindings. Omit `status`
+when current; earlier formats reject `status` and `calculation`. Binding a
+calculation records its shared-contract status and stack fingerprint without
+promoting an estimate to a qualification. See [profile review](../automation/board-commands.md#impedance-profiles).
 
 `pcb.set_impedance_profiles` replaces one board's catalog at the expected
 revision in one undo step. Pass `dry_run: true` to validate and inspect the

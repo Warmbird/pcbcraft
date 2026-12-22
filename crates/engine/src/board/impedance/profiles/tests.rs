@@ -166,20 +166,117 @@ fn stack_and_profile_edits_invalidate_matching_trials_without_changing_solver_st
     let outer = super::super::ESTIMATE_IMPEDANCE;
     let original = s.execute(calculate, &trial).unwrap();
     let bindings = &original["impedance"]["profile_bindings"];
-    assert_eq!(bindings, &json!([{"profile":records[1]["id"],"target":records[1]["target"],"stale":false}]));
+    assert_eq!(bindings, &json!([{"profile":records[1]["id"],"target":records[1]["target"],"profile_stale":false}]));
     assert_eq!(&s.execute(outer, &estimate).unwrap()["impedance"]["profile_bindings"], bindings);
     let mut setup = json!(s.project().unwrap().board_setup().unwrap());
     setup["stackup"]["strata"][1]["thickness_nm"] = json!(230000);
     s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":s.revision()})).unwrap();
     let report = s.execute(calculate, &trial).unwrap();
-    assert_eq!(report["impedance"]["profile_bindings"][0]["stale"], true);
+    assert_eq!(report["impedance"]["profile_bindings"][0]["profile_stale"], true);
     assert_eq!(report["impedance"]["status"], original["impedance"]["status"]);
     assert!(!s.project().unwrap().impedance_profiles()[1].is_stale());
-    s.apply("edit.undo", &json!({})).unwrap();
+
+    // Correcting the declared width after a stack edit clears stale status under the same UUID.
     records[1]["layers"][1]["dimensions"]["width_nm"] = json!(160000);
     set(&mut s, &records).unwrap();
-    assert!(s.project().unwrap().impedance_profiles()[0].is_stale());
+    assert!(!s.project().unwrap().impedance_profiles()[0].is_stale());
+    assert_eq!(s.project().unwrap().impedance_profiles()[0].id, Uuid::from_u128(1));
     assert!(s.execute(outer, &estimate).unwrap()["impedance"].get("profile_bindings").is_none());
+
+    // Editing the target on a layer-bearing profile without updating layers or reviewing marks it stale.
+    records[1]["target"]["nominal_milliohm"] = json!(55000);
+    set(&mut s, &records).unwrap();
+    assert!(s.project().unwrap().impedance_profiles()[0].is_stale());
+
+    // Passing review_profiles clears stale status under the same UUID without changing dimensions.
+    s.apply(
+        SET,
+        &json!({"profiles":records,"review_profiles":[records[1]["id"]],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    assert!(!s.project().unwrap().impedance_profiles()[0].is_stale());
+
+    // Adding the first signal layer to a target-only profile leaves it current.
+    records[0]["layers"] = json!([{"signal":copper[1],"dimensions":{"width_nm":120000,"gap_nm":140000}}]);
+    set(&mut s, &records).unwrap();
+    assert!(!s.project().unwrap().impedance_profiles()[1].is_stale());
+}
+
+#[test]
+fn bound_calculation_tracks_stack_fingerprint_and_relevant_stack_edits() {
+    let (mut s, copper, mut records) = fixture();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let trial = json!({"board":board,"signal_layer":copper[0],"reference_layers":[copper[1]],
+        "topology":"surface_microstrip","mode":"forward","width_nm":150000});
+    let calc_report = s.execute(super::super::CALCULATE_IMPEDANCE, &trial).unwrap();
+    let status = calc_report["impedance"]["status"].clone();
+    let method = calc_report["impedance"]["method"].clone();
+    let z0 = calc_report["impedance"]["z0_milliohm"].clone();
+
+    let mut bound_calc = json!({
+        "status": status,
+        "method": method,
+        "topology": "surface_microstrip",
+        "reference_layers": [copper[1]]
+    });
+    if let Some(val) = z0.as_u64() {
+        bound_calc["z0_milliohm"] = json!(val);
+    }
+    records[1]["layers"][1]["calculation"] = bound_calc.clone();
+
+    // Authored stack_fingerprint is read-only and refused.
+    let mut forged = records.clone();
+    forged[1]["layers"][1]["calculation"]["stack_fingerprint"] = json!("a".repeat(64));
+    assert!(set(&mut s, &forged).is_err());
+
+    // Valid bound calculation persists under board/103 with engine-computed stack_fingerprint.
+    set(&mut s, &records).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = test_board_path(&saved);
+    let board_doc: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board_doc["format"], STALE_IMPEDANCE_BOARD_FORMAT);
+    let fp = board_doc["impedance_profiles"][0]["layers"][0]["calculation"]["stack_fingerprint"].as_str().unwrap().to_string();
+    assert_eq!(fp.len(), 64);
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+
+    // Matching trial reports current bound calculation and non-stale profile.
+    let before_edit = s.execute(super::super::CALCULATE_IMPEDANCE, &trial).unwrap();
+    let binding = &before_edit["impedance"]["profile_bindings"][0];
+    assert_eq!(binding["profile_stale"], false);
+    assert_eq!(binding["bound_calculation_status"], status);
+    assert_eq!(binding["bound_calculation_current"], true);
+
+    // Role-only and base_copper-only copper edits do NOT invalidate profiles or bound calculations.
+    let mut setup = json!(s.project().unwrap().board_setup().unwrap());
+    setup["stackup"]["strata"][0]["role"] = json!("mixed");
+    setup["stackup"]["strata"][0]["base_copper"] = json!({"thickness_nm": 17500});
+    let preview = s.execute(crate::PREVIEW_BOARD_SETUP, &json!({"setup":setup,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(preview["board_setup_preview"]["changes"]["stale_impedance_profiles"], json!([]));
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":s.revision()})).unwrap();
+    assert!(!s.project().unwrap().impedance_profiles()[0].is_stale());
+    assert!(!s.project().unwrap().impedance_profiles()[1].is_stale());
+
+    // Dielectric thickness edit marks profiles stale and makes the bound calculation fingerprint non-current.
+    let mut setup2 = json!(s.project().unwrap().board_setup().unwrap());
+    setup2["stackup"]["strata"][1]["thickness_nm"] = json!(240_000);
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup2,"expected_revision":s.revision()})).unwrap();
+    assert!(s.project().unwrap().impedance_profiles()[0].is_stale());
+    let after_edit = s.execute(super::super::CALCULATE_IMPEDANCE, &trial).unwrap();
+    let binding_after = &after_edit["impedance"]["profile_bindings"][0];
+    assert_eq!(binding_after["profile_stale"], true);
+    assert_eq!(binding_after["bound_calculation_current"], false);
+    assert_eq!(after_edit["impedance"]["status"], before_edit["impedance"]["status"]);
+
+    // Re-reviewing refreshes the stack_fingerprint and clears stale under the same UUID.
+    s.apply(
+        SET,
+        &json!({"profiles":records,"review_profiles":[records[1]["id"]],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    assert!(!s.project().unwrap().impedance_profiles()[0].is_stale());
+    let after_review = s.execute(super::super::CALCULATE_IMPEDANCE, &trial).unwrap();
+    assert_eq!(after_review["impedance"]["profile_bindings"][0]["profile_stale"], false);
+    assert_eq!(after_review["impedance"]["profile_bindings"][0]["bound_calculation_current"], true);
 }
 
 #[test]
@@ -227,7 +324,7 @@ fn persisted_profiles_require_the_new_header_and_a_nonempty_valid_catalog() {
         "require board setup",
     );
     check(&|board| board["format"] = json!(STALE_IMPEDANCE_BOARD_FORMAT), "requires stale status");
-    check(&|board| board["impedance_profiles"][0]["status"] = json!("stale"), "stale impedance profiles require");
+    check(&|board| board["impedance_profiles"][0]["status"] = json!("stale"), "stale impedance profiles or bound calculations require");
     check(&|board| board["impedance_profiles"][0]["status"] = json!("verified"), "unknown variant");
     check(&|board| board["impedance_profiles"][1]["layers"][0]["signal"] = json!(Uuid::nil()), "non-nil hyphenated UUID");
 }

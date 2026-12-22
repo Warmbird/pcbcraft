@@ -29,6 +29,7 @@ pub(super) struct Draft {
     copper: CopperLayers,
     classes: Vec<(Uuid, String)>,
     profiles: Vec<Profile>,
+    reviewed: BTreeSet<Uuid>,
     selected: usize,
     pending: Queue<ProfileJob>,
     notice: Option<String>,
@@ -82,6 +83,7 @@ impl Draft {
                 classes
             },
             profiles: project.impedance_profiles().to_vec(),
+            reviewed: BTreeSet::new(),
             selected: 0,
             pending: Queue::default(),
             notice: None,
@@ -102,7 +104,19 @@ impl Draft {
         if let Some(rows) = params["profiles"].as_array_mut() {
             for row in rows.iter_mut().filter_map(serde_json::Value::as_object_mut) {
                 row.remove("status"); // Engine-owned; never submit it as an authored field.
+                if let Some(layers) = row.get_mut("layers").and_then(serde_json::Value::as_array_mut) {
+                    for layer in layers.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+                        if let Some(calc) = layer.get_mut("calculation").and_then(serde_json::Value::as_object_mut) {
+                            calc.remove("stack_fingerprint");
+                        }
+                    }
+                }
             }
+        }
+        let reviewed: Vec<Uuid> =
+            self.profiles.iter().filter(|profile| self.reviewed.contains(&profile.id)).map(|profile| profile.id).collect();
+        if !reviewed.is_empty() {
+            params["review_profiles"] = json!(reviewed);
         }
         let job = session.prepare_impedance_profiles(params)?;
         self.pending.submit(Request { id: u64::from(preview), job });
@@ -142,7 +156,8 @@ impl Draft {
                 }
             }
             if ui.add_enabled(!self.profiles.is_empty(), egui::Button::new("Remove profile")).clicked() {
-                self.profiles.remove(self.selected);
+                let removed = self.profiles.remove(self.selected);
+                self.reviewed.remove(&removed.id);
                 changed = true;
                 self.selected = self.selected.min(self.profiles.len().saturating_sub(1));
             }
@@ -151,6 +166,15 @@ impl Draft {
         let Some((profile, after)) = rest.split_first_mut() else { return changed };
         if profile.is_stale() {
             ui.label("Stale: stack or profile inputs changed. Review this profile's declared dimensions.");
+            let mut reviewed = self.reviewed.contains(&profile.id);
+            if ui.checkbox(&mut reviewed, "Mark reviewed for current stack").changed() {
+                changed = true;
+                if reviewed {
+                    self.reviewed.insert(profile.id);
+                } else {
+                    self.reviewed.remove(&profile.id);
+                }
+            }
         }
         if !self.classes.is_empty() {
             let owners: HashMap<_, _> =
@@ -209,7 +233,7 @@ impl Draft {
             && ui.button("Add signal layer").clicked()
         {
             changed = true;
-            profile.layers.push(Layer { signal, dimensions: None });
+            profile.layers.push(Layer { signal, dimensions: None, calculation: None });
         }
         egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
             let mut remove = None;

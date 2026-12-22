@@ -213,6 +213,15 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
     if project.board.pad_override_format != pad_history {
         Arc::make_mut(&mut Arc::make_mut(&mut project).board).pad_override_format = pad_history;
     }
+    if !project.board.impedance_profiles.is_empty() {
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        crate::board::impedance::reconcile_merged_staleness(
+            &mut board.impedance_profiles,
+            board.setup.as_ref(),
+            (&our_project.board.impedance_profiles, our_project.board.setup.as_ref()),
+            (&their_project.board.impedance_profiles, their_project.board.setup.as_ref()),
+        );
+    }
     if let Some(packages) = accepted {
         project = accept(project, &packages).map_err(fits)?;
     }

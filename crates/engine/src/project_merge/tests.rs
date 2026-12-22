@@ -1117,3 +1117,60 @@ fn impedance_profiles_merge_and_omit_when_both_sides_delete_the_last_two() {
     assert_ne!(board_doc["format"], crate::persistence::IMPEDANCE_BOARD_FORMAT);
     assert!(decode_documents(&cleared.documents).unwrap().board.impedance_profiles.is_empty());
 }
+
+/// Merging a stackup edit with a newly added or concurrently edited layer-bearing impedance
+/// profile marks the merged profile stale and upgrades the board format to board/103.
+#[test]
+fn impedance_profiles_become_stale_when_merged_with_a_changed_stackup() {
+    use crate::board::impedance::SET;
+    let setup_base = edited(&base(), |session| {
+        apply(session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 4}));
+    });
+    let copper: Vec<_> = decode_documents(&setup_base)
+        .unwrap()
+        .board_setup()
+        .unwrap()
+        .copper_stack()
+        .map(|row| row.layer)
+        .collect();
+    let profile = |name: &str| {
+        json!({
+            "id": uuid::Uuid::from_u128(0x201),
+            "name": name,
+            "target": {"mode": "single_ended", "nominal_milliohm": 50_000, "tolerance_milliohm": 5_000},
+            "layers": [{"signal": copper[0], "dimensions": {"width_nm": 150_000}}]
+        })
+    };
+    let edit_dielectric = |from: &Documents| {
+        edited(from, |session| {
+            let mut setup = json!(session.project().unwrap().board_setup().unwrap());
+            setup["stackup"]["strata"][1]["thickness_nm"] = json!(250_000);
+            apply(session, crate::SET_BOARD_SETUP, json!({"setup": setup}));
+        })
+    };
+
+    // Case 1: ours edits the dielectric while theirs adds a layer-bearing profile.
+    let ours_stack = edit_dielectric(&setup_base);
+    let theirs_profile = edited(&setup_base, |session| {
+        apply(session, SET, json!({"profiles": [profile("SE 50R")]}));
+    });
+    let merged = merge(&setup_base, &ours_stack, &theirs_profile, None).unwrap();
+    let project = decode_documents(&merged.documents).unwrap();
+    assert!(project.impedance_profiles()[0].is_stale());
+    let board_path = project.board_document_path().unwrap();
+    let board_doc = &parse(&merged.documents).unwrap()[&board_path];
+    assert_eq!(board_doc["format"], crate::persistence::STALE_IMPEDANCE_BOARD_FORMAT);
+
+    // Case 2: base has the profile, ours edits the dielectric, theirs renames the profile.
+    let with_profile = theirs_profile;
+    let ours_stack2 = edit_dielectric(&with_profile);
+    let theirs_rename = edited(&with_profile, |session| {
+        apply(session, SET, json!({"profiles": [profile("SE 50R Renamed")]}));
+    });
+    let merged2 = merge(&with_profile, &ours_stack2, &theirs_rename, Some(Side::Theirs)).unwrap();
+    let project2 = decode_documents(&merged2.documents).unwrap();
+    assert_eq!(project2.impedance_profiles()[0].name, "SE 50R Renamed");
+    assert!(project2.impedance_profiles()[0].is_stale());
+    let board_doc2 = &parse(&merged2.documents).unwrap()[&board_path];
+    assert_eq!(board_doc2["format"], crate::persistence::STALE_IMPEDANCE_BOARD_FORMAT);
+}

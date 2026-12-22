@@ -187,17 +187,26 @@ existing copper nor calculate impedance or qualify a design.
 For a board-stack forward trial, `pcb.calculate_impedance` and
 `pcb.estimate_impedance` include `impedance.profile_bindings` when a declared
 signal layer, width and gap match. Each entry gives the profile UUID (`profile`),
-`target` and a `stale` boolean. This links the trial to the current board revision;
-it does not prove that a routed net belongs to a class or qualify the profile.
-Explicit cross sections and inverse solves do not match board geometry this way.
+`target`, `profile_stale` (the stored profile declaration's staleness, never marking
+the fresh calculation itself stale), and when the row carries a bound `calculation`,
+its `bound_calculation_status` and `bound_calculation_current` flag against the
+current stackup. This links the trial to the current board revision; it does not
+prove that a routed net belongs to a class or qualify the profile. Explicit cross
+sections and inverse solves do not match board geometry this way.
 
-Setup preview lists `changes.stale_impedance_profiles`. Changing a stratum
-marks profiles with signal rows stale because profiles do not pin a reference
-span. A solder mask change affects only rows on that surface. Changing a
-profile's target or layer declarations also marks it stale. Review `status: "stale"`
-in inspection, the profile editor or applied route rules. Omit this read-only
-field from edits. The warning survives resubmission; undo the change or replace
-the reviewed profile with a new identity. Routing still uses declared dimensions.
+Setup preview lists `changes.stale_impedance_profiles`. Changing relevant stackup
+inputs (stratum order/identity, copper finished thickness/tolerance/basis,
+dielectric thickness/tolerance/material/construction, or referenced material
+dielectric reports) marks profiles with signal rows stale; copper `role` and
+`base_copper` edits do not. A solder mask change affects only rows on that
+surface. Changing a profile's target without updating its layer declarations or
+reviewing it also marks it stale; target-only profiles without signal rows are
+never marked stale. Review `status: "stale"` in inspection, the profile editor or
+applied route rules, and omit read-only `status` and `calculation.stack_fingerprint`
+from edits. Updating a profile's layer rows or passing its UUID in
+`review_profiles` (or checking "Mark reviewed for current stack" in the editor)
+clears `status: "stale"` and refreshes any bound calculation's stack fingerprint
+under the same UUID. Routing still uses declared dimensions.
 
 
 ## Test-point marks

@@ -30256,6 +30256,64 @@
                       "items": {
                         "additionalProperties": false,
                         "properties": {
+                          "calculation": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "method": {
+                                "maxLength": 120,
+                                "minLength": 1,
+                                "not": {
+                                  "pattern": "[\\u0000-\\u001F\\u007F-\\u009F]"
+                                },
+                                "pattern": "^[^\\u0000-\\u0020\\u007F-\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000](?:[\\s\\S]*[^\\u0000-\\u0020\\u007F-\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000])?$",
+                                "type": "string"
+                              },
+                              "reference_layers": {
+                                "items": {
+                                  "format": "uuid",
+                                  "not": {
+                                    "const": "00000000-0000-0000-0000-000000000000"
+                                  },
+                                  "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
+                                  "type": "string"
+                                },
+                                "maxItems": 2,
+                                "minItems": 1,
+                                "type": "array"
+                              },
+                              "status": {
+                                "enum": [
+                                  "estimated",
+                                  "qualified",
+                                  "external",
+                                  "missing_input",
+                                  "unsupported"
+                                ],
+                                "type": "string"
+                              },
+                              "topology": {
+                                "enum": [
+                                  "surface_microstrip",
+                                  "embedded_microstrip",
+                                  "symmetric_stripline",
+                                  "asymmetric_stripline"
+                                ],
+                                "type": "string"
+                              },
+                              "z0_milliohm": {
+                                "maximum": 4294967295,
+                                "minimum": 1,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "status",
+                              "method",
+                              "topology",
+                              "reference_layers"
+                            ],
+                            "type": "object"
+                          },
                           "dimensions": {
                             "additionalProperties": false,
                             "properties": {
@@ -30360,6 +30418,62 @@
                       "items": {
                         "additionalProperties": false,
                         "properties": {
+                          "calculation": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "method": {
+                                "maxLength": 120,
+                                "minLength": 1,
+                                "not": {
+                                  "pattern": "[\\u0000-\\u001F\\u007F-\\u009F]"
+                                },
+                                "pattern": "^[^\\u0000-\\u0020\\u007F-\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000](?:[\\s\\S]*[^\\u0000-\\u0020\\u007F-\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000])?$",
+                                "type": "string"
+                              },
+                              "reference_layers": {
+                                "items": {
+                                  "format": "uuid",
+                                  "not": {
+                                    "const": "00000000-0000-0000-0000-000000000000"
+                                  },
+                                  "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
+                                  "type": "string"
+                                },
+                                "maxItems": 2,
+                                "minItems": 1,
+                                "type": "array"
+                              },
+                              "status": {
+                                "enum": [
+                                  "estimated",
+                                  "qualified",
+                                  "external",
+                                  "missing_input",
+                                  "unsupported"
+                                ],
+                                "type": "string"
+                              },
+                              "topology": {
+                                "enum": [
+                                  "edge_coupled_microstrip",
+                                  "edge_coupled_stripline"
+                                ],
+                                "type": "string"
+                              },
+                              "zdiff_milliohm": {
+                                "maximum": 4294967295,
+                                "minimum": 1,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "status",
+                              "method",
+                              "topology",
+                              "reference_layers"
+                            ],
+                            "type": "object"
+                          },
                           "dimensions": {
                             "additionalProperties": false,
                             "properties": {
@@ -30444,6 +30558,20 @@
             },
             "maxItems": 64,
             "type": "array"
+          },
+          "review_profiles": {
+            "items": {
+              "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
+              "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
+              "type": "string"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
           }
         },
         "required": [

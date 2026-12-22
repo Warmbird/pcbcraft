@@ -447,6 +447,7 @@ enum ParamKind {
     TransformSelection,
     BoardSetup,
     ImpedanceProfiles,
+    ImpedanceProfileReviewIds,
     SilkscreenSettings,
     ZoneOptions,
     ZonePoints,
@@ -1254,6 +1255,7 @@ impl ParamKind {
             Self::ParameterValue => json!({"type":["string","null"], "maxLength":parameters::MAX_VALUE_LEN}),
             Self::ParameterText => json!({"type":"string", "maxLength":parameters::MAX_TEXT_LEN}),
             Self::ImpedanceProfiles => board::impedance::schema(),
+            Self::ImpedanceProfileReviewIds => board::impedance::review_profiles_schema(),
             Self::BoardSetup => board::setup::BoardSetup::schema(),
             Self::SilkscreenSettings => json!({"type":"object","properties": {
                 "text_height_nm":{"type":"integer","minimum":1,"maximum":10_000_000},
@@ -2443,7 +2445,7 @@ impl ParamKind {
             {
                 Ok(())
             }
-            Self::ImpedanceProfiles if value.is_array() => Ok(()),
+            Self::ImpedanceProfiles | Self::ImpedanceProfileReviewIds if value.is_array() => Ok(()),
             Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings if value.is_object() => Ok(()),
             Self::CopperLayers if value.as_u64().is_some_and(|n| (2..=64).contains(&n) && n.is_multiple_of(2)) => Ok(()),
             Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires if value.is_boolean() => Ok(()),
@@ -2582,6 +2584,7 @@ impl ParamKind {
             Self::NetId => Err("must identify a persistent net by UUID"),
             Self::NetTarget => Err("must identify a terminal, net label or hierarchical port"),
             Self::ImpedanceProfiles => Err("must contain an impedance profile array"),
+            Self::ImpedanceProfileReviewIds => Err("must contain an array of reviewed impedance profile UUIDs"),
             Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings => Err("must contain a settings object"),
             Self::CopperLayers => Err("must select an even copper-layer count from 2 through 64"),
             Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires => Err("must be a boolean"),
@@ -4999,6 +5002,12 @@ const CATALOG: &[Command] = &[
                 name: "profiles",
                 summary: "Complete profile catalog; an empty array clears it",
                 kind: ParamKind::ImpedanceProfiles,
+            },
+            Param {
+                required: false,
+                name: "review_profiles",
+                summary: "Profile UUIDs reviewed against the current stackup to clear stale status",
+                kind: ParamKind::ImpedanceProfileReviewIds,
             },
             Param { required: false, name: "dry_run", summary: "Validate and report changes without applying them", kind: ParamKind::Flag },
             EXPECTED_REVISION,

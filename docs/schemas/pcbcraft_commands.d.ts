@@ -5068,6 +5068,13 @@ export interface CommandSignatures {
       "classes"?: Array<string>;
       "id": string;
       "layers": Array<{
+        "calculation"?: {
+          "method": string;
+          "reference_layers": Array<string>;
+          "status": ("estimated" | "qualified" | "external" | "missing_input" | "unsupported");
+          "topology": ("surface_microstrip" | "embedded_microstrip" | "symmetric_stripline" | "asymmetric_stripline");
+          "z0_milliohm"?: number;
+        };
         "dimensions"?: {
           "width_nm": number;
         };
@@ -5083,6 +5090,13 @@ export interface CommandSignatures {
       "classes"?: Array<string>;
       "id": string;
       "layers": Array<{
+        "calculation"?: {
+          "method": string;
+          "reference_layers": Array<string>;
+          "status": ("estimated" | "qualified" | "external" | "missing_input" | "unsupported");
+          "topology": ("edge_coupled_microstrip" | "edge_coupled_stripline");
+          "zdiff_milliohm"?: number;
+        };
         "dimensions"?: {
           "gap_nm": number;
           "width_nm": number;
@@ -5096,6 +5110,7 @@ export interface CommandSignatures {
         "tolerance_milliohm": number;
       };
     })>;
+    "review_profiles"?: Array<string>;
   }): unknown;
   "pcb.set_outline_dimension"(options: {
     "anchor"?: ("start" | "end");

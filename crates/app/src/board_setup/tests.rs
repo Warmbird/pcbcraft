@@ -104,8 +104,18 @@ fn profile_editor_preserves_stale_warning_when_renaming() {
     click(&mut h, "Apply profiles");
     h.run();
     let profile = &h.state().session.project().unwrap().impedance_profiles()[0];
+    let original_id = profile.id;
     assert_eq!(profile.name, "Updated target");
     assert!(profile.is_stale());
+
+    // Marking the stale profile reviewed in the editor clears stale status under the same UUID.
+    crate::tests::click_ribbon(&mut h, "Impedance Profiles", "Board", "Impedance Profiles");
+    click(&mut h, "Mark reviewed for current stack");
+    click(&mut h, "Apply profiles");
+    h.run();
+    let reviewed = &h.state().session.project().unwrap().impedance_profiles()[0];
+    assert_eq!(reviewed.id, original_id);
+    assert!(!reviewed.is_stale());
 }
 
 /// Modal entry refuses to overwrite an active dialog or open from a non-board view, and
