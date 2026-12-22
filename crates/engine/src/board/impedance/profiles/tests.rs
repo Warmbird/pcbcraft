@@ -210,17 +210,15 @@ fn bound_calculation_tracks_stack_fingerprint_and_relevant_stack_edits() {
         "topology":"surface_microstrip","mode":"forward","width_nm":150000});
     let calc_report = s.execute(super::super::CALCULATE_IMPEDANCE, &trial).unwrap();
     let status = calc_report["impedance"]["status"].clone();
-    let method = calc_report["impedance"]["method"].clone();
-    let z0 = calc_report["impedance"]["z0_milliohm"].clone();
-
+    let method = calc_report["impedance"]["method"]["name"].clone();
     let mut bound_calc = json!({
         "status": status,
         "method": method,
         "topology": "surface_microstrip",
         "reference_layers": [copper[1]]
     });
-    if let Some(val) = z0.as_u64() {
-        bound_calc["z0_milliohm"] = json!(val);
+    if let Some(z0_ohms) = calc_report["impedance"]["estimate"]["z0_ohms"].as_f64() {
+        bound_calc["z0_milliohm"] = json!((z0_ohms * 1000.0).round() as u32);
     }
     records[1]["layers"][1]["calculation"] = bound_calc.clone();
 
@@ -382,7 +380,8 @@ fn command_and_contract_cover_profile_text_uuid_and_integer_tokens() {
         assert_eq!(profile["classes"]["items"]["not"], profile["id"]["not"]);
         let row = &profile["layers"]["items"]["properties"];
         assert_eq!(row["signal"], profile["id"]);
-        assert_eq!(row.as_object().unwrap().len(), 2);
+        assert_eq!(row.as_object().unwrap().len(), 3);
+        assert!(row.get("calculation").is_some());
         let target = &profile["target"]["properties"];
         assert_eq!(target["mode"]["const"], mode);
         let nominal = &target["nominal_milliohm"];
