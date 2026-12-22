@@ -5,6 +5,11 @@
 //! through [`Project::instance_netlist`]: each repeated use reports its own local nets and
 //! component instances, while a shared global net stays one finding across every use.
 
+use super::{
+    undriven_input::{MAX_FINDINGS, MAX_PINS_PER_FINDING},
+    waivers::{self, Screen},
+};
+};
 use crate::{
     Project, SheetTarget,
     instances::{ComponentInstance, Instances},
@@ -130,19 +135,41 @@ struct Candidate<'a, C> {
 }
 
 /// Classify once per net, then materialize only the requested terminals. With an expansion,
+/// The first listed pins that `include` takes, and how many it takes in all.
+fn select<'a>(pins: &BTreeMap<Order, LogicalPin<'a>>, include: impl Fn(ElectricalType) -> bool) -> (usize, Vec<(Order, LogicalPin<'a>)>) {
+    let (mut total, mut selected) = (0, Vec::new());
+    for (&order, &pin) in pins {
+        if include(pin.electrical_type) {
+            total += 1;
+            if selected.len() < MAX_PINS_PER_FINDING {
+                selected.push((order, pin));
+            }
+        }
+    }
+    (total, selected)
+}
+
+/// What a waiver of a net's finding depends on: the names of the net, and every pin on it with its
+/// type. Part references and the order of pins in a symbol are left out.
+fn circuit(names: &[String], pins: &BTreeMap<Order, LogicalPin<'_>>) -> Vec<String> {
+    let mut pins: Vec<String> = pins.values().map(|pin| format!("{}/{} {}", pin.part_id(), pin.pin_number, pin.electrical_type.as_str())).collect();
+    pins.sort();
+    waivers::counted(names, pins)
+}
+
 /// nets and component instances come from its resolved netlist; names, the wired-or-named
 /// scope and drawings still come from the definition net each resolved net was copied from.
 pub(super) fn findings<'a, C, F>(
+pub(super) fn findings<'a, C: Clone, F: Into<waivers::Finding>>(
     project: &'a Project,
     expansion: Option<&Expansion<'a>>,
     rule: &str,
     scope: NetScope,
-    mut classify: impl FnMut(&BTreeMap<Order, LogicalPin<'_>>) -> Option<C>,
+    screen: &mut Screen,
+    classify: impl Fn(&BTreeMap<Order, LogicalPin<'_>>) -> Option<(C, bool)>,
     include: impl Fn(&C, ElectricalType) -> bool,
     build: impl Fn(C, Net) -> F,
-) -> (Vec<F>, usize) {
-    use super::undriven_input::{MAX_FINDINGS, MAX_PINS_PER_FINDING};
-
+) -> (Vec<F>, usize, usize) {
     let electrical = project.borrowed_electrical_connectivity();
     let wired = match scope {
         NetScope::All => None,
@@ -158,16 +185,80 @@ pub(super) fn findings<'a, C, F>(
     }
     let owners: BTreeMap<_, _> = project.all_symbols().map(|symbol| (symbol.ordinal, symbol.component)).collect();
     let mut total_findings = 0;
+    let native = project.occurrence_instances();
+    let mut native_paths = native.occurrence_paths();
+    let sheet_paths: BTreeMap<_, _> =
+        native.sheet_occurrences.iter().filter_map(|record| Some((record.definition, native_paths.remove(&record.id)?))).collect();
+    let path = |pin: &LogicalPin<'_>, sheet: SheetTarget| -> Vec<Uuid> {
+        let found = match (pin.repeat, expansion) {
+            (Some(repeat), Some(expansion)) => {
+                expansion.occurrences.get(&(repeat.part.circuit_use, sheet.id())).and_then(|occurrence| expansion.paths.get(occurrence))
+            }
+            _ => sheet_paths.get(&sheet.id()),
+        };
+        found.cloned().unwrap_or_default()
+    };
+    let locate = |wanted: Vec<Order>| {
+        let mut locations: Locations = wanted.into_iter().map(|order| (order, Vec::new())).collect();
+        for sheet in project.sheets() {
+            let Some(view) = project.for_sheet(sheet.target) else { continue };
+            for symbol in view.symbols() {
+                for (pin, at) in symbol.unit_definition().pins().iter().zip(symbol.pins()) {
+                    let Some(&(_, index, _)) = pins.get(&(symbol.component, pin.number.as_str())) else { continue };
+                    let Some(items) = locations.get_mut(&(symbol.component, index)) else { continue };
+                    let appearance = no_connect::Appearance { sheet: sheet.target, symbol: symbol.id(), at };
+                    items.push((sheet.target, symbol.ordinal, appearance));
+                }
+            }
+        }
+        for items in locations.values_mut() {
+            items.sort_by_key(|(sheet, symbol, _)| (sheet.id(), *symbol));
+        }
+        locations
+    };
+    let describe = |selected: Vec<(Order, LogicalPin<'_>)>, locations: &Locations| -> Vec<NetPin> {
+        selected
+                .into_iter()
+                .map(|(order, pin)| {
+                    let drawn = locations.get(&(pin.part.ordinal, order.1)).into_iter().flatten();
+                    let appearances = drawn
+                        .map(|(_, _, appearance)| PinAppearance {
+                            sheet: appearance.sheet,
+                            symbol: appearance.symbol.clone(),
+                            at: appearance.at,
+                            occurrence: path(&pin, appearance.sheet),
+                        })
+                        .collect();
+                    NetPin {
+                        target: no_connect::Target { part: pin.part_id(), terminal: pin.pin_number.to_owned() },
+                        reference: pin.reference().to_owned(),
+                        electrical_type: pin.electrical_type,
+                        appearances,
+                    }
+                })
+                .collect();
+    };
+    let (mut total_findings, mut total_errors) = (0, 0);
     let mut ranked: BTreeMap<(Order, String, usize), Candidate<'a, C>> = BTreeMap::new();
     let mut consider = |position: usize, graph: usize, id: Option<Uuid>, logical_pins: BTreeMap<Order, LogicalPin<'a>>| {
-        let Some(class) = classify(&logical_pins) else { return };
-        let mut entries = logical_pins.iter().filter(|(_, pin)| include(&class, pin.electrical_type)).peekable();
-        let Some(&(&first_order, first_pin)) = entries.peek() else { return };
+        let Some((class, error)) = classify(&logical_pins) else { return };
+        let Some((&first_order, first_pin)) = logical_pins.iter().find(|(_, pin)| include(&class, pin.electrical_type)) else { return };
         let key = match id {
             Some(id) => format!("{rule}/net/{id}"),
             None => format!("{rule}/{}/{}", first_pin.part_id(), first_pin.pin_number),
         };
+        let names = electrical.net_names(graph);
+        let waived = || -> waivers::Finding {
+            let (total, selected) = select(&logical_pins, |kind| include(&class, kind));
+            let locations = locate(selected.iter().map(|(order, pin)| (pin.part.ordinal, order.1)).collect());
+            let pins = describe(selected, &locations);
+            build(class.clone(), Net { key: key.clone(), id, name: electrical.net_name(graph), names: names.to_vec(), pins, total }).into()
+        };
+        if screen.covers(&key, None, || circuit(names, &logical_pins), waived) {
+            return;
+        }
         total_findings += 1;
+        total_errors += usize::from(error);
         // The net position preserves the old stable sort's tie break. Keep only borrowed
         // pin data while a later net can still displace the last candidate.
         let rank = (first_order, key, position);
@@ -177,9 +268,7 @@ pub(super) fn findings<'a, C, F>(
             }
             ranked.pop_last();
         }
-        let total = entries.count();
-        let selected =
-            logical_pins.into_iter().filter(|(_, pin)| include(&class, pin.electrical_type)).take(MAX_PINS_PER_FINDING).collect::<Vec<_>>();
+        let (total, selected) = select(&logical_pins, |kind| include(&class, kind));
         ranked.insert(rank, Candidate { class, total, selected, graph, id });
     };
     // Shared contacts alone form a net, but no_connect still treats them as unwired.
@@ -241,65 +330,14 @@ pub(super) fn findings<'a, C, F>(
         }
     }
 
-    // Drawings belong to the definition pin; a repeated use reuses them in its own occurrence.
-    let mut locations: BTreeMap<Order, Vec<(SheetTarget, u64, no_connect::Appearance)>> = BTreeMap::new();
-    for candidate in ranked.values() {
-        for (order, pin) in &candidate.selected {
-            locations.entry((pin.part.ordinal, order.1)).or_default();
-        }
-    }
-    for sheet in project.sheets() {
-        let Some(view) = project.for_sheet(sheet.target) else { continue };
-        for symbol in view.symbols() {
-            for (pin, at) in symbol.unit_definition().pins().iter().zip(symbol.pins()) {
-                let Some(&(_, index, _)) = pins.get(&(symbol.component, pin.number.as_str())) else { continue };
-                let Some(items) = locations.get_mut(&(symbol.component, index)) else { continue };
-                let appearance = no_connect::Appearance { sheet: sheet.target, symbol: symbol.id(), at };
-                items.push((sheet.target, symbol.ordinal, appearance));
-            }
-        }
-    }
-    for items in locations.values_mut() {
-        items.sort_by_key(|(sheet, symbol, _)| (sheet.id(), *symbol));
-    }
-    let native = project.occurrence_instances();
-    let mut native_paths = native.occurrence_paths();
-    let sheet_paths: BTreeMap<_, _> =
-        native.sheet_occurrences.iter().filter_map(|record| Some((record.definition, native_paths.remove(&record.id)?))).collect();
-    let path = |pin: &LogicalPin<'_>, sheet: SheetTarget| -> Vec<Uuid> {
-        let found = match (pin.repeat, expansion) {
-            (Some(repeat), Some(expansion)) => {
-                expansion.occurrences.get(&(repeat.part.circuit_use, sheet.id())).and_then(|occurrence| expansion.paths.get(occurrence))
-            }
-            _ => sheet_paths.get(&sheet.id()),
-        };
-        found.cloned().unwrap_or_default()
-    };
 
+    // Drawings belong to the definition pin; a repeated use reuses them in its own occurrence.
+    let locations = locate(ranked.values().flat_map(|c| c.selected.iter().map(|(order, pin)| (pin.part.ordinal, order.1))).collect());
     let mut findings = Vec::with_capacity(ranked.len());
     for ((_, key, _), Candidate { class, total, selected, graph, id }) in ranked {
-        let pins = selected
-            .into_iter()
-            .map(|(order, pin)| {
-                let drawn = locations.get(&(pin.part.ordinal, order.1)).into_iter().flatten();
-                let appearances = drawn
-                    .map(|(_, _, appearance)| PinAppearance {
-                        sheet: appearance.sheet,
-                        symbol: appearance.symbol.clone(),
-                        at: appearance.at,
-                        occurrence: path(&pin, appearance.sheet),
-                    })
-                    .collect();
-                NetPin {
-                    target: no_connect::Target { part: pin.part_id(), terminal: pin.pin_number.to_owned() },
-                    reference: pin.reference().to_owned(),
-                    electrical_type: pin.electrical_type,
-                    appearances,
-                }
-            })
-            .collect();
+        let pins = describe(selected, &locations);
         let net = Net { key, id, name: electrical.net_name(graph), names: electrical.net_names(graph).to_vec(), pins, total };
         findings.push(build(class, net));
     }
-    (findings, total_findings)
+    (findings, total_findings, total_errors)
 }

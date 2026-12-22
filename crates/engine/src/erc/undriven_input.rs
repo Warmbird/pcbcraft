@@ -12,7 +12,7 @@
 //! Each listed drawing names its sheet occurrence path, root first. [`check_instances`] evaluates
 //! an expanded channel model: every repeated use reports its own local nets.
 
-use super::net_pins::Expansion;
+use super::{net_pins::Expansion, waivers::Screen};
 use crate::{Project, instances::Instances, schematic::ElectricalType};
 use serde::Serialize;
 
@@ -69,7 +69,12 @@ pub struct Report {
 
 /// Evaluate the undriven-input rule over hierarchy-resolved connectivity without editing the project.
 pub fn check(project: &Project, revision: u64) -> Report {
-    evaluate(project, None, revision)
+    screen(project, revision, &mut Screen::default())
+}
+
+/// The same check, leaving out the findings `screen` covers.
+pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> Report {
+    evaluate(project, None, revision, screen)
 }
 
 /// Evaluate the rule over an expanded channel model from [`Project::repeat_sheet`], resolved
@@ -78,16 +83,18 @@ pub fn check(project: &Project, revision: u64) -> Report {
 /// gives the same report as [`check`]. Fails when the records do not match the drawing.
 pub fn check_instances(project: &Project, records: &Instances, revision: u64) -> Result<Report, String> {
     let expansion = Expansion::resolve(project, records)?;
-    Ok(evaluate(project, expansion.as_ref(), revision))
+    Ok(evaluate(project, expansion.as_ref(), revision, &mut Screen::default()))
 }
 
-fn evaluate(project: &Project, expansion: Option<&Expansion<'_>>, revision: u64) -> Report {
-    let (findings, total_findings) = super::net_pins::findings(
+fn evaluate(project: &Project, expansion: Option<&Expansion<'_>>, revision: u64, screen: &mut Screen) -> Report {
+    // Every finding is a warning.
+    let (findings, total_findings, _) = super::net_pins::findings(
         project,
         expansion,
         RULE_ID,
         super::net_pins::NetScope::WiredOrNamed,
-        |pins| (!pins.values().any(|pin| is_driver(pin.electrical_type))).then_some(()),
+        screen,
+        |pins| (!pins.values().any(|pin| is_driver(pin.electrical_type))).then_some(((), false)),
         |(), kind| is_receiver(kind),
         |(), net| Finding {
             key: net.key,

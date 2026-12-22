@@ -9,19 +9,31 @@
 //! `schematic.check_no_connects` response stay as they were. The second rule checks bus
 //! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
 //! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
+//! The fourth reports nets with input pins but no driver ([`undriven_input::check`]), and the fifth
+//! nets whose drivers conflict ([`multiply_driven::check`]). The sixth checks per-net pin-type and
+//! hierarchical-interface conflicts ([`Project::check_pin_conflicts`]). The seventh compares part
+//! voltage ratings with declared net voltages ([`voltage_rating::check`]). The eighth compares
+//! the signed DC potentials of polarized capacitor terminals ([`capacitor_polarity`]).
+//! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
+//! `schematic.check_no_connects` ignores waivers and still reports them.
 
 use crate::{CommandError, Project, Session, buses, no_connect};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use waivers::{Screen, StaleWaiver, Waived};
 
 pub mod boundary_direction;
-pub mod child_sheet_names;
+mod budget;
+pub mod capacitor_polarity;
 pub mod conflict_table;
 pub mod hierarchy_pairing;
 pub mod multiply_driven;
 mod net_pins;
+pub mod pin_conflict;
 pub mod undriven_input;
+pub mod voltage_rating;
+pub mod waivers;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -35,13 +47,19 @@ pub struct Rule {
     pub id: &'static str,
     /// Plain label for reports and the editor.
     pub title: &'static str,
-    evaluate: fn(&Project, u64) -> RuleResult,
+    evaluate: fn(&Project, u64, &mut Screen) -> RuleResult,
 }
 
 impl Rule {
-    /// Evaluate only this rule on `project`, stamped with `revision`. Read-only.
+    /// Evaluate only this rule on `project`, stamped with `revision`, with every finding counted,
+    /// waived or not. Read-only.
     pub fn evaluate(&self, project: &Project, revision: u64) -> RuleResult {
-        (self.evaluate)(project, revision)
+        self.screened(project, revision, &mut Screen::default())
+    }
+
+    /// Evaluate this rule, leaving out the findings `screen` covers. Read-only.
+    pub(crate) fn screened(&self, project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+        (self.evaluate)(project, revision, screen)
     }
 }
 
@@ -55,21 +73,37 @@ pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", evaluate
 /// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
 pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", evaluate: hierarchy_pairing_rule };
 
+/// The per-net pin-type and hierarchical-interface conflict rule.
+pub const PIN_CONFLICT: Rule = Rule { id: pin_conflict::RULE_ID, title: "Pin-type and interface conflicts", evaluate: pin_conflict_rule };
+
 /// Warn once per resolved net containing inputs but no driver.
 pub const UNDRIVEN_INPUT: Rule = Rule { id: undriven_input::RULE_ID, title: "Undriven input nets", evaluate: undriven_input_rule };
 
 /// Report conflicting physical drivers once per resolved net.
 pub const MULTIPLY_DRIVEN: Rule = Rule { id: multiply_driven::RULE_ID, title: "Conflicting drivers", evaluate: multiply_driven_rule };
 
+/// The voltage rating rule: parts whose declared voltage is over the usable share of their rating.
+pub const VOLTAGE_RATING: Rule = Rule { id: "voltage_rating", title: "Voltage ratings", evaluate: voltage_rating_rule };
+
+/// Polarized capacitors with their positive terminal at the lower DC potential.
+pub const CAPACITOR_POLARITY: Rule = Rule { id: capacitor_polarity::RULE_ID, title: "Capacitor polarity", evaluate: capacitor_polarity::evaluate };
+
 /// The hierarchy boundary direction rule: pins on either side of a sheet boundary against the
 /// boundary's direction, judged through the pin-type conflict table.
 pub const BOUNDARY_DIRECTION: Rule = Rule { id: "boundary_direction", title: "Hierarchy boundary direction", evaluate: boundary_direction_rule };
 
-/// The duplicate child sheet name rule: two child sheets of one parent with the same name.
-pub const CHILD_SHEET_NAMES: Rule = Rule { id: "child_sheet_names", title: "Duplicate child sheet names", evaluate: child_sheet_names_rule };
-
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, BOUNDARY_DIRECTION, CHILD_SHEET_NAMES];
+static RULES: &[Rule] = &[
+    NO_CONNECT,
+    BUS,
+    HIERARCHY_PAIRING,
+    UNDRIVEN_INPUT,
+    MULTIPLY_DRIVEN,
+    PIN_CONFLICT,
+    VOLTAGE_RATING,
+    CAPACITOR_POLARITY,
+    BOUNDARY_DIRECTION,
+];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -77,36 +111,43 @@ pub fn rules() -> &'static [Rule] {
 }
 
 /// Reuse the existing focused evaluator; its report, keys and limits are unchanged.
-fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::NoConnectCheck(project.check_no_connects(revision))
+fn no_connect_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::NoConnectCheck(project.screen_no_connects(revision, screen))
 }
 
 /// Evaluate every sheet's buses and entries; the revision is stamped by the report.
-fn bus_rule(project: &Project, _revision: u64) -> RuleResult {
-    RuleResult::BusCheck(project.check_buses())
+fn bus_rule(project: &Project, _revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::BusCheck(project.check_buses(screen))
 }
 
 /// Report hierarchical labels on sheets without a parent placement across the project.
-fn hierarchy_pairing_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision))
+fn hierarchy_pairing_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::HierarchyPairing(hierarchy_pairing::screen(project, revision, screen))
 }
 
-fn undriven_input_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::UndrivenInputCheck(undriven_input::check(project, revision))
+/// Report nets with an input pin and no driver.
+fn undriven_input_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::UndrivenInputCheck(undriven_input::screen(project, revision, screen))
 }
 
-fn multiply_driven_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::MultiplyDrivenCheck(multiply_driven::check(project, revision))
+/// Report nets whose drivers conflict.
+fn multiply_driven_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::MultiplyDrivenCheck(multiply_driven::screen(project, revision, screen))
+}
+
+/// Evaluate per-net pin-type and hierarchical-interface conflicts against the default table.
+fn pin_conflict_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::PinConflictCheck(project.screen_pin_conflicts(revision, &ConflictTable::defaults(), screen))
+}
+
+/// Compare the parts of every category with a rating rule.
+fn voltage_rating_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::VoltageRating(voltage_rating::screen(project, revision, screen))
 }
 
 /// Evaluate component pins on both sides of every sheet boundary with the default table.
-fn boundary_direction_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::BoundaryDirection(boundary_direction::check(project, revision))
-}
-
-/// Evaluate child sheets that share a name under one parent sheet.
-fn child_sheet_names_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::ChildSheetNames(child_sheet_names::check(project, revision))
+fn boundary_direction_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::BoundaryDirection(boundary_direction::screen(project, revision, screen))
 }
 
 /// The output of one rule, in that rule's existing result shape.
@@ -123,10 +164,14 @@ pub enum RuleResult {
     UndrivenInputCheck(undriven_input::Report),
     /// Conflicting physical drivers.
     MultiplyDrivenCheck(multiply_driven::Report),
+    /// The per-net pin-type and hierarchical-interface conflict report.
+    PinConflictCheck(pin_conflict::Report),
+    /// Parts over their voltage limit, and parts that could not be compared.
+    VoltageRating(voltage_rating::Report),
+    /// Reversed polarized capacitors, and polarized parts that could not be checked.
+    CapacitorPolarity(capacitor_polarity::Report),
     /// Pin conflicts on either side of a sheet boundary.
     BoundaryDirection(boundary_direction::Report),
-    /// Duplicate child sheet name findings.
-    ChildSheetNames(child_sheet_names::Report),
 }
 
 impl RuleResult {
@@ -138,8 +183,10 @@ impl RuleResult {
             Self::HierarchyPairing(report) => report.total_findings,
             Self::UndrivenInputCheck(report) => report.total_findings,
             Self::MultiplyDrivenCheck(report) => report.total_findings,
+            Self::PinConflictCheck(report) => report.total_findings,
+            Self::VoltageRating(report) => report.total_findings,
+            Self::CapacitorPolarity(report) => report.total_findings,
             Self::BoundaryDirection(report) => report.total_findings,
-            Self::ChildSheetNames(report) => report.total_findings,
         }
     }
 
@@ -152,8 +199,10 @@ impl RuleResult {
             Self::HierarchyPairing(report) => report.total_findings,
             Self::UndrivenInputCheck(_) => 0,
             Self::MultiplyDrivenCheck(report) => report.total_errors,
+            Self::PinConflictCheck(report) => report.error_count,
+            Self::VoltageRating(report) => report.total_errors,
+            Self::CapacitorPolarity(report) => report.total_findings,
             Self::BoundaryDirection(report) => report.total_errors,
-            Self::ChildSheetNames(report) => report.total_findings,
         }
     }
 
@@ -165,8 +214,10 @@ impl RuleResult {
             Self::HierarchyPairing(report) => report.truncated,
             Self::UndrivenInputCheck(report) => report.truncated,
             Self::MultiplyDrivenCheck(report) => report.truncated,
+            Self::PinConflictCheck(report) => report.truncated,
+            Self::VoltageRating(report) => report.truncated,
+            Self::CapacitorPolarity(report) => report.truncated,
             Self::BoundaryDirection(report) => report.truncated,
-            Self::ChildSheetNames(report) => report.truncated,
         }
     }
 
@@ -174,12 +225,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::BusCheck(_)
-            | Self::HierarchyPairing(_)
-            | Self::UndrivenInputCheck(_)
-            | Self::MultiplyDrivenCheck(_)
-            | Self::BoundaryDirection(_)
-            | Self::ChildSheetNames(_) => None,
+            _ => None,
         }
     }
 
@@ -187,12 +233,7 @@ impl RuleResult {
     pub fn bus(&self) -> Option<&buses::Report> {
         match self {
             Self::BusCheck(report) => Some(report),
-            Self::NoConnectCheck(_)
-            | Self::HierarchyPairing(_)
-            | Self::UndrivenInputCheck(_)
-            | Self::MultiplyDrivenCheck(_)
-            | Self::BoundaryDirection(_)
-            | Self::ChildSheetNames(_) => None,
+            _ => None,
         }
     }
 
@@ -200,12 +241,7 @@ impl RuleResult {
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         match self {
             Self::HierarchyPairing(report) => Some(report),
-            Self::NoConnectCheck(_)
-            | Self::BusCheck(_)
-            | Self::UndrivenInputCheck(_)
-            | Self::MultiplyDrivenCheck(_)
-            | Self::BoundaryDirection(_)
-            | Self::ChildSheetNames(_) => None,
+            _ => None,
         }
     }
 
@@ -213,12 +249,7 @@ impl RuleResult {
     pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
         match self {
             Self::MultiplyDrivenCheck(report) => Some(report),
-            Self::NoConnectCheck(_)
-            | Self::BusCheck(_)
-            | Self::HierarchyPairing(_)
-            | Self::UndrivenInputCheck(_)
-            | Self::BoundaryDirection(_)
-            | Self::ChildSheetNames(_) => None,
+            _ => None,
         }
     }
 
@@ -226,12 +257,23 @@ impl RuleResult {
     pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
         match self {
             Self::UndrivenInputCheck(report) => Some(report),
-            Self::NoConnectCheck(_)
-            | Self::BusCheck(_)
-            | Self::HierarchyPairing(_)
-            | Self::MultiplyDrivenCheck(_)
-            | Self::BoundaryDirection(_)
-            | Self::ChildSheetNames(_) => None,
+            _ => None,
+        }
+    }
+
+    /// Return the pin-conflict report for this rule only.
+    pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
+        match self {
+            Self::PinConflictCheck(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the voltage rating report, when it is that rule's result.
+    pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
+        match self {
+            Self::VoltageRating(report) => Some(report),
+            _ => None,
         }
     }
 
@@ -239,25 +281,7 @@ impl RuleResult {
     pub fn boundary_direction(&self) -> Option<&boundary_direction::Report> {
         match self {
             Self::BoundaryDirection(report) => Some(report),
-            Self::NoConnectCheck(_)
-            | Self::BusCheck(_)
-            | Self::HierarchyPairing(_)
-            | Self::UndrivenInputCheck(_)
-            | Self::MultiplyDrivenCheck(_)
-            | Self::ChildSheetNames(_) => None,
-        }
-    }
-
-    /// This result as the duplicate child sheet name report, when it is that rule's result.
-    pub fn child_sheet_names(&self) -> Option<&child_sheet_names::Report> {
-        match self {
-            Self::ChildSheetNames(report) => Some(report),
-            Self::NoConnectCheck(_)
-            | Self::BusCheck(_)
-            | Self::HierarchyPairing(_)
-            | Self::UndrivenInputCheck(_)
-            | Self::MultiplyDrivenCheck(_)
-            | Self::BoundaryDirection(_) => None,
+            _ => None,
         }
     }
 }
@@ -279,7 +303,17 @@ pub struct Report {
     pub project: uuid::Uuid,
     pub revision: u64,
     pub rules: Vec<RuleRun>,
+    /// Findings that count: those a waiver covers are only in `waived`.
     pub total_findings: usize,
+    /// Accepted findings with their reasons, in rule order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waived: Vec<Waived>,
+    /// Whether `waived` leaves out entries, or places of a pin, to keep the report within one reply.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub waived_truncated: bool,
+    /// Waivers whose finding changed or is gone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_waivers: Vec<StaleWaiver>,
 }
 
 /// Whether a report describes the project as it is now.
@@ -328,28 +362,46 @@ impl Report {
         self.rules.iter().find_map(|run| run.result.undriven_input())
     }
 
+    /// The pin-conflict rule's report.
+    pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
+        self.rules.iter().find_map(|run| run.result.pin_conflict())
+    }
+
+    /// Reversed capacitors and those whose orientation could not be checked.
+    pub fn capacitor_polarity(&self) -> Option<&capacitor_polarity::Report> {
+        self.rules.iter().find_map(|run| match &run.result {
+            RuleResult::CapacitorPolarity(report) => Some(report),
+            _ => None,
+        })
+    }
+
+    /// The voltage rating rule's report, which the schematic findings list navigates.
+    pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
+        self.rules.iter().find_map(|run| run.result.voltage_rating())
+    }
+
     /// The boundary direction rule's report, which the schematic findings list navigates.
     pub fn boundary_direction(&self) -> Option<&boundary_direction::Report> {
         self.rules.iter().find_map(|run| run.result.boundary_direction())
     }
-
-    /// The duplicate child sheet name rule's report, which the schematic findings list navigates.
-    pub fn child_sheet_names(&self) -> Option<&child_sheet_names::Report> {
-        self.rules.iter().find_map(|run| run.result.child_sheet_names())
-    }
 }
 
-/// Evaluate every registered rule on `project`, stamped with `revision`. Read-only.
+/// Evaluate every registered rule on `project`, stamped with `revision`, and apply its waivers.
+/// Read-only.
 pub fn run(project: &Project, revision: u64) -> Report {
+    let mut screen = Screen::new(project.erc_waivers());
     let rules = RULES
         .iter()
         .map(|rule| {
-            let result = rule.evaluate(project, revision);
+            let result = rule.screened(project, revision, &mut screen);
             RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
         })
         .collect::<Vec<_>>();
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
-    Report { project: project.id(), revision, rules, total_findings }
+    let (waived, stale_waivers) = screen.finish();
+    let mut report = Report { project: project.id(), revision, rules, total_findings, waived, waived_truncated: false, stale_waivers };
+    budget::fit(&mut report, budget::MAX_FRAME_BYTES);
+    report
 }
 
 impl Session {
@@ -383,7 +435,7 @@ impl Session {
             Some((report, Status::Stale)) => {
                 json!({"revision": self.revision(), "status": Status::Stale, "report_revision": report.revision, "rerun": RUN})
             }
-            Some((report, Status::Current)) => json!({"revision": self.revision(), "status": Status::Current, "erc_report": report}),
+            Some((report, Status::Current)) => json!(budget::current(&report)),
         })
     }
 }
