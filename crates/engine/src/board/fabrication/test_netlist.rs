@@ -525,7 +525,7 @@ impl BoardView<'_> {
                     [true, true] => Access::Both,
                     [true, false] => Access::Front,
                     [false, true] => Access::Back,
-                    [false, false] => unreachable!(),
+                    [false, false] => continue,
                 },
             };
             let covered = [
