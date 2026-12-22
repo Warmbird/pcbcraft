@@ -1665,7 +1665,6 @@ fn erc_dialog_lists_boundary_direction_findings_and_navigates_to_pin() {
     assert_ne!(h.state().views.active.camera.center(), to_at);
 }
 
-
 /// A run whose only finding a waiver accepts says how many findings were waived instead of
 /// claiming that nothing was found.
 #[test]

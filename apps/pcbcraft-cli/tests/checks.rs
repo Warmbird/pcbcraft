@@ -391,8 +391,7 @@ fn boundary_direction_findings_are_listed_on_the_command_line() {
     )
     .unwrap();
     let main = s.project().unwrap().sheet_target();
-    s.apply(CREATE_CHILD, &json!({"sheet": main.id(), "name": "Power", "x_nm": 50_800_000, "y_nm": 0, "expected_revision": s.revision()}))
-        .unwrap();
+    s.apply(CREATE_CHILD, &json!({"sheet": main.id(), "name": "Power", "x_nm": 50_800_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
     let power = s.project().unwrap().sheets().find(|sheet| sheet.name == "Power").unwrap().target;
     s.apply(
         ADD_LABEL,

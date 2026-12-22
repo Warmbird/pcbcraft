@@ -220,25 +220,25 @@ pub(super) fn findings<'a, C: Clone, F: Into<waivers::Finding>>(
     };
     let describe = |selected: Vec<(Order, LogicalPin<'_>)>, locations: &Locations| -> Vec<NetPin> {
         selected
-                .into_iter()
-                .map(|(order, pin)| {
-                    let drawn = locations.get(&(pin.part.ordinal, order.1)).into_iter().flatten();
-                    let appearances = drawn
-                        .map(|(_, _, appearance)| PinAppearance {
-                            sheet: appearance.sheet,
-                            symbol: appearance.symbol.clone(),
-                            at: appearance.at,
-                            occurrence: path(&pin, appearance.sheet),
-                        })
-                        .collect();
-                    NetPin {
-                        target: no_connect::Target { part: pin.part_id(), terminal: pin.pin_number.to_owned() },
-                        reference: pin.reference().to_owned(),
-                        electrical_type: pin.electrical_type,
-                        appearances,
-                    }
-                })
-                .collect()
+            .into_iter()
+            .map(|(order, pin)| {
+                let drawn = locations.get(&(pin.part.ordinal, order.1)).into_iter().flatten();
+                let appearances = drawn
+                    .map(|(_, _, appearance)| PinAppearance {
+                        sheet: appearance.sheet,
+                        symbol: appearance.symbol.clone(),
+                        at: appearance.at,
+                        occurrence: path(&pin, appearance.sheet),
+                    })
+                    .collect();
+                NetPin {
+                    target: no_connect::Target { part: pin.part_id(), terminal: pin.pin_number.to_owned() },
+                    reference: pin.reference().to_owned(),
+                    electrical_type: pin.electrical_type,
+                    appearances,
+                }
+            })
+            .collect()
     };
     let (mut total_findings, mut total_errors) = (0, 0);
     let mut ranked: BTreeMap<(Order, String, usize), Candidate<'a, C>> = BTreeMap::new();
