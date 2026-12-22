@@ -462,7 +462,8 @@ impl PcbApp {
     fn group_preview(&self, board: Uuid, components: &[String]) -> Result<(std::sync::Arc<Project>, Point), String> {
         let project = self.session.project().ok_or("No project is open.")?;
         let at = |anchor: Point| {
-            let params = json!({"board":board,"components":components,"x_nm":anchor.x_nm,"y_nm":anchor.y_nm,"expected_revision":self.session.revision()});
+            let params =
+                json!({"board":board,"components":components,"x_nm":anchor.x_nm,"y_nm":anchor.y_nm,"expected_revision":self.session.revision()});
             project.editor_command_params(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINTS, &params).into_owned()
         };
         let origin = Point { x_nm: 0, y_nm: 0 };

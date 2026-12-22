@@ -674,11 +674,7 @@ fn a_group_too_wide_for_the_origin_previews_centred_with_the_same_layout() {
     assert_eq!(anchor.x_nm, -505_000_000, "half the 1,010 mm origin span");
     assert!(anchor.y_nm < 0);
     let relative = |project: &Project, anchor: Point| {
-        group
-            .iter()
-            .map(|c| footprint_of(project, c).position)
-            .map(|p| (p.x_nm - anchor.x_nm, p.y_nm - anchor.y_nm))
-            .collect::<Vec<_>>()
+        group.iter().map(|c| footprint_of(project, c).position).map(|p| (p.x_nm - anchor.x_nm, p.y_nm - anchor.y_nm)).collect::<Vec<_>>()
     };
     let centred = session.preview_footprint_placement(&at(anchor.x_nm, anchor.y_nm, session.revision())).unwrap();
     let elsewhere = Point { x_nm: -600_000_000, y_nm: 0 };
