@@ -402,20 +402,69 @@ fn grazing_round_pad_and_track_have_a_neck_even_when_opening_removes_nothing() {
         let top = copper_layers(&s)[0];
         let points = [Point { x_nm: start, y_nm: 5 * MM }, Point { x_nm: 7 * MM, y_nm: 5 * MM }];
         s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":260_000,"points":points,"expected_revision":s.revision()})).unwrap();
-        let params = json!({"min_connection_width_nm":limit});
-        let report = check(&s, params.clone());
-        let necks = findings(&report, "connection_width");
-        assert_eq!(necks.len(), count, "start={start}, limit={limit}: {report:#}");
-        if let Some(neck) = necks.first() {
-            // The common chord is 2 * sqrt(130000² - 120000²), not the 20000 nm overlap.
-            assert_eq!(neck["at"], json!({"x_nm":5_120_000,"y_nm":5_000_000}));
-            assert_eq!(neck["measure"], json!({"value":100_000,"limit":limit,"layer":top}));
-            assert_eq!(neck["items"].as_array().unwrap().len(), 2);
-        }
-        let mut job = s.design_check_job(&params).unwrap();
-        while !job.step(1) {}
-        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+        // The common chord is 2 * sqrt(130000² - 120000²), not the 20000 nm overlap.
+        check_grazing_contact(&s, limit, (count == 1).then_some((5_120_000, 5_000_000, 100_000)));
     }
+}
+
+fn check_grazing_contact(s: &Session, limit: i64, expected: Option<(i64, i64, i64)>) {
+    let params = json!({"min_connection_width_nm":limit});
+    let report = check(s, params.clone());
+    let necks = findings(&report, "connection_width");
+    assert_eq!(necks.len(), usize::from(expected.is_some()), "limit={limit}: {report:#}");
+    if let Some((x, y, width)) = expected {
+        assert_eq!(necks[0]["at"], json!({"x_nm":x,"y_nm":y}));
+        assert_eq!(necks[0]["measure"], json!({"value":width,"limit":limit,"layer":copper_layers(s)[0]}));
+        assert_eq!(necks[0]["items"].as_array().unwrap().len(), 2);
+    }
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(1) {}
+    assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+}
+
+#[test]
+fn grazing_rectangular_pad_corner_and_round_track_end() {
+    // The pad ends at (6, 5.5) mm. Each intersection is sqrt(130000² - 60000²) - 60000 nm
+    // from its corner, so the diagonal throat rounds to 78242 nm.
+    for offset in [60_000, 100_000] {
+        let mut s = contact_board(crate::board::definition::PadShape::Rectangle, MM, 500_000, [[5_500_000, 5_250_000], [15 * MM, 5 * MM]]);
+        let top = copper_layers(&s)[0];
+        let y_nm = 5_500_000 + offset;
+        let points = [Point { x_nm: 6 * MM + offset, y_nm }, Point { x_nm: 7 * MM, y_nm }];
+        s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":260_000,"points":points,"expected_revision":s.revision()})).unwrap();
+        let neck = (offset == 60_000).then_some((5_972_337, 5_472_337, 78_242));
+        check_grazing_contact(&s, 150_000, neck);
+        check_grazing_contact(&s, 78_243, neck);
+        check_grazing_contact(&s, 78_242, None);
+    }
+}
+
+#[test]
+fn grazing_rectangular_pad_corners() {
+    for offset in [430_000, 510_000] {
+        let centers = [[5_250_000; 2], [5_250_000 + offset; 2]];
+        let s = contact_board(crate::board::definition::PadShape::Rectangle, 500_000, 500_000, centers);
+        // 70000 * sqrt(2) nm between the two opposite inside corners.
+        let neck = (offset == 430_000).then_some((5_465_000, 5_465_000, 98_995));
+        check_grazing_contact(&s, 150_000, neck);
+        check_grazing_contact(&s, 98_996, neck);
+        check_grazing_contact(&s, 98_995, None);
+    }
+}
+
+#[test]
+fn grazing_neck_survives_a_wide_return_path() {
+    let mut s = contact_board(crate::board::definition::PadShape::Circle, 260_000, 260_000, [[5 * MM, 5 * MM], [15 * MM, 5 * MM]]);
+    let top = copper_layers(&s)[0];
+    let points = [Point { x_nm: 5_240_000, y_nm: 5 * MM }, Point { x_nm: 7 * MM, y_nm: 5 * MM }];
+    s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":260_000,"points":points,"expected_revision":s.revision()})).unwrap();
+    // Keep the return cap left of the throat. One endpoint of the chord is now
+    // on the hole and one on the outside, with copper joining the shoulders below.
+    let points =
+        [[4_950_000, 5 * MM], [4 * MM, 5 * MM], [4 * MM, 7 * MM], [7 * MM, 7 * MM], [7 * MM, 5 * MM]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":300_000,"points":points,"expected_revision":s.revision()})).unwrap();
+    check_grazing_contact(&s, 150_000, Some((5_120_000, 5_000_000, 100_000)));
+    check_grazing_contact(&s, 100_000, None);
 }
 
 /// A single copper ring pinched to 0.08 mm on one side around an internal cutout is still

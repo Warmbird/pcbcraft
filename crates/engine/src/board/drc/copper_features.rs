@@ -9,7 +9,7 @@
 //!   connects an otherwise-detached pad or via to that body) is a connection narrowing. Its
 //!   exact minimum width is the shortest distance between its opposite free copper walls, and
 //!   its marker sits at the midpoint of that narrowest throat. Grazing joins can survive
-//!   opening intact; look for opposed contacts of separate eroded cores as well.
+//!   opening intact; also check local constrictions between opposing boundary corners.
 //! - An isolated copper island with no part as wide as the sliver limit, or a single-contact
 //!   protruding copper wedge/finger extending further than the sliver limit beyond the opened
 //!   body, is a copper sliver. Normal rectangular (90°), chamfered (135°) and 45° corners
@@ -100,8 +100,6 @@ struct DiffCandidate {
 }
 
 struct OpenedIsland {
-    core: Regions,
-    radius: f64,
     opened: Regions,
     opened_islands: Vec<Regions>,
     diff: Vec<DiffCandidate>,
@@ -486,15 +484,6 @@ async fn inspect_island(
                     publish(found, width_finding(Kind::ConnectionWidth, layer, width, limit, at, items)).await;
                 }
             }
-            for (width, mid) in grazing_necks(island, &result, limit).await {
-                yield_unit().await;
-                if is_duplicate_neck(None, mid, &markers, &reported_regions).await {
-                    continue;
-                }
-                markers.push(mid);
-                let items = items_at(mid, members).await;
-                publish(found, width_finding(Kind::ConnectionWidth, layer, width, limit, point_round(mid), items)).await;
-            }
         }
         if !recover_contacts && sliver == Some(limit) {
             let isolated = opened.is_empty();
@@ -553,15 +542,6 @@ async fn inspect_island(
                         publish(found, width_finding(Kind::ConnectionWidth, layer, width, limit, at, items)).await;
                     }
                 }
-                for (width, mid) in grazing_necks(island, &result, limit).await {
-                    yield_unit().await;
-                    if is_duplicate_neck(None, mid, &markers, &reported_regions).await {
-                        continue;
-                    }
-                    markers.push(mid);
-                    let items = items_at(mid, members).await;
-                    publish(found, width_finding(Kind::ConnectionWidth, layer, width, limit, point_round(mid), items)).await;
-                }
                 while result.diff.pop().is_some() {
                     yield_unit().await;
                 }
@@ -569,6 +549,16 @@ async fn inspect_island(
                     yield_unit().await;
                 }
             }
+        }
+
+        for (width, mid) in grazing_necks(island, limit).await {
+            yield_unit().await;
+            if is_duplicate_neck(None, mid, &markers, &reported_regions).await {
+                continue;
+            }
+            markers.push(mid);
+            let items = items_at(mid, members).await;
+            publish(found, width_finding(Kind::ConnectionWidth, layer, width, limit, point_round(mid), items)).await;
         }
 
         // Sub-nanometre shortfalls (e.g. 149999 nm under 150000 nm) or cores near kernel tolerance
@@ -590,118 +580,88 @@ async fn inspect_island(
     }
 }
 
-/// Two rounded bodies can each survive opening intact even though a disk of
-/// the rule diameter cannot pass between them. At a grazing join, both ends of
-/// the throat are vertices of the original boundary reached by the same two
-/// regrown cores. Test that reach as distance to the cores, without another
-/// Boolean or measuring the thickness of their overlap instead of the throat.
-async fn grazing_necks(island: &Regions, result: &OpenedIsland, limit: i64) -> Vec<(f64, [f64; 2])> {
-    let mut necks = Vec::new();
-    if result.core.region_count() < 2 {
-        return necks;
+/// Original boundary corner with tangents directed along the loop.
+struct Corner {
+    at: [f64; 2],
+    incoming: [f64; 2],
+    outgoing: [f64; 2],
+}
+
+impl Corner {
+    /// Both incident edges recede from the opposite endpoint. Strictness
+    /// excludes the two mouths of a parallel-sided bridge (one neck, not two).
+    fn recedes_from(&self, toward: [f64; 2]) -> bool {
+        dot(self.incoming, toward) > 1e-9 * hypot(self.incoming) && dot(self.outgoing, toward) < -1e-9 * hypot(self.outgoing)
     }
+}
+
+/// Opening can leave a grazing join intact. Erosion also rounds back sharp
+/// corners, and a return path can connect the two shoulders elsewhere. Test
+/// local minima on the original copper instead, including outer-to-hole pairs.
+async fn grazing_necks(island: &Regions, limit: i64) -> Vec<(f64, [f64; 2])> {
+    let mut necks = Vec::new();
     yield_unit().await;
     let Ok(boundaries) = island.boundaries() else { return necks };
-    let mut cores = Vec::new();
-    for core in result.core.islands() {
-        yield_unit().await;
-        if let Some(bounds) = core.bounds_nm() {
-            cores.push((core, bounds));
-        }
-    }
-    let reach = result.radius + 1.0;
-    let mut contacts = BTreeMap::<(usize, usize), Vec<[f64; 2]>>::new();
+    let mut cells = BTreeMap::<(i64, i64), Vec<Corner>>::new();
     for boundary in &boundaries {
         yield_unit().await;
         for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
             yield_unit().await;
-            for edge in GeomEdge::from_boundary_loop(edges) {
+            let mut iter = GeomEdge::from_boundary_loop(edges);
+            let Some(first) = iter.next() else { continue };
+            let mut prev = first;
+            for next in iter.chain(std::iter::once(first)) {
                 yield_unit().await;
-                let vertex = edge.start();
-                let mut touching = Vec::new();
-                for (i, (core, bounds)) in cores.iter().enumerate() {
-                    yield_unit().await;
-                    if !point_in_bounds(vertex, *bounds, reach) || !core.signed_point_margin_nm(vertex).ok().flatten().is_some_and(|d| d <= reach) {
-                        continue;
-                    }
-                    for &j in &touching {
+                let corner = Corner { at: next.start(), incoming: prev.tangent(true), outgoing: next.tangent(false) };
+                prev = next;
+                // A sub-limit chord cannot span more than one cell in either direction.
+                let [x, y] = corner.at.map(|v| (v / limit as f64).floor() as i64);
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
                         yield_unit().await;
-                        contacts.entry((j, i)).or_default().push(vertex);
+                        let Some(others) = cells.get(&(x.saturating_add(dx), y.saturating_add(dy))) else { continue };
+                        for other in others {
+                            yield_unit().await;
+                            if let Some(neck) = grazing_throat(island, &boundaries, &corner, other, limit as f64).await {
+                                necks.push(neck);
+                            }
+                        }
                     }
-                    touching.push(i);
                 }
+                cells.entry((x, y)).or_default().push(corner);
             }
         }
+    }
+    while cells.pop_first().is_some() {
+        yield_unit().await;
     }
     release_boundaries(boundaries).await;
-    while let Some(((left, right), vertices)) = contacts.pop_first() {
-        yield_unit().await;
-        let mut pair_necks: Vec<(f64, [f64; 2])> = Vec::new();
-        for (i, &a) in vertices.iter().enumerate() {
-            yield_unit().await;
-            for &b in &vertices[i + 1..] {
-                yield_unit().await;
-                let width = dist(a, b);
-                if width <= WIDTH_TOL_NM || width + WIDTH_TOL_NM >= limit as f64 {
-                    continue;
-                }
-                let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
-                // Reject chords through air, across corners, or between unrelated
-                // contacts of the same pair. The diameter disk must fit in copper,
-                // the midpoint must lie in both regrown bodies, and the two cores
-                // must sit on opposite sides of the chord.
-                if !island.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| -m + WIDTH_TOL_NM >= width * 0.5) {
-                    continue;
-                }
-                yield_unit().await;
-                if !cores[left].0.signed_point_margin_nm(mid).ok().flatten().is_some_and(|d| d <= reach) {
-                    continue;
-                }
-                yield_unit().await;
-                if !cores[right].0.signed_point_margin_nm(mid).ok().flatten().is_some_and(|d| d <= reach) {
-                    continue;
-                }
-                let normal = [-(b[1] - a[1]) / width, (b[0] - a[0]) / width];
-                let step = (width * 0.05).min(100.0);
-                let pos = [mid[0] + normal[0] * step, mid[1] + normal[1] * step];
-                let neg = [mid[0] - normal[0] * step, mid[1] - normal[1] * step];
-                yield_unit().await;
-                let Some(left_pos) = cores[left].0.signed_point_margin_nm(pos).ok().flatten() else { continue };
-                yield_unit().await;
-                let Some(left_neg) = cores[left].0.signed_point_margin_nm(neg).ok().flatten() else { continue };
-                yield_unit().await;
-                let Some(right_pos) = cores[right].0.signed_point_margin_nm(pos).ok().flatten() else { continue };
-                yield_unit().await;
-                let Some(right_neg) = cores[right].0.signed_point_margin_nm(neg).ok().flatten() else { continue };
-                if (left_pos - left_neg) * (right_pos - right_neg) >= -1e-6 {
-                    continue;
-                }
-                pair_necks.push((width, mid));
-            }
-        }
-        pair_necks.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1[0].total_cmp(&y.1[0])).then_with(|| x.1[1].total_cmp(&y.1[1])));
-        let mut kept: Vec<(f64, [f64; 2])> = Vec::new();
-        for (width, mid) in pair_necks {
-            yield_unit().await;
-            let mut duplicate = false;
-            for &(kw, kmid) in &kept {
-                yield_unit().await;
-                if dist(mid, kmid) <= (width + kw) * 0.5 + CONTACT_TOL_NM {
-                    duplicate = true;
-                    break;
-                }
-            }
-            if duplicate {
-                continue;
-            }
-            kept.push((width, mid));
-            necks.push((width, mid));
-        }
-    }
-    while cores.pop().is_some() {
-        yield_unit().await;
-    }
     necks
+}
+
+async fn grazing_throat(island: &Regions, boundaries: &[Boundary], a: &Corner, b: &Corner, limit: f64) -> Option<(f64, [f64; 2])> {
+    let width = dist(a.at, b.at);
+    if width <= WIDTH_TOL_NM || width + WIDTH_TOL_NM >= limit {
+        return None;
+    }
+    let axis = sub(b.at, a.at).map(|v| v / width);
+    if !a.recedes_from(axis) || !b.recedes_from([-axis[0], -axis[1]]) {
+        return None;
+    }
+    // The diameter disk must be inside copper, not across a gap or a cutout.
+    let mid = [(a.at[0] + b.at[0]) * 0.5, (a.at[1] + b.at[1]) * 0.5];
+    yield_unit().await;
+    if -island.signed_point_margin_nm(mid).ok()?? + WIDTH_TOL_NM < width * 0.5 {
+        return None;
+    }
+    // Require a legal disk reachable through copper on each side of the chord.
+    for dir in [[-axis[1], axis[0]], [axis[1], -axis[0]]] {
+        let probe = ShoulderProbe { end: mid, dir, axis, radius: limit * 0.5, travel: (limit - width) * 0.5 };
+        if !connected_shoulder_fits(island, boundaries, &[], &probe).await {
+            return None;
+        }
+    }
+    Some((width, mid))
 }
 
 async fn is_duplicate_neck(candidate: Option<&Regions>, at: [f64; 2], markers: &[[f64; 2]], reported_regions: &[Regions]) -> bool {
@@ -1539,20 +1499,19 @@ async fn open_and_diff(island: &Regions, radius: i64, retries: i64) -> Option<Op
         yield_unit().await;
         let Ok(core) = island.offset_line_arc(-r) else { continue };
         if core.is_empty() {
-            opened = Some((core, r, Regions::default()));
+            opened = Some(Regions::default());
             break;
         }
         yield_unit().await;
         let Ok(grown) = core.offset_line_arc(r) else { continue };
         yield_unit().await;
         let Ok(clipped) = grown.boolean(island, Operation::Intersection) else { continue };
-        opened = Some((core, r, clipped));
+        opened = Some(clipped);
         break;
     }
-    let (core, radius, opened) = opened?;
-    let radius = radius as f64;
+    let opened = opened?;
     if opened.is_empty() {
-        return Some(OpenedIsland { core, radius, opened, opened_islands: Vec::new(), diff: Vec::new() });
+        return Some(OpenedIsland { opened, opened_islands: Vec::new(), diff: Vec::new() });
     }
     yield_unit().await;
     let diff_region = island.boolean(&opened, Operation::Difference).ok()?;
@@ -1568,7 +1527,7 @@ async fn open_and_diff(island: &Regions, radius: i64, retries: i64) -> Option<Op
         diff.push(DiffCandidate { component });
         yield_unit().await;
     }
-    Some(OpenedIsland { core, radius, opened, opened_islands, diff })
+    Some(OpenedIsland { opened, opened_islands, diff })
 }
 
 /// Directed boundary segment in nanometres (line or circular arc).
@@ -1608,6 +1567,16 @@ impl GeomEdge {
         match self {
             Self::Line(_, b) => b,
             Self::Arc { end, .. } => end,
+        }
+    }
+
+    fn tangent(self, at_end: bool) -> [f64; 2] {
+        match self {
+            Self::Line(a, b) => sub(b, a),
+            Self::Arc { center, sweep, start, end, .. } => {
+                let [x, y] = sub(if at_end { end } else { start }, center);
+                [-y * sweep.signum(), x * sweep.signum()]
+            }
         }
     }
 
