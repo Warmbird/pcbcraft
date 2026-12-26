@@ -94,6 +94,7 @@ impl ProposalDrcReport {
                         | Kind::UnsupportedGeometry
                         | Kind::UnsupportedNetClasses
                         | Kind::NetClassConflict
+                        | Kind::InvalidLimits
                         | Kind::ZoneFillUnavailable
                         | Kind::ZoneNetUnavailable
                         | Kind::ViaNetUnresolved

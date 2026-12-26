@@ -27,7 +27,21 @@ impl FabricationProfile {
 
 impl Effective {
     pub(in crate::board) fn with_profile(mut self, profile: Option<&FabricationProfile>) -> Self {
-        let Some(profile) = profile else { return self };
+        if let Some(profile) = profile {
+            self.apply_profile(profile);
+        }
+        self
+    }
+
+    /// Reject impossible hard bounds before checking geometry, even if the caller
+    /// already supplied floored values. Keep legacy unpinned diagnostics unchanged.
+    pub(in crate::board) fn apply_profile_for_check(&mut self, profile: Option<&FabricationProfile>) -> Result<(), String> {
+        let Some(profile) = profile else { return Ok(()) };
+        self.apply_profile(profile);
+        self.values.validate_limits().map_err(|error| format!("Pinned fabrication profile conflicts with board limits: {error}"))
+    }
+
+    fn apply_profile(&mut self, profile: &FabricationProfile) {
         let mut attribute = |field: &str| {
             let requested = matches!(self.sources.get(field), Some(Source::Request));
             self.sources.insert(field.into(), Source::FabricationProfile { profile: profile.id, revision: profile.revision, requested });
@@ -54,6 +68,5 @@ impl Effective {
             self.hole_spacing.hole_to_hole_nm = Some(minimum);
             attribute("hole_to_hole_nm");
         }
-        self
     }
 }

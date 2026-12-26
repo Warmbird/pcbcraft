@@ -320,11 +320,13 @@ pub enum Kind {
     /// One internal wire-jumper group (or connected set of overlapping jumper groups) of a placed
     /// footprint has pads on distinct intended nets, so the part itself joins those nets.
     JumperNets,
+    /// A pinned profile left incompatible hard limits, so geometry was not checked.
+    InvalidLimits,
 }
 
 impl Kind {
     /// Every kind in report order.
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 40] = [
         Self::ZoneNetUnavailable,
         Self::ZoneDisconnected,
         Self::ThermalSpokes,
@@ -364,6 +366,7 @@ impl Kind {
         Self::DecouplingUnavailable,
         Self::RuleArea,
         Self::JumperNets,
+        Self::InvalidLimits,
     ];
 }
 
@@ -995,6 +998,7 @@ impl BoardView<'_> {
     /// Check this board against `rules`, counting every finding and listing the first
     /// [`MAX_LISTED`] in canonical order (kind, position, items).
     /// The board's saved hole-spacing, solder-mask and parallel-run rules, if any, still apply.
+    /// If a pinned profile leaves impossible limits, the only finding is [`Kind::InvalidLimits`].
     pub fn check_design(self, rules: Rules) -> Report {
         // Callers may pass either authored defaults or already resolved values.
         // Neither is a request override, even when a pin separates them.
@@ -1010,7 +1014,21 @@ impl BoardView<'_> {
             }
         }
         effective.values = rules;
-        self.check_design_resolved(effective.with_profile(profile), Page::default())
+        if let Err(message) = effective.apply_profile_for_check(profile) {
+            let mut found = Findings::with_waivers(Page::default(), self);
+            found.push(Violation {
+                origin: Origin::Standard,
+                kind: Kind::InvalidLimits,
+                message,
+                at: Point { x_nm: 0, y_nm: 0 },
+                items: Vec::new(),
+                clearance: None,
+                nets: Vec::new(),
+                measure: None,
+            });
+            return found.finish(self, effective, None);
+        }
+        self.check_design_resolved(effective, Page::default())
     }
 
     /// Clearance findings of routed copper, pads and openings that involve an object for which

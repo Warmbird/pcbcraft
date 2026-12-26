@@ -103,7 +103,11 @@ Each entry names the `properties` and gives a `message`. For example, a via
 minimum above its maximum leaves both unresolved. Conflicting preferences
 are unresolved too, but a preference outside a hard limit leaves the hard
 limit in force. An unresolved dimension has a null `winner` and retains its
-`level`. With no match, both are null and both lists are empty.
+`level`. With no match, `level` and `winner` are null. With a pin, a board
+fallback can still conflict with an effective bound. For example, a 0.25 mm
+preferred width is unresolved under a 0.30 mm fabrication minimum. The
+minimum remains in force. The resolver checks preferred via diameter and
+drill together and does not list board defaults as authored contributors.
 
 If a [pinned fabrication minimum](../formats/fabrication-profiles.md#pinned-minima-in-design-checks)
 raises the winning value (or the board default when no rule matches), `effective.value_nm`

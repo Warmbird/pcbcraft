@@ -175,8 +175,13 @@ fn resolve_groups<'a>(
             groups.iter().filter_map(|(&property, rules)| combine(rules).map(|rule| (property, rule.value_nm))).collect();
         if let Some(profile) = profile {
             if let Some(base) = base {
-                for property in super::RULE_KINDS.into_iter().filter(|property| !property.is_preference()) {
-                    values.entry(property).or_insert_with(|| property.value(base));
+                // Preference queries must check the actual fallback, including the other
+                // half of a via pair. An ambiguous scoped preference is not a fallback.
+                // Hard-limit queries need no additional routing preferences.
+                for property in super::RULE_KINDS {
+                    if !groups.contains_key(&property) && (kind.is_preference() || !property.is_preference()) {
+                        values.insert(property, property.value(base));
+                    }
                 }
             }
             for property in super::RULE_KINDS {

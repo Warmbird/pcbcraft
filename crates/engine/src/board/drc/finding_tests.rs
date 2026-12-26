@@ -303,6 +303,8 @@ fn fixtures() -> Vec<Report> {
         json!({"min_mask_sliver_nm":100_000,"hole_to_hole_nm":500_000,"hole_to_copper_nm":500_000}),
     ));
     // Intentionally missing class: do not ask persistence to save this invalid snapshot.
+    let pinned = super::tests::pinned_via_floor_board();
+    reports.push(view(&pinned).check_design(Rules { max_via_diameter_nm: 600_000, ..Rules::default() }));
     let parallel = super::parallel_tests::report_board();
     reports.push(view(&parallel).check_design(Rules::default()));
     let mut tied = routed_fixture();

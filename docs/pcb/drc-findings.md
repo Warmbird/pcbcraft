@@ -20,9 +20,10 @@ For a `rule_source` of `sources`, look up `design_check.sources[rule_id]`:
 `builtin`, `board` (with its `rule` UUID), `fabrication_profile` (with its
 `profile` UUID, `revision`, and `requested` boolean when a pinned fabrication
 profile raises a minimum), or `request`. The corresponding values
-live in `rules`, `hole_spacing` or `solder_mask`. When a pinned profile raises
-any saved board default, `profile_differences` lists one advisory line per
-looser board default (omitted when empty). A request can have the same
+live in `rules`, `hole_spacing` or `solder_mask`. For the [mapped copper, via
+and hole limits](../formats/fabrication-profiles.md#pinned-minima-in-design-checks),
+`profile_differences` lists one advisory line per looser board default
+(omitted when empty). A request can have the same
 value as the board. Use the source, not value equality, to distinguish those two.
 
 - `class_rules`: the effective limit differs from the baseline. For each copper
@@ -72,10 +73,16 @@ Other implicit checks have no numeric pair:
 | --- | --- |
 | `zone_net_unavailable`, `zone_disconnected`, `zone_fill_unavailable`, `zone_fabrication` | `zone_net_resolution`, `zone_pad_connectivity`, `zone_fill_completion`, `zone_fabrication` |
 | `net_class_conflict`, `via_net_unresolved`, `unsupported_net_classes`, `unsupported_geometry` | `class_consistency`, `via_net_resolution`, `class_resolution`, `geometry_support` |
+| `invalid_limits` (direct board API only) | `board_limit_consistency` |
 | `short`, `unconnected`, `unconnected_unavailable` | `island_net_consistency`, `net_connectivity`, `connectivity_availability` |
 | `no_outline`, `ambiguous_outline`, `outside_board`, `courtyard_overlap` | `outline_presence`, `outline_nesting`, `board_containment`, `courtyard_separation` |
 | `silkscreen_unavailable`, `solder_mask_bridge`, `mask_sliver_unavailable` | `silkscreen_availability`, `mask_net_separation`, `sliver_availability` |
 | `decoupling_unavailable`, `rule_area`, `jumper_nets` | `decoupling_availability`, `rule_area_restriction`, `jumper_net_consistency` |
+
+If a pinned minimum makes the hard limits incompatible, `pcb.check_design`
+and session checks reject the request with `InvalidParams`. The infallible
+Rust `BoardView::check_design` instead returns just `invalid_limits`.
+Neither path checks geometry against contradictory bounds.
 
 Pass an eligible finding back unchanged to [waive a finding](waivers.md). The
 waiver input schema is not the output schema: incomplete checks are not eligible,

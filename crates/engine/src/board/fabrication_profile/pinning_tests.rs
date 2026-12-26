@@ -166,6 +166,71 @@ fn pinned_minimum_preserves_authored_winner_and_round_trips_with_rules() {
 }
 
 #[test]
+fn pinned_floors_check_fallback_preferences_without_inventing_contributors() {
+    use crate::{design_rules::Mode, net_classes::Property::*};
+
+    let (mut session, board) = project_with_board();
+    let id = Uuid::from_u128(0xfab6);
+    let original = board_view(&session).base_rules();
+    for (revision, width, ring) in [(1, 300_000, 160_000), (2, 250_000, 150_000)] {
+        let mut profile = sample_profile_json(id, revision, "Routing", width);
+        profile["constraints"]["holes"]["min_annular_ring_nm"] = json!(ring);
+        set_profile(&mut session, id, profile).unwrap();
+        pin_profile(&mut session, board, json!({"profile":id,"revision":revision})).unwrap();
+        let project = session.project().unwrap();
+        for mode in [Mode::Live, Mode::Full] {
+            let minimum = project.resolve_design_limit(board, None, MinTrackWidthNm, mode).unwrap();
+            assert_eq!(minimum.value_nm, Some(width));
+            assert_eq!(minimum.profile.unwrap().revision, revision);
+            // The default 600/300 um via leaves 150 um of ring. Neither preferred
+            // dimension alone conflicts with the minimum drill or maximum diameter.
+            for (kind, value) in [(PreferredTrackWidthNm, 250_000), (PreferredViaDiameterNm, 600_000), (PreferredViaDrillNm, 300_000)] {
+                let pref = project.resolve_design_limit(board, None, kind, mode).unwrap();
+                assert!(pref.resolution.winner.is_none());
+                assert!(pref.resolution.contributors.is_empty());
+                assert!(pref.profile.is_none());
+                if revision == 1 {
+                    assert_eq!(pref.value_nm, None);
+                    assert_eq!(pref.resolution.conflicts.len(), 1);
+                    assert!(pref.resolution.conflicts[0].properties.contains(&kind));
+                } else {
+                    assert_eq!(pref.value_nm, Some(value));
+                    assert!(pref.resolution.conflicts.is_empty());
+                }
+            }
+        }
+        assert_eq!(board_view(&session).base_rules(), original);
+    }
+}
+
+#[test]
+fn pinned_via_pair_does_not_replace_ambiguous_scoped_drills_with_the_default() {
+    use crate::{design_rules::Mode, net_classes::Property::*};
+
+    let (mut session, board) = project_with_board();
+    let id = Uuid::from_u128(0xfab7);
+    let mut profile = sample_profile_json(id, 1, "Routing", 150_000);
+    profile["constraints"]["holes"]["min_annular_ring_nm"] = json!(160_000);
+    set_profile(&mut session, id, profile).unwrap();
+    pin_profile(&mut session, board, json!({"profile":id,"revision":1})).unwrap();
+    for (name, value_nm) in [("Small drill", 200_000), ("Larger drill", 250_000)] {
+        let definition =
+            json!({"name":name,"kind":"preferred_via_drill_nm","scope":{},"value_nm":value_nm,"priority":0,"enabled":{"live":true,"full":true}});
+        session.apply(crate::design_rules::CREATE, &json!({"expected_revision":session.revision(),"definition":definition})).unwrap();
+    }
+    let project = session.project().unwrap();
+    for mode in [Mode::Live, Mode::Full] {
+        let drill = project.resolve_design_limit(board, None, PreferredViaDrillNm, mode).unwrap();
+        assert_eq!(drill.value_nm, None);
+        assert_eq!(drill.resolution.contributors.len(), 2);
+        assert_eq!(drill.resolution.conflicts.len(), 1);
+        let diameter = project.resolve_design_limit(board, None, PreferredViaDiameterNm, mode).unwrap();
+        assert_eq!(diameter.value_nm, Some(600_000));
+        assert!(diameter.resolution.conflicts.is_empty());
+    }
+}
+
+#[test]
 fn pinned_floor_applies_despite_preference_conflict_in_live_and_full_queries() {
     let (mut session, board) = project_with_board();
     for (name, kind, value_nm) in [("Min width", "min_track_width_nm", 150_000), ("Preferred width", "preferred_track_width_nm", 100_000)] {

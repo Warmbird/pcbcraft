@@ -84,6 +84,7 @@ impl Violation {
             ZoneFillUnavailable => implicit("zone_fill_completion"),
             ZoneFabrication => implicit("zone_fabrication"),
             NetClassConflict => implicit("class_consistency"),
+            InvalidLimits => implicit("board_limit_consistency"),
             ViaNetUnresolved => implicit("via_net_resolution"),
             UnsupportedNetClasses => implicit("class_resolution"),
             UnsupportedGeometry => implicit("geometry_support"),

@@ -72,6 +72,7 @@
         "zone_fill_unavailable",
         "zone_fabrication",
         "net_class_conflict",
+        "invalid_limits",
         "via_net_unresolved",
         "unsupported_net_classes",
         "unsupported_geometry",
@@ -155,6 +156,15 @@
           "properties": {
             "kind": {"const": "zone_fabrication"},
             "rule_id": {"const": "zone_fabrication"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "invalid_limits"},
+            "rule_id": {"const": "board_limit_consistency"},
             "rule_source": {"const": "implicit"},
             "measure": false,
             "rule_index": false
@@ -703,6 +713,7 @@
             "zone_fill_unavailable": {"type": "integer", "minimum": 0},
             "zone_fabrication": {"type": "integer", "minimum": 0},
             "net_class_conflict": {"type": "integer", "minimum": 0},
+            "invalid_limits": {"type": "integer", "minimum": 0},
             "via_net_unresolved": {"type": "integer", "minimum": 0},
             "unsupported_net_classes": {"type": "integer", "minimum": 0},
             "unsupported_geometry": {"type": "integer", "minimum": 0},

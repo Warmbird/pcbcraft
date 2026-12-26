@@ -135,6 +135,7 @@ pub(super) fn label(kind: Kind) -> &'static str {
         Kind::ZoneFillUnavailable => "Zone fill unavailable",
         Kind::ZoneFabrication => "Zone fill not writable to Gerber",
         Kind::NetClassConflict => "Conflicting net-class rules",
+        Kind::InvalidLimits => "Conflicting board limits",
         Kind::ViaNetUnresolved => "Unresolved via net",
         Kind::UnsupportedNetClasses => "Unsupported net-class rules",
         Kind::UnsupportedGeometry => "Unsupported copper geometry",

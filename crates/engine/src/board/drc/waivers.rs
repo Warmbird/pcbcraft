@@ -152,6 +152,7 @@ impl Kind {
             | Self::ZoneFillUnavailable
             | Self::ZoneFabrication
             | Self::NetClassConflict
+            | Self::InvalidLimits
             | Self::ViaNetUnresolved
             | Self::UnsupportedNetClasses
             | Self::UnsupportedGeometry
@@ -195,6 +196,7 @@ impl Kind {
             self,
             Self::ZoneFillUnavailable
                 | Self::NetClassConflict
+                | Self::InvalidLimits
                 | Self::UnsupportedNetClasses
                 | Self::UnsupportedGeometry
                 | Self::UnconnectedUnavailable

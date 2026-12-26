@@ -279,8 +279,7 @@ fn pinned_via_drill_uses_finished_hole_not_tool_drill_and_floors_hole_minimums()
     assert_eq!(s.execute(CHECK_DESIGN, &json!({})).unwrap()["design_check"], json!(report));
 }
 
-#[test]
-fn pinned_floor_contradicting_board_maximum_is_refused_across_paths() {
+pub(super) fn pinned_via_floor_board() -> Session {
     let mut s = routed_fixture();
     outline(&mut s);
     let board = view(&s).target.board;
@@ -301,6 +300,14 @@ fn pinned_floor_contradicting_board_maximum_is_refused_across_paths() {
     s.apply(crate::PIN_FABRICATION_PROFILE, &json!({"board":board,"expected_revision":s.revision(),"pin":{"profile":profile_id,"revision":1}}))
         .unwrap();
 
+    s
+}
+
+#[test]
+fn pinned_floor_contradicting_board_maximum_is_refused_across_paths() {
+    let mut s = pinned_via_floor_board();
+    let board = view(&s).target.board;
+    let profile_id = view(&s).fabrication_profile().unwrap().profile;
     // Default board (no authored rules) with diagnostic max_via_diameter_nm 600_000 < pinned 700_000.
     let override_params = json!({"max_via_diameter_nm": 600_000});
     for err in [
@@ -330,6 +337,18 @@ fn pinned_floor_contradicting_board_maximum_is_refused_across_paths() {
         assert!(matches!(err, CommandError::InvalidParams(_)), "{err:?}");
         assert!(err.to_string().contains("Maximum via diameter"), "{err}");
     }
+
+    // The infallible board API returns an incomplete diagnostic, not geometry
+    // violations, whether it receives the saved values or the already raised floor.
+    let board_view = view(&s);
+    let direct = board_view.check_design(authored);
+    assert_eq!(direct, board_view.check_design(board_view.effective_rules().values));
+    assert_eq!(direct.total, 1);
+    assert_eq!(direct.violations[0].kind, Kind::InvalidLimits);
+    assert!(direct.violations[0].kind.is_incomplete());
+    assert!(!direct.violations[0].kind.can_be_waived());
+    assert!(direct.violations[0].message.contains("Maximum via diameter"));
+    assert!(direct.class_rules.is_none());
 
     // Authored board where pinned annular ring (160_000) + min_via_drill (300_000) exceeds max_via_diameter (600_000).
     let authored_ring = Rules {
@@ -364,6 +383,13 @@ fn pinned_floor_contradicting_board_maximum_is_refused_across_paths() {
         assert!(matches!(err, CommandError::InvalidParams(_)), "{err:?}");
         assert!(err.to_string().contains("annular ring"), "{err}");
     }
+    let direct = view(&s).check_design(authored_ring);
+    assert_eq!(direct.total, 1);
+    assert_eq!(direct.violations[0].kind, Kind::InvalidLimits);
+    assert!(direct.violations[0].message.contains("annular ring"));
+    s.apply(crate::PIN_FABRICATION_PROFILE, &json!({"board":board,"pin":null,"expected_revision":s.revision()})).unwrap();
+    let legacy = view(&s).check_design(Rules { min_annular_ring_nm: 160_000, ..authored_ring });
+    assert_eq!(count(&legacy, Kind::InvalidLimits), 0);
 }
 
 /// A gap 1 nm below the 0.2 mm clearance reads `0.199 mm`, not the rule value rounded up
