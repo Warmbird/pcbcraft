@@ -1547,8 +1547,8 @@ the save notice. This per-user preference is saved with
 your app settings, is never stored in the project, output recipes or archive,
 and does not change the exported ZIP. Run DRC first: outputs do not
 check the design. **Generate fabrication drawing** in the same form saves a PDF with the
-outline, the [drill table and the stackup](manufacturing/fabrication-drawing.md) for the
-fabricator. **Generate assembly drawing** saves the board's
+outline, drill table and spans, [marked fiducials](manufacturing/fabrication-drawing.md#mark-a-fiducial),
+stackup and fabrication requirements. **Generate assembly drawing** saves the board's
 [assembly drawing](manufacturing/assembly-drawings.md#in-the-editor) PDF, with notes from the
 chosen User layer. **Export DXF** beside Output Setup saves chosen layers and the
 holes as a [DXF drawing](manufacturing/dxf-export.md) for mechanical CAD.

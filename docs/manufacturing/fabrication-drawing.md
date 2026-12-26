@@ -19,10 +19,21 @@ the command too but does not save its file yet, so save the drawing from Output 
   thickness, and how many counterbores and countersinks the machining files list.
 - **Drill table:** one row per drill tool with its symbol, finished size, plating, and the number of
   round holes and slots. The tools are numbered as in the [drill files](drill-files.md): `PTH T1` is
-  tool 1 of the plated file, `NPTH T1` tool 1 of the non-plated file. The size of a slot is its width.
+  tool 1 of the through-plated file, `NPTH T1` tool 1 of the non-plated file and `L1-L2 T1`
+  tool 1 of the plated file between the first and second copper layers. The size of a slot is its width.
+- **Plated drill spans:** match a symbol and tool label to the drill table. Each vertical line
+  joins the first and last copper layers reached by that tool. L1 is the top copper. The side view
+  uses equal layer spacing, not the physical thicknesses. Only placed holes contribute tools.
 - **Stackup:** solder mask, copper and dielectric from top to bottom as entered in Board Setup, with
   material, finished thickness and tolerance. `min.` marks a copper thickness that is a guaranteed
   minimum.
+- **Fiducials:** registration marks on both faces, in the same top view as the outline. See below.
+- **Fabrication requirements:** a separate page lists declared thicknesses, construction and copper
+  roles, solder mask material and electrical values, configured silkscreen sides, board rule limits,
+  named via types and their requirements, and via protection defaults and overrides. The via types
+  describe available processes, not hole counts. Surface finish, IPC fabrication class, mask and
+  silkscreen ink colors and impedance-control notes are **Not specified**; agree these separately
+  with the fabricator.
 
 All sizes are in millimeters. A value the board does not state reads **Not specified**. Tables that
 do not fit beside the board continue on more pages; a row taller than a whole column, such as a
@@ -30,6 +41,20 @@ long prepreg construction, continues in the next column.
 
 Ink is black on white. The editor theme, layer visibility and selection do not change the drawing,
 and the same board gives the same bytes.
+
+## Mark a fiducial
+
+In the footprint definition's custom fields (`FootprintDefinition.fields`), set
+`pcbcraft:role = fiducial` (name `pcbcraft:role`, value `fiducial`, role `custom`). Both strings
+are case-sensitive. The field can be hidden. Place that definition on the board; use a single
+pad for one mark. Names, circular pads and board-only placement do not opt a footprint in.
+
+The table lists the placed reference and face, one row per pad. X and Y locate its center after
+mirroring and rotation, measured from board (0, 0), right and down, **not** the placement-file
+origin or a mirrored view from below. Copper and the resolved mask opening on the placement
+face are diameters for circles or width × height along the land axes. **None** means no opening,
+or no marked footprints in an empty table. A marked footprint without a pad has no center to
+report. Set up the stackup to resolve inherited mask openings.
 
 ## Command
 

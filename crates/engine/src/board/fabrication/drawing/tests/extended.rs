@@ -1,0 +1,202 @@
+use super::*;
+use crate::{
+    board::{
+        definition::{self, CircularNpth, PadShape},
+        pad_process::Process,
+        user_artwork::{Field, FieldRole},
+    },
+    schematic_pdf::tests::vector_ink,
+};
+use std::sync::Arc;
+use uuid::Uuid;
+
+/// Original registration pattern. The fourth and fifth placements look like fiducials but
+/// differ in the case of the marker. They are board-only too, and one adds an NPTH T1.
+fn add_marks(s: &mut Session) {
+    let mut snapshot = s.snapshot().unwrap();
+    let project = Arc::make_mut(&mut snapshot);
+    let board = Arc::make_mut(&mut project.board);
+    for (id, reference, x, bottom, rotation) in [
+        (101, "F3", 3_000_000, true, 90),
+        (102, "F2", 8_000_000, false, 90),
+        (103, "F1", 13_000_000, false, 180),
+        (104, "F4", 17_000_000, false, 0),
+        (105, "F5", 21_000_000, false, 0),
+    ] {
+        let mut def = (*definition::basic_components("resistor-0402").unwrap()).clone();
+        def.format = definition::USER_ARTWORK_FORMAT.into();
+        def.library = "registration".into();
+        def.id = format!("fiducial-{id}");
+        def.name = "Fiducial".into();
+        def.fields = vec![Field {
+            id: "role".into(),
+            name: if id == 104 { "PCBcraft:role" } else { "pcbcraft:role" }.into(),
+            value: if id == 105 { "Fiducial" } else { "fiducial" }.into(),
+            role: FieldRole::Custom,
+            visible: false,
+            layer: None,
+            at: None,
+            style: None,
+        }];
+        def.pads.truncate(1);
+        let pad = &mut def.pads[0];
+        pad.center = Point { x_nm: 500_001, y_nm: 250_000 };
+        pad.shape = PadShape::Circle;
+        pad.width_nm = 800_000;
+        pad.height_nm = 800_000;
+        pad.corner_radius_nm = 0;
+        pad.process = Some(Process { mask_margin_nm: Some(100_000), ..Process::default() });
+        if id == 104 {
+            def.non_plated_holes.push(CircularNpth {
+                center: Point { x_nm: 0, y_nm: 2_000_000 },
+                diameter_nm: 300_000,
+                machining: Vec::new(),
+                finished_hole: None,
+            });
+        }
+        def.validate().unwrap();
+        let placement = serde_json::from_value(json!({"id":id, "board_reference":reference, "library":def.library, "definition":def.id,
+            "definition_revision":def.revision, "mapping":{}, "unconnected_pads":["1"], "x_nm":x, "y_nm":5_000_000, "bottom":bottom, "rotation":rotation})).unwrap();
+        board.definitions.insert(def.key(), Arc::new(def));
+        board.append(placement).unwrap();
+    }
+    project.numeric_id_high_water = Some(105);
+    s.open_snapshot(snapshot);
+}
+
+/// Place one through, two blind and one buried via, all using T1 at the same drill size.
+/// A fourth, unused catalog entry must not contribute a drill row or stroke.
+fn four_layer() -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"expected_revision":s.revision()})).unwrap();
+    let mut setup = serde_json::to_value(view(&s).setup().unwrap()).unwrap();
+    let stack = &mut setup["stackup"];
+    stack["finished_thickness_nm"] = json!(1_600_000);
+    stack["finished_thickness_tolerance_nm"] = json!(100_000);
+    stack["declared_minimum_thickness_nm"] = json!(1_450_000);
+    stack["strata"][0]["role"] = json!("mixed");
+    stack["strata"][0]["base_copper"] = json!({"weight_milli_oz":500});
+    stack["strata"][1]["material"] = json!("Test laminate");
+    stack["front_solder_mask"] = json!({"material":"Mask A", "thickness_nm":20_000, "dk_millionths":3_800_000, "df_millionths":24_000});
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":s.revision()})).unwrap();
+    let layers = copper_order(view(&s).setup().unwrap());
+    let types: Vec<_> = [("through", 0, 3), ("blind", 0, 1), ("buried", 1, 2), ("blind", 2, 3)]
+        .iter()
+        .enumerate()
+        .map(|(i, &(kind, a, b))| {
+            json!({"id":Uuid::from_u128(1000 + i as u128), "name":format!("Process {i}"), "kind":kind, "start":layers[a], "end":layers[b],
+            "diameter_nm":700_000, "drill_nm":300_000, "requirements":"Inspect barrels"})
+        })
+        .collect();
+    s.execute(crate::SET_VIA_TYPES, &json!({"via_types":types, "expected_revision":s.revision()})).unwrap();
+    outline(&mut s);
+    for (x, index) in [(2, 0), (6, 1), (10, 1), (14, 2)] {
+        s.execute(ADD_VIA, &json!({"at":{"x_nm":x * 1_000_000,"y_nm":20_000_000},"via_type_id":types[index]["id"],"expected_revision":s.revision()}))
+            .unwrap();
+    }
+    add_marks(&mut s);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let via = view(&s).vias().iter().find(|v| v.at.x_nm == 6_000_000).unwrap().id;
+    s.apply(crate::SET_VIA_PROTECTION, &json!({"board":board,"board_default":true,"protection":"tented","expected_revision":s.revision()})).unwrap();
+    s.apply(crate::SET_VIA_PROTECTION, &json!({"board":board,"vias":[via],"protection":"filled","expected_revision":s.revision()})).unwrap();
+    s
+}
+
+/// Read the exact values passed to the wrapping renderer, before long numbers split.
+#[test]
+fn registration_is_explicit_face_aware_and_uses_real_openings() {
+    let s = four_layer();
+    let table = details::fiducials(view(&s));
+    let rows: Vec<Vec<_>> = table
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| match cell {
+                    Cell::Text(text) => text.as_str(),
+                    _ => panic!("expected text"),
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ["F1", "Top", "12.499999", "4.75", "Dia 0.8", "Dia 1"],
+            ["F2", "Top", "8.25", "4.499999", "Dia 0.8", "Dia 1"],
+            ["F3", "Bottom", "3.25", "5.500001", "Dia 0.8", "Dia 1"],
+        ]
+    );
+    let unmarked = view(&fixture()).fabrication_drawing().unwrap();
+    assert!((0..unmarked.pages).flat_map(|page| texts(&unmarked.bytes, page)).any(|(text, _)| text == "None"));
+}
+
+/// Check actual vector endpoints against the PDF's labeled copper guides, not just model data.
+#[test]
+fn equal_tools_link_to_distinct_copper_spans() {
+    let drawing = view(&four_layer()).fabrication_drawing().unwrap();
+    let bytes = &drawing.bytes;
+    for (tool, count, plating) in
+        [("PTH T1", "1", "Plated"), ("L1-L2 T1", "2", "Plated"), ("L2-L3 T1", "1", "Plated"), ("NPTH T1", "1", "Non-plated")]
+    {
+        assert_eq!(line(bytes, tool), [tool, "0.300", plating, count, "0"]);
+    }
+    assert_eq!(line(bytes, "Total"), ["Total", "5", "0"]);
+    let objects = objects(bytes);
+    let pages = kids(&objects);
+    let page = *pages.iter().find(|&&p| text_runs(&objects, p).iter().any(|(t, _)| t.starts_with("Plated drill spans"))).unwrap();
+    let runs = text_runs(&objects, page);
+    let ink = vector_ink(&objects, page).join("");
+    let at = |name: &str| runs.iter().find(|(t, _)| t == name).unwrap().1;
+    let y = |name| at(name)[5] + TEXT / 2.;
+    let left = at("L1")[4];
+    for (dx, name, start, end) in [(50., "PTH T1", "L1", "L4"), (110., "L1-L2 T1", "L1", "L2"), (170., "L2-L3 T1", "L2", "L3")] {
+        let x = left + dx;
+        assert!(runs.iter().any(|(t, m)| t == name && (m[5] + TEXT / 2. - y("L1") - 12.).abs() < 0.01 && (m[4] - x).abs() < 28.));
+        assert!(ink.contains(&format!("2.00000 w\n{x:.5} {:.5} m\n{x:.5} {:.5} l", y(start), y(end))), "{name}");
+    }
+    assert_eq!(ink.matches("\n2.00000 w\n").count(), 9, "three strokes with two caps each");
+}
+
+/// Match the GUI's BoardView bytes to read-only command output, with no new history step.
+#[test]
+fn four_layer_export_is_repeatable_and_prints_authored_requirements() {
+    let mut s = four_layer();
+    let snapshot = s.snapshot().unwrap();
+    let history = (s.revision(), s.undo.len(), s.redo.len());
+    let drawing = view(&s).fabrication_drawing().unwrap();
+    let reply = s.execute(EXPORT_FABRICATION_DRAWING, &json!({})).unwrap();
+    assert_eq!(history, (s.revision(), s.undo.len(), s.redo.len()));
+    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+    reader.open_snapshot(snapshot);
+    let again = reader.execute(EXPORT_FABRICATION_DRAWING, &json!({})).unwrap();
+    assert_eq!(reply["file"], again["file"]);
+    assert_eq!(drawing.bytes, base64::engine::general_purpose::STANDARD.decode(reply["file"]["contents"].as_str().unwrap()).unwrap());
+    let runs: Vec<_> = (0..drawing.pages).flat_map(|page| texts(&drawing.bytes, page)).collect();
+    assert!(runs.iter().all(|(_, m)| m[5] >= MARGIN - TEXT && m[5] < PAPER[1] - MARGIN));
+    let words: Vec<_> = runs.iter().map(|(t, _)| t.as_str()).collect();
+    for label in ["F1", "F2", "F3", "Bottom", "Dia 1", "Dia 0.8"] {
+        assert!(words.contains(&label), "{label}");
+    }
+    let requirements = &words[words.iter().position(|t| t.starts_with("Fabrication requirements")).unwrap()..];
+    for field in ["Surface finish", "IPC fabrication class", "Solder mask ink color", "Silkscreen ink color", "Impedance-control notes"] {
+        assert!(requirements.windows(2).any(|pair| pair == [field, UNKNOWN]), "{field}: {requirements:?}");
+    }
+    let text = requirements.join(" ");
+    for expected in [
+        "1.6 ±0.1",
+        "1.45",
+        "Mixed; foil 0.5 oz",
+        "Test laminate",
+        "Mask A; thickness 0.02; Dk 3.8; Df 0.024",
+        "Top, Bottom",
+        "Process 3",
+        "Inspect barrels",
+        "Default protection Tented",
+        "L1-L2 at X 6, Y 20: Filled",
+    ] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+}

@@ -32,7 +32,7 @@
   a board against one fabricator's limits, without using or changing the board's rules.
 - **Fabrication drawing** from **Output Setup** and through [`pcb.export_fabrication_drawing`](../manufacturing/fabrication-drawing.md):
   one vector PDF with the outline at a stated scale, its overall size, a symbol at every hole, the
-  drill table and the stackup from Board Setup.
+  drill table and span diagram, marked fiducials, stackup and fabrication requirements.
 - **Assembly drawings** from **Output Setup** and through [`pcb.export_assembly_drawing`](../manufacturing/assembly-drawings.md):
   one vector PDF with a page per side with parts, showing the board outline, each part's mounting-side
   fabrication outline (or its courtyard, or else its pad, hole and slot bounds), reference designators as

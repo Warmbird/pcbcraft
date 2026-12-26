@@ -9,6 +9,8 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+mod extended;
+
 /// Every text of one page of the document, with its position.
 fn texts(bytes: &[u8], page: usize) -> Vec<(String, [f64; 6])> {
     let objects = objects(bytes);
@@ -164,6 +166,7 @@ fn long_tables_continue_on_more_pages() {
     let row = |index: i64| Tool {
         symbol: Symbol::new(index as usize, "T"),
         name: format!("PTH T{index}"),
+        layers: None,
         size: "0.300".into(),
         plating: DrillPlating::Plated,
         diameter_nm: 300_000,
@@ -175,7 +178,7 @@ fn long_tables_continue_on_more_pages() {
     assert!(pages > 1);
     let printed: Vec<_> = (0..pages).flat_map(|page| texts(&bytes, page)).collect();
     for index in 0..120 {
-        assert_eq!(printed.iter().filter(|(text, _)| *text == format!("PTH T{index}")).count(), 1, "{index}");
+        assert_eq!(printed.iter().filter(|(text, _)| *text == format!("PTH T{index}")).count(), 2, "table and side view for {index}");
     }
     assert!(printed.iter().any(|(text, _)| text == "Drill table (continued)"));
     assert!(printed.iter().all(|(_, at)| at[5] >= MARGIN - TEXT), "inside the page");
@@ -189,7 +192,9 @@ fn the_command_repeats_itself_and_needs_an_outline() {
     let mut s = fixture();
     let revision = s.revision();
     let reply = s.execute(EXPORT_FABRICATION_DRAWING, &json!({})).unwrap();
-    assert_eq!((&reply["pages"], s.revision()), (&json!(1), revision));
+    assert_eq!(s.revision(), revision);
+    assert_eq!(reply["pages"], view(&s).fabrication_drawing().unwrap().pages);
+    assert!(reply["pages"].as_u64().unwrap() >= 2);
     let bytes = base64::engine::general_purpose::STANDARD.decode(reply["file"]["contents"].as_str().unwrap()).unwrap();
     let mut reopened = Session::default();
     reopened.open_snapshot(s.snapshot().unwrap());

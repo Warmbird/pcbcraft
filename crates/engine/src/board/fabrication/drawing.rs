@@ -4,7 +4,10 @@
 //! drill files, the stackup from Board Setup and the board's finished thickness. Rows that do not
 //! fit continue on more pages. A value the board does not state reads as [`UNKNOWN`].
 
-use super::{DrillChart, DrillHits, DrillPlating, file_part, mm};
+mod details;
+mod requirements;
+
+use super::{DrillChart, DrillHits, DrillPlating, copper_order, file_part, mm};
 use crate::{
     Command, CommandError, Session,
     board::{
@@ -70,7 +73,7 @@ const ARC_TOLERANCE_NM: f64 = 1_000.;
 pub struct FabricationDrawing {
     /// Suggested file name: `<project>-Fabrication_Drawing.pdf`.
     pub name: String,
-    /// Pages in the document; more than one when the tables do not fit beside the board.
+    /// Pages in the document, including the separate fabrication requirements.
     pub pages: usize,
     /// The PDF document.
     pub bytes: Vec<u8>,
@@ -118,8 +121,8 @@ enum Mark {
     Bar,
 }
 
-/// The sign of one drill tool, the same in the table and on the board. Every tool of a drawing
-/// has its own: past the drawn combinations the tool's name stands in their place.
+/// The sign of one drill tool, the same in the table and on the board. After the drawn
+/// combinations, a unique short label stands in their place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Symbol {
     Drawn { shape: Option<Shape>, mark: Mark },
@@ -127,7 +130,7 @@ enum Symbol {
 }
 
 impl Symbol {
-    /// The sign of the row at `index` of the drill table, named `name`.
+    /// The sign of the row at `index`, using `name` as a fallback label.
     fn new(index: usize, name: &str) -> Self {
         let open = [Mark::Plus, Mark::Cross].map(|mark| (None, mark));
         let framed = [Mark::Empty, Mark::Plus, Mark::Cross, Mark::Bar].into_iter().flat_map(|mark| Shape::ALL.map(|shape| (Some(shape), mark)));
@@ -164,8 +167,10 @@ impl Symbol {
 /// One drill tool with its holes in board coordinates.
 struct Tool {
     symbol: Symbol,
-    /// `PTH T1` or `NPTH T1`, as the drill files number their tools.
+    /// File-qualified tool number, also printed above its side view.
     name: String,
+    /// One-based copper pair for partial drills, absent for board-wide tools.
+    layers: Option<[usize; 2]>,
     size: String,
     plating: DrillPlating,
     diameter_nm: i64,
@@ -174,10 +179,10 @@ struct Tool {
 }
 
 impl Tool {
-    /// The tools of both drill files in the order of their drill chart.
-    fn list(plated: &DrillHits, non_plated: &DrillHits) -> Vec<Self> {
-        let chart = DrillChart::new(plated, &std::collections::BTreeMap::new(), non_plated);
-        let hits = plated.iter().chain(non_plated);
+    /// Walk the same file and tool order as the drill chart, including repeated T numbers.
+    fn list(plated: &DrillHits, spans: &std::collections::BTreeMap<[usize; 2], DrillHits>, non_plated: &DrillHits) -> Vec<Self> {
+        let chart = DrillChart::new(plated, spans, non_plated);
+        let hits = plated.iter().chain(spans.values().flatten()).chain(non_plated);
         chart
             .rows
             .into_iter()
@@ -188,10 +193,21 @@ impl Tool {
                     DrillPlating::Plated => "PTH",
                     DrillPlating::NonPlated => "NPTH",
                 };
-                let name = format!("{file} T{}", row.tool);
+                let name = match row.layers {
+                    Some([a, b]) => format!("L{a}-L{b} T{}", row.tool),
+                    None => format!("{file} T{}", row.tool),
+                };
                 let mut openings = openings.clone();
                 openings.sort_by_key(|[a, b]| (a.x_nm, a.y_nm, b.x_nm, b.y_nm));
-                Self { symbol: Symbol::new(index, &name), name, size: row.size_mm, plating: row.plating, diameter_nm: row.diameter_nm, openings }
+                Self {
+                    symbol: Symbol::new(index, &format!("#{}", index + 1)),
+                    name,
+                    layers: row.layers,
+                    size: row.size_mm,
+                    plating: row.plating,
+                    diameter_nm: row.diameter_nm,
+                    openings,
+                }
             })
             .collect()
     }
@@ -472,6 +488,11 @@ impl Flow {
             (self.left, self.top) = (next, Self::TOP);
             return Ok(());
         }
+        self.new_page()
+    }
+
+    /// Begin a full page even if the previous section left a spare column.
+    fn new_page(&mut self) -> Result<(), PdfError> {
         let page = Self::titled(&self.title)?;
         self.done.push(std::mem::replace(&mut self.page, page));
         (self.left, self.top) = (MARGIN, Self::TOP);
@@ -487,7 +508,8 @@ impl Flow {
     fn heading(&mut self, table: &Table, continued: bool) -> Result<(), PdfError> {
         let title = if continued { format!("{} (continued)", table.title) } else { table.title.to_owned() };
         let at = [self.left, self.top - HEADING / 2.];
-        self.page.text(at, HEADING, 0., TextAlign::Start, &title)?;
+        let size = HEADING * (TABLE_WIDTH / self.page.text_width(HEADING, &title)?.max(1.)).min(1.);
+        self.page.text(at, size, 0., TextAlign::Start, &title)?;
         self.top -= HEADING + 4.;
         if table.columns.iter().any(|(heading, ..)| !heading.is_empty()) {
             let cells: Vec<Cell> = table.columns.iter().map(|(heading, ..)| (*heading).into()).collect();
@@ -737,16 +759,16 @@ impl BoardView<'_> {
     /// describes. Refuses a board without a closed Board Outline and one whose holes the drill
     /// files cannot hold.
     pub fn fabrication_drawing(self) -> Result<FabricationDrawing, CommandError> {
-        self.require_through_vias("The fabrication drawing").map_err(CommandError::Unavailable)?;
         let drawings = self.profile_drawings().map_err(CommandError::Unavailable)?;
         let outline: Vec<_> =
             drawings.iter().filter(|drawing| drawing.closed).map(Contour::new).collect::<Result<_, _>>().map_err(CommandError::Unavailable)?;
         if outline.is_empty() {
             return Err(CommandError::Unavailable("Draw a closed Board Outline before generating a fabrication drawing.".into()));
         }
-        let plated = self.plated_drill_hits().map_err(CommandError::Unavailable)?;
+        let order = self.setup().map(copper_order).unwrap_or_default();
+        let (plated, spans) = self.plated_drill_files(&order).map_err(CommandError::Unavailable)?;
         let non_plated = self.non_plated_drill_hits().map_err(CommandError::Unavailable)?;
-        let tools = Tool::list(&plated, &non_plated);
+        let tools = Tool::list(&plated, &spans, &non_plated);
         let name = &self.project().name;
         let (pages, bytes) = self.draw_fabrication(name, &outline, &tools).map_err(|error| CommandError::Unavailable(error.to_string()))?;
         Ok(FabricationDrawing { name: format!("{}-Fabrication_Drawing.pdf", file_part(name)), pages, bytes })
@@ -770,9 +792,20 @@ impl BoardView<'_> {
         flow.table(&board_table(setup, plan.size(), self.machined_recesses().count()))?;
         flow.table(&drill_table(tools))?;
         flow.table(&stackup_table(setup))?;
+        flow.table(&details::fiducials(self))?;
+        flow.drill_spans(tools, setup.map_or(0, |setup| setup.copper_stack().count()))?;
+        flow.title[0] = "Fabrication requirements (mm)".into();
+        flow.new_page()?;
+        let requirements = flow.done.len();
+        flow.requirements(self)?;
         flow.done.push(flow.page);
-        let titles: Vec<_> =
-            (1..=flow.done.len()).map(|page| if page == 1 { "Fabrication drawing".to_owned() } else { format!("Tables, page {page}") }).collect();
+        let titles: Vec<_> = (0..flow.done.len())
+            .map(|index| match index {
+                0 => "Fabrication drawing".to_owned(),
+                n if n == requirements => "Fabrication requirements".to_owned(),
+                _ => format!("Tables, page {}", index + 1),
+            })
+            .collect();
         let bookmarks: Vec<_> = titles.iter().map(|title| Bookmark { title, parent: None }).collect();
         let mut document = Document::new();
         for page in flow.done {
