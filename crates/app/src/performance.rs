@@ -10,7 +10,7 @@ pub mod checker;
 mod envelope;
 pub mod erc;
 mod fixture;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "plugin-bench", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub mod plugin_bench;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pointer;

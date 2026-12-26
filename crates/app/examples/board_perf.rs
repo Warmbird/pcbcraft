@@ -92,6 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output)?;
             std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(&report)?)?;
         }
+        #[cfg(all(feature = "plugin-bench", any(target_arch = "x86_64", target_arch = "aarch64")))]
         [command, machine, runs, output] if command == "plugin_bench" => {
             let report =
                 pcbcraft_app::performance::plugin_bench::run_suite(&pcbcraft_app::performance::plugin_bench::WORKFLOW_SIZES, runs.parse()?, machine)?;
@@ -103,15 +104,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output)?;
             std::io::Write::write_all(&mut file, rendered.as_bytes())?;
         }
-        [command, _artifact, metadata, iterations, output] if command == "plugin_bench" => {
-            let environment: Environment = serde_json::from_slice(&std::fs::read(metadata)?)?;
-            let report = pcbcraft_app::performance::plugin_bench::run_suite(
-                &pcbcraft_app::performance::plugin_bench::WORKFLOW_SIZES,
-                iterations.parse()?,
-                &environment.hardware,
-            )?;
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output)?;
-            std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(&report)?)?;
+        [command, ..] if command == "plugin_bench" => {
+            return Err("usage: board_perf plugin_bench MACHINE RUNS OUTPUT (native x86-64 or AArch64; build with --features plugin-bench)".into());
         }
         [command, artifact, metadata, iterations, output] if command == "run" => {
             let environment: Environment = serde_json::from_slice(&std::fs::read(metadata)?)?;

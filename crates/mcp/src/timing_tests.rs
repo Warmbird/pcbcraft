@@ -43,6 +43,22 @@ fn assert_record_identity(records: &[CallRecord]) {
     }
 }
 
+#[test]
+fn plugin_startup_is_nested_and_older_timings_default_to_zero() {
+    let sample = PhaseDetails { plugin_begin_ns: 2, plugin_execution_ns: 10, plugin_to_first_command_ns: 4, ..PhaseDetails::default() };
+    let mut old = json!(sample);
+    old.as_object_mut().unwrap().remove("plugin_begin_ns");
+    old.as_object_mut().unwrap().remove("plugin_to_first_command_ns");
+    let mut combined: PhaseDetails = serde_json::from_value(old).unwrap();
+    combined.add_assign(sample);
+    assert_eq!(combined.plugin_begin_ns, 2);
+    assert_eq!(combined.plugin_to_first_command_ns, 4);
+    assert_eq!(combined.totals().command_execution_ns, 22);
+    combined.clamp_to_budget(11);
+    assert_eq!(combined.plugin_to_first_command_ns, 2);
+    assert_eq!(combined.totals().command_execution_ns, 11);
+}
+
 /// Guard that deletes a temporary test file when dropped.
 struct TempFile(PathBuf);
 

@@ -50,6 +50,19 @@ fn resistor(revision: u64) -> Value {
     json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision})
 }
 
+#[cfg(feature = "command-phase-timing")]
+#[test]
+fn benchmark_commands_are_scoped_to_the_calling_thread() {
+    assert!(benchmark_commands().is_empty());
+    with_benchmark_commands(|| {
+        assert_eq!(benchmark_commands(), &[crate::MOVE_SYMBOL, crate::SET_SYMBOL_FIELDS, crate::ADD_TRACKS]);
+        assert!(std::thread::spawn(benchmark_commands).join().unwrap().is_empty());
+        with_benchmark_commands(|| assert_eq!(build_command_catalog().len(), COMMANDS.len() + 3));
+        assert_eq!(benchmark_commands().len(), 3);
+    });
+    assert!(benchmark_commands().is_empty());
+}
+
 #[test]
 fn catalog_is_exactly_the_runnable_contracts() {
     let live = open();
