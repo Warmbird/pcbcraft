@@ -403,6 +403,10 @@ enum ParamKind {
     FanoutPads,
     /// Ordered, distinct pad addresses for signal escape.
     EscapePads,
+    /// Surface/through default or a chain of explicitly named via constructions.
+    EscapePattern,
+    /// Via types in traversal order, from the mounting side inward.
+    EscapeViaTypes,
     /// Which way a fan-out via may leave its pad.
     FanoutDirection,
     /// Text to find on schematic sheets: one line, not empty.
@@ -1364,6 +1368,8 @@ impl ParamKind {
             Self::LandAddress => board::track::land_address_schema(),
             Self::FanoutPads => board::track::fanout::pads_schema(),
             Self::EscapePads => board::track::fanout::escape_pads_schema(),
+            Self::EscapePattern => json!({"type":"string","enum":["through","stepped","staggered"],"default":"through"}),
+            Self::EscapeViaTypes => json!({"type":"array","minItems":2,"maxItems":63,"items":non_nil_uuid_schema(),"uniqueItems":true}),
             Self::FanoutDirection => board::track::fanout::direction_schema(),
             Self::FindText => schematic::replace_text::text_schema(false),
             Self::ReplacementText => schematic::replace_text::text_schema(true),
@@ -2510,6 +2516,20 @@ impl ParamKind {
             Self::LandAddress if board::track::land_address(value).is_some() => Ok(()),
             Self::FanoutPads => board::track::fanout::validate_pads(value),
             Self::EscapePads => board::track::fanout::validate_escape_pads(value),
+            Self::EscapePattern if matches!(value.as_str(), Some("through" | "stepped" | "staggered")) => Ok(()),
+            Self::EscapePattern => Err("must be through, stepped or staggered"),
+            Self::EscapeViaTypes => {
+                let mut ids = std::collections::BTreeSet::new();
+                if value.as_array().is_some_and(|items| {
+                    (2..=63).contains(&items.len()) && items.iter().all(|item| {
+                        item.as_str().and_then(|s| s.parse::<uuid::Uuid>().ok()).is_some_and(|id| !id.is_nil() && ids.insert(id))
+                    })
+                }) {
+                    Ok(())
+                } else {
+                    Err("must list 2 to 63 distinct non-nil via type UUIDs")
+                }
+            }
             Self::SidewaysSteps => board::track::validate_sideways_steps(value),
             Self::FanoutDirection => board::track::fanout::validate_direction(value),
             Self::FindText => schematic::replace_text::validate_text(value, false),
@@ -8210,11 +8230,20 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: ESCAPE_PADS,
         title: "Escape Signal Pads",
-        summary: "Escape selected signal pads in order. Reach a free channel or another routing layer via a through via. Preview with dry_run, then apply at the reviewed revision in one Undo. Returns an exit_layer and endpoint per escape or a refusal reason per blocked pad.",
+        summary: "Escape selected signal pads in order. Use surface/through escape or an atomic stepped or staggered chain of named vias. Preview with dry_run, then apply at the reviewed revision in one Undo. Returns an exit_layer and endpoint per escape or a refusal reason per blocked pad.",
         params: &[
             Param { required: true, summary: "Required board UUID from inspection", ..BOARD },
             EXPECTED_REVISION,
             Param { name: "pads", required: true, summary: "Signal pads to escape in order", kind: ParamKind::EscapePads },
+            Param { name: "pattern", required: false, summary: "through (surface first), stepped or staggered", kind: ParamKind::EscapePattern },
+            Param {
+                name: "via_type_ids",
+                required: false,
+                summary: "For stepped and staggered: named spans from the pad inward, replacing via size overrides",
+                kind: ParamKind::EscapeViaTypes,
+            },
+            Param { name: "profile", required: false, summary: "Fabrication profile for the named chain", kind: ParamKind::FabricationProfile },
+            Param { name: "enforce", required: false, summary: "Block named chain profile conflicts instead of comparing", kind: ParamKind::Flag },
             Param {
                 name: "direction",
                 required: false,

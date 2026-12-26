@@ -15273,6 +15273,9 @@
           "dry_run": {
             "type": "boolean"
           },
+          "enforce": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -15307,6 +15310,28 @@
             "type": "array",
             "uniqueItems": true
           },
+          "pattern": {
+            "default": "through",
+            "enum": [
+              "through",
+              "stepped",
+              "staggered"
+            ],
+            "type": "string"
+          },
+          "profile": {
+            "required": [
+              "format",
+              "id",
+              "revision",
+              "name",
+              "version_date",
+              "provenance",
+              "units",
+              "constraints"
+            ],
+            "type": "object"
+          },
           "via_diameter_nm": {
             "maximum": 10000000,
             "minimum": 50001,
@@ -15316,6 +15341,19 @@
             "maximum": 9999999,
             "minimum": 50000,
             "type": "integer"
+          },
+          "via_type_ids": {
+            "items": {
+              "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
+              "type": "string"
+            },
+            "maxItems": 63,
+            "minItems": 2,
+            "type": "array",
+            "uniqueItems": true
           },
           "width_nm": {
             "maximum": 10000000,

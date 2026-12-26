@@ -12,6 +12,13 @@ struct Drill {
     name: String,
     contour: Contour,
     owners: Vec<usize>,
+    layers: Option<Vec<Uuid>>,
+}
+
+impl Drill {
+    fn reaches(&self, layers: &[Uuid]) -> bool {
+        self.layers.as_ref().is_none_or(|span| span.iter().any(|layer| layers.contains(layer)))
+    }
 }
 
 pub(crate) struct Drills {
@@ -22,11 +29,10 @@ pub(crate) struct Drills {
 }
 
 impl Drills {
-    /// Index drilled holes unless both `hole_to_hole_nm` and `hole_to_copper_nm`
-    /// are unset. Only in that case does planning skip the index and return `None`.
-    pub(in super::super) fn new(view: BoardView<'_>, query: &ClearanceQuery) -> Option<Self> {
+    /// Named chains also check drill contact when no optional spacing rule is set.
+    pub(in super::super) fn new(view: BoardView<'_>, query: &ClearanceQuery, named: bool) -> Option<Self> {
         let rules = view.effective_rules().hole_spacing;
-        if rules.is_empty() {
+        if !named && rules.is_empty() {
             return None;
         }
         let mut owners = BTreeMap::<_, Vec<usize>>::new();
@@ -37,14 +43,18 @@ impl Drills {
         }
         let source: Vec<_> = drilled_holes(view)
             .into_iter()
-            .map(|(name, contour)| Drill { owners: owners.remove(name.as_str()).unwrap_or_default(), name, contour })
+            .map(|(name, contour)| {
+                let owners = owners.remove(name.as_str()).unwrap_or_default();
+                let layers = owners.first().map(|&i| &query.objects()[i]).filter(|item| item.kind == ObjectKind::Via).map(|item| item.layers.clone());
+                Drill { owners, name, contour, layers }
+            })
             .collect();
         let tree = Tree::new(source.iter().map(|hole| hole.contour.bounds()).collect());
         Some(Self { rules, source, tree, staged: Vec::new() })
     }
 
-    pub(in super::super) fn stage(&mut self, pad: usize, contour: Contour, name: &str) {
-        self.staged.push(Drill { name: format!("planned via for {name}"), contour, owners: vec![pad] });
+    pub(in super::super) fn stage(&mut self, pad: usize, contour: Contour, name: &str, layers: Option<Vec<Uuid>>) {
+        self.staged.push(Drill { name: format!("planned via for {name}"), contour, owners: vec![pad], layers });
     }
 
     /// Return nearby source holes and all staged holes. Callers measure the exact gap.
@@ -62,8 +72,7 @@ impl Drills {
             if hole.owners.iter().any(|&owner| same_drill_net(&objects[owner], &objects[pad])) {
                 return None;
             }
-            let via_only = !hole.owners.is_empty() && hole.owners.iter().all(|&owner| objects[owner].kind == ObjectKind::Via);
-            if via_only && !hole.owners.iter().any(|&owner| objects[owner].layers.iter().any(|layer| layers.contains(layer))) {
+            if !hole.reaches(layers) {
                 return None;
             }
             copper_block(&hole.contour, copper, limit, &hole.name, at)
@@ -72,20 +81,27 @@ impl Drills {
 
     /// A new drill against all other holes, then source and overlay copper. Its own
     /// tracks and land have not entered the overlay yet and are exempt by construction.
-    pub(in super::super) fn check_drill(&self, planner: &Planner<'_>, pad: usize, drill: &Contour, at: Point) -> Result<Option<Block>, CommandError> {
-        if let Some(limit) = self.rules.hole_to_hole_nm {
-            for hole in self.near(drill, limit) {
-                let gap = drill.gap(&hole.contour);
-                if violates_drill_spacing(gap, limit) {
-                    return Ok(Some(Block { rule: "hole_to_hole", other: hole.name.clone(), required_nm: Some(limit), actual_nm: Some(gap), at }));
-                }
+    pub(in super::super) fn check_drill(
+        &self,
+        planner: &Planner<'_>,
+        pad: usize,
+        drill: &Contour,
+        at: Point,
+        layers: &[Uuid],
+    ) -> Result<Option<Block>, CommandError> {
+        let limit = self.rules.hole_to_hole_nm.unwrap_or(0);
+        for hole in self.near(drill, limit).filter(|hole| hole.reaches(layers)) {
+            let gap = drill.gap(&hole.contour);
+            if violates_drill_spacing(gap, limit) {
+                return Ok(Some(Block { rule: "hole_to_hole", other: hole.name.clone(), required_nm: Some(limit), actual_nm: Some(gap), at }));
             }
         }
         let Some(limit) = self.rules.hole_to_copper_nm else { return Ok(None) };
         let objects = planner.query.objects();
-        for index in planner.query.candidates_within(drill, &planner.copper, limit as f64)? {
+        for index in planner.query.candidates_within(drill, layers, limit as f64)? {
             let item = &objects[index];
-            if !item.mechanical
+            if item.layers.iter().any(|id| layers.contains(id))
+                && !item.mechanical
                 && matches!(item.kind, ObjectKind::Pad | ObjectKind::Track | ObjectKind::Via)
                 && !same_drill_net(&objects[pad], item)
                 && let Some(block) = copper_block(drill, &item.contour, limit, &item.name, at)
@@ -95,6 +111,7 @@ impl Drills {
         }
         for (&id, name) in &planner.escape_obstacles {
             if let Some(item) = planner.overlay.object(ObstacleId::Added(id))
+                && item.layers.iter().any(|id| layers.contains(id))
                 && !same_drill_net(&objects[pad], item)
                 && let Some(block) = copper_block(drill, &item.contour, limit, name, at)
             {

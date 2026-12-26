@@ -5619,14 +5619,14 @@ impl RouteProbe {
 }
 
 impl RouteBudget {
-    /// Reserve plain routing additions after counting the original board once. Ordinary tracks
-    /// and unprotected through vias do not change the format or add test-point records. Commit
+    /// Reserve a whole escape after counting the original board once. A named type already
+    /// requires a three-digit board format, so adding its reference does not grow the header. Commit
     /// the byte count only if the entire pick fits, including newly opened optional lists.
     pub(crate) fn reserve_route(
         &mut self,
         (tracks, vias): (usize, usize),
         added: &[crate::board::track::Track],
-        via: Option<&crate::board::track::Via>,
+        added_vias: &[crate::board::track::Via],
     ) -> Result<(), String> {
         let mut bytes = BoardByteCounter(self.bytes.0);
         let mut first = tracks == 0;
@@ -5637,12 +5637,13 @@ impl RouteBudget {
         for track in added {
             record(&mut bytes, &mut first, track)?;
         }
-        if let Some(via) = via {
-            if vias == 0 {
-                bytes.write_all(VIAS_OPEN).map_err(|error| error.to_string())?;
-                bytes.write_all(LIST_END).map_err(|error| error.to_string())?;
-            }
-            record(&mut bytes, &mut (vias == 0), via)?;
+        let mut first = vias == 0;
+        if first && !added_vias.is_empty() {
+            bytes.write_all(VIAS_OPEN).map_err(|error| error.to_string())?;
+            bytes.write_all(LIST_END).map_err(|error| error.to_string())?;
+        }
+        for via in added_vias {
+            record(&mut bytes, &mut first, via)?;
         }
         let added_bytes = bytes.0 - self.bytes.0;
         if added_bytes > self.remaining {

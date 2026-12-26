@@ -1,9 +1,11 @@
-//! Ordered surface-channel and through-via signal escapes. The plane planner supplies
+//! Ordered surface-channel, through-via and named-span signal escapes. The plane planner supplies
 //! pad addressing, rules, candidate checking, overlay and resumable job machinery.
 use super::*;
 
+mod chain;
 mod drills;
 use crate::board::setup::CopperRole;
+pub(super) use chain::Chain;
 pub(super) use drills::Drills;
 
 /// Escape explicitly selected surface pads to a usable routing layer and open endpoint.
@@ -17,7 +19,7 @@ struct Escaped {
     direction: [i64; 2],
     exit_layer: Uuid,
     endpoint: Point,
-    via: Option<Via>,
+    vias: Vec<Via>,
     tracks: Vec<Track>,
 }
 
@@ -151,11 +153,44 @@ impl Planner<'_> {
         }
         let gap = hard.clearance_nm.max(self.values.clearance_nm);
         let footprint_at = source.position;
-        let fp_bounds = self.footprint_pad_bounds(footprint, pad_layer).unwrap_or_else(|| surface_bounds(&pad_contour));
         let candidate_dirs = directions(request.direction, center, footprint_at);
         if candidate_dirs.is_empty() {
             return refuse("no_direction", format!("{name} is at the footprint origin; choose a direction"));
         }
+        if let Some(chain) = &request.chain {
+            if pad_layer != chain.route_layers[0] {
+                return refuse("span_mapping", format!("{name} is on {pad_layer}, not the first via's surface {}", chain.route_layers[0]));
+            }
+            if let Err(message) = validate_counts(tracks + chain.route_layers.len(), vias + chain.steps.len()) {
+                return refuse("capacity", message);
+            }
+            for step in &chain.steps {
+                if let Some(policy) = &policy
+                    && let Err(error) = policy.via_sizes(Some(step.diameter_nm), Some(step.drill_nm))
+                {
+                    return refuse("net_class", error.to_string());
+                }
+                if let Err(message) = hard.validate_sizes(width_nm, step.diameter_nm, step.drill_nm) {
+                    return refuse("dimensions", message);
+                }
+            }
+            return self
+                .escape_chain(
+                    view,
+                    chain,
+                    index,
+                    (footprint, number),
+                    &candidate_dirs,
+                    request.reach_nm,
+                    width_nm,
+                    gap,
+                    hard.edge_clearance_nm,
+                    (tracks, vias),
+                    size,
+                )
+                .await;
+        }
+        let fp_bounds = self.footprint_pad_bounds(footprint, pad_layer).unwrap_or_else(|| surface_bounds(&pad_contour));
         let mut first_block = None;
         let mut capacity = None;
         // Phase 1: Try direct surface escape on pad_layer (if it is a usable routing layer)
@@ -189,7 +224,7 @@ impl Planner<'_> {
                     continue;
                 };
                 let stub = Track { id: crate::fresh_id()?, locked: false, layer: pad_layer, width_nm, start: center, end: endpoint };
-                if let Err(message) = size.reserve_route((tracks, vias), std::slice::from_ref(&stub), None) {
+                if let Err(message) = size.reserve_route((tracks, vias), std::slice::from_ref(&stub), &[]) {
                     capacity = Some(message);
                     continue;
                 }
@@ -202,7 +237,7 @@ impl Planner<'_> {
                     direction,
                     exit_layer: pad_layer,
                     endpoint,
-                    via: None,
+                    vias: Vec::new(),
                     tracks: vec![stub],
                 }));
             }
@@ -268,15 +303,23 @@ impl Planner<'_> {
                     }
                     let Some(stub_contour) = segment(center, via_at, width_nm, &mut first_block) else { continue };
                     let via_contour = Contour::capsule(via_at, via_at, diameter_nm as f64 / 2.);
-                    if let Some(block) =
-                        self.check(view, None, index, pad_layer, via_at, Some(&via_contour), &stub_contour, hard.edge_clearance_nm, true)?
-                    {
+                    if let Some(block) = self.check(
+                        view,
+                        None,
+                        index,
+                        pad_layer,
+                        via_at,
+                        Some((&via_contour, &self.copper)),
+                        &stub_contour,
+                        hard.edge_clearance_nm,
+                        true,
+                    )? {
                         first_block.get_or_insert(block);
                         continue;
                     }
                     let drill = Contour::capsule(via_at, via_at, drill_nm as f64 / 2.);
                     if let Some(drills) = &self.drills
-                        && let Some(block) = drills.check_drill(self, index, &drill, via_at)?
+                        && let Some(block) = drills.check_drill(self, index, &drill, via_at, &self.copper)?
                     {
                         first_block.get_or_insert(block);
                         continue;
@@ -303,7 +346,7 @@ impl Planner<'_> {
                                     let exit =
                                         Track { id: crate::fresh_id()?, locked: false, layer: exit_layer, width_nm, start: via_at, end: endpoint };
                                     let route = vec![stub, exit];
-                                    if let Err(message) = size.reserve_route((tracks, vias), &route, Some(&via)) {
+                                    if let Err(message) = size.reserve_route((tracks, vias), &route, std::slice::from_ref(&via)) {
                                         capacity = Some(message);
                                         continue;
                                     }
@@ -321,7 +364,7 @@ impl Planner<'_> {
                     };
                     self.add_escape_obstacle(index, "reserved continuation", channel, vec![exit_layer])?;
                     if let Some(drills) = &mut self.drills {
-                        drills.stage(index, drill, &name);
+                        drills.stage(index, drill, &name, None);
                     }
                     self.add_escape_obstacle(index, "planned via", via_contour, self.copper.clone())?;
                     self.add_escape_obstacle(index, "planned track", stub_contour, vec![pad_layer])?;
@@ -333,7 +376,7 @@ impl Planner<'_> {
                         direction,
                         exit_layer,
                         endpoint,
-                        via: Some(via),
+                        vias: vec![via],
                         tracks: route,
                     }));
                 }
@@ -532,11 +575,13 @@ pub(super) async fn prepare(
 ) -> Result<Prepared, CommandError> {
     let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let mut planner = Planner::new(query, view, canceled)?;
-    planner.drills = Drills::new(view, query);
     if planner.outline.polygons.is_empty() {
         return Err(CommandError::Unavailable("Signal escape needs a closed Board Outline.".into()));
     }
-    let request = request(view, params, |_, _| false).await?;
+    let mut request = request(view, params, |_, _| false).await?;
+    request.chain = Chain::resolve(view, params)?;
+    request.all_or_nothing |= request.chain.is_some();
+    planner.drills = Drills::new(view, query, request.chain.is_some());
     let mut escaped = Vec::new();
     let mut refused = Vec::new();
     let mut counts = (project.board.tracks.len(), project.board.vias.len());
@@ -554,7 +599,7 @@ pub(super) async fn prepare(
         match planner.escape(view, &request, footprint, number, counts, &mut size).await? {
             Ok(done) => {
                 counts.0 += done.tracks.len();
-                counts.1 += usize::from(done.via.is_some());
+                counts.1 += done.vias.len();
                 escaped.push(done);
             }
             Err(mut refusal) => {
@@ -580,19 +625,34 @@ pub(super) async fn prepare(
                 "direction":direction_name(done.direction),
                 "exit_layer":done.exit_layer,
                 "endpoint":done.endpoint,
-                "via":done.via.as_ref().map(|v| json!({"at":v.at,"diameter_nm":v.diameter_nm,"drill_nm":v.drill_nm})),
+                "via":done.vias.first().map(|v| json!({"at":v.at,"diameter_nm":v.diameter_nm,"drill_nm":v.drill_nm})),
                 "tracks":tracks_json,
             });
-            if apply {
-                if let Some(via) = &done.via {
-                    row["via_id"] = json!(via.id);
+            if request.chain.is_some() {
+                row.as_object_mut().unwrap().remove("via");
+                row["vias"] = Value::Array(
+                    done.vias
+                        .iter()
+                        .map(|via| {
+                            let mut geometry = crate::board::setup::via_types::via_geometry_json(via);
+                            geometry["at"] = json!(via.at);
+                            geometry
+                        })
+                        .collect(),
+                );
+                if apply {
+                    row["via_ids"] = json!(done.vias.iter().map(|via| via.id).collect::<Vec<_>>());
                 }
+            } else if apply && let Some(via) = done.vias.first() {
+                row["via_id"] = json!(via.id);
+            }
+            if apply {
                 row["track_ids"] = json!(done.tracks.iter().map(|t| t.id).collect::<Vec<_>>());
             }
             row
         })
         .collect();
-    let report = json!({
+    let mut report = json!({
         "board":target.board,
         "dry_run":request.dry_run,
         "all_or_nothing":request.all_or_nothing,
@@ -600,6 +660,10 @@ pub(super) async fn prepare(
         "escaped":rows,
         "refused":refused,
     });
+    if let Some(chain) = &request.chain {
+        report["pattern"] = params["pattern"].clone();
+        report["review"] = json!(chain.review);
+    }
     let mut envelope = serde_json::Map::with_capacity(2);
     envelope.insert("revision".into(), json!(query.authority().revision()));
     envelope.insert("escape".into(), report);
@@ -610,7 +674,7 @@ pub(super) async fn prepare(
     let (mut tracks, mut vias) = (project.board.tracks.clone(), project.board.vias.clone());
     let mut added = BTreeSet::new();
     for done in escaped {
-        if let Some(via) = done.via {
+        for via in done.vias {
             added.insert(via.id);
             vias.push(via);
         }

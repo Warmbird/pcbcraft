@@ -191,6 +191,7 @@ struct PickSource {
 
 /// Parsed request after catalog validation.
 struct Request {
+    chain: Option<escape::Chain>,
     sources: BTreeMap<String, PickSource>,
     pads: Vec<(String, String)>,
     direction: Direction,
@@ -256,6 +257,7 @@ async fn request(view: BoardView<'_>, params: &Value, plane_pad: impl Fn(&str, &
     };
     let optional = |name| params.get(name).map(|_| param::<i64>(params, name)).transpose();
     Ok(Request {
+        chain: None,
         sources,
         pads,
         direction: params
@@ -550,20 +552,30 @@ impl<'q> Planner<'q> {
                 plane_in_reach |= planes.iter().any(|&zone| view.zones()[zone].contains(at));
                 let via_contour = Contour::capsule(at, at, diameter_nm as f64 / 2.);
                 let stub_contour = Contour::segment(center, at, width_nm)?;
-                let block = self.check(view, Some(&planes), index, layer, at, Some(&via_contour), &stub_contour, hard.edge_clearance_nm, true)?;
+                let block = self.check(
+                    view,
+                    Some(&planes),
+                    index,
+                    layer,
+                    at,
+                    Some((&via_contour, &self.copper)),
+                    &stub_contour,
+                    hard.edge_clearance_nm,
+                    true,
+                )?;
                 if let Some(block) = block {
                     first_block.get_or_insert(block);
                     continue;
                 }
                 let drill = Contour::capsule(at, at, drill_nm as f64 / 2.);
                 if let Some(drills) = &self.drills
-                    && let Some(block) = drills.check_drill(self, index, &drill, at)?
+                    && let Some(block) = drills.check_drill(self, index, &drill, at, &self.copper)?
                 {
                     first_block.get_or_insert(block);
                     continue;
                 }
                 if let Some(drills) = &mut self.drills {
-                    drills.stage(index, drill, &name);
+                    drills.stage(index, drill, &name, None);
                 }
                 let via = through_via(at, diameter_nm, drill_nm)?;
                 let stub = Track { id: crate::fresh_id()?, locked: false, layer, width_nm, start: center, end: at };
@@ -601,7 +613,7 @@ impl<'q> Planner<'q> {
         pad: usize,
         layer: Uuid,
         at: Point,
-        via: Option<&Contour>,
+        via: Option<(&Contour, &[Uuid])>,
         stub: &Contour,
         edge_clearance_nm: i64,
         from_pad: bool,
@@ -611,7 +623,7 @@ impl<'q> Planner<'q> {
         if from_pad && !stub.touches(&source.contour) {
             return block("stub_misses_pad", source.name.clone(), None, None);
         }
-        for copper in via.into_iter().chain([stub]) {
+        for copper in via.map(|(land, _)| land).into_iter().chain([stub]) {
             let outside = !self.outline.contains(copper);
             if let Some((drawing, actual, crosses)) = self.outline.blocking_edge(copper, outside)
                 && (outside || crosses || actual < edge_clearance_nm as f64)
@@ -633,15 +645,15 @@ impl<'q> Planner<'q> {
             return block("outside_plane", view.zones()[zone].id.to_string(), None, None);
         }
         let authority = self.query.authority();
-        if let Some(via) = via
-            && let Some(area) = authority.restricted_area(via, &self.copper, Restriction::Vias, &source.intended_nets)?
+        if let Some((land, layers)) = via
+            && let Some(area) = authority.restricted_area(land, layers, Restriction::Vias, &source.intended_nets)?
         {
             return block("rule_area", area, None, None);
         }
         if let Some(area) = authority.restricted_area(stub, &[layer], Restriction::Tracks, &source.intended_nets)? {
             return block("rule_area", area, None, None);
         }
-        for (contour, layers) in via.map(|v| (v, &self.copper[..])).into_iter().chain([(stub, std::slice::from_ref(&layer))]) {
+        for (contour, layers) in via.into_iter().chain([(stub, std::slice::from_ref(&layer))]) {
             if let Some(drills) = &self.drills
                 && let Some(block) = drills.check_copper(self.query, pad, contour, layers, at)
             {
@@ -766,7 +778,7 @@ async fn prepare(
     let mut planner = Planner::new(query, view, canceled)?;
     planner.fill = fill;
     // Hole spacing rules hold for the new vias as DRC checks them.
-    planner.drills = escape::Drills::new(view, query);
+    planner.drills = escape::Drills::new(view, query, false);
     if planner.outline.polygons.is_empty() {
         return Err(CommandError::Unavailable("Fan-out needs a closed Board Outline.".into()));
     }
