@@ -430,12 +430,14 @@ pub struct CopperFeatures {
     pub min_copper_sliver_nm: Option<i64>,
 }
 
-/// A saved `copper_features` is either omitted or an object; explicit null is refused.
-fn present_copper_features<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<CopperFeatures>, D::Error> {
-    CopperFeatures::deserialize(deserializer).map(Some)
-}
-
 impl CopperFeatures {
+    /// An empty object clears the limits. Do not accept Serde's positional struct form.
+    pub(crate) fn parse(value: &Value) -> Result<Self, String> {
+        let features: Self = super::fabrication_profile::keyed(value).map_err(|e| e.to_string())?;
+        features.validate()?;
+        Ok(features)
+    }
+
     /// Whether neither rule is set, so nothing is checked, saved or reported.
     pub fn is_empty(&self) -> bool {
         self.min_connection_width_nm.is_none() && self.min_copper_sliver_nm.is_none()
@@ -621,7 +623,7 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_spacing")]
     pub hole_spacing: Option<HoleSpacing>,
     /// Optional copper-feature minimums, absent unless at least one is set.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_copper_features")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::fabrication_profile::present_keyed")]
     pub copper_features: Option<CopperFeatures>,
     /// Optional solder-mask minimums, absent unless at least one is set.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_mask")]
@@ -991,14 +993,7 @@ impl Session {
                 Some(spacing)
             }
         };
-        let features = match params.get("copper_features") {
-            None => None,
-            Some(value) => {
-                let features: CopperFeatures = serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
-                features.validate().map_err(CommandError::InvalidParams)?;
-                Some(features)
-            }
-        };
+        let features = params.get("copper_features").map(CopperFeatures::parse).transpose().map_err(CommandError::InvalidParams)?;
         let mask = match params.get("solder_mask") {
             None => None,
             Some(value) => {

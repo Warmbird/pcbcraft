@@ -188,6 +188,9 @@ fn limit_width_shoulders_still_anchor_a_narrow_connection() {
         if let Some(v) = found.first() {
             assert_eq!(v["items"], json!([zone_id]));
             assert_eq!(v["at"], json!({"x_nm":6_500_000,"y_nm":5_075_000}), "limit={limit}, v={v}");
+            if limit == 100_001 {
+                assert_eq!(v["message"], "Copper connection width 0.100000 mm on Top is below the 0.100001 mm rule");
+            }
         }
         let mut job = s.design_check_job(&params).unwrap();
         while !job.step(1) {}
@@ -421,7 +424,7 @@ fn isolated_track_sliver_matches_command_and_budget_one_job() {
     let revision = s.revision();
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
     let board = s.project().unwrap().board_target().unwrap().board;
-    for (limit, expected) in [(100_000, 1), (80_000, 0)] {
+    for (limit, expected) in [(100_000, 1), (80_001, 1), (80_000, 0)] {
         let params = json!({"board":board,"min_connection_width_nm":150_000,"min_copper_sliver_nm":limit});
         let response = s.execute(CHECK_DESIGN, &params).unwrap();
         let report = &response["design_check"];
@@ -433,6 +436,9 @@ fn isolated_track_sliver_matches_command_and_budget_one_job() {
             assert_eq!(strip["measure"], json!({"value":80_000,"limit":limit}));
             assert_eq!(strip["rule_id"], "min_copper_sliver_nm");
             assert_eq!(strip["rule_source"], "sources");
+            if limit == 80_001 {
+                assert_eq!(strip["message"], "Copper sliver width 0.080000 mm on Top is below the 0.080001 mm rule");
+            }
         }
         let mut job = s.design_check_job(&params).unwrap();
         while !job.step(1) {}
@@ -440,6 +446,84 @@ fn isolated_track_sliver_matches_command_and_budget_one_job() {
     }
     assert_eq!(s.revision(), revision);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// The four elbows survive erosion after the straight sections disappear. Their
+/// combined centre is in air, not a valid location for the sliver.
+#[test]
+fn open_square_sliver_marks_copper_after_erosion_splits() {
+    let (mut s, _) = board_with_net();
+    let top = copper_layers(&s)[0];
+    let points = [[6, 5], [5, 5], [5, 9], [9, 9], [9, 5], [8, 5]].map(|[x, y]| Point { x_nm: x * MM, y_nm: y * MM });
+    s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":80_000,"points":points,"expected_revision":s.revision()})).unwrap();
+    let params = json!({"min_copper_sliver_nm":100_000});
+    let report = check(&s, params.clone());
+    let strips = findings(&report, "copper_sliver");
+    assert_eq!(strips.len(), 1, "{report:#}");
+    let strip = strips[0];
+    let x = strip["at"]["x_nm"].as_i64().unwrap();
+    let y = strip["at"]["y_nm"].as_i64().unwrap();
+    assert!((1..100_000).contains(&strip["measure"]["value"].as_i64().unwrap()), "{strip}");
+    assert!(
+        points.windows(2).any(|pair| {
+            let (a, b) = (pair[0], pair[1]);
+            let dx = x - x.clamp(a.x_nm.min(b.x_nm), a.x_nm.max(b.x_nm));
+            let dy = y - y.clamp(a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm));
+            dx * dx + dy * dy < 40_000_i64.pow(2)
+        }),
+        "{strip}"
+    );
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(1) {}
+    assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+}
+
+/// A 320-member strip would exceed MAX_CURSOR_LEN if the UUIDs went on the wire.
+/// A second layer shares its marker, so comparing only positions would lose a finding.
+#[test]
+fn copper_cursor_pages_many_segments_and_tied_layers_in_both_hosts() {
+    let (mut s, _) = board_with_net();
+    set_rules(&mut s, json!(Values { min_track_width_nm: 80_000, ..Values::default() }), None).unwrap();
+    let layers = copper_layers(&s);
+    let mut add = |layer: Uuid, points: Vec<Point>| {
+        s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":80_000,"points":points,"expected_revision":s.revision()})).unwrap();
+    };
+    for start in [0, 160] {
+        add(layers[0], (start..=start + 160).map(|i| Point { x_nm: 2 * MM + i * 90_000, y_nm: 6 * MM }).collect());
+    }
+    add(layers[1], vec![Point { x_nm: 15_400_000, y_nm: 6 * MM }, Point { x_nm: 17_400_000, y_nm: 6 * MM }]);
+    add(layers[0], vec![Point { x_nm: 32 * MM, y_nm: 6 * MM }, Point { x_nm: 34 * MM, y_nm: 6 * MM }]);
+    let all = check(&s, json!({"min_copper_sliver_nm":100_000}));
+    let strips = findings(&all, "copper_sliver");
+    assert_eq!(strips.len(), 3);
+    assert_eq!(strips[0]["at"], strips[1]["at"]);
+    assert!(strips[..2].iter().any(|v| v["items"].as_array().unwrap().len() == 320));
+    let offset = all["violations"].as_array().unwrap().iter().position(|v| v["kind"] == "copper_sliver").unwrap();
+    let mut params = json!({"min_copper_sliver_nm":100_000,"limit":1,"offset":offset});
+    let mut first = None;
+    for (index, strip) in strips.iter().enumerate() {
+        let page = check(&s, params.clone());
+        assert_eq!(page["offset"], offset + index);
+        assert_eq!(&page["violations"][0], *strip);
+        assert_eq!(page["fingerprint"], all["fingerprint"]);
+        assert!(page.get("stale").is_none());
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), page);
+        if index < 2 {
+            let next = page["next"].as_str().unwrap();
+            assert!(next.len() <= 164 && Cursor::parse(next).is_some());
+            first.get_or_insert_with(|| next.to_owned());
+            params = json!({"min_copper_sliver_nm":100_000,"limit":1,"after":next});
+        }
+    }
+    // The same ordinal and marker with a changed limit no longer identify the finding.
+    let stale = json!({"min_copper_sliver_nm":100_001,"limit":1,"after":first.unwrap()});
+    let page = check(&s, stale.clone());
+    assert_eq!(page["stale"], true);
+    let mut job = s.design_check_job(&stale).unwrap();
+    while !job.step(1) {}
+    assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), page);
 }
 
 /// At equality the only fitting disk touches all four sides. The center of a slightly
@@ -608,6 +692,13 @@ fn unset_copper_feature_rules_keep_reports_and_saved_bytes() {
     assert!(
         String::from_utf8_lossy(&saved[&path]).contains("\"copper_features\":{\"min_connection_width_nm\":150000,\"min_copper_sliver_nm\":100000}")
     );
+    let revision = s.revision();
+    for positional in [json!([]), json!([150_000]), json!([150_000, 100_000])] {
+        let result = set_rules(&mut s, json!(Values::default()), Some(positional));
+        assert!(matches!(result, Err(CommandError::InvalidParams(_))));
+        assert_eq!(s.revision(), revision);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+    }
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
     let effective = reopened.board_view(reopened.board_target().unwrap()).unwrap().effective_rules();
@@ -639,6 +730,9 @@ fn unset_copper_feature_rules_keep_reports_and_saved_bytes() {
     let text = String::from_utf8(saved[&path].clone()).unwrap();
     let authored = "\"copper_features\":{\"min_connection_width_nm\":150000,\"min_copper_sliver_nm\":100000}";
     for bad in [
+        "\"copper_features\":[]",
+        "\"copper_features\":[150000]",
+        "\"copper_features\":[150000,100000]",
         "\"copper_features\":{}",
         "\"copper_features\":null",
         "\"copper_features\":{\"min_copper_sliver_nm\":-5}",
@@ -1108,6 +1202,7 @@ fn near_limit_bridge_between_l_bent_tracks_flags_connection_width() {
         assert_eq!(found.len(), count, "L-bent limit={limit}: {report:#}");
         if let Some(v) = found.first() {
             assert_eq!(v["at"], json!({"x_nm":6 * MM,"y_nm":5 * MM}));
+            assert_eq!(v["message"], "Copper connection width 0.149999 mm on Top is below the 0.150000 mm rule");
         }
         let mut job = s.design_check_job(&params).unwrap();
         while !job.step(1) {}

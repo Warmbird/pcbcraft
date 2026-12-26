@@ -2095,9 +2095,7 @@ impl ParamKind {
             }
             Self::HoleSpacing if serde_json::from_value::<board::rules::HoleSpacing>(value.clone()).is_ok_and(|s| s.validate().is_ok()) => Ok(()),
             Self::HoleSpacing => Err("must be an object of optional hole_to_hole_nm and hole_to_copper_nm lengths"),
-            Self::CopperFeatures if serde_json::from_value::<board::rules::CopperFeatures>(value.clone()).is_ok_and(|s| s.validate().is_ok()) => {
-                Ok(())
-            }
+            Self::CopperFeatures if board::rules::CopperFeatures::parse(value).is_ok() => Ok(()),
             Self::CopperFeatures => Err("must be an object of optional min_connection_width_nm and min_copper_sliver_nm lengths"),
             Self::SolderMask
                 if value.is_object() && serde_json::from_value::<board::rules::SolderMask>(value.clone()).is_ok_and(|s| s.validate().is_ok()) =>

@@ -18,7 +18,7 @@
 //! Kernel operations (including bounds, offsets and booleans) are not time-sliced internally;
 //! the quota bounds calls, not their running time. Both hosts poll the same continuation.
 
-use super::{Findings, Kind, Origin, Point, Violation, mm, waivers::Measure};
+use super::{Cursor, Findings, Fingerprint, Kind, Origin, Point, Violation, waivers::Measure};
 use crate::board::{
     clearance::{BoardGeometry, ObjectKind},
     fill::Fill,
@@ -178,8 +178,55 @@ async fn inspect(
     let sliver = rules.min_copper_sliver_nm.filter(|&n| n > 0);
     let Some(max_limit) = conn.max(sliver) else { return };
     let mut ties = collect_net_ties(view, projection).await;
+    let mut pass = CopperPass::new(found);
+    if pass.replay {
+        // The cursor's item tie-breaker is needed even for findings discovered BEFORE it.
+        // Recover just that list without consuming a waiver or counting any findings.
+        scan(&mut pass, view, geometry, fill, &ties, (conn, sliver, max_limit), completed).await;
+        pass.replay = false;
+        pass.ordinal = 0;
+    }
+    scan(&mut pass, view, geometry, fill, &ties, (conn, sliver, max_limit), completed).await;
+    if let Some(mut items) = pass.cursor_items {
+        while items.pop().is_some() {
+            yield_unit().await;
+        }
+    }
+    while ties.pop().is_some() {
+        yield_unit().await;
+    }
+}
+
+/// The discovery ordinal is local to copper and includes waived candidates. This makes
+/// recovery independent of other DRC stages and keeps the two passes in the same order.
+struct CopperPass<'a> {
+    found: &'a mut Findings,
+    ordinal: usize,
+    replay: bool,
+    cursor_items: Option<Vec<String>>,
+}
+
+impl<'a> CopperPass<'a> {
+    fn new(found: &'a mut Findings) -> Self {
+        let replay = found.page.after.as_ref().is_some_and(|after| matches!(after.0.0, Kind::ConnectionWidth | Kind::CopperSliver));
+        Self { found, ordinal: 0, replay, cursor_items: None }
+    }
+}
+
+async fn scan(
+    pass: &mut CopperPass<'_>,
+    view: BoardView<'_>,
+    geometry: &BoardGeometry,
+    fill: Option<&Fill>,
+    ties: &[NetTieArtwork],
+    (conn, sliver, max_limit): (Option<i64>, Option<i64>, i64),
+    completed: &AtomicUsize,
+) {
     for layer in view.layers() {
         yield_unit().await;
+        if pass.replay && pass.cursor_items.is_some() {
+            break;
+        }
         if layer.purpose != LayerPurpose::Copper {
             continue;
         }
@@ -213,6 +260,9 @@ async fn inspect(
         let mut groups = clusters(pieces, fill).await;
         while let Some((_, group)) = groups.pop_first() {
             yield_unit().await;
+            if pass.replay && pass.cursor_items.is_some() {
+                continue;
+            }
             if let [Piece { source: PieceSource::Item(idx), .. }] = group.as_slice()
                 && let Some(width) = simple_convex_min_width(&geometry.items[*idx].contour)
                 && width + WIDTH_TOL_NM >= max_limit as f64
@@ -223,7 +273,7 @@ async fn inspect(
             let mut queue = VecDeque::new();
             for piece in group {
                 yield_unit().await;
-                if let Some(member) = convert_piece(&piece, geometry, fill, &ties).await {
+                if let Some(member) = convert_piece(&piece, geometry, fill, ties).await {
                     yield_unit().await;
                     queue.push_back(member.region.clone());
                     members.push(member);
@@ -245,7 +295,7 @@ async fn inspect(
                     yield_unit().await;
                     for island in region.islands() {
                         yield_unit().await;
-                        inspect_island(&island, &members, conn, sliver, &layer.name, found).await;
+                        inspect_island(&island, &members, conn, sliver, &layer.name, pass).await;
                         yield_unit().await;
                     }
                 }
@@ -254,10 +304,9 @@ async fn inspect(
                 yield_unit().await;
             }
         }
-        completed.fetch_add(1, Ordering::Relaxed);
-    }
-    while ties.pop().is_some() {
-        yield_unit().await;
+        if !pass.replay {
+            completed.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -319,7 +368,16 @@ fn dense_overlap_visits_at_most_one_pair_per_poll() {
     }
 }
 
-async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option<i64>, sliver: Option<i64>, layer: &str, found: &mut Findings) {
+/// Use the same whole nanometres as `measure`. Both checks require a shortfall of
+/// more than half a nanometre, so rounding to that precision preserves the inequality.
+fn width_message(feature: &str, layer: &str, width: f64, limit: i64) -> String {
+    let measured = Measure::new(width, limit).value;
+    let digits = if measured % 1000 == 0 && limit % 1000 == 0 { 3 } else { 6 };
+    let mm = |nm: i64| format!("{:.*} mm", digits, nm as f64 / 1_000_000.0);
+    format!("Copper {feature} width {} on {layer} is below the {} rule", mm(measured), mm(limit))
+}
+
+async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option<i64>, sliver: Option<i64>, layer: &str, found: &mut CopperPass<'_>) {
     let mut markers = Vec::new();
     let mut reported_regions = Vec::new();
     let mut conn_primary_empty = false;
@@ -379,7 +437,7 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                         Violation {
                             origin: Origin::Standard,
                             kind: Kind::ConnectionWidth,
-                            message: format!("Copper connection width {} on {layer} is below the {} rule", mm(width), mm(limit as f64)),
+                            message: width_message("connection", layer, width, limit),
                             at,
                             items,
                             clearance: None,
@@ -406,7 +464,7 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                         Violation {
                             origin: Origin::Standard,
                             kind: Kind::CopperSliver,
-                            message: format!("Copper sliver width {} on {layer} is below the {} rule", mm(width), mm(limit as f64)),
+                            message: width_message("sliver", layer, width, limit),
                             at,
                             items,
                             clearance: None,
@@ -463,7 +521,7 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                             Violation {
                                 origin: Origin::Standard,
                                 kind: Kind::ConnectionWidth,
-                                message: format!("Copper connection width {} on {layer} is below the {} rule", mm(width), mm(limit as f64)),
+                                message: width_message("connection", layer, width, limit),
                                 at,
                                 items,
                                 clearance: None,
@@ -539,7 +597,7 @@ struct ShoulderProbe {
 /// bridge from legal-width shoulders. Each end must connect continuously through island copper
 /// to a legal shoulder disk on the outgoing side of the throat, rejecting dead-end stubs,
 /// air-gap jumps, and free tips.
-async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut Findings, markers: &mut Vec<[f64; 2]>) {
+async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_>, markers: &mut Vec<[f64; 2]>) {
     yield_unit().await;
     let Ok(boundaries) = ctx.island.boundaries() else { return };
     let limit = ctx.limit as f64;
@@ -628,7 +686,7 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut Findings, mar
                 Violation {
                     origin: Origin::Standard,
                     kind: Kind::ConnectionWidth,
-                    message: format!("Copper connection width {} on {} is below the {} rule", mm(width), ctx.layer, mm(limit)),
+                    message: width_message("connection", ctx.layer, width, ctx.limit),
                     at: point_round(mid),
                     items,
                     clearance: None,
@@ -982,8 +1040,23 @@ async fn precedes(v: &Violation, index: usize, other: (Kind, i64, i64, &[String]
 /// Stream the same JSON bytes as Fingerprint::add, including any trailing fields such as
 /// `measure`, after applying board waivers. Only the retained page gets duplicate keys, at
 /// report finish.
-async fn publish(found: &mut Findings, v: Violation) {
+async fn publish(pass: &mut CopperPass<'_>, mut v: Violation) {
     use sha2::{Digest, Sha256};
+    let index = pass.ordinal;
+    pass.ordinal += 1;
+    let found = &mut *pass.found;
+    if pass.replay {
+        if let Some(Cursor((kind, x, y, _, order))) = &found.page.after
+            && (v.kind, v.at.x_nm, v.at.y_nm, index) == (*kind, *x, *y, *order)
+        {
+            pass.cursor_items = Some(v.items);
+        } else {
+            while v.items.pop().is_some() {
+                yield_unit().await;
+            }
+        }
+        return;
+    }
     let Some(mut v) = found.waivers.take(v) else { return };
     const ITEMS_EMPTY: &[u8] = b",\"items\":[]";
     let names = std::mem::take(&mut v.items);
@@ -1010,12 +1083,22 @@ async fn publish(found: &mut Findings, v: Violation) {
         hash.update(serde_json::to_vec(name).unwrap_or_default());
     }
     hash.update(suffix);
-    found.fingerprint.add_digest(&hash.finalize());
-    let index = found.total;
+    let digest = hash.finalize();
+    found.fingerprint.add_digest(&digest);
     found.total += 1;
     *found.counts.entry(v.kind).or_default() += 1;
-    if let Some(super::Cursor((kind, x, y, items, order))) = &found.page.after
-        && precedes(&v, index, (*kind, *x, *y, items, *order)).await
+    // Only an unwaived finding with the same position, ordinal AND content can
+    // validate a compact cursor. Never compare its digest as an item name.
+    if let Some(Cursor((kind, x, y, tag, order))) = &found.page.after
+        && pass.cursor_items.is_some()
+        && (v.kind, v.at.x_nm, v.at.y_nm, index) == (*kind, *x, *y, *order)
+    {
+        let mut identity = Fingerprint::default();
+        identity.add_digest(&digest);
+        found.stale_compact = tag.as_slice() != [identity.to_string()];
+    }
+    if let Some(Cursor((kind, x, y, _, order))) = &found.page.after
+        && precedes(&v, index, (*kind, *x, *y, pass.cursor_items.as_deref().unwrap_or_default(), *order)).await
     {
         found.before += 1;
     } else {
@@ -1070,41 +1153,68 @@ thread_local! {
 
 #[test]
 fn publishing_many_items_streams_names_and_preserves_pages() {
-    let mut page = super::Page { limit: 1, ..Default::default() };
-    for _ in 0..2 {
-        let mut expected = Findings::new(page.clone());
-        let mut actual = Findings::new(page.clone());
-        for kind in [Kind::CopperSliver, Kind::ConnectionWidth, Kind::ConnectionWidth] {
+    use crate::board::track::tests::{routed_fixture, view};
+    let s = routed_fixture();
+    let view = view(&s);
+    let mut expected = Findings::default();
+    let mut input = Vec::new();
+    for kind in [Kind::CopperSliver, Kind::ConnectionWidth] {
+        // Reverse item order followed by an exact key tie, all at the same spot.
+        for last in [2, 1, 1] {
+            let mut items: Vec<_> = (0..320).map(|i| Uuid::from_u128(i).to_string()).collect();
+            items.push(format!("pad-\"{last}\""));
             let v = Violation {
                 origin: Origin::Standard,
                 kind,
                 at: Point { x_nm: 0, y_nm: 1 },
-                items: (0..257).map(|i| format!("pad-\"{i:03}\"")).collect(),
-                message: "narrow".into(),
+                items,
+                message: format!("narrow {}", input.len()),
                 clearance: None,
                 nets: Vec::new(),
                 measure: Some(Measure::new(100_000.0, 150_000)),
             };
             expected.push(v.clone());
-            let mut task = std::pin::pin!(publish(&mut actual, v));
-            let mut cx = Context::from_waker(Waker::noop());
-            HASHED_NAMES.set(0);
-            loop {
-                let before = HASHED_NAMES.get();
-                let result = task.as_mut().poll(&mut cx);
-                assert!(HASHED_NAMES.get() - before <= 1);
-                if result.is_ready() {
-                    break;
-                }
-            }
-            assert_eq!(HASHED_NAMES.get(), 257);
+            input.push(v);
         }
-        actual.merge_copper();
-        assert_eq!(actual.listed, expected.listed);
-        assert_eq!(actual.fingerprint, expected.fingerprint);
-        assert_eq!(actual.before, expected.before);
-        assert_eq!(actual.counts, expected.counts);
-        page.after = Some(super::Cursor(expected.listed.first_key_value().unwrap().0.clone()));
+    }
+    let mut after = None;
+    for (offset, v) in expected.listed.values().enumerate() {
+        let mut actual = Findings::new(super::Page { limit: 1, after: after.take(), ..Default::default() });
+        let mut pass = CopperPass::new(&mut actual);
+        for replay in [true, false] {
+            if replay && !pass.replay {
+                continue;
+            }
+            pass.replay = replay;
+            pass.ordinal = 0;
+            for candidate in &input {
+                let mut task = std::pin::pin!(publish(&mut pass, candidate.clone()));
+                let mut cx = Context::from_waker(Waker::noop());
+                HASHED_NAMES.set(0);
+                loop {
+                    let before = HASHED_NAMES.get();
+                    let result = task.as_mut().poll(&mut cx);
+                    assert!(HASHED_NAMES.get() - before <= 1);
+                    if result.is_ready() {
+                        break;
+                    }
+                }
+                assert_eq!(HASHED_NAMES.get(), if replay { 0 } else { 321 });
+            }
+        }
+        let report = actual.finish(view, view.effective_rules(), None);
+        assert_eq!(report.offset, offset);
+        assert_eq!(report.violations, std::slice::from_ref(v));
+        assert_eq!(report.fingerprint, expected.fingerprint);
+        assert_eq!(report.counts, expected.counts);
+        assert_eq!(report.stale, None);
+        assert_eq!(report.next.is_some(), offset + 1 < input.len());
+        after = report.next.map(|next| {
+            let text = serde_json::to_value(next).unwrap();
+            let text = text.as_str().unwrap();
+            assert!(text.len() <= 164);
+            Cursor::parse(text).unwrap()
+        });
     }
 }
 
@@ -2658,14 +2768,23 @@ async fn measure_sliver(parent: &Regions, target: &Regions, opened: Option<&Regi
             _ => hi = mid,
         }
     }
-    let pt = match interior_point(best_core.as_ref().unwrap_or(target)).await {
-        Some(p) => p,
-        None => interior_point(target).await?,
+    // Erosion can leave disconnected cores around elbows. Their combined bounds
+    // can be centred far outside copper. Sample the components individually.
+    let mut sample = None;
+    if let Some(core) = best_core {
+        yield_unit().await;
+        for part in core.islands() {
+            yield_unit().await;
+            sample = sliver_sample(&part, target, parent).await;
+            if sample.is_some() {
+                break;
+            }
+        }
+    }
+    let (width_nm, at) = match sample {
+        Some(sample) => sample,
+        None => sliver_sample(target, target, parent).await?,
     };
-    yield_unit().await;
-    // Measure exact distance to the full parent copper boundary `∂R`.
-    let margin = parent.signed_point_margin_nm(pt).ok().flatten()?;
-    let width_nm = (-margin * 2.0).max(0.0);
     if width_nm + WIDTH_TOL_NM >= limit_nm as f64 {
         return None;
     }
@@ -2675,11 +2794,28 @@ async fn measure_sliver(parent: &Regions, target: &Regions, opened: Option<&Regi
     // Ensure protruding slivers report a point strictly inside `target` (outside `opened`).
     yield_unit().await;
     if let Some(opened) = opened
-        && opened.signed_point_margin_nm(pt).ok().flatten().is_some_and(|m| m < -CONTACT_TOL_NM)
+        && opened.signed_point_margin_nm([at.x_nm as f64, at.y_nm as f64]).ok().flatten().is_some_and(|m| m < -CONTACT_TOL_NM)
     {
         return None;
     }
-    Some((width_nm, point_round(pt)))
+    Some((width_nm, at))
+}
+
+/// Validate the integer marker as well as the continuous sample. Use the unrounded
+/// point for the width so half-nanometre centres retain their correct diameter.
+async fn sliver_sample(region: &Regions, target: &Regions, parent: &Regions) -> Option<(f64, Point)> {
+    let pt = interior_point(region).await?;
+    let at = point_round(pt);
+    let marker = [at.x_nm as f64, at.y_nm as f64];
+    for copper in [target, parent] {
+        yield_unit().await;
+        if copper.signed_point_margin_nm(marker).ok().flatten()? >= 0.0 {
+            return None;
+        }
+    }
+    yield_unit().await;
+    let width = -2.0 * parent.signed_point_margin_nm(pt).ok().flatten()?;
+    (width > WIDTH_TOL_NM).then_some((width, at))
 }
 
 /// Return a point strictly inside `region` (exact center when inside, otherwise horizontal
@@ -2731,8 +2867,7 @@ async fn interior_point(region: &Regions) -> Option<[f64; 2]> {
         }
     }
     release_boundaries(boundaries).await;
-    // Fallback for sub-nanometre eroded cores: return the center of the core's bounds.
-    Some(center)
+    None
 }
 
 /// Exact horizontal scanline `y` crossings of a line or circular arc, using half-open Y intervals

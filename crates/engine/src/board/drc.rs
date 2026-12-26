@@ -99,7 +99,7 @@ impl Cursor {
     /// Whether `kind` stores a fixed-size digest tag in the cursor's `items` slot so large
     /// component item lists never exceed [`MAX_CURSOR_LEN`].
     fn is_compact_kind(kind: Kind) -> bool {
-        matches!(kind, Kind::SolderMaskBridge | Kind::JumperNets)
+        matches!(kind, Kind::SolderMaskBridge | Kind::JumperNets | Kind::ConnectionWidth | Kind::CopperSliver)
     }
 
     /// Read a cursor as [`Self`] serializes it; text longer than [`MAX_CURSOR_LEN`], invalid
@@ -479,8 +479,8 @@ pub struct Report {
     /// Present when the request named a `fingerprint`: true when this check's findings differ
     /// from that report's (after removing or refilling pours, say), so this page does not
     /// continue it and the caller should read again from the first page. Also true, even
-    /// without a requested fingerprint, when a compact bridge or jumper cursor cannot be
-    /// recovered.
+    /// without a requested fingerprint, when a compact bridge, jumper or copper-feature
+    /// cursor cannot be recovered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale: Option<bool>,
     /// Read-only results from the same checked snapshot. Never included in native counts.
