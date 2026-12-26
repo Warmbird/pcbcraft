@@ -29,13 +29,10 @@
 //! `cap_exceeded` if the budget runs out.
 
 use super::{
-    arc::{
-        Direction,
-        geometry::{ArcGeometry, CONTACT_TOLERANCE_NM},
-    },
+    arc::{Direction, geometry::CONTACT_TOLERANCE_NM},
     class_rules::NetRules,
     clearance::BoardGeometry,
-    drc::ContourEdge,
+    drc::{ContourEdge, curved_outline::arc_chords},
     geometry::Contour,
     setup::{LayerPurpose, Side},
     view::BoardView,
@@ -67,7 +64,7 @@ pub(crate) const DIRECT_BATCH: usize = 4096;
 pub const MAX_REQUIRED_CREEPAGE_NM: i64 = 1_000_000_000;
 
 /// How the measurement treats the board, stated in every report.
-pub const COVERAGE: &str = "Shortest path along one outer copper face inside the outer Board Outline. Cut-outs, slots and non-plated holes are not obstacles yet, so a measured distance can be shorter than the true surface path. Copper lines and circular arcs are measured directly from exact geometry; Board Outline arcs are approximated conservatively.";
+pub const COVERAGE: &str = "Shortest path along one outer copper face inside the outer Board Outline. Cut-outs, slots and non-plated holes are not obstacles yet, so a measured distance can be shorter than the true surface path. Copper lines and circular arcs are measured directly from exact geometry; Board Outline arcs are approximated within the reported outline tolerance.";
 
 type Xy = (f64, f64);
 
@@ -302,35 +299,41 @@ fn nearest_on_segment(p: Xy, a: Xy, b: Xy) -> Xy {
 
 /// Closest pair of points of the closed segments `p1q1` and `p2q2`, and their distance.
 fn closest_points(p1: Xy, q1: Xy, p2: Xy, q2: Xy) -> (f64, Xy, Xy) {
-    let (d1, d2, r) = (sub(q1, p1), sub(q2, p2), sub(p1, p2));
-    let (a, e, f) = (dot(d1, d1), dot(d2, d2), dot(d2, r));
-    let (s, t) = if a == 0.0 && e == 0.0 {
-        (0.0, 0.0)
-    } else if a == 0.0 {
-        (0.0, (f / e).clamp(0.0, 1.0))
-    } else {
-        let c = dot(d1, r);
-        if e == 0.0 {
-            ((-c / a).clamp(0.0, 1.0), 0.0)
-        } else {
-            let b = dot(d1, d2);
-            let denominator = a * e - b * b;
-            let mut s = if denominator > 0.0 { ((b * f - c * e) / denominator).clamp(0.0, 1.0) } else { 0.0 };
-            let mut t = (b * s + f) / e;
-            if t < 0.0 {
-                t = 0.0;
-                s = (-c / a).clamp(0.0, 1.0);
-            } else if t > 1.0 {
-                t = 1.0;
-                s = ((b - c) / a).clamp(0.0, 1.0);
-            }
-            (s, t)
-        }
+    // Test for a crossing directly. Recover the rounded product's residual when the two
+    // products almost cancel, without quantising fractional points from clipped regions.
+    let determinant = |a: Xy, b: Xy| {
+        let product = a.1 * b.0;
+        a.0.mul_add(b.1, -product) - a.1.mul_add(b.0, -product)
     };
-    let c1 = (p1.0 + d1.0 * s, p1.1 + d1.1 * s);
-    let c2 = (p2.0 + d2.0 * t, p2.1 + d2.1 * t);
-    // Crossing segments meet; the clamped parametric solution already finds the crossing.
-    (norm(sub(c1, c2)), c1, c2)
+    let (d1, d2) = (sub(q1, p1), sub(q2, p2));
+    let det = determinant(d1, d2);
+    if det != 0.0 {
+        let offset = sub(p2, p1);
+        let s = determinant(offset, d2) / det;
+        let t = determinant(offset, d1) / det;
+        if (0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t) {
+            let intersection = (d1.0.mul_add(s, p1.0), d1.1.mul_add(s, p1.1));
+            return (0.0, intersection, intersection);
+        }
+    }
+
+    // Disjoint planar segments attain their minimum at an endpoint of at least one segment.
+    // Compare both ends even for nearly parallel directions: the squared Gram determinant
+    // can round to zero while the two gaps still differ by a whole nanometre.
+    let mut best = (f64::INFINITY, p1, p2);
+    for (a, b) in [
+        (p1, nearest_on_segment(p1, p2, q2)),
+        (q1, nearest_on_segment(q1, p2, q2)),
+        (nearest_on_segment(p2, p1, q1), p2),
+        (nearest_on_segment(q2, p1, q1), q2),
+    ] {
+        let delta = sub(a, b);
+        let squared = dot(delta, delta);
+        if squared < best.0 {
+            best = (squared, a, b);
+        }
+    }
+    (best.0.sqrt(), best.1, best.2)
 }
 
 /// Emit every locally shortest pair of core points between the closed segment `ab` and the closed
@@ -1176,9 +1179,11 @@ fn surfaces(view: BoardView<'_>, budget: &mut Budget) -> Result<(Vec<Surface>, u
             match *edge {
                 ContourEdge::Line(start, _) => points.push(xy(start)),
                 ContourEdge::Arc(arc) => {
-                    let geometry = ArcGeometry::from_edge(arc).map_err(CommandError::Unavailable)?;
-                    let samples = geometry.display_points(OUTLINE_TOLERANCE_NM);
-                    points.extend(samples[..samples.len() - 1].iter().copied().map(xy));
+                    // Unlike display tessellation, the outline subdivision reserves rounding
+                    // error and refuses an arc that cannot meet the tolerance within its cap.
+                    let inside = arc_chords(arc, OUTLINE_TOLERANCE_NM as i64, 1).map_err(CommandError::Unavailable)?;
+                    points.push(xy(arc.start));
+                    points.extend(inside.into_iter().map(xy));
                 }
             }
         }
@@ -1445,7 +1450,7 @@ impl Project {
     /// # Errors
     /// Refuses unknown boards, classes or undeclared pairs, limits for undeclared pairs, a
     /// non-outer layer, a board without a closed outline or outer copper, unfilled pours of a
-    /// measured class, and measurements over [`STEP_BUDGET`].
+    /// measured class, outline arcs exceeding the subdivision cap, and measurements over [`STEP_BUDGET`].
     pub fn measure_surface_paths(&self, params: &Value) -> Result<Value, CommandError> {
         let params = if params.is_null() { json!({}) } else { params.clone() };
         let request: Request = serde_json::from_value(params).map_err(|error| CommandError::InvalidParams(error.to_string()))?;

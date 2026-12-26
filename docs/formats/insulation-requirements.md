@@ -58,8 +58,10 @@ below-limit findings.
   pads, tracks, arcs, vias and current pour islands on that face; copper lines
   and circular arcs are measured directly from exact geometry
   (`copper_tolerance_nm: 0`), while Board Outline arcs are approximated within
-  `outline_tolerance_nm`. The path runs straight when it stays on the board and
-  otherwise bends around concave corners of the closed Board Outline. Each pair
+  `outline_tolerance_nm` (100 nm, including rounding). If an outline arc needs
+  more than 4,096 chords to meet that tolerance, the measurement is refused.
+  The path runs straight when it stays on the board and otherwise bends around
+  concave corners of the closed Board Outline. Each pair
   reports per face a `state` (`measured`, `no_copper`, or `no_surface_path`
   when the copper sits on separate board pieces), `distance_nm` (whole
   nanometres, rounded down after absorbing sub-picometre floating-point noise

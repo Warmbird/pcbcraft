@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     ADD_DRAWING, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR,
     board::{
-        arc::Direction,
+        arc::{Direction, geometry::ArcGeometry},
         assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
         definition::basic_components,
         track::{
@@ -51,6 +51,19 @@ fn direct_gap_between_two_groups_is_the_copper_gap() {
     assert!((measured.distance_nm - 3_000_000.0).abs() < 1e-6, "{measured:?}");
     let swapped = measure(&board, &selv, &mains, &mut budget()).unwrap().unwrap();
     assert_eq!(swapped, measured, "the order of the groups does not matter");
+}
+
+#[test]
+fn segment_witnesses_cover_shallow_crossings_and_degenerate_cores() {
+    let a = (0.25, 0.5);
+    let b = (200_000_000.25, 0.5);
+    let crossing = (100_000_000.25, 0.5);
+    assert_eq!(closest_points(a, b, (0.25, 0.0), (200_000_000.25, 1.0)), (0.0, crossing, crossing));
+    let point = (crossing.0, 3.75);
+    assert_eq!(closest_points(a, b, point, point), (3.25, crossing, point));
+    assert_eq!(closest_points(point, point, b, a), (3.25, point, crossing));
+    assert_eq!(closest_points(point, point, crossing, crossing), (3.25, point, crossing));
+    assert_eq!(closest_points(a, b, crossing, b).0, 0.0);
 }
 
 /// A notch from the top edge between the groups forces the path around its two corners.
@@ -273,7 +286,7 @@ struct Fixture {
     y: i64,
 }
 
-fn fixture() -> Fixture {
+fn classified_pair(positions: [Point; 4]) -> (Session, Uuid, Uuid) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     for index in 0..4 {
@@ -281,15 +294,15 @@ fn fixture() -> Fixture {
     }
     let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
     let definition = basic_components("resistor-0402").unwrap();
-    let x_nm = [0, 4_000_000, 30_000_000, 34_000_000];
-    for (index, (_, component)) in symbols.iter().enumerate() {
+    for ((_, component), position) in symbols.iter().zip(positions) {
         apply(
             &mut session,
             ASSIGN_FOOTPRINT,
             json!({"component":format!("component-{component}"),"library":definition.library,"definition":definition.id,
             "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}}),
         );
-        apply(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":format!("component-{component}"),"x_nm":x_nm[index],"y_nm":2_000_000}));
+        let placement = json!({"component":format!("component-{component}"),"x_nm":position.x_nm,"y_nm":position.y_nm});
+        apply(&mut session, PLACE_ASSIGNED_FOOTPRINT, placement);
     }
     for (from, to) in [(0, 1), (2, 3)] {
         apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":symbols[from].0,"terminal":"1"},"to":{"symbol":symbols[to].0,"terminal":"1"}}));
@@ -301,6 +314,11 @@ fn fixture() -> Fixture {
     assign(&mut session, 0, "1", &[mains]);
     assign(&mut session, 2, "1", &[selv]);
     apply(&mut session, SET_REQUIREMENT, json!({"class_a":mains,"class_b":selv,"requirement":{"insulation":"basic"}}));
+    (session, mains, selv)
+}
+
+fn fixture() -> Fixture {
+    let (mut session, mains, selv) = classified_pair([0, 4_000_000, 30_000_000, 34_000_000].map(|x| at(x, 2_000_000)));
     let (left, right) = (pad(&session, 0, "1"), pad(&session, 2, "1"));
     assert!(left.x_nm + 15_000_000 < right.x_nm, "{left:?} {right:?}");
     let front = copper_layers(&session)[0];
@@ -375,6 +393,66 @@ fn direct_gap_below_the_required_creepage_is_one_finding() {
 
     // The desktop reads the same project measurement.
     assert_eq!(f.session.project().unwrap().measure_surface_paths(&json!({"limits":limits})).unwrap(), report);
+}
+
+/// A one-nanometre taper over 200 mm must not disappear when the track directions change.
+#[test]
+fn nearly_parallel_tracks_report_the_shorter_gap_in_either_direction() {
+    for (reverse_a, reverse_b) in [(false, false), (false, true), (true, false), (true, true)] {
+        let positions = [at(-10_000_000, -5_000_000), at(-14_000_000, -5_000_000), at(-10_000_000, 10_000_000), at(-14_000_000, 10_000_000)];
+        let (mut session, mains, selv) = classified_pair(positions);
+        let front = copper_layers(&session)[0];
+        let mut a = [pad(&session, 0, "1"), at(0, 0), at(200_000_000, 0)];
+        let mut b = [pad(&session, 2, "1"), at(0, 4_250_000), at(200_000_000, 4_249_999)];
+        if reverse_a {
+            a.reverse();
+        }
+        if reverse_b {
+            b.reverse();
+        }
+        route(&mut session, front, &a).unwrap();
+        route(&mut session, front, &b).unwrap();
+        let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let points = [at(-20_000_000, -10_000_000), at(210_000_000, -10_000_000), at(210_000_000, 20_000_000), at(-20_000_000, 20_000_000)];
+        apply(&mut session, ADD_DRAWING, json!({"layer":layer,"closed":true,"points":points}));
+        let limits = json!([{"class_a":mains,"class_b":selv,"required_creepage_nm":4_000_000}]);
+        let report = measure_command(&mut session, json!({"layer":front,"limits":limits})).unwrap();
+        let face = &report["pairs"][0]["faces"][0];
+        assert_eq!(face["route"], "direct", "{report}");
+        assert_eq!(face["distance_nm"], 3_999_999, "{report}");
+        assert_eq!(report["findings"].as_array().unwrap().len(), 1, "{report}");
+        assert_eq!(report["findings"][0]["distance_nm"], 3_999_999);
+        assert_eq!(report["findings"][0]["required_creepage_nm"], 4_000_000);
+    }
+}
+
+/// A 270-degree sector encloses both groups. No copper clipping is needed to trigger the cap.
+#[test]
+fn outline_arcs_meet_the_reported_tolerance_or_refuse_measurement() {
+    for radius in [80_000_000, 800_000_000] {
+        let mut f = fixture();
+        let layer = view(&f.session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let points = [at(radius, 0), at(0, -radius), at(0, 0)];
+        let arcs = json!([{"edge":0,"center":at(0, 0),"direction":"clockwise"}]);
+        apply(&mut f.session, ADD_DRAWING, json!({"layer":layer,"closed":true,"points":points,"arcs":arcs}));
+        let result = measure_command(&mut f.session, json!({}));
+        if radius == 800_000_000 {
+            let error = result.unwrap_err();
+            assert!(matches!(error, CommandError::Unavailable(ref message) if message.contains("4096") && message.contains("100 nm")), "{error:?}");
+            continue;
+        }
+        let report = result.unwrap();
+        assert_eq!(report["pairs"][0]["faces"][0]["distance_nm"], 3_000_000);
+        let tolerance = report["outline_tolerance_nm"].as_f64().unwrap();
+        assert_eq!(tolerance, 100.0);
+        let (boards, _) = surfaces(view(&f.session), &mut budget()).unwrap();
+        let center = (0.0, 0.0);
+        for (a, b) in boards[0].edges().filter(|&(a, b)| a != center && b != center) {
+            // Radial extrema on the rounded chord occur at the nearest point and a far end.
+            assert!(point_segment_distance(center, a, b) >= radius as f64 - tolerance);
+            assert!(norm(a).max(norm(b)) <= radius as f64 + tolerance);
+        }
+    }
 }
 
 /// A notch in the board edge between the groups makes the surface path go around it.

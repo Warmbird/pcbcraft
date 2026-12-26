@@ -583,7 +583,7 @@ fn refine_crossings(segments: &[(ContourEdge, usize)], contour: &OutlineContour,
 ///
 /// # Errors
 /// Refuses an invalid arc or one that needs more than [`MAX_OUTLINE_POINTS`] chords.
-fn arc_chords(arc: ArcEdge, tolerance: i64, minimum: usize) -> Result<Vec<Point>, String> {
+pub(in crate::board) fn arc_chords(arc: ArcEdge, tolerance: i64, minimum: usize) -> Result<Vec<Point>, String> {
     let (start, sweep, sign) = arc_angles(arc);
     let radius = arc_radius(arc);
     if !sweep.is_finite() || !radius.is_finite() || sweep <= 0. || radius <= 0. {
