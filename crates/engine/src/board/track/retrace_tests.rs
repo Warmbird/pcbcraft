@@ -654,9 +654,11 @@ fn retrace_defers_work_to_resumable_worker_and_cancels_cleanly() {
     params["widen"] = json!({"steps_nm":{(l.to_string()):[350_000, 450_000]}});
 
     // Dropping a partially stepped job cancels cleanly with no state change.
+    let history = (s.undo.len(), s.redo.len());
     let mut canceled = s.prepare_copper_edit_owned(RETRACE_TRACKS, params.clone()).unwrap();
     assert!(!canceled.step(2), "retrace must yield in bounded worker steps");
     drop(canceled);
+    assert_eq!((s.undo.len(), s.redo.len()), history);
     assert_eq!(s.revision(), rev);
     assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
 
@@ -672,6 +674,7 @@ fn retrace_defers_work_to_resumable_worker_and_cancels_cleanly() {
     assert!(!prepared_preview.is_effectful());
     let (preview_rev, preview_report) = s.commit_copper_edit_with_report(prepared_preview).unwrap();
     assert_eq!(preview_rev, rev);
+    assert_eq!((s.undo.len(), s.redo.len()), history);
     assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
 
     // Apply validates once on the worker and publishes without re-running full preparation.
@@ -696,7 +699,10 @@ fn retrace_defers_work_to_resumable_worker_and_cancels_cleanly() {
     assert!(chosen.iter().all(|&id| track(&s, id).width_nm == 450_000));
 
     // A prepared edit from the superseded revision is refused cleanly at commit.
+    let applied = s.snapshot().unwrap();
     assert!(matches!(s.commit_copper_edit_with_report(stale_prepared), Err(CommandError::InvalidParams(_))));
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &applied));
+    assert_eq!((s.undo.len(), s.redo.len()), (history.0 + 1, 0));
     assert_eq!(s.revision(), rev + 1);
 }
 
