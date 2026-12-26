@@ -152,7 +152,7 @@ reported as `unconnected`; other picks without a net are `unassigned`.
 Neither reserves space. Enabled hole-to-copper and hole-to-hole rules apply
 to existing drills and earlier escapes as well as to the new route.
 
-The planner first tries to get beyond the pad array on the pad layer. If
+By default (`pattern: "through"`), the planner first tries to get beyond the pad array on the pad layer. If
 blocked, it tries a stub and through via with a short exit track on another
 copper layer. Neither exit uses a layer marked `plane`. Each accepted route
 occupies space before the next pick is planned. The planner also checks and
@@ -183,3 +183,48 @@ identifiers. Resubmit the same parameters at the **same**
 revision with `dry_run: false` to apply the successful rows in one Undo step.
 An intervening edit requires a fresh review. Set `all_or_nothing: true` for
 both calls to prevent applying a partial batch.
+
+### Step inward through named vias
+
+For a six-layer BGA, define a blind L1–L2 and a buried L2–L3 via in Board
+Setup. Pass their **via type UUIDs** in travel order, not layer numbers or
+profile indices. For example, substitute your own board, revision, ball and
+via type IDs in this `pcb.escape_pads` preview:
+
+```json
+{
+  "board": "12345678-1234-4234-8234-123456789abc",
+  "expected_revision": 43,
+  "pads": [{"footprint":"footprint-7","pad":"B16"}],
+  "pattern": "staggered",
+  "via_type_ids": ["b1192558-4709-4ea2-b16b-4b91c32217c0", "59faa117-386f-49ca-b22f-630d82f673bc"],
+  "dry_run": true
+}
+```
+
+`stepped` puts successive vias along the escape direction. `staggered`
+turns the intermediate link 45° to one side, alternating sides for longer
+chains. Both offset the holes and join the lands with a track on the shared
+layer; neither stacks holes. The last track exits on L3 in this example.
+`max_reach_nm` governs the first via search, not intermediate links or the
+exit. The link length allows for both land and drill spacing.
+
+Use 2 to 63 contiguous blind or buried constructions progressing inward
+from the picked surface. On the back, list the bottom blind via first;
+individual definitions still run top to bottom. Track layers after each
+via must not be planes. Via sizes come from the named definitions: omit
+`via_diameter_nm` and `via_drill_nm`. There is no surface or through fallback.
+These patterns always apply **all or nothing**, including across picks.
+An unknown type, disconnected chain or enforced profile conflict rejects
+the request before routing. For placement refusals inspect `escape.refused`.
+Each proposed row lists `vias` in order with `via_type_id`, `span`, `at`,
+diameter and drill; only applied rows have `via_ids` and `track_ids`.
+
+Without a profile, board and net-class rules still apply. Supply a fabrication
+`profile` with a named pattern to compare its constructions; review
+`escape.review.conflicts` and `escape.review.unverified`. Set `enforce: true`
+with the profile to block explicit conflicts, including a prohibited staggered
+construction for either offset layout. Unspecified capabilities and restrictions
+requiring supplier confirmation remain unverified, not approvals. The comparison
+uses current stack positions; the placed spans keep their copper layer UUIDs.
+This is not a fabrication-readiness check.

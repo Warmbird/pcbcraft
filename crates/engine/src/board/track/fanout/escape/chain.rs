@@ -57,8 +57,10 @@ impl Chain {
                 }
             }
             let (from, to) = if route_layers.first() == stack.first() { (span.start(), span.end()) } else { (span.end(), span.start()) };
-            if route_layers.last() != Some(&from) {
-                return Err(invalid(format!("{} does not continue inward from copper layer {}", via_type.name, route_layers.last().unwrap())));
+            if let Some(&previous) = route_layers.last()
+                && previous != from
+            {
+                return Err(invalid(format!("{} does not continue inward from copper layer {previous}", via_type.name)));
             }
             if setup.copper(to).and_then(|c| c.role) == Some(CopperRole::Plane) {
                 return Err(invalid(format!("{} needs a signal track on plane layer {to}", via_type.name)));
@@ -129,9 +131,12 @@ impl Planner<'_> {
         let hole_gap = view.effective_rules().hole_spacing.hole_to_hole_nm.unwrap_or(0);
         let mut first_block = None;
         let mut capacity = None;
-        let exit_layer = *chain.route_layers.last().unwrap();
+        let (Some(&exit_layer), Some(last)) = (chain.route_layers.last(), chain.steps.last()) else {
+            return Err(CommandError::InvalidParams("missing via chain".into()));
+        };
+        let exit_len = last.diameter_nm as f64 / 2. + gap as f64 + width_nm as f64 / 2.;
         for &direction in directions {
-            let extent = extent_along(pad.contour.bounds(), center, unit(direction));
+            let extent = pad_extent(&pad.contour, center, unit(direction));
             let start = extent + gap as f64 + chain.steps[0].diameter_nm as f64 / 2.;
             for extra in (0..=reach_nm).step_by(STEP_NM as usize) {
                 let first = offset(center, unit(direction), start + extra as f64);
@@ -175,7 +180,6 @@ impl Planner<'_> {
                         });
                         from = at;
                     }
-                    let exit_len = chain.steps.last().unwrap().diameter_nm as f64 / 2. + gap as f64 + width_nm as f64 / 2.;
                     let endpoint = offset(from, unit(direction), exit_len);
                     let Some(exit) = segment(from, endpoint, width_nm, &mut first_block) else { continue };
                     if let Some(block) = self.check(view, None, index, exit_layer, endpoint, None, &exit, edge, false)? {

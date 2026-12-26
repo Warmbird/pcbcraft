@@ -666,8 +666,14 @@ fn escape_pads_names_the_same_reserved_channel_on_replay_and_apply() {
     assert_eq!(session.project().unwrap().board_view(target).unwrap().tracks().len(), 1);
 }
 
+mod named_escape;
+
 /// Full 32 × 32 grid with assigned signals on B16 and A20.
 fn escape_bga(grid: Json) -> Session {
+    escape_bga_on(grid, 2)
+}
+
+fn escape_bga_on(grid: Json, copper_layers: usize) -> Session {
     use crate::{ADD_DRAWING, INITIALIZE_BOARD_SETUP, board::setup::LayerPurpose};
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
@@ -683,7 +689,7 @@ fn escape_bga(grid: Json) -> Session {
     }
     let id = session.project().unwrap().components().next().unwrap().id();
     apply(&mut session, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":id,"x_nm":0,"y_nm":0}));
-    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":copper_layers,"resolve_existing_footprints":true}));
     apply(&mut session, INITIALIZE_BASELINE, json!({}));
     let project = session.project().unwrap();
     let target = project.board_target().unwrap();

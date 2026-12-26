@@ -135,7 +135,7 @@ impl Planner<'_> {
         if routing_layers.is_empty() {
             return refuse("no_routing_layer", format!("{name} has no usable signal routing layer on this board"));
         }
-        let (center, bounds, pad_contour, pad_layers) = (pad.at, pad.contour.bounds(), pad.contour.clone(), pad.layers.clone());
+        let (center, pad_contour, pad_layers) = (pad.at, pad.contour.clone(), pad.layers.clone());
         let pad_net_name = pad.net.clone();
         let pad_net_id = self.pad_net(index);
         let policy =
@@ -280,17 +280,7 @@ impl Planner<'_> {
             }
             for &direction in &candidate_dirs {
                 let unit = unit(direction);
-                // A bounding box overestimates a round BGA land on a diagonal.
-                let pad_extent = pad_contour.rounded_core().map_or_else(
-                    || extent_along(bounds, center, unit),
-                    |(core, radius)| {
-                        radius
-                            + core
-                                .iter()
-                                .map(|p| (p.x_nm - center.x_nm) as f64 * unit[0] + (p.y_nm - center.y_nm) as f64 * unit[1])
-                                .fold(0., f64::max)
-                    },
-                );
+                let pad_extent = pad_extent(&pad_contour, center, unit);
                 let start = pad_extent + gap as f64 + diameter_nm as f64 / 2.;
                 let mut extra = 0;
                 while extra <= request.reach_nm {
@@ -555,6 +545,16 @@ fn ray_exit(bounds: [f64; 4], center: Point, unit: [f64; 2]) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+/// A bounding box overestimates a round BGA land on a diagonal.
+fn pad_extent(contour: &Contour, center: Point, unit: [f64; 2]) -> f64 {
+    contour.rounded_core().map_or_else(
+        || extent_along(contour.bounds(), center, unit),
+        |(core, radius)| {
+            radius + core.iter().map(|p| (p.x_nm - center.x_nm) as f64 * unit[0] + (p.y_nm - center.y_nm) as f64 * unit[1]).fold(0., f64::max)
+        },
+    )
+}
+
 /// Furthest projection of bounds from center along unit.
 fn extent_along(bounds: [f64; 4], center: Point, unit: [f64; 2]) -> f64 {
     [[bounds[0], bounds[1]], [bounds[2], bounds[1]], [bounds[2], bounds[3]], [bounds[0], bounds[3]]]
@@ -625,11 +625,9 @@ pub(super) async fn prepare(
                 "direction":direction_name(done.direction),
                 "exit_layer":done.exit_layer,
                 "endpoint":done.endpoint,
-                "via":done.vias.first().map(|v| json!({"at":v.at,"diameter_nm":v.diameter_nm,"drill_nm":v.drill_nm})),
                 "tracks":tracks_json,
             });
             if request.chain.is_some() {
-                row.as_object_mut().unwrap().remove("via");
                 row["vias"] = Value::Array(
                     done.vias
                         .iter()
@@ -643,8 +641,11 @@ pub(super) async fn prepare(
                 if apply {
                     row["via_ids"] = json!(done.vias.iter().map(|via| via.id).collect::<Vec<_>>());
                 }
-            } else if apply && let Some(via) = done.vias.first() {
-                row["via_id"] = json!(via.id);
+            } else {
+                row["via"] = json!(done.vias.first().map(|v| json!({"at":v.at,"diameter_nm":v.diameter_nm,"drill_nm":v.drill_nm})));
+                if apply && let Some(via) = done.vias.first() {
+                    row["via_id"] = json!(via.id);
+                }
             }
             if apply {
                 row["track_ids"] = json!(done.tracks.iter().map(|t| t.id).collect::<Vec<_>>());
