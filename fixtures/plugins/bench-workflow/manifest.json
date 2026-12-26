@@ -44,7 +44,7 @@
       "schematic.place_symbol",
       "schematic.move_symbol",
       "schematic.set_symbol_fields",
-      "board.add_tracks"
+      "pcb.add_tracks"
     ],
     "limits": {
       "fuel": 100000000000,

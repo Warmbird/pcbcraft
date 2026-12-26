@@ -15,23 +15,18 @@ use web_time::Instant;
 
 use super::{RunReport, SessionHost};
 use crate::{
-    ADD_TRACKS, CommandError, EXPECTED_REVISION, MOVE_SYMBOL, PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session, annotation, command,
-    error_codes::ErrorCode, schematic::sheet_inspect::INSPECT_SHEET,
+    CommandError, EXPECTED_REVISION, PLACE_SYMBOL, Session, annotation, command, error_codes::ErrorCode, schematic::sheet_inspect::INSPECT_SHEET,
 };
 
 /// Strict subset of [`super::COMMANDS`] allowed in `engine.execute_batch`.
 ///
 /// `annotate.apply` is excluded because JSON batch steps have fixed arguments (no intra-batch
 /// token forwarding) and review tokens remain isolated to the disposable scratch session.
-pub const BATCH_COMMANDS: &[&str] = &[
-    INSPECT_SHEET,
-    "project.rename",
-    PLACE_SYMBOL,
-    MOVE_SYMBOL,
-    SET_SYMBOL_FIELDS,
-    ADD_TRACKS,
-    annotation::PREVIEW,
-];
+pub const BATCH_COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW];
+
+fn allowed(command: &str) -> bool {
+    BATCH_COMMANDS.contains(&command) || super::benchmark_commands().contains(&command)
+}
 
 /// Tool and journal command name (RFC `docs/RFC/plugin-host.md` §11 question 8).
 pub const EXECUTE_BATCH: &str = "engine.execute_batch";
@@ -235,7 +230,7 @@ fn run_parsed(
         remaining_min = remaining_min.saturating_sub(min_step_bytes[index]);
         let step_args = prepare_step_args(&step.command, &step.args, host.scratch_revision());
         let step_start = timings.as_ref().map(|_| Instant::now());
-        let step_result = if BATCH_COMMANDS.contains(&step.command.as_str()) {
+        let step_result = if allowed(&step.command) {
             host.run_command(&step.command, &step_args)
         } else {
             Err(HostError::PermissionDenied { permission: format!("command {} is not exposed to batches", step.command) })
@@ -410,7 +405,7 @@ fn parse(params: &Value) -> Result<BatchRequest, BatchFailure> {
 /// declares one when the step omitted it, keeping any caller-supplied value untouched.
 fn prepare_step_args(cmd: &str, args: &Value, scratch_revision: Option<u64>) -> Value {
     let mut prepared = args.clone();
-    if BATCH_COMMANDS.contains(&cmd)
+    if allowed(cmd)
         && command(cmd).is_some_and(|entry| entry.params.iter().any(|param| param.name == EXPECTED_REVISION.name))
         && let Some(map) = prepared.as_object_mut()
         && !map.contains_key(EXPECTED_REVISION.name)

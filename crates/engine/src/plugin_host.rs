@@ -28,10 +28,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use web_time::Instant;
 
-use crate::{
-    ADD_TRACKS, CommandError, MOVE_SYMBOL, PLACE_SYMBOL, Project, SET_SYMBOL_FIELDS, Session, annotation, command, is_read_command,
-    schematic::sheet_inspect::INSPECT_SHEET,
-};
+use crate::{CommandError, PLACE_SYMBOL, Project, Session, annotation, command, is_read_command, schematic::sheet_inspect::INSPECT_SHEET};
 
 /// Command id for inspecting a WebAssembly plugin package without instantiating it.
 pub const INSPECT_COMMAND: &str = "plugin.inspect";
@@ -46,16 +43,32 @@ pub const NO_EXECUTION_HOST: &str = "no execution host: WebAssembly plugin execu
 /// In particular, an editable session could replace the entire project or load a library.
 /// `plugin.inspect` and `plugin.run` deliberately stay out of this allowlist so a guest
 /// can never invoke them recursively.
-pub const COMMANDS: &[&str] = &[
-    INSPECT_SHEET,
-    "project.rename",
-    PLACE_SYMBOL,
-    MOVE_SYMBOL,
-    SET_SYMBOL_FIELDS,
-    ADD_TRACKS,
-    annotation::PREVIEW,
-    annotation::APPLY,
-];
+pub const COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW, annotation::APPLY];
+
+#[cfg(feature = "command-phase-timing")]
+std::thread_local! { static BENCHMARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// Expose the fixture's three additional edit commands only while driving the headless
+/// benchmark on this thread. Building diagnostics alone must not grant new permissions.
+#[cfg(feature = "command-phase-timing")]
+pub fn with_benchmark_commands<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BENCHMARK.set(self.0);
+        }
+    }
+    let _restore = Restore(BENCHMARK.replace(true));
+    run()
+}
+
+fn benchmark_commands() -> &'static [&'static str] {
+    #[cfg(feature = "command-phase-timing")]
+    if BENCHMARK.get() {
+        return &[crate::MOVE_SYMBOL, crate::SET_SYMBOL_FIELDS, crate::ADD_TRACKS];
+    }
+    &[]
+}
 
 /// Domain separator for [`approval_hash`].
 const APPROVAL_HASH_DOMAIN: &[u8] = b"pcbcraft-plugin-approval-v1\0";
@@ -76,8 +89,10 @@ pub enum Event<'a> {
 pub struct RunReport {
     pub begin: Duration,
     pub compile: Duration,
-    /// The runtime exposes no boundary between instantiation and guest execution.
+    /// Includes instantiation and guest execution, excluding host commands.
     pub execution: Duration,
+    /// Subinterval of execution: through instantiation and entry to the first host command.
+    pub to_first_command: Option<Duration>,
     pub commands: Duration,
     pub commit: Duration,
     pub usage: Option<RunUsage>,
@@ -422,6 +437,7 @@ fn token(session: &Session) -> Option<DesignToken> {
 fn build_command_catalog() -> Vec<CommandSchema> {
     COMMANDS
         .iter()
+        .chain(benchmark_commands())
         .filter_map(|id| command(id))
         .map(|entry| CommandSchema {
             name: entry.id.into(),
@@ -485,7 +501,7 @@ impl Transaction {
         if self.poisoned {
             return Err(refused("an earlier command failed"));
         }
-        if !COMMANDS.contains(&name) {
+        if !COMMANDS.contains(&name) && !benchmark_commands().contains(&name) {
             return Err(HostError::PermissionDenied { permission: format!("command {name} is not exposed to plugins") });
         }
         let rev_before = self.scratch.revision();
@@ -546,7 +562,8 @@ impl Transaction {
         // in the scratch session so a later live edit never reuses an observed number.
         let floor = candidate.highest_id().max(self.scratch.revision());
         *live.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.model_refusals.clone();
-        let published = live.publish_change_checked(candidate, floor, |_| if cancelled.load(Ordering::Acquire) { Err(HostError::Cancelled) } else { Ok(()) });
+        let published =
+            live.publish_change_checked(candidate, floor, |_| if cancelled.load(Ordering::Acquire) { Err(HostError::Cancelled) } else { Ok(()) });
         if let Err(err) = published {
             live.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
             return Err(err);
@@ -614,6 +631,9 @@ impl PluginHost for DetachedHost {
 
     fn run_command(&mut self, name: &str, args: &Value) -> Result<Value> {
         let start = Instant::now();
+        if self.report.to_first_command.is_none() {
+            self.report.to_first_command = self.after_begin.map(|begin| start.duration_since(begin));
+        }
         let transaction = self.transaction.as_mut().ok_or_else(|| refused("no active transaction"))?;
         let result = transaction.execute(name, args, true);
         transaction.poisoned |= result.is_err();

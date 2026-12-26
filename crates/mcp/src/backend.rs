@@ -810,6 +810,9 @@ impl Headless {
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(details) = timing {
                 details.plugin_begin_ns = details.plugin_begin_ns.saturating_add(crate::timing::duration_ns(report.begin));
+                if let Some(duration) = report.to_first_command {
+                    details.plugin_to_first_command_ns = details.plugin_to_first_command_ns.saturating_add(crate::timing::duration_ns(duration));
+                }
                 details.plugin_compile_ns = details.plugin_compile_ns.saturating_add(crate::timing::duration_ns(report.compile));
                 details.plugin_execution_ns = details.plugin_execution_ns.saturating_add(crate::timing::duration_ns(report.execution));
                 details.plugin_commands_ns = details.plugin_commands_ns.saturating_add(crate::timing::duration_ns(report.commands));

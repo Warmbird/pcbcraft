@@ -155,7 +155,7 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           python -B scripts/build-plugin-fixtures.py --rust "$PCBCRAFT_RUST_PROOF"
-          cargo test --locked --profile ci -p pcbcraft-app -p pcbcraft-mcp -p pcbcraft-cli --features plugins --lib plugin_tests
+          cargo test --locked --profile ci -p pcbcraft-app -p pcbcraft-mcp -p pcbcraft-cli --features plugins,pcbcraft-app/performance-harness --lib plugin_tests
           cargo test --locked --profile ci -p pcbcraft-cli --features plugins --test plugin_output
       - name: Test command-contract workflow baseline
         run: python -B -m unittest discover -s scripts -p 'test_command_contract_workflow.py'

@@ -16,6 +16,7 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {
     fn commands_run(command: *const u8, len: usize, args: *const u8, size: usize, result: *mut u32);
+    fn cabi_realloc(ptr: *const u8, len: usize, align: usize, size: usize) -> usize;
 }
 
 static mut RESULT: [u32; 32] = [0; 32];
@@ -62,14 +63,20 @@ impl<const N: usize> Buf<N> {
     }
 }
 
-fn run(command: &str, args: &[u8]) -> Result<&'static [u8], ()> {
+fn run(command: &str, args: &[u8]) -> Result<u32, ()> {
     let out = (&raw mut RESULT).cast::<u32>();
     unsafe {
         commands_run(command.as_ptr(), command.len(), args.as_ptr(), args.len(), out);
         if out.cast::<u8>().read() != 0 {
             return Err(());
         }
-        Ok(core::slice::from_raw_parts(out.add(1).read() as *const u8, out.add(2).read() as usize))
+        // Only the revision survives this call. Return the lowered string to the
+        // fixture allocator instead of retaining 1,000 whole-project inspections.
+        let ptr = out.add(1).read() as *const u8;
+        let len = out.add(2).read() as usize;
+        let revision = find_u32(core::slice::from_raw_parts(ptr, len), b"\"revision\":");
+        cabi_realloc(ptr, len, 1, 0);
+        Ok(revision)
     }
 }
 
@@ -156,9 +163,8 @@ fn execute_entry(entry: &[u8], params: &[u8]) -> Result<(), ()> {
                 args.push(br#","expected_revision":"#);
                 args.push_u32(rev);
                 args.push(b"}");
-                let r = run("schematic.place_symbol", args.as_bytes())?;
-                sym_id = find_u32(r, b"\"revision\":");
-                r
+                sym_id = run("schematic.place_symbol", args.as_bytes())?;
+                sym_id
             }
             1 => {
                 args.push(br#"{"symbol":"symbol-"#);
@@ -201,10 +207,10 @@ fn execute_entry(entry: &[u8], params: &[u8]) -> Result<(), ()> {
                 args.push(br#"}],"expected_revision":"#);
                 args.push_u32(rev);
                 args.push(b"}");
-                run("board.add_tracks", args.as_bytes())?
+                run("pcb.add_tracks", args.as_bytes())?
             }
         };
-        rev = find_u32(reply, b"\"revision\":");
+        rev = reply;
         i += 1;
     }
 
@@ -228,9 +234,6 @@ fn execute_entry(entry: &[u8], params: &[u8]) -> Result<(), ()> {
 /// The canonical lift supplies a valid entry string and a JSON parameter string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn execute(entry: *const u8, len: usize, params: *const u8, params_len: usize) -> *mut u32 {
-    let _ = execute_entry(
-        unsafe { core::slice::from_raw_parts(entry, len) },
-        unsafe { core::slice::from_raw_parts(params, params_len) },
-    );
+    let _ = execute_entry(unsafe { core::slice::from_raw_parts(entry, len) }, unsafe { core::slice::from_raw_parts(params, params_len) });
     (&raw mut RESULT).cast()
 }

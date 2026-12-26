@@ -93,11 +93,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(&report)?)?;
         }
         [command, machine, runs, output] if command == "plugin_bench" => {
-            let report = pcbcraft_app::performance::plugin_bench::run_suite(
-                &pcbcraft_app::performance::plugin_bench::WORKFLOW_SIZES,
-                runs.parse()?,
-                machine,
-            )?;
+            let report =
+                pcbcraft_app::performance::plugin_bench::run_suite(&pcbcraft_app::performance::plugin_bench::WORKFLOW_SIZES, runs.parse()?, machine)?;
             let rendered = if output.ends_with(".json") {
                 serde_json::to_string_pretty(&report)?
             } else {

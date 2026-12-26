@@ -127,6 +127,10 @@ pub struct PhaseDetails {
     /// Scratch-session capture duration for a WebAssembly plugin transaction.
     #[serde(default)]
     pub plugin_begin_ns: u64,
+    /// Headless time through instantiation to the first host command. Already included
+    /// in plugin_execution_ns, so this subinterval must not be added to totals again.
+    #[serde(default)]
+    pub plugin_to_first_command_ns: u64,
     /// WebAssembly plugin compilation and validation time.
     #[serde(default)]
     pub plugin_compile_ns: u64,
@@ -206,6 +210,7 @@ impl PhaseDetails {
         self.deferred_queue_wait_ns = self.deferred_queue_wait_ns.saturating_add(other.deferred_queue_wait_ns);
         self.deferred_run_ns = self.deferred_run_ns.saturating_add(other.deferred_run_ns);
         self.plugin_begin_ns = self.plugin_begin_ns.saturating_add(other.plugin_begin_ns);
+        self.plugin_to_first_command_ns = self.plugin_to_first_command_ns.saturating_add(other.plugin_to_first_command_ns);
         self.plugin_compile_ns = self.plugin_compile_ns.saturating_add(other.plugin_compile_ns);
         self.plugin_execution_ns = self.plugin_execution_ns.saturating_add(other.plugin_execution_ns);
         self.plugin_commands_ns = self.plugin_commands_ns.saturating_add(other.plugin_commands_ns);
@@ -247,6 +252,7 @@ impl PhaseDetails {
         scale(&mut self.deferred_queue_wait_ns);
         scale(&mut self.deferred_run_ns);
         scale(&mut self.plugin_begin_ns);
+        scale(&mut self.plugin_to_first_command_ns);
         scale(&mut self.plugin_compile_ns);
         scale(&mut self.plugin_execution_ns);
         scale(&mut self.plugin_commands_ns);
@@ -782,6 +788,7 @@ pub fn format_summary(summary: &Summary) -> String {
         ("command_execution.deferred_queue_wait", summary.details.deferred_queue_wait_ns),
         ("command_execution.deferred_run", summary.details.deferred_run_ns),
         ("command_execution.plugin_compile", summary.details.plugin_compile_ns),
+        ("command_execution.plugin_begin", summary.details.plugin_begin_ns),
         ("command_execution.plugin_execution", summary.details.plugin_execution_ns),
         ("command_execution.plugin_commands", summary.details.plugin_commands_ns),
         ("command_execution.plugin_adoption", summary.details.plugin_adoption_ns),
