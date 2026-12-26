@@ -72,9 +72,12 @@ fn snapshot(mut inspection: Value, ops: usize) -> Result<Value> {
     }
     for key in ["/board/tracks", "/boards/0/tracks"] {
         if let Some(tracks) = project.pointer_mut(key).and_then(Value::as_array_mut) {
-            for track in tracks {
+            for track in tracks.iter_mut() {
                 track["id"] = Value::Null;
             }
+            // The engine stores tracks sorted by their random IDs. Compare the multiset
+            // of full records instead, preserving multiplicity and all routed properties.
+            tracks.sort_by_cached_key(Value::to_string);
         }
     }
     Ok(project)
@@ -290,7 +293,8 @@ pub fn run_suite(sizes: &[usize], runs: usize, machine: &str) -> Result<BenchRep
             for (index, frames) in [sequential.as_slice(), batches.as_slice(), &plugin, &plugin].into_iter().enumerate() {
                 let (sample, actual) = with_benchmark_commands(|| mcp(&base, ops, frames)).map_err(|e| format!("{} ({ops}): {e}", PATHS[index]))?;
                 if actual != expected {
-                    return Err(format!("{} snapshot differs from direct Rust for {ops} edits", PATHS[index]));
+                    let key = expected.as_object().and_then(|object| object.keys().find(|key| actual[*key] != expected[*key]));
+                    return Err(format!("{} snapshot differs from direct Rust for {ops} edits at {key:?}", PATHS[index]));
                 }
                 trials[index].push(sample);
             }
