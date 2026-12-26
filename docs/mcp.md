@@ -383,7 +383,10 @@ local MCP session number (shared by clients of the same enabled endpoint) or
 Assistant conversation number. When a UI action starts background work, the
 label follows the action that requested the edit. For example, moving the
 pointer while **Matching groups** applies a change does not claim that change
-for the moving client. Undo and Redo keep the original label. These numbers
+for the moving client. If **New Schematic** or **New PCB** asks about unsaved
+changes, the **Save** or **Don't Save** choice determines the label, even if
+the save finishes later. A physical **Cut** interrupts queued input and stays
+unlabelled. Undo and Redo keep the original label. These numbers
 are not credentials, do not come from request parameters, and are not saved
 in project files. Read-only calls,
 refusals and no-ops do not add entries. `project.new` waits until the open

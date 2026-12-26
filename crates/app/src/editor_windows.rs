@@ -680,8 +680,8 @@ impl PcbApp {
         }
         use crate::unsaved::{Then, Waiting};
         let quitting =
-            matches!(self.waiting, Some(Waiting::ToDecide(Then::Close) | Waiting::ForSave(Then::Close) | Waiting::Discarding(Then::Close)));
-        let closing_project = matches!(self.waiting, Some(Waiting::ForSave(Then::CloseProject) | Waiting::Discarding(Then::CloseProject)));
+            matches!(self.waiting, Some(Waiting::ToDecide(Then::Close) | Waiting::ForSave(Then::Close, _) | Waiting::Discarding(Then::Close, _)));
+        let closing_project = matches!(self.waiting, Some(Waiting::ForSave(Then::CloseProject, _) | Waiting::Discarding(Then::CloseProject, _)));
         if self.files.busy() && (quitting || closing_project) && matches!(self.dialog, Dialog::None) {
             let (mut cancel, mut stop, mut close) = (false, false, false);
             let open = self.files.abandonable();

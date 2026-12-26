@@ -721,7 +721,7 @@ fn disabled_editors_keep_native_window_controls_available() {
                 h.run();
                 h.get_by_label("Save").click();
                 h.run_steps(3);
-                assert_eq!(h.state().waiting, Some(unsaved::Waiting::ForSave(unsaved::Then::New)));
+                assert_eq!(h.state().waiting, Some(unsaved::Waiting::ForSave(unsaved::Then::New, None)));
             }
         }
         h.run_steps(3);
@@ -1800,7 +1800,7 @@ fn the_last_surviving_window_owns_save_cancel_and_failure_recovery() {
     assert!(h.state().files.stand_in_waiting());
     last.borrow_mut().close = true;
     h.run_steps(3);
-    assert_eq!(h.state().waiting, Some(unsaved::Waiting::ForSave(unsaved::Then::Close)));
+    assert_eq!(h.state().waiting, Some(unsaved::Waiting::ForSave(unsaved::Then::Close, None)));
     h.state_mut().files.end_stand_in(Some("Disk full"));
     h.run();
     assert!(!h.state().close_allowed);

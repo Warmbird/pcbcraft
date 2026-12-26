@@ -243,7 +243,7 @@ fn a_held_project_action_waits_for_the_report_draft() {
     h.state_mut().open_report();
     let Dialog::Report(draft) = &mut h.state_mut().dialog else { panic!("the report form is open") };
     draft.description = "Wire ends jump".into();
-    h.state_mut().waiting = Some(crate::unsaved::Waiting::Discarding(crate::unsaved::Then::Open));
+    h.state_mut().waiting = Some(crate::unsaved::Waiting::Discarding(crate::unsaved::Then::Open, None));
     h.run();
     let Dialog::Report(draft) = &h.state().dialog else { panic!("the held Open replaced the report draft") };
     assert_eq!(draft.description, "Wire ends jump");

@@ -137,7 +137,7 @@ fn snapshots_never_touch_the_project_and_the_timed_save_is_opt_in() {
     assert_eq!(std::fs::read(document).unwrap(), b"external");
 
     // Don't Save approval removes this run's entry, even though the project is dirty.
-    h.state_mut().waiting = Some(crate::unsaved::Waiting::Discarding(crate::unsaved::Then::Close));
+    h.state_mut().waiting = Some(crate::unsaved::Waiting::Discarding(crate::unsaved::Then::Close, None));
     h.state_mut().finish_waiting(&ctx);
     assert!(h.state().close_allowed);
     eframe::App::on_exit(h.state_mut());
@@ -374,7 +374,7 @@ fn only_an_approved_exit_discards_recovery() {
         if approved {
             let ctx = h.ctx.clone();
             h.state_mut().save_project_file(None, &ctx);
-            h.state_mut().waiting = Some(Waiting::ForSave(Then::Close));
+            h.state_mut().waiting = Some(Waiting::ForSave(Then::Close, None));
             finish_file_job(&mut h);
         }
         assert_eq!(h.state().close_allowed, approved);
@@ -411,7 +411,7 @@ fn closing_without_waiting_for_a_save_keeps_recovery() {
     let ctx = h.ctx.clone();
     h.state_mut().save_project_file(None, &ctx);
     assert!(h.state().files.stand_in_waiting());
-    h.state_mut().waiting = Some(Waiting::ForSave(Then::Close));
+    h.state_mut().waiting = Some(Waiting::ForSave(Then::Close, None));
     h.state_mut().close_without_waiting(&ctx);
     assert!(h.state().close_allowed);
     assert!(h.state().files.busy(), "the save is still running at exit");
@@ -444,7 +444,7 @@ fn close_without_waiting_keeps_recovery_when_pending_save_fails_before_exit() {
     let ctx = h.ctx.clone();
     h.state_mut().save_project_file(None, &ctx);
     assert!(h.state().files.stand_in_waiting());
-    h.state_mut().waiting = Some(Waiting::ForSave(Then::Close));
+    h.state_mut().waiting = Some(Waiting::ForSave(Then::Close, None));
     h.state_mut().close_without_waiting(&ctx);
     h.state_mut().files.end_stand_in(Some("Disk full"));
     run_at(&mut h, 2.0);
@@ -513,7 +513,7 @@ fn edit_committed_after_close_approval_keeps_recovery() {
     let (_, entry) = h.state().recovery_entry().unwrap();
     let ctx = h.ctx.clone();
     h.state_mut().save_project_file(None, &ctx);
-    h.state_mut().waiting = Some(Waiting::ForSave(Then::Close));
+    h.state_mut().waiting = Some(Waiting::ForSave(Then::Close, None));
     finish_file_job(&mut h);
     assert!(h.state().close_allowed);
     place(&mut h, 1);
@@ -545,7 +545,7 @@ fn edit_committed_after_close_approval_keeps_recovery_when_target_changes_before
         let (_, entry) = h.state().recovery_entry().unwrap();
         let ctx = h.ctx.clone();
         h.state_mut().save_project_file(None, &ctx);
-        h.state_mut().waiting = Some(Waiting::ForSave(Then::Close));
+        h.state_mut().waiting = Some(Waiting::ForSave(Then::Close, None));
         finish_file_job(&mut h);
         assert!(h.state().close_allowed);
         place(&mut h, 1);

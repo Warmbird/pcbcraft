@@ -175,6 +175,79 @@ fn named_view_preferences_opens_preferences_at_the_view_options() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+/// The confirming click, not the one opening the dialog or the endpoint at completion,
+/// owns the undoable replacement. A failed, cancelled or stale save consumes that decision.
+#[test]
+fn history_actor_follows_new_project_confirmation_through_save() {
+    use pcbcraft_engine::edits::HistoryLabel;
+
+    for (tile, outcome) in [
+        ("home:new_tile", "saved"),
+        ("home:new_board_tile", "saved"),
+        ("home:new_board_tile", "manual"),
+        ("home:new_tile", "cancelled"),
+        ("home:new_tile", "failed"),
+        ("home:new_tile", "edited"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = ready();
+        let ctx = h.ctx.clone();
+        h.state_mut().files.use_stand_in();
+        h.state_mut().save_project_file(None, &ctx);
+        h.state_mut().files.finish_stand_in(dir.path().join("original"));
+        h.run();
+        assert!(!h.state().files.dirty(&h.state().session));
+        h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+        let original = h.state().session.snapshot().unwrap();
+        h.state_mut().show_home();
+        h.run();
+        click_handle(&mut h, tile);
+        assert!(matches!(h.state().dialog, crate::Dialog::SaveChanges(_)));
+
+        // Use a different endpoint for confirmation, then retire it before the save returns.
+        h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        let source = if outcome == "manual" {
+            h.query_all_by_label("Save").max_by(|a, b| a.rect().left().total_cmp(&b.rect().left())).unwrap().click();
+            h.run_steps(3);
+            None
+        } else {
+            let live = h.state().live_control.as_ref().unwrap();
+            let source = live.automation_owner(false, live.current()).source;
+            command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"file:unsaved:save"}})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            Some(source)
+        };
+        assert!(h.state().files.stand_in_waiting());
+        h.state_mut().live_control = None;
+        h.run_steps(3);
+        assert!(h.state().session.snapshot().unwrap().same_document(&original));
+        if outcome == "edited" {
+            h.state_mut().run("project.rename", &json!({"name":"Another edit"}));
+        }
+        let before = h.state().session.undo_labels().collect::<Vec<_>>();
+        match outcome {
+            "cancelled" => h.state_mut().files.end_stand_in(None),
+            "failed" => h.state_mut().files.end_stand_in(Some("Disk full")),
+            _ => h.state_mut().files.finish_stand_in(dir.path().join("unused")),
+        }
+        h.run_steps(3);
+        assert!(h.state().waiting.is_none());
+        if matches!(outcome, "cancelled" | "failed" | "edited") {
+            assert!(h.state().session.snapshot().unwrap().same_document(&original));
+            assert_eq!(h.state().session.undo_labels().collect::<Vec<_>>(), before);
+            continue;
+        }
+        let label = HistoryLabel { title: "New Project", source };
+        assert_eq!(h.state().session.undo_labels().next(), Some(label));
+        assert!(!h.state().session.snapshot().unwrap().same_document(&original));
+        h.state_mut().run("edit.undo", &Value::Null);
+        assert!(h.state().session.snapshot().unwrap().same_document(&original));
+        assert_eq!(h.state().session.undo_labels().collect::<Vec<_>>(), before);
+        h.state_mut().run("edit.redo", &Value::Null);
+        assert_eq!(h.state().session.undo_labels().next(), Some(label));
+    }
+}
+
 /// The named Home action starts the open job directly.
 #[test]
 fn named_home_open_starts_the_project_picker() {
@@ -791,6 +864,27 @@ fn queued_press_waits_for_the_settling_paint_after_a_dialog_closes_mid_pass() {
     click_handle(&mut h, &dismiss);
     assert!(inspected_dialog(&h).is_null());
     assert_eq!(document_state(&h), before);
+}
+
+/// With Ctrl already down the platform can send Cut alone, without a key or modifier event.
+#[test]
+fn history_actor_of_physical_cut_is_not_the_queued_move() {
+    let mut h = ready();
+    let id = h.state().session.project().unwrap().symbols()[0].id();
+    h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol(id));
+    h.run();
+    let revision = h.state().session.revision();
+    let before = h.state().session.undo_labels().collect::<Vec<_>>();
+    command(&mut h, "ui.move", json!({"window":0,"target":{"x":10,"y":10}})).unwrap();
+    h.input_mut().events.push(Event::Cut);
+    let status = finish(&mut h);
+    assert_eq!(status["state"], "cancelled");
+    assert_eq!(status["reason"], "Physical input interrupted automation");
+    assert!(h.state().session.project().unwrap().symbols().is_empty());
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let mut labels = h.state().session.undo_labels();
+    assert_eq!(labels.next(), Some(pcbcraft_engine::edits::HistoryLabel { title: "Cut", source: None }));
+    assert_eq!(labels.collect::<Vec<_>>(), before);
 }
 
 #[test]

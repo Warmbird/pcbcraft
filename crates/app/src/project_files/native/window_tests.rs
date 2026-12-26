@@ -51,7 +51,7 @@ fn close_waits_for_current_save_and_keeps_failed_or_cancelled_saves_open() {
         if later_edit {
             app.session.apply("project.rename", &json!({"name":"Later edit"})).unwrap();
         }
-        app.waiting = Some(Waiting::ForSave(Then::Close));
+        app.waiting = Some(Waiting::ForSave(Then::Close, None));
         finish(&mut app, result);
         assert_eq!(app.close_allowed, !later_edit);
         assert_eq!(app.files.dirty(&app.session), later_edit);
@@ -61,7 +61,7 @@ fn close_waits_for_current_save_and_keeps_failed_or_cancelled_saves_open() {
     for result in [Ok(Outcome::Cancelled), Err("disk full".to_owned())] {
         let mut app = app();
         let before = app.session.snapshot().unwrap();
-        app.waiting = Some(Waiting::ForSave(Then::Close));
+        app.waiting = Some(Waiting::ForSave(Then::Close, None));
         finish(&mut app, result);
         assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
         assert!(matches!(app.dialog, Dialog::None));
@@ -72,7 +72,7 @@ fn close_waits_for_current_save_and_keeps_failed_or_cancelled_saves_open() {
     let mut app = app();
     let (send, receiver) = mpsc::channel();
     app.files.job = Some(Job { receiver, revision: app.session.revision(), operation: "test", destination: None });
-    app.waiting = Some(Waiting::ForSave(Then::Close));
+    app.waiting = Some(Waiting::ForSave(Then::Close, None));
     drop(send);
     assert!(matches!(app.files.poll(&mut app.session, &egui::Context::default()), Some(crate::project_files::Update::Error(_))));
     app.finish_waiting(&egui::Context::default());
@@ -146,7 +146,7 @@ fn waiting_for_a_file_job_allows_canceling_close_without_abandoning_the_job() {
 /// the existing worker finishes; they neither replace its receiver nor create another save.
 #[test]
 fn repeated_close_preserves_the_pending_save_decision() {
-    for waiting in [Waiting::ForSave(Then::Close), Waiting::Discarding(Then::Close)] {
+    for waiting in [Waiting::ForSave(Then::Close, None), Waiting::Discarding(Then::Close, None)] {
         let mut app = app();
         let (send, receiver) = mpsc::channel();
         app.files.job = Some(Job { receiver, revision: app.session.revision(), operation: "test", destination: None });
@@ -158,7 +158,7 @@ fn repeated_close_preserves_the_pending_save_decision() {
         send.send(Ok(Outcome::Cancelled)).unwrap();
         app.files.poll(&mut app.session, &ctx);
         app.finish_waiting(&ctx);
-        assert_eq!(app.close_allowed, matches!(waiting, Waiting::Discarding(_)));
+        assert_eq!(app.close_allowed, matches!(waiting, Waiting::Discarding(..)));
         assert!(matches!(app.dialog, Dialog::None));
     }
 }

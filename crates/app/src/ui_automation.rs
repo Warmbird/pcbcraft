@@ -957,7 +957,10 @@ fn physical_input(event: &Event) -> bool {
             | Event::Key { .. }
             | Event::ModifiersChanged(_)
             | Event::Text(_)
+            | Event::Copy
+            | Event::Cut
             | Event::Paste(_)
+            | Event::PasteImage(_)
             | Event::MouseWheel { .. }
             | Event::Touch { .. }
             | Event::Zoom(_)

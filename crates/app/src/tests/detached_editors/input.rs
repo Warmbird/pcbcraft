@@ -94,6 +94,24 @@ fn detached_input_needs_its_own_focus_layout_and_window() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+/// The child plugin must also withdraw its staged frame before dispatching a native Cut.
+#[test]
+fn detached_history_actor_stays_manual_on_physical_cut() {
+    let (mut h, peer, view) = detached_input();
+    let at = symbol_in(&mut h, view);
+    let target = json!({"window":1,"target":{"x":at["x"],"y":at["y"]}});
+    command(&mut h, "ui.click", target.clone()).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    let revision = h.state().session.revision();
+    command(&mut h, "ui.move", target).unwrap();
+    peer.borrow_mut().events.push(Event::Cut);
+    let operation = finish(&mut h);
+    assert_eq!(operation["state"], "cancelled");
+    assert_eq!(operation["reason"], "Physical input interrupted automation");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(h.state().session.undo_labels().next(), Some(pcbcraft_engine::edits::HistoryLabel { title: "Cut", source: None }));
+}
+
 /// One way to interrupt a queued drag in window 1.
 type Interrupt = fn(&mut Harness<'static, PcbApp>, &Rc<RefCell<Peer>>, ViewId);
 

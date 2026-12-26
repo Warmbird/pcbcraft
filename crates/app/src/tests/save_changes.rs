@@ -55,7 +55,7 @@ fn close_project_after_save_or_stay_open_on_cancel_and_failure() {
             press(&mut h, "Cancel");
         } else {
             press(&mut h, "Save");
-            assert_eq!(h.state().waiting, Some(crate::unsaved::Waiting::ForSave(Then::CloseProject)));
+            assert_eq!(h.state().waiting, Some(crate::unsaved::Waiting::ForSave(Then::CloseProject, None)));
             assert!(h.state().project_action_pending());
             match outcome {
                 "saved" => h.state_mut().files.finish_stand_in(dir.path().join("saved")),
@@ -425,6 +425,7 @@ fn home_new_pcb_waits_for_save_and_keeps_work_on_failure() {
             assert_eq!(h.state().views.active.workspace, Workspace::Board);
             assert_eq!(h.state().views.active.board.target, Some(current.board_target().unwrap()));
             h.get_by_label("PCB canvas");
+            assert_eq!(h.state().session.undo_labels().next().unwrap().source, None);
             h.state_mut().run("edit.undo", &Value::Null);
             assert!(h.state().session().snapshot().unwrap().same_document(&original));
             assert!(!h.state().files.dirty(h.state().session()));

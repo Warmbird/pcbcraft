@@ -6,6 +6,7 @@
 //! its own leave warning on while the project has unsaved changes (see [`PcbApp::warn_before_leaving`]).
 
 use egui::{ViewportCommand, ViewportId};
+use pcbcraft_engine::edits::{self, EditSource};
 
 use super::{Dialog, IN_BROWSER, PcbApp, shell};
 
@@ -38,10 +39,11 @@ pub(crate) enum Waiting {
     /// is still unsaved.
     ToDecide(Then),
     /// The person answered Save: carry on only if that save leaves nothing unsaved.
-    ForSave(Then),
+    /// Keep the source of the confirmation, which may differ from the one opening the dialog.
+    ForSave(Then, Option<EditSource>),
     /// The person answered Don't Save while a file operation ran: carry on once it ends, so its
     /// result is still recorded, whatever is left unsaved.
-    Discarding(Then),
+    Discarding(Then, Option<EditSource>),
 }
 
 /// Longest project name shown in the question before it is shortened with an ellipsis.
@@ -142,21 +144,22 @@ impl PcbApp {
             return;
         }
         let Some(waiting) = self.waiting.take() else { return };
-        let (then, ask) = match waiting {
-            Waiting::ToDecide(then) => (then, true),
-            Waiting::ForSave(then) => (then, false),
-            Waiting::Discarding(then) => {
-                self.carry_on(then, ctx);
-                return;
+        match waiting {
+            Waiting::ToDecide(then) => {
+                if self.files.dirty(&self.session) {
+                    self.dismiss_unapplied_preferences();
+                    self.dismiss_library_pin_remap();
+                    self.dismiss_detach_branch(ctx);
+                    self.dialog = Dialog::SaveChanges(then);
+                } else {
+                    self.carry_on(then, ctx);
+                }
             }
-        };
-        if !self.files.dirty(&self.session) {
-            self.carry_on(then, ctx);
-        } else if ask {
-            self.dismiss_unapplied_preferences();
-            self.dismiss_library_pin_remap();
-            self.dismiss_detach_branch(ctx);
-            self.dialog = Dialog::SaveChanges(then);
+            Waiting::ForSave(..) if self.files.dirty(&self.session) => {}
+            Waiting::ForSave(then, source) | Waiting::Discarding(then, source) => {
+                // New Project is undoable even when its confirming click has long since retired.
+                edits::with_input_source(source, || self.carry_on(then, ctx));
+            }
         }
     }
 
@@ -257,10 +260,10 @@ impl PcbApp {
         if save {
             self.save_project_file(None, ctx);
             if self.message.is_none() {
-                self.waiting = Some(Waiting::ForSave(then));
+                self.waiting = Some(Waiting::ForSave(then, edits::input_source()));
             }
         } else if discard && self.files.busy() {
-            self.waiting = Some(Waiting::Discarding(then));
+            self.waiting = Some(Waiting::Discarding(then, edits::input_source()));
             self.file_notice = Some("Continuing when the file operation finishes".to_owned());
         } else if discard {
             self.carry_on(then, ctx);
