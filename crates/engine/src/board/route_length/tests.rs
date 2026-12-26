@@ -364,6 +364,66 @@ fn a_track_ending_on_a_piece_inside_a_via_is_ambiguous() {
     assert!(path["reasons"][0].as_str().unwrap().contains("parallel"), "{path}");
 }
 
+/// The profiled half of pad 10 is crossed at x = 0.6 mm. Splitting that stroke
+/// off-centre must not move its measured contact from y = 19 mm. A route ending
+/// inside the land, in contrast, still measures from its own free end.
+#[test]
+fn castellated_pass_through_measures_the_same_when_split() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let measured = |arc: bool, free: bool, splits: &[i64]| {
+        let (mut session, module) = crate::board::definition::tests::split_castellation(true);
+        let board = view(&session);
+        let peer = board.footprints().find(|f| f.position == p(5_000_000, 22_000_000)).unwrap();
+        let at = peer.pads.iter().find(|pad| pad.number == "1").unwrap().center;
+        let from = json!({"footprint":module,"pad":"10"});
+        let to = json!({"footprint":peer.id,"pad":"1"});
+        let target = json!(board.net_class_target_for_copper(&format!("{module}:10")).unwrap().unwrap());
+        let layer = copper_layers(&session)[0];
+        let mut points = Vec::new();
+        let (bend, lead) = if arc {
+            // A 1.3 mm circle: (52,39) and (63,16) are both 65 units from its centre.
+            let centre = p(1_900_000, 19_000_000);
+            let bend = p(860_000, 19_780_000);
+            let mut sweep = vec![p(860_000, 18_220_000)];
+            sweep.extend(splits.iter().map(|&sign| p(640_000, 19_000_000 + sign * 320_000)));
+            sweep.push(bend);
+            let arcs: Vec<_> = sweep
+                .windows(2)
+                .enumerate()
+                .map(|(index, pair)| {
+                    json!({
+                        "id":uuid::Uuid::from_u128(0x726c656e_0000_4000_8000_000000000100 + index as u128),
+                        "layer":layer,"width_nm":150_000,"center":centre,"start":pair[0],"end":pair[1],"direction":"counterclockwise"
+                    })
+                })
+                .collect();
+            let params = json!({"board":board.target.board,"arcs":arcs,"expected_revision":session.revision()});
+            session.apply(crate::board::arc::SET_ARCS, &params).unwrap();
+            (bend, (1_300_000. * 39_f64.atan2(52.)).round() as i64)
+        } else {
+            points.push(p(600_000, if free { 19_200_000 } else { 18_100_000 }));
+            points.extend(splits.iter().map(|&sign| p(600_000, 19_000_000 + sign * 200_000)));
+            (p(600_000, 19_900_000), if free { 700_000 } else { 900_000 })
+        };
+        points.extend([bend, p(at.x_nm, bend.y_nm), at]);
+        let params = json!({"layer":layer,"width_nm":150_000,"points":points,"expected_revision":session.revision()});
+        session.apply(ADD_TRACKS, &params).unwrap();
+        let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+        let path = &reply["route_length"]["path"];
+        assert_eq!(path["status"], "measured", "{path}");
+        let length = nm(&path["length_nm"]);
+        assert_eq!(length, lead + (at.x_nm - bend.x_nm) + (at.y_nm - bend.y_nm), "{path}");
+        length
+    };
+    for arc in [false, true] {
+        let whole = measured(arc, false, &[]);
+        for splits in [&[-1][..], &[1], &[-1, 1]] {
+            assert_eq!(measured(arc, false, splits), whole);
+        }
+    }
+    assert_eq!(measured(false, true, &[]), measured(false, true, &[2]));
+}
+
 /// The pass-through fixture: the session, the measured target, the from and to pad
 /// addresses and the two pad centres.
 type PassThrough = (Session, Value, Value, Value, Point, Point);

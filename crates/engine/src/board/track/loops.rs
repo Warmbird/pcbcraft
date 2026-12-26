@@ -693,10 +693,20 @@ impl<'a> Strand<'a> {
 
     /// A cut land can touch well away from the drill. Locate a station on this strand
     /// whose full-width cap meets the actual piece, checking the rounded point that a
-    /// straight split would write. Return the fraction along the strand and its grid point;
-    /// the fraction, not the rounded point's angle, also locates a split on an arc.
-    pub(in crate::board) fn retained_station(&self, piece: &Regions, contour: &PadContour) -> Option<(f64, Point)> {
+    /// straight split would write. Return the fraction along the strand, its grid point
+    /// and the squared distance to the piece's box centre for ranking across splits.
+    /// The fraction, not the rounded point's angle, locates a split on an arc.
+    pub(in crate::board) fn retained_station(&self, piece: &Regions, contour: &PadContour) -> Option<(f64, Point, f64)> {
         let radius = self.width_nm() as f64 / 2.;
+        let [left, top, right, bottom] = contour.bounds();
+        let centre = (left.midpoint(right), top.midpoint(bottom));
+        // On a concentric circle every station is equally near. Prefer the leftmost
+        // point so the coordinate tie-break works across separately drawn sub-arcs.
+        let concentric = match self {
+            Self::Circular(_, arc) if (arc.center().0 - centre.0).hypot(arc.center().1 - centre.1) <= 1e-6 => Some(arc.radius()),
+            _ => None,
+        };
+        let projection = self.project(concentric.map_or(centre, |r| (centre.0 - r, centre.1)));
         let signed_sweep = |arc: &ArcGeometry| if arc.direction() == Direction::Clockwise { arc.sweep() } else { -arc.sweep() };
         let station = |s: f64| {
             let (xy, at) = match self {
@@ -711,18 +721,28 @@ impl<'a> Strand<'a> {
                 }
             };
             let gap = piece.signed_point_margin_nm(xy).ok()??;
-            (gap <= radius && contour.touches(&PadContour::capsule(at, at, radius))).then_some((s, at))
+            let distance = concentric.map_or_else(|| (xy[0] - centre.0).powi(2) + (xy[1] - centre.1).powi(2), |r| r * r);
+            (gap <= radius && contour.touches(&PadContour::capsule(at, at, radius))).then_some((s, at, distance))
         };
-        let [left, top, right, bottom] = contour.bounds();
-        let center = self.project((left.midpoint(right), top.midpoint(bottom)));
-        if center > 0.
-            && center < 1.
-            && let Some(hit) = station(center)
-        {
-            return Some(hit);
+        let mut best: Option<(f64, Point, f64)> = None;
+        let mut consider = |s| {
+            let Some(hit) = station(s) else { return false };
+            let key = |p: Point| (p.x_nm, p.y_nm);
+            if best.is_none_or(|(_, at, distance)| hit.2.total_cmp(&distance).then(key(hit.1).cmp(&key(at))).is_lt()) {
+                best = Some(hit);
+            }
+            true
+        };
+        if consider(projection) {
+            // When the radial projection is outside the sweep, the two ends can tie.
+            if matches!(self, Self::Circular(..)) && (projection == 0. || projection == 1.) {
+                consider(1. - projection);
+            }
+            return best;
         }
-        // A concave piece need not cover its box centre. Bisect towards the nearer
-        // half using distances to whole sub-strands, not samples that can skip a tip.
+        // A concave piece need not cover its box centre. Search for the first
+        // contact from the projection in either direction. On a circle the far
+        // side can turn back toward the centre, so search from the ends too.
         let gap = |a: f64, b: f64| match self {
             Self::Straight(line) => {
                 let point = |s: f64| {
@@ -739,19 +759,31 @@ impl<'a> Strand<'a> {
                 piece.arc_gap_nm([x, y], arc.radius(), arc.start_angle() + a * sweep, (b - a) * sweep)
             }
         };
-        let (mut lo, mut hi) = (0_f64, 1_f64);
-        for _ in 0..f64::MANTISSA_DIGITS {
-            let mid = lo.midpoint(hi);
-            if let Some(hit) = station(mid) {
-                return Some(hit);
+        for end in [0., 1.] {
+            if end == projection || gap(projection, end).ok()?? > radius {
+                continue;
             }
-            if gap(lo, mid).ok()?? <= gap(mid, hi).ok()?? {
-                hi = mid;
-            } else {
-                lo = mid;
+            let end_touches = consider(end);
+            for (mut near, mut far) in [(projection, end), (end, projection)] {
+                if near == end && (end_touches || matches!(self, Self::Straight(_))) {
+                    continue;
+                }
+                // A whole-interval gap cannot step over a narrow finger as a
+                // point sample can. Keep only independently verified witnesses.
+                for _ in 0..f64::MANTISSA_DIGITS {
+                    let mid = near.midpoint(far);
+                    if mid == near || mid == far {
+                        break;
+                    }
+                    if consider(mid) || gap(near, mid).ok()?? <= radius {
+                        far = mid;
+                    } else {
+                        near = mid;
+                    }
+                }
             }
         }
-        None
+        best
     }
 
     /// Where `p` lies along the strand, from 0 at its start to 1 at its end. A point beside the
@@ -1005,7 +1037,7 @@ impl ContactGraph {
                     let station = if let Some((_, _, piece)) = cut {
                         track
                             .retained_station(&piece.regions, c_item)
-                            .map(|(fraction, _)| fraction)
+                            .map(|(fraction, _, _)| fraction)
                             .ok_or_else(|| CommandError::InvalidParams("Cannot locate a loop split on retained castellated copper.".into()))?
                     } else {
                         track.project(as_f64(item_center(lo, lands, vias, island_lands, island_vias)))

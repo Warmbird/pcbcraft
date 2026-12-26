@@ -145,10 +145,16 @@ struct LandContact {
     /// The track's ends inside the land as (endpoint node, depth inside the land's boundary).
     /// Two entries mean the track lies wholly inside the land.
     ends: Vec<(usize, f64)>,
-    /// The land's centre for pass-through projections. A cut piece requires a proven contact instead.
-    centre: Option<(f64, f64)>,
+    /// A cut land must be checked against its own material, not just its bounding box.
+    target: LandTarget,
     /// The track's drawn copper, where a pass-through join is placed.
     copper: PieceCopper,
+}
+
+enum LandTarget {
+    Centre(f64, f64),
+    /// Item index in the board geometry, preserving the piece and layer.
+    Retained(usize),
 }
 
 /// The drawn copper of one track touching a land, enough to place a join on it.
@@ -178,6 +184,7 @@ struct LandPiece {
     end: usize,
     ends: BTreeMap<usize, f64>,
     copper: PieceCopper,
+    retained: Vec<usize>,
 }
 
 /// One land junction's contacts: each touching track once, and the centres of its lands.
@@ -185,7 +192,6 @@ struct LandPiece {
 struct LandGroup {
     pieces: BTreeMap<usize, LandPiece>,
     centres: Vec<(f64, f64)>,
-    retained: bool,
 }
 
 /// The point of a track's copper nearest any of `centres`, as (squared distance, parameter
@@ -370,7 +376,7 @@ impl Builder {
     /// a free end, a loop wholly inside the land, joins the deepest track end inside it, or
     /// the deepest junction when there is none. Joins and placed splits are applied after
     /// every group is classified.
-    fn resolve_land_contacts(&mut self, drawn_inside: bool) {
+    fn resolve_land_contacts(&mut self, drawn_inside: bool, board: &BoardCopper<'_>) {
         let contacts = std::mem::take(&mut self.land_contacts);
         if !drawn_inside {
             for contact in &contacts {
@@ -390,19 +396,21 @@ impl Builder {
         for contact in &contacts {
             let land = self.root(contact.land);
             let group = by_land.entry(land).or_default();
-            if let Some(centre) = contact.centre {
-                if !group.centres.contains(&centre) {
-                    group.centres.push(centre);
-                }
-            } else {
-                group.retained = true;
-            }
             let piece = group.pieces.entry(contact.track).or_insert_with(|| LandPiece {
                 start: contact.start,
                 end: contact.end,
                 ends: BTreeMap::new(),
                 copper: contact.copper,
+                retained: Vec::new(),
             });
+            match contact.target {
+                LandTarget::Centre(x, y) => {
+                    if !group.centres.contains(&(x, y)) {
+                        group.centres.push((x, y));
+                    }
+                }
+                LandTarget::Retained(index) => piece.retained.push(index),
+            }
             for &(node, margin) in &contact.ends {
                 let deepest = piece.ends.entry(node).or_insert(margin);
                 *deepest = deepest.max(margin);
@@ -486,9 +494,7 @@ impl Builder {
                 let reached = component.iter().any(|node| arriving.contains_key(node) || (degree(node) == 2 && tapped.contains(node)));
                 if free.len() > 1 && reached {
                     joins.extend(free.into_iter().map(|node| (land, node)));
-                } else if free.is_empty() && reached && !group.retained {
-                    // For a cut land even the bounds centre can miss copper. Such groups
-                    // use a confirmed endpoint from `depth` below instead of projecting it.
+                } else if free.is_empty() && reached {
                     // Copper passes through the land: join at the point of its copper
                     // nearest the land's centre, which no split of the drawn copper moves.
                     let members: BTreeSet<usize> = component.iter().copied().collect();
@@ -498,15 +504,27 @@ impl Builder {
                             continue;
                         }
                         let Some(piece) = group.pieces.get(track) else { continue };
-                        let Some((distance, parameter, (x, y))) = nearest_to_centre(&piece.copper, &group.centres) else { continue };
-                        let key = (x.round() as i64, y.round() as i64);
-                        if best.is_none_or(|(known, known_key, _, _)| distance.total_cmp(&known).then(key.cmp(&known_key)).is_lt()) {
-                            best = Some((distance, key, *track, parameter));
+                        // Compare verified stations on each constituent stroke, not the
+                        // user-drawn vertices that happen to be inside the cut land.
+                        let ordinary = piece.retained.is_empty().then(|| nearest_to_centre(&piece.copper, &group.centres)).flatten();
+                        let retained = piece.retained.iter().filter_map(|&index| {
+                            retained_contact(&board.geometry.items[*track], &board.geometry.items[index], &board.tracks, &board.arcs)
+                        });
+                        for (distance, parameter, (x, y)) in ordinary.into_iter().chain(retained) {
+                            let key = (x.round() as i64, y.round() as i64);
+                            if best.is_none_or(|(known, known_key, _, _)| distance.total_cmp(&known).then(key.cmp(&known_key)).is_lt()) {
+                                best = Some((distance, key, *track, parameter));
+                            }
                         }
                     }
-                    let Some((_, (x, y), track, parameter)) = best else { continue };
+                    let Some((_, (x, y), track, parameter)) = best else {
+                        self.refusal("cannot locate a track contact on retained pad copper");
+                        continue;
+                    };
                     let Some(piece) = group.pieces.get(&track) else { continue };
-                    let near = |point: Point| ((point.x_nm - x) as f64).hypot((point.y_nm - y) as f64) <= CENTERLINE_MEET_NM;
+                    // Snapping a verified station to a nearby vertex can move it off the piece.
+                    let tolerance = if piece.retained.is_empty() { CENTERLINE_MEET_NM } else { 0. };
+                    let near = |point: Point| ((point.x_nm - x) as f64).hypot((point.y_nm - y) as f64) <= tolerance;
                     let node = if near(piece.copper.from) {
                         piece.start
                     } else if near(piece.copper.to) {
@@ -1113,7 +1131,7 @@ pub(crate) fn topology_in(
     join_width_contacts(&mut builder, geometry, tracks, arcs)?;
     // The drop model treats a land as an ideal conductor that shorts copper drawn inside
     // it; the route measurements count that copper as drawn track length.
-    builder.resolve_land_contacts(zones != ZoneCopper::JoinFilled);
+    builder.resolve_land_contacts(zones != ZoneCopper::JoinFilled, copper);
 
     // Zone islands join their contacted copper at zero resistance. A contacted
     // track with no endpoint inside the island crosses it, which the ideal-node
@@ -1640,6 +1658,24 @@ fn straight_node(
     Ok(node)
 }
 
+/// A proven station on this track and this physical land, ranked like `nearest_to_centre`.
+/// Use the same continuous geometry whether or not the stroke has a vertex on the land.
+fn retained_contact(
+    item: &Object,
+    pad: &Object,
+    tracks: &BTreeMap<Uuid, &Track>,
+    arcs: &BTreeMap<Uuid, &ArcTrack>,
+) -> Option<(f64, f64, (f64, f64))> {
+    let id = item.name.parse::<Uuid>().ok()?;
+    let (strand, scale) = match (tracks.get(&id), arcs.get(&id), item.contour.arc_geometry()) {
+        (Some(line), _, _) => (Strand::Straight(line), 1.),
+        (_, Some(arc), Some(sweep)) => (Strand::Circular(arc, Box::new(*sweep)), sweep.sweep()),
+        _ => return None,
+    };
+    let (fraction, at, distance) = strand.retained_station(pad.contour.resolved_regions()?, &pad.contour)?;
+    Some((distance, fraction * scale, (at.x_nm as f64, at.y_nm as f64)))
+}
+
 /// Join one overlapping same-net item pair at a shared contact point.
 ///
 /// The contact sits at the contours' shared point. A track or arc with an end
@@ -1674,22 +1710,13 @@ fn join_pair(
             return Ok(());
         }
         let (item, pad) = (&geometry.items[track], &geometry.items[land]);
-        if item.kind == ObjectKind::Track
-            && pad.kind == ObjectKind::Pad
-            && let Some(piece) = pad.contour.resolved_regions()
-        {
-            let id = item.name.parse::<Uuid>().map_err(|_| CommandError::InvalidParams("copper identity".into()))?;
-            let (strand, scale) = match (tracks.get(&id), arcs.get(&id), item.contour.arc_geometry()) {
-                (Some(line), _, _) => (Strand::Straight(line), 1.),
-                (_, Some(arc), Some(sweep)) => (Strand::Circular(arc, Box::new(*sweep)), sweep.sweep()),
-                _ => return Err(CommandError::InvalidParams("unknown copper geometry".into())),
-            };
-            let Some((fraction, at)) = strand.retained_station(piece, &pad.contour) else {
+        if item.kind == ObjectKind::Track && pad.kind == ObjectKind::Pad && pad.contour.resolved_regions().is_some() {
+            let Some((_, parameter, (x, y))) = retained_contact(item, pad, tracks, arcs) else {
                 builder.refusal("cannot locate a track contact on retained pad copper");
                 return Ok(());
             };
-            let node = builder.node(NodeKey::Point { layer: item.layers[0], x: at.x_nm, y: at.y_nm });
-            builder.splits.entry(track).or_default().push(Split { parameter: fraction * scale, node });
+            let node = builder.node(NodeKey::Point { layer: item.layers[0], x: x as i64, y: y as i64 });
+            builder.splits.entry(track).or_default().push(Split { parameter, node });
             let terminal = builder.node(NodeKey::pad(pad));
             builder.join(node, terminal);
             return Ok(());
@@ -1850,6 +1877,12 @@ fn land_contact(
     if inside.is_empty() {
         return Ok(None);
     }
+    let target = if other.contour.resolved_regions().is_some() {
+        LandTarget::Retained(land)
+    } else {
+        let bounds = other.contour.bounds();
+        LandTarget::Centre((bounds[0] + bounds[2]) / 2., (bounds[1] + bounds[3]) / 2.)
+    };
     let land = match other.kind {
         ObjectKind::Via => {
             let via = other.name.parse::<Uuid>().map_err(|_| CommandError::InvalidParams("copper identity".into()))?;
@@ -1864,13 +1897,9 @@ fn land_contact(
         item.contour.arc_geometry().map_or(CopperShape::EndsOnly, |arc| CopperShape::Arc(*arc))
     };
     let copper = PieceCopper { layer, from: start, to: end, shape };
-    let centre = other.contour.resolved_regions().is_none().then(|| {
-        let bounds = other.contour.bounds();
-        ((bounds[0] + bounds[2]) / 2., (bounds[1] + bounds[3]) / 2.)
-    });
     let start = builder.node(NodeKey::Point { layer, x: start.x_nm, y: start.y_nm });
     let end = builder.node(NodeKey::Point { layer, x: end.x_nm, y: end.y_nm });
-    Ok(Some(LandContact { land, track, start, end, ends, centre, copper }))
+    Ok(Some(LandContact { land, track, start, end, ends, target, copper }))
 }
 
 /// The stackup distance between two copper layers, in nanometres, when every
