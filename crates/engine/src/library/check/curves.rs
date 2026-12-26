@@ -498,8 +498,11 @@ impl CircularPath {
             // Compare in reported clearance units. Adding a large half stroke back to the
             // floor can round the threshold above `best` and keep settled spans splitting.
             let settled = lower - half_stroke >= (best - half_stroke).floor();
-            if settled || !(mid > lo && mid < hi) {
+            if settled {
                 continue;
+            }
+            if !(mid > lo && mid < hi) {
+                return Err(CheckError::TooLarge { what: "Silkscreen arc precision (bits)".into(), limit: f64::MANTISSA_DIGITS as usize });
             }
             spans.extend([(lo, mid), (mid, hi)]);
         }
@@ -755,6 +758,28 @@ pub(super) fn exterior_margin(
         best = best.min(margin);
     }
     Ok(best)
+}
+
+#[test]
+fn adjacent_silk_angles_require_a_clearance_floor_certificate() {
+    // The two adjacent angles put the path just to either side of the pad's centerline.
+    // Neither endpoint is as deep as the bound obtained from the two opposite edges.
+    let path = CircularPath {
+        center: (1e-9, -10_000_000.),
+        radius: 10_000_000.,
+        start: FRAC_PI_2,
+        end: FRAC_PI_2.next_up(),
+        sweep: FRAC_PI_2.next_up() - FRAC_PI_2,
+        lo_deg: None,
+        hi_deg: None,
+        lo_point: None,
+        hi_point: None,
+    };
+    let pad = MeasuredLand::RoundedRect { center: Point { x_nm: 0, y_nm: 0 }, width_nm: 400_000, height_nm: 600_000, rotation: 0, radius_nm: 0. };
+    let check = |half| path.silk(&pad, half, &mut Budget::work(MAX_WORK));
+    assert_eq!(check(50_000.), Err(CheckError::TooLarge { what: "Silkscreen arc precision (bits)".into(), limit: f64::MANTISSA_DIGITS as usize }));
+    // A half-nanometre shift puts the bound and both endpoints on the same floor.
+    assert_eq!((check(50_000.5).unwrap() - 50_000.5).floor(), -250_001.);
 }
 
 #[test]
