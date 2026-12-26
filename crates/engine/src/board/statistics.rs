@@ -291,8 +291,15 @@ impl BoardView<'_> {
     fn statistics(self, query: Result<&ClearanceQuery, String>) -> Statistics {
         let setup = self.setup();
         let area_nm2 = Figure::from_result(self.outline_edges().material_area_nm2().map(Some));
+        // A complete clearance query already passed DRC's geometry gates and built the same
+        // arc-aware geometry. On failure, check DRC itself: clearance also requires jumper
+        // and class policy proofs that need not prevent reporting unrouted connections.
+        let connectivity = match &query {
+            Ok(_) => Ok(()),
+            Err(_) => self.design_check_geometry().map(drop),
+        };
         Statistics {
-            layout: Layout::derive(self, &area_nm2),
+            layout: Layout::derive(self, &area_nm2, connectivity),
             size: Figure::from_result(
                 self.outline_bounds()
                     .map(|(min, max)| Some(Size { width_nm: max.x_nm - min.x_nm, height_nm: max.y_nm - min.y_nm }))

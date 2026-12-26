@@ -1046,16 +1046,23 @@ impl BoardView<'_> {
         self.check_design_with_connectivity(effective, page).0
     }
 
+    /// Geometry gates shared by the command and consumers of design-check connectivity.
+    fn require_design_geometry_support(self) -> Result<(), String> {
+        self.require_post_machining_support()?;
+        self.require_pad_group_geometry_support()?;
+        self.require_no_teardrops()
+    }
+
+    pub(super) fn design_check_geometry(self) -> Result<BoardGeometry, String> {
+        self.require_design_geometry_support()?;
+        BoardGeometry::try_with_arcs(self)
+    }
+
     /// Return the actual edge and missing-terminal counts from the same ratsnest used by DRC.
     pub(super) fn check_design_with_connectivity(self, effective: super::rules::Effective, page: Page) -> (Report, Option<ConnectivityCounts>) {
         let rules = effective.values;
         let mut found = Findings::with_waivers(page.clone(), self);
-        let geometry = match self
-            .require_post_machining_support()
-            .and_then(|()| self.require_pad_group_geometry_support())
-            .and_then(|()| self.require_no_teardrops())
-            .and_then(|()| BoardGeometry::try_with_arcs(self))
-        {
+        let geometry = match self.design_check_geometry() {
             Ok(geometry) => geometry,
             Err(message) => return (self.unsupported_geometry(&effective, page, message), None),
         };
@@ -2665,9 +2672,7 @@ impl Session {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        view.require_post_machining_support().map_err(CommandError::Unavailable)?;
-        view.require_pad_group_geometry_support().map_err(CommandError::Unavailable)?;
-        view.require_no_teardrops().map_err(CommandError::Unavailable)?;
+        view.require_design_geometry_support().map_err(CommandError::Unavailable)?;
         let mut overrides = params.clone();
         if overrides.is_null() {
             overrides = json!({});

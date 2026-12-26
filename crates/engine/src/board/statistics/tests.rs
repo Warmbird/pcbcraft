@@ -302,7 +302,7 @@ fn holes_are_grouped_by_the_written_size() {
     assert_eq!(sizes, [(300_000, 2), (301_000, 1)]);
 }
 
-/// A board with teardrops is still reported: only the clearance is unavailable.
+/// A board with teardrops is still reported, without clearance or unrouted figures.
 #[test]
 fn teardrops_leave_the_other_figures() {
     use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record};
@@ -319,6 +319,7 @@ fn teardrops_leave_the_other_figures() {
     assert_eq!(got["counts"]["vias"], 1);
     assert_eq!(got["smallest"]["drill"]["value"]["value_nm"], 300_000.);
     assert_eq!(got["smallest"]["clearance"]["unavailable"], crate::board::teardrop::UNSUPPORTED);
+    assert_eq!(got["unrouted_by_class"]["unavailable"], crate::board::teardrop::UNSUPPORTED);
 }
 
 /// An unknown board is refused, and a project without copper still answers.

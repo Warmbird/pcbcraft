@@ -5,6 +5,7 @@ use crate::{
     nets::{Anchor, AnchorKind, ClassTarget},
     persistence::encode_documents,
 };
+use std::sync::Arc;
 use uuid::Uuid;
 
 fn edit(s: &mut Session, command: &str, mut params: Value) {
@@ -32,9 +33,13 @@ fn class(s: &mut Session, name: &str, rules: Value) -> Uuid {
 
 /// Ten front and four back placements. Four copper layers allow real blind vias.
 fn two_sides() -> Session {
+    two_sides_with_back_part("resistor-0402")
+}
+
+fn two_sides_with_back_part(back: &str) -> Session {
     let mut s = bare();
-    let part = definition::basic_components("resistor-0402").unwrap();
     for i in 0..14 {
+        let part = definition::basic_components(if i < 10 { "resistor-0402" } else { back }).unwrap();
         edit(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":(i%2)*10*MM,"y_nm":(i/2)*10*MM}));
         let component = s.project().unwrap().symbols().last().unwrap().component_id();
         edit(
@@ -119,7 +124,7 @@ fn both_sides_layer_pairs_and_power_open_match_the_design_check() {
             assert_eq!(reply["statistics"]["unrouted_by_class"]["value"], json!(groups));
         }
         if format == "csv" {
-            assert!(file.1.contains("Unrouted,Unrouted: POWER at 0.500000 mm,1,"));
+            assert!(file.1.contains(&format!("Unrouted,Unrouted: POWER at 0.500000 mm [{}],1,", power.class.unwrap())));
             assert!(file.1.contains(&power.connections[0].label()));
             assert!(file.1.contains("Vias by span,Blind vias L1–L2,2,"));
         }
@@ -131,6 +136,93 @@ fn both_sides_layer_pairs_and_power_open_match_the_design_check() {
     assert_eq!(view(&s).vias().iter().filter(|v| v.test_points.fabrication.is_some()).count(), 0);
     s.apply("edit.redo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+}
+
+#[test]
+fn crossing_courtyard_or_body_invalidates_only_its_side() {
+    use crate::library_graphics::{Fill, Geometry, Graphic};
+    use definition::GraphicPurpose::{Courtyard, Fabrication};
+
+    let mut s = two_sides_with_back_part("resistor-0603");
+    let original = s.snapshot().unwrap();
+    let back = report(&mut s)["back_density"].clone();
+    assert!(back["board_percent"]["value"].as_f64().unwrap() > 0.);
+    for purpose in [Courtyard, Fabrication] {
+        let mut project = original.clone();
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        let first = &board.footprints()[0];
+        let id = first.id;
+        let key = first.key().unwrap();
+        let part = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        // Nonzero signed area, but not a simple ring. A bad courtyard must not fall back to the body.
+        part.graphics.retain(|g| purpose == Courtyard && g.purpose == Fabrication);
+        let points = [(0, 0), (4, 4), (0, 4), (2, 0)].map(|(x, y)| Point { x_nm: x * MM, y_nm: y * MM });
+        let graphic = Graphic { geometry: Geometry::Polyline { points: points.into(), closed: true }, stroke_nm: 1_000, fill: Fill::None };
+        graphic.validate(10 * MM).unwrap();
+        part.artwork = vec![definition::Artwork::new(purpose, graphic)];
+        s.open_snapshot(project);
+        let got = report(&mut s);
+        let front = &got["front_density"];
+        assert_eq!(front["parts"], 10);
+        assert_eq!(got["back_density"], back);
+        for key in ["part_area_nm2", "board_percent"] {
+            assert_eq!(front[key], json!({"value":null,"unavailable":format!("footprint-{id}: outline is degenerate or self-intersecting")}));
+        }
+    }
+}
+
+#[test]
+fn pads_only_ratsnest_does_not_bypass_design_check_geometry() {
+    use crate::board::{post_machining::Operation, user_artwork::LocalSide};
+
+    let mut s = routed_fixture();
+    let mut project = s.snapshot().unwrap();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    let key = board.footprints()[0].key().unwrap();
+    let part = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    part.format = definition::USER_ARTWORK_FORMAT.into();
+    part.non_plated_holes.push(definition::CircularNpth {
+        center: Point { x_nm: 2 * MM, y_nm: 2 * MM },
+        diameter_nm: 400_000,
+        machining: vec![Operation::Counterbore { side: LocalSide::Mounting, diameter_nm: MM, depth_nm: 300_000 }],
+        finished_hole: None,
+    });
+    s.open_snapshot(project);
+    assert!(!view(&s).ratsnest().unwrap().lines.is_empty());
+    let got = report(&mut s);
+    let reason = got["unrouted_by_class"]["unavailable"].as_str().unwrap();
+    assert!(reason.contains("every copper and dielectric"));
+    assert_eq!(s.check_design(&json!({})), Err(CommandError::Unavailable(reason.into())));
+    assert_eq!(got["unrouted_by_class"]["value"], Value::Null);
+    assert_eq!(got["front_density"]["parts"], 3);
+    let target = view(&s).target;
+    let csv = s.statistics_file(target, "csv").unwrap().1;
+    assert!(csv.lines().any(|line| line.starts_with("Unrouted,Unrouted connections,") && line.contains(reason)));
+    let file: Value = serde_json::from_str(&s.statistics_file(target, "json").unwrap().1).unwrap();
+    assert_eq!(file["statistics"]["unrouted_by_class"], got["unrouted_by_class"]);
+}
+
+#[test]
+fn equal_width_classes_keep_distinct_labels_in_the_dialog_and_csv() {
+    let mut s = two_sides();
+    let first = class(&mut s, "Signal", json!({}));
+    edit(&mut s, net_classes::CREATE, json!({"name":"Signal","rules":{}}));
+    let second = view(&s).net_class_names().find(|&(id, name)| name == "Signal" && id != first).unwrap().0;
+    let named = class(&mut s, "Unclassified", json!({}));
+    assign(&mut s, 0, &[first, second, named]);
+    let target = view(&s).target;
+    let stats = s.board_statistics(target).unwrap();
+    let rows: Vec<_> = stats.rows().into_iter().filter(|row| row.section == "Unrouted").collect();
+    let groups = stats.layout.unrouted_by_class.value.as_ref().unwrap();
+    let csv = s.statistics_file(target, "csv").unwrap().1;
+    assert_eq!((rows.len(), groups.len()), (4, 4));
+    for (id, name) in [(Some(first), "Signal"), (Some(second), "Signal"), (Some(named), "Unclassified"), (None, "Unclassified")] {
+        let index = groups.iter().position(|group| group.class == id).unwrap();
+        let suffix = id.map_or_else(String::new, |id| format!(" [{id}]"));
+        let label = format!("Unrouted: {name} at 0.250000 mm{suffix}");
+        assert_eq!(rows[index].label, label);
+        assert!(csv.contains(&format!("Unrouted,{label},1,")));
+    }
 }
 
 #[test]
