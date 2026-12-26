@@ -18,9 +18,7 @@ mod screenshot;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::click_handle;
-#[cfg(test)]
-pub(crate) use tests::exercise_diagnostic_controls;
+pub(crate) use tests::{click_handle, dispatch_input, exercise_diagnostic_controls};
 mod window;
 
 const SCHEMA: &str = "pcbcraft-ui/1";

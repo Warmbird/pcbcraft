@@ -20,10 +20,11 @@
   OpenAI-/Anthropic-compatible model endpoints, running the same commands with SolidCraft's
   permission modes and approvals.
 - **File → Undo History** shows the local MCP session or Assistant conversation that initiated
-  a project edit, version restore or board color change. For queued UI actions such as
-  **Merge Tracks**, the label follows the action through preparation. When starting a new
-  project requires a save decision, the label comes from the confirming action. A physical
-  Cut interrupts queued input. These labels stay out of the project file.
+  a project edit, version restore or board color change. **Merge Tracks**, **Differential pairs**
+  and **Matching groups** keep the submitting action's label through preparation. Starting a new
+  project after a save decision uses the confirming action's label. A physical Cut interrupts
+  queued input, and Simulation setups selected in the native picker stay manual. These labels
+  stay out of the project file.
 - Endpoint keys in the system keychain.
 - [Review comments](../review-comments.md) pinned to schematic and board objects, with replies and an open
   or resolved state, through `comment.*` commands. In the editor, the Comments card lists them and markers show them on

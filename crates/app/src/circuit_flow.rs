@@ -680,8 +680,16 @@ impl PcbApp {
         let view = &mut self.views.active;
         let snapshot = view.snapshot(&self.session);
         let id = view.id();
-        let (Some(project), Some(flow)) = (snapshot, &mut view.simulation) else { return Rect::NOTHING };
+        let (Some(mut project), Some(flow)) = (snapshot, &mut view.simulation) else { return Rect::NOTHING };
         flow.restore_project_setup(&project);
+        if flow.poll_setup_file(&project) {
+            // The native chooser belongs to the person who selected the file. Publish it
+            // separately, before processing any queued input on this same frame.
+            pcbcraft_engine::edits::with_input_source(None, || self.commit_simulation_setup(&project));
+            let Some(updated) = self.views.active.snapshot(&self.session) else { return Rect::NOTHING };
+            project = updated;
+        }
+        let Some(flow) = &mut self.views.active.simulation else { return Rect::NOTHING };
         let rect = flow.controls(ui, area, project.clone(), id, self.session.revision());
         self.commit_simulation_setup(&project);
         rect
@@ -850,10 +858,9 @@ impl Flow {
         }
     }
 
-    /// Adopt file and solver results before painting and starting work for changed settings.
+    /// Adopt solver results before painting and starting work for changed settings.
     fn controls(&mut self, ui: &mut Ui, area: Rect, project: Arc<Project>, view: ViewId, revision: u64) -> Rect {
         self.numeric_dragging = false;
-        self.poll_setup_file(&project);
         let sources: Vec<_> = model::named_sources(&project).into_iter().filter(|source| source.enabled).collect();
         self.poll_job();
         let current = self.job.as_ref().is_some_and(|job| job.matches(project.as_ref(), revision, &self.setup));
@@ -971,12 +978,12 @@ impl Flow {
         }
     }
 
-    /// Apply an import only when its project and sheet still match the visible view.
-    fn poll_setup_file(&mut self, project: &Project) {
-        let Some(file) = &self.file else { return };
+    /// Return true only for an import accepted on the visible project and sheet.
+    fn poll_setup_file(&mut self, project: &Project) -> bool {
+        let Some(file) = &self.file else { return false };
         let result = match file.try_recv() {
             Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => Err("The setup file operation stopped.".into()),
         };
         self.file = None;
@@ -991,6 +998,7 @@ impl Flow {
                 let count = file.probes.len();
                 file.probes.retain(|probe| probe.on_sheet(project));
                 self.setup = file.setup;
+                self.numeric_dragging = false;
                 self.cancel_probe_placement();
                 self.probe_drag = None;
                 self.overlay = None;
@@ -1002,12 +1010,14 @@ impl Flow {
                 } else {
                     format!("Simulation setup loaded. {skipped} probe(s) could not be restored on this sheet.")
                 });
+                return true;
             }
             Ok(setup_file::Outcome::ExportedWithWarning(warning)) => self.file_notice = Some(warning),
             Ok(setup_file::Outcome::Exported) => self.file_notice = Some("Simulation setup saved.".into()),
             Ok(setup_file::Outcome::Cancelled) => {}
             Err(error) => self.file_notice = Some(error),
         }
+        false
     }
 
     /// Stand in for the native chooser while retaining the real request and result slot.
@@ -1598,6 +1608,43 @@ mod marker_tests {
             assert!(restored.job.is_none());
             assert!(restored.edited_configuration(&reopened).is_none());
         }
+    }
+
+    /// The picker result is manual even on an agent's input frame. Its scope must not
+    /// swallow a subsequent live edit to the same setup.
+    #[test]
+    fn history_actor_of_simulation_import_is_not_the_queued_move() {
+        use crate::ui_automation::dispatch_input;
+        use pcbcraft_engine::edits::HistoryLabel;
+
+        let mut h = crate::tests::harness();
+        h.set_size(egui::vec2(1600.0, 1000.0));
+        crate::tests::resistor_at_origin(&mut h);
+        let ctx = h.ctx.clone();
+        h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        h.state_mut().automation.observing = true;
+        h.state_mut().place_simulation(&ctx, Placement::Here).unwrap();
+        h.run_steps(4);
+        let revision = h.state().session.revision();
+        let project = h.state().session.snapshot().unwrap();
+        let saved = setup_file::Saved::capture(&project, Setup { mode: Mode::Dc, ..Setup::default() }, &[]);
+        let (send, receive) = mpsc::channel();
+        h.state_mut().views.active.simulation.as_mut().unwrap().file = Some(receive);
+        send.send(Ok(setup_file::Outcome::Imported(Box::new(saved)))).unwrap();
+        dispatch_input(&mut h, "ui.move", json!({"window":0,"target":{"x":10,"y":10}}));
+        assert_eq!(h.state().session.revision(), revision + 1);
+        assert_eq!(h.state().session.project().unwrap().simulation_setup().unwrap().setup.mode, Mode::Dc);
+        let manual = HistoryLabel { title: "Set Simulation Setup", source: None };
+        assert_eq!(h.state().session.undo_labels().next(), Some(manual));
+
+        let live = h.state().live_control.as_ref().unwrap();
+        let source = Some(live.automation_owner(false, live.current()).source);
+        for handle in ["circuit-flow:playback-speed", "circuit-flow:playback-speed:2"] {
+            h.run_steps(3);
+            dispatch_input(&mut h, "ui.click", json!({"window":0,"target":{"handle":handle}}));
+        }
+        assert_eq!(h.state().session.revision(), revision + 2);
+        assert_eq!(h.state().session.undo_labels().take(2).collect::<Vec<_>>(), [HistoryLabel { source, ..manual }, manual]);
     }
 
     /// Rejected pulse edits stay visible until a related field is corrected.

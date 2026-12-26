@@ -677,16 +677,8 @@ fn pair_form_respects_modal_ownership_and_expires_on_revision_change() {
     assert!(h.state().session.project().unwrap().differential_pairs().is_empty());
 }
 
-/// The Rules dialog renders the NeedsReview conflict banner with an undoable Mark reviewed
-/// action (enabled only while both endpoints are live), keeps retained endpoints selectable
-/// on the selected pair, and filters retired and already-paired nets out of New pair choosers.
-#[test]
-fn pair_editor_needs_review_mark_reviewed_and_chooser_filtering() {
-    let (mut h, choices) = fixture().unwrap();
-    let pair = nets::new_pair_id().unwrap();
-    let (positive, negative, spare) = (choices[0].0, choices[1].0, choices[2].0);
-    mcp(h.state_mut(), nets::CREATE_PAIR, json!({"pair":pair,"name":"Data","positive":positive,"negative":negative})).unwrap();
-
+/// Change the positive endpoint to require review; return the negative wire for retirement.
+fn change_endpoint(h: &mut Harness<'_, PcbApp>, positive: Uuid, negative: Uuid) -> String {
     // Registry rows follow each net's first anchor, not creation order, so find the wire and pin
     // of each chosen member through its own net instead of by list position.
     let (sheet, positive_pin, negative_wire) = {
@@ -720,6 +712,89 @@ fn pair_editor_needs_review_mark_reviewed_and_chooser_filtering() {
     h.state_mut()
         .run(pcbcraft_engine::CONNECT_PINS, &json!({"sheet":sheet,"from":positive_pin,"to":{"symbol":extra,"terminal":"1"},"expected_revision":rev}));
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    negative_wire
+}
+
+/// Submit with a person or one endpoint, then deliver only a different endpoint's moves
+/// until publication. Undo and Redo must preserve the original action's identity.
+fn check_pair_actor(h: &mut Harness<'_, PcbApp>, manual: bool, button: &str, handle: &str, title: &'static str) {
+    use crate::ui_automation::dispatch_input;
+    let revision = h.state().session.revision();
+    let before = h.state().session.undo_labels().collect::<Vec<_>>();
+    let source = if manual {
+        crate::tests::queue_click(h, button);
+        for _ in 0..16 {
+            h.step();
+            if matches!(&h.state().dialog, Dialog::Pairs(edit) if edit.preparation.busy()) {
+                break;
+            }
+        }
+        None
+    } else {
+        dispatch_input(h, "ui.click", json!({"window":0,"target":{"handle":handle}}));
+        let live = h.state().live_control.as_ref().unwrap();
+        Some(live.automation_owner(false, live.current()).source)
+    };
+    assert!(matches!(&h.state().dialog, Dialog::Pairs(edit) if edit.preparation.busy() && edit.submitted_actor == source), "{button}");
+    let live = h.state().live_control.as_ref().unwrap();
+    live.renew_history_session();
+    assert_ne!(Some(live.automation_owner(false, live.current()).source), source);
+    for _ in 0..100 {
+        dispatch_input(h, "ui.move", json!({"window":0,"target":{"handle":"dialog:differential_pairs:cancel"}}));
+        if matches!(h.state().dialog, Dialog::None) {
+            break;
+        }
+    }
+    assert_eq!(h.state().session.revision(), revision + 1, "{button}: {:?}", h.state().dialog);
+    let label = pcbcraft_engine::edits::HistoryLabel { title, source };
+    assert_eq!(h.state().session.undo_labels().next(), Some(label));
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(h.state().session.undo_labels().collect::<Vec<_>>(), before);
+    h.state_mut().run("edit.redo", &json!({}));
+    assert_eq!(h.state().session.undo_labels().next(), Some(label));
+    h.run();
+}
+
+#[test]
+fn history_actor_follows_differential_pair_submission_not_polling_input() {
+    for manual in [true, false] {
+        let (mut h, choices) = fixture().unwrap();
+        let ctx = h.ctx.clone();
+        h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        h.state_mut().automation.observing = true;
+        let scope = format!("differential_pairs:{}", h.state().views.active.id().0);
+        let save = "dialog:differential_pairs:primary";
+        open(&mut h);
+        name(&mut h, "Data");
+        select(&mut h, "Positive net", &choices[0].1);
+        select(&mut h, "Negative net", &choices[1].1);
+        check_pair_actor(&mut h, manual, "Save pair", save, "Create Differential Pair");
+        let pair = h.state().session.project().unwrap().differential_pairs()[0].id;
+        open(&mut h);
+        select(&mut h, "Existing pair", &choice_label("Data", pair));
+        name(&mut h, "Renamed");
+        check_pair_actor(&mut h, manual, "Save pair", save, "Edit Differential Pair");
+        change_endpoint(&mut h, choices[0].0, choices[1].0);
+        h.run();
+        open(&mut h);
+        select(&mut h, "Existing pair", &choice_label("Renamed", pair));
+        check_pair_actor(&mut h, manual, "Mark reviewed", &format!("{scope}:mark_reviewed"), "Edit Differential Pair");
+        open(&mut h);
+        select(&mut h, "Existing pair", &choice_label("Renamed", pair));
+        check_pair_actor(&mut h, manual, "Remove pair", &format!("{scope}:remove"), "Remove Differential Pair");
+    }
+}
+
+/// The Rules dialog renders the NeedsReview conflict banner with an undoable Mark reviewed
+/// action (enabled only while both endpoints are live), keeps retained endpoints selectable
+/// on the selected pair, and filters retired and already-paired nets out of New pair choosers.
+#[test]
+fn pair_editor_needs_review_mark_reviewed_and_chooser_filtering() {
+    let (mut h, choices) = fixture().unwrap();
+    let pair = nets::new_pair_id().unwrap();
+    let (positive, negative, spare) = (choices[0].0, choices[1].0, choices[2].0);
+    mcp(h.state_mut(), nets::CREATE_PAIR, json!({"pair":pair,"name":"Data","positive":positive,"negative":negative})).unwrap();
+    let negative_wire = change_endpoint(&mut h, positive, negative);
     let live_reason = match &h.state().session.project().unwrap().differential_pairs()[0].state {
         nets::PairState::NeedsReview { reason } => reason.clone(),
         other => panic!("expected NeedsReview after endpoint change, got {other:?}"),

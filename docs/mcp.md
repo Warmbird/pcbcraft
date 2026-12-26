@@ -380,10 +380,11 @@ editor and the agent share one undo history and the status bar names each edit
 available steps, newest first. Edits made by live commands (including project
 commands, version restores, board color commands, and queued UI input) carry a
 local MCP session number (shared by clients of the same enabled endpoint) or
-Assistant conversation number. When a UI action starts background work, the
-label follows the action that requested the edit. For example, moving the
-pointer while **Matching groups** applies a change does not claim that change
-for the moving client. If **New Schematic** or **New PCB** asks about unsaved
+Assistant conversation number. In **Differential pairs** and **Matching groups**,
+the action that submits the edit determines the label, even if another client
+moves the pointer while the editor prepares the change. A Simulation setup
+selected in the native file picker remains a manual edit.
+If **New Schematic** or **New PCB** asks about unsaved
 changes, the **Save** or **Don't Save** choice determines the label, even if
 the save finishes later. A physical **Cut** interrupts queued input and stays
 unlabelled. Undo and Redo keep the original label. These numbers

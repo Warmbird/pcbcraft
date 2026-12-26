@@ -31,6 +31,8 @@ pub(super) struct Edit {
     search: String,
     error: Option<String>,
     preparation: jobs::Queue<nets::PairEditJob>,
+    /// The submitting action owns the edit, even if another endpoint polls it.
+    submitted_actor: Option<pcbcraft_engine::edits::EditSource>,
     review: Option<review::Review>,
 }
 
@@ -61,6 +63,7 @@ impl Edit {
             search: String::new(),
             error: None,
             preparation: jobs::Queue::default(),
+            submitted_actor: None,
             review: None,
         }
     }
@@ -345,6 +348,9 @@ impl PcbApp {
             });
         });
         if action.close {
+            if preparing {
+                edit.preparation.cancel();
+            }
             if edit.choices.busy() {
                 edit.choices.cancel();
             }
@@ -356,12 +362,15 @@ impl PcbApp {
         if preparing {
             if !current {
                 edit.preparation.cancel();
+                edit.submitted_actor = None;
             }
             if let Some(done) = edit.preparation.poll() {
+                let actor = edit.submitted_actor.take();
                 if current && done.source.is_current(&self.session) {
                     let result = done.report.and_then(|prepared| {
                         let prepared = prepared.ok_or_else(|| "Pair preparation canceled".to_owned())?.map_err(|error| error.to_string())?;
-                        self.session.complete_pair_edit(prepared, false).map_err(|error| error.to_string())
+                        pcbcraft_engine::edits::with_input_source(actor, || self.session.complete_pair_edit(prepared, false))
+                            .map_err(|error| error.to_string())
                     });
                     match result {
                         Ok(_) => {
@@ -391,6 +400,7 @@ impl PcbApp {
             match self.prepare_pair(&edit, remove, mark_reviewed) {
                 Ok(job) => {
                     edit.error = None;
+                    edit.submitted_actor = self.current_edit_source();
                     edit.preparation.submit(jobs::Request { id: 0, job });
                 }
                 Err(error) => edit.error = Some(error),
