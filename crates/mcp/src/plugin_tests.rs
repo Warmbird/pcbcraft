@@ -68,6 +68,47 @@ impl Drop for TempDir {
     }
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn bundled_python_uses_plugin_inspect_and_run() {
+    let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit)));
+    let inspect = json!({"command":"plugin.inspect", "params":{"path":"builtin:python"}});
+    let info = parse_text_result(&tool_call(&mut server, 1, "execute", inspect));
+    assert_eq!(info["manifest"]["id"], "python");
+    let execute = |script: &str| {
+        json!({"command":"plugin.run", "params":{
+            "path":"builtin:python", "approval":info["approval"], "entry":"run", "params":{"script":script}
+        }})
+    };
+    let read = parse_text_result(&tool_call(&mut server, 2, "execute", execute("run('schematic.inspect_sheet', {})")));
+    assert_eq!(read["changed"], false);
+    assert!(read["result"].is_object());
+    let original = parse_text_result(&tool_call(&mut server, 3, "inspect_project", json!({})));
+    let rename = "run('project.rename', {'name': 'scratch'})";
+    for (id, tail, kind) in [
+        (4, "raise ValueError('undo me')", "invalid_input"),
+        (5, "try:\n    run('plugin.run', {})\nexcept RuntimeError:\n    pass\n42", "permission_denied"),
+    ] {
+        let failure = tool_call(&mut server, id, "execute", execute(&format!("{rename}\n{tail}")));
+        assert_eq!(failure["isError"], true);
+        assert_eq!(failure["structuredContent"]["error"]["details"]["kind"], kind, "{failure}");
+    }
+    let unchanged = parse_text_result(&tool_call(&mut server, 6, "inspect_project", json!({})));
+    assert_eq!(unchanged["revision"], original["revision"]);
+    assert_eq!(unchanged["project"], original["project"]);
+    let edit =
+        format!("r = {rename}\nrun('schematic.place_symbol', {{'definition':'resistor','x_nm':0,'y_nm':0,'expected_revision':r['revision']}})\n42");
+    let result = parse_text_result(&tool_call(&mut server, 7, "execute", execute(&edit)));
+    assert_eq!(result["result"], 42);
+    let edited = parse_text_result(&tool_call(&mut server, 8, "inspect_project", json!({})));
+    assert_eq!(edited["project"]["name"], "scratch");
+    assert_eq!(edited["project"]["schematic"]["symbols"].as_array().unwrap().len(), 1);
+    parse_text_result(&tool_call(&mut server, 9, "execute", json!({"command":"edit.undo","params":{}})));
+    let undone = parse_text_result(&tool_call(&mut server, 10, "inspect_project", json!({})));
+    assert_eq!(undone["project"]["name"], original["project"]["name"]);
+    assert_eq!(undone["project"]["schematic"]["symbols"], original["project"]["schematic"]["symbols"]);
+}
+
 #[test]
 fn headless_mcp_discovers_inspects_runs_and_records_plugin_timing_phases() {
     let temp = TempDir::new("timing");

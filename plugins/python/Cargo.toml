@@ -1,0 +1,46 @@
+[workspace]
+members = ["snapshot"]
+exclude = ["vendor/malachite-bigint", "vendor/rustpython-common"]
+resolver = "3"
+
+[package]
+name = "pcbcraft-python"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# Negative controls for build.py --verify, never enabled for the packaged component.
+probe-entropy = []
+probe-host = []
+
+[dependencies]
+getrandom = "=0.4.3"
+rustpython-vm = { version = "=0.6.0", default-features = false, features = ["compiler", "serde"] }
+# RustPython 0.6.0 targets this AST family. 0.16.10 broke the AST API.
+rustpython-ruff_python_ast = "=0.16.5"
+rustpython-ruff_python_parser = "=0.16.5"
+rustpython-ruff_python_trivia = "=0.16.5"
+rustpython-ruff_source_file = "=0.16.5"
+rustpython-ruff_text_size = "=0.16.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "=1.0.150"
+wit-bindgen = { version = "=0.57.1", default-features = false, features = ["macros", "realloc", "std"] }
+
+[patch.crates-io]
+malachite-bigint = { path = "vendor/malachite-bigint" }
+rustpython-common = { path = "vendor/rustpython-common" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+debug = 0

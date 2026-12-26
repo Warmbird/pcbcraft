@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use super::*;
 use crate::{SessionScope, persistence};
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod python;
+
 fn open_session(scope: SessionScope) -> Session {
     let mut session = Session::with_scope(scope);
     let mut builder = Session::default();

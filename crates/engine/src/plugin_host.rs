@@ -82,6 +82,17 @@ pub struct PackageBytes {
     pub component_bytes: Vec<u8>,
 }
 
+/// Bytes shipped with native `plugins` builds. The same inspection, exact hash
+/// approval and transaction rules apply as for a package read from a directory.
+#[cfg(all(feature = "plugins", not(target_arch = "wasm32")))]
+pub fn bundled_python() -> PackageBytes {
+    PackageBytes {
+        folder: "python".into(),
+        manifest_bytes: include_bytes!("../../../plugins/python/manifest.json").to_vec(),
+        component_bytes: include_bytes!("../../../plugins/python/plugin.wasm").to_vec(),
+    }
+}
+
 /// Result of inspecting a plugin package without compiling or instantiating its component.
 #[derive(Clone, Debug)]
 pub struct InspectedPackage {
@@ -707,6 +718,11 @@ pub fn run_package_on_detached(
         let host = DetachedHost::new(tx, cancelled, sink);
         let (mut host, outcome) = craft_plugin_wasm::run(host, &inspected.manifest, &package.component_bytes, entry, &prepared_params);
         host.finish_runtime_phase();
+        if package.folder == "python"
+            && let Some(usage) = host.report.usage
+        {
+            host.log_level(LogLevel::Debug, &format!("fuel_consumed={}", usage.fuel_consumed));
+        }
         let value = outcome.map_err(|error| Box::new((error, host.report)))?;
         if !host.ready_to_adopt {
             return Err(Box::new((refused("plugin transaction did not commit"), host.report)));

@@ -128,10 +128,13 @@ fn read_bounded_regular_file(path: &Path, label: &str, max_bytes: usize) -> Resu
     Ok(bytes)
 }
 
-/// Perform a bounded read of `manifest.json` and `runtime.module` from a native package folder,
-/// refusing symlinks and oversized files so the exact bytes read are hashed and compiled.
+/// Resolve the reserved `builtin:python` package without filesystem access. For
+/// native package folders refuse symlinks and bound both reads before hashing.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_package_dir(path: &Path) -> Result<PackageBytes, HostError> {
+    if path.as_os_str() == "builtin:python" {
+        return Ok(pcbcraft_engine::plugin_host::bundled_python());
+    }
     let raw = path.to_string_lossy();
     if raw.is_empty() || raw.len() > MAX_PACKAGE_PATH_BYTES {
         return Err(HostError::InvalidInput { field: "path".into(), reason: "package path must be 1..4096 bytes".into() });
