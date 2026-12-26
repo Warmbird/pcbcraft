@@ -112,6 +112,18 @@ impl LocalNets {
         self.copper.get(&object).copied().map(Self::membership)
     }
 
+    /// Address each imported net by the board and its stable native row ID, never by its
+    /// name or transient membership. This does not promote it to a schematic net.
+    pub(super) fn branch_ids(&self, board: Uuid) -> BTreeMap<usize, Uuid> {
+        self.names
+            .keys()
+            .map(|&id| {
+                let domain = format!("pcbcraft:board-local-net:{id}");
+                (Self::membership(id), super::drawing::compatibility_id(board, domain.as_bytes()))
+            })
+            .collect()
+    }
+
     /// Supply display names for the same memberships used by copper contact analysis.
     pub(crate) fn names(&self) -> impl Iterator<Item = (usize, String)> + '_ {
         self.names.iter().map(|(&id, name)| (Self::membership(id), name.clone()))

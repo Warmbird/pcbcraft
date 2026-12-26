@@ -529,6 +529,8 @@ enum ParamKind {
     /// A corner arc's centerline radius as a positive multiple of the track width, at most 100.
     CornerRadiusWidths,
     TeardropEdits,
+    /// A net branch field or ordered operations, shared by single and bulk edits.
+    NetBranch(&'static str),
     /// Matching-group members: net member objects; counts and duplicates are checked by the command.
     MatchingMembers,
     /// An optional matching-group reference member, or null.
@@ -1048,6 +1050,7 @@ impl ParamKind {
             Self::CornerRadius => json!({"type":"integer","minimum":1,"maximum":board::round_corners::MAX_RADIUS_NM}),
             Self::CornerRadiusWidths => json!({"type":"number","exclusiveMinimum":0,"maximum":100}),
             Self::TeardropEdits => board::teardrop::schema(),
+            Self::NetBranch(field) => board::net_branches::field_schema(field),
             Self::MatchingMembers => board::matching_groups::members_schema(),
             Self::MatchingReference => board::matching_groups::reference_schema(),
             Self::MatchingMember => board::matching_groups::member_schema(),
@@ -1984,6 +1987,7 @@ impl ParamKind {
             Self::TeardropEdits => board::teardrop::Batch::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain bounded add and remove lists with valid teardrop dimensions"),
+            Self::NetBranch(field) => board::net_branches::validate_field(field, value),
             Self::MatchingMembers => board::matching_groups::validate_members_param(value),
             Self::MatchingReference => board::matching_groups::validate_reference_param(value),
             Self::MatchingMember => board::matching_groups::validate_member_param(value),
@@ -8593,6 +8597,11 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             },
         ],
     },
+    board::net_branches::COMMANDS[0],
+    board::net_branches::COMMANDS[1],
+    board::net_branches::COMMANDS[2],
+    board::net_branches::COMMANDS[3],
+    board::net_branches::COMMANDS[4],
     Command {
         id: board::matching_groups::CREATE,
         title: "Create Matching Group",
@@ -8752,6 +8761,11 @@ pub enum CommandError {
         reason: &'static str,
         message: String,
     },
+    /// One refused operation in an atomic net branch edit. Index zero for single edits.
+    BranchRefused {
+        index: usize,
+        reason: &'static str,
+    },
     /// Zones of several nets contain a via's point, so the caller must choose its net. Reported as
     /// `invalid_params` with reason `choose_via_net` and the active nets in `choices`.
     ChooseViaNet {
@@ -8769,6 +8783,7 @@ impl CommandError {
             Self::InvalidParams(_)
             | Self::CopperCollision { .. }
             | Self::InvalidValue { .. }
+            | Self::BranchRefused { .. }
             | Self::JoinsNets { .. }
             | Self::ChooseViaNet { .. } => ErrorCode::InvalidParams,
             Self::Unavailable(_) | Self::RelationRefused { .. } => ErrorCode::Unavailable,
@@ -8794,6 +8809,7 @@ impl CommandError {
             Self::CopperCollision { blockers } => json!({"blockers": blockers}),
             Self::ClassReferenced { references, .. } => json!({"references": references}),
             Self::InvalidValue { reason, .. } => json!({"reason": reason}),
+            Self::BranchRefused { index, reason } => json!({"index": index, "reason": reason}),
             Self::JoinsNets { details, .. } => details.clone(),
             Self::ChooseViaNet { choices, .. } => json!({"reason": "choose_via_net", "choices": choices}),
             _ => json!({}),
@@ -8813,6 +8829,7 @@ impl std::fmt::Display for CommandError {
             | Self::InvalidValue { message: m, .. }
             | Self::JoinsNets { message: m, .. }
             | Self::ChooseViaNet { message: m, .. } => f.write_str(m),
+            Self::BranchRefused { index, reason } => write!(f, "Net branch operation {index} refused: {reason}"),
             Self::CopperCollision { .. } => f.write_str("The compound route violates copper clearance or intended net membership."),
             Self::StaleRevision { current } => write!(f, "project changed, inspect the current revision ({current}) and retry"),
             Self::RelationRefused { message, .. } => f.write_str(message),
@@ -10055,6 +10072,11 @@ impl Session {
             | DELETE_ITEMS => self.project.is_some(),
             // Lengths are routed on a board, so a schematic-only project has no report.
             board::matching_groups::report::REPORT
+            | board::net_branches::CREATE
+            | board::net_branches::UPDATE
+            | board::net_branches::REMOVE
+            | board::net_branches::INSPECT
+            | board::net_branches::APPLY
             // A rule set belongs to one board as well.
             | rule_set::EXPORT
             | rule_set::PREVIEW
@@ -10731,11 +10753,15 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.find_part_group_candidates(params);
         }
+        if id == board::net_branches::INSPECT {
+            self.validate_project_command(id, params)?;
+            return self.inspect_net_branches(params);
+        }
         if id == board::matching_groups::INSPECT {
             self.validate_project_command(id, params)?;
             return self.inspect_matching_groups(params);
         }
-        if matches!(id, board::matching_groups::CREATE | board::matching_groups::UPDATE | board::matching_groups::REMOVE) {
+        if board::matching_groups::is_edit(id) || board::net_branches::is_edit(id) {
             self.validate_project_command(id, params)?;
             let before = self.revision;
             let report = self.edit_matching_group(id, params)?;
@@ -11677,7 +11703,12 @@ impl Session {
             );
         if !handler_checks_state && !self.available(id) {
             return Err(CommandError::Unavailable(match id {
-                board::matching_groups::CREATE
+                board::net_branches::CREATE
+                | board::net_branches::UPDATE
+                | board::net_branches::REMOVE
+                | board::net_branches::INSPECT
+                | board::net_branches::APPLY
+                | board::matching_groups::CREATE
                 | board::matching_groups::UPDATE
                 | board::matching_groups::REMOVE
                 | board::matching_groups::INSPECT
@@ -11764,6 +11795,11 @@ impl Session {
                 | board::matching_groups::REMOVE
                 | board::matching_groups::INSPECT
                 | board::matching_groups::report::REPORT
+                | board::net_branches::CREATE
+                | board::net_branches::UPDATE
+                | board::net_branches::REMOVE
+                | board::net_branches::INSPECT
+                | board::net_branches::APPLY
                 | nets::PROMOTE
                 | nets::RESOLVE_AMBIGUITY
                 | PLACE_RESISTOR
@@ -11979,7 +12015,16 @@ impl Session {
             part_groups::INSPECT | part_groups::INSPECT_GROUPS => {
                 self.part_group_query(id, params)?;
             }
-            board::matching_groups::CREATE | board::matching_groups::UPDATE | board::matching_groups::REMOVE => {
+            board::net_branches::INSPECT => {
+                self.inspect_net_branches(params)?;
+            }
+            board::net_branches::CREATE
+            | board::net_branches::UPDATE
+            | board::net_branches::REMOVE
+            | board::net_branches::APPLY
+            | board::matching_groups::CREATE
+            | board::matching_groups::UPDATE
+            | board::matching_groups::REMOVE => {
                 self.edit_matching_group(id, params)?;
             }
             board::matching_groups::INSPECT => {

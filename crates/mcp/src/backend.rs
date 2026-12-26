@@ -1083,6 +1083,10 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::net_classes::RESOLVE
                 | pcbcraft_engine::part_groups::INSPECT
                 | pcbcraft_engine::part_groups::INSPECT_GROUPS
+                | pcbcraft_engine::board::net_branches::CREATE
+                | pcbcraft_engine::board::net_branches::UPDATE
+                | pcbcraft_engine::board::net_branches::REMOVE
+                | pcbcraft_engine::board::net_branches::APPLY
                 | pcbcraft_engine::board::matching_groups::CREATE
                 | pcbcraft_engine::board::matching_groups::UPDATE
                 | pcbcraft_engine::board::matching_groups::REMOVE

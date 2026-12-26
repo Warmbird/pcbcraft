@@ -62,6 +62,7 @@ pub mod materials;
 pub mod model_states;
 pub mod movement;
 pub mod near;
+pub mod net_branches;
 pub mod orientation;
 pub mod origin;
 pub mod outline;
@@ -586,6 +587,8 @@ pub(crate) struct Board {
     pub(crate) teardrops: Vec<teardrop::Record>,
     /// Authored length-matching groups in UUID order, shared across history snapshots.
     pub(crate) matching_groups: Arc<Vec<matching_groups::MatchingGroup>>,
+    /// Board-local sizing and current intent; never an electrical connection.
+    pub(crate) net_branches: Arc<Vec<net_branches::NetBranch>>,
     /// Accepted design check findings in UUID order, shared across history snapshots.
     pub(crate) waivers: Arc<Vec<drc::waivers::Waiver>>,
     pub(crate) definitions: BTreeMap<definition::Key, Arc<definition::FootprintDefinition>>,
@@ -622,6 +625,7 @@ impl Board {
             arcs,
             teardrops,
             matching_groups,
+            net_branches,
             waivers: _,
             definitions,
             footprints,
@@ -647,6 +651,7 @@ impl Board {
             && arcs == &other.arcs
             && teardrops == &other.teardrops
             && matching_groups == &other.matching_groups
+            && net_branches == &other.net_branches
             && definitions == &other.definitions
             && footprints == &other.footprints
             && by_component == &other.by_component

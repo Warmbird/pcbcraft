@@ -174,6 +174,7 @@ pub fn is_read_command(id: &str) -> bool {
             | nets::PROPOSE_PAIRS
             | part_groups::INSPECT
             | part_groups::INSPECT_GROUPS
+            | board::net_branches::INSPECT
             | board::matching_groups::INSPECT
             | board::matching_groups::report::REPORT
             | part_instances::INSPECT_FIELDS
