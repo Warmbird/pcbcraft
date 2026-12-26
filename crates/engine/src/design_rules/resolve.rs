@@ -190,7 +190,7 @@ fn resolve_groups<'a>(
                 }
             }
         }
-        for (properties, message) in crate::net_classes::relationships(&values) {
+        for (properties, message) in crate::net_classes::relationships(&values, profile.is_some()) {
             if properties.contains(&kind) {
                 if kind.is_preference() || !properties.iter().any(|property| property.is_preference()) {
                     winner = None;

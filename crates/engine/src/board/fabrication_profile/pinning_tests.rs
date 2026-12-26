@@ -1,3 +1,5 @@
+mod geometry;
+
 use super::*;
 use crate::{
     CommandError, INITIALIZE_BOARD_SETUP, Project, SET_ASSEMBLY_PROFILE, SET_OUTPUT_RECIPE, SET_RULES, Session, SessionScope,

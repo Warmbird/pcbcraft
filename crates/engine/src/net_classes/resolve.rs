@@ -189,9 +189,19 @@ pub struct ClassPairContribution {
 
 /// Evaluate relationships only where authored operands exist, except supported geometry bounds.
 /// Missing preferences remain unspecified; this never inserts board/built-in policy into a class.
-pub(crate) fn relationships(values: &Rules) -> Vec<(Vec<Property>, &'static str)> {
+pub(crate) fn relationships(values: &Rules, pinned: bool) -> Vec<(Vec<Property>, &'static str)> {
     use Property::*;
     let mut result = Vec::new();
+    // Portable minima can exceed the geometry supported here. Authored rules already
+    // have range checks; unpinned diagnostic requests retain their legacy ranges.
+    if pinned {
+        for (&property, &value) in values {
+            let (min, max) = property.range();
+            if !(min..=max).contains(&value) {
+                result.push((vec![property], "Effective limit is outside the supported geometry range."));
+            }
+        }
+    }
     for (min, max) in [
         (MinViaDiameterNm, MaxViaDiameterNm),
         (MinViaDrillNm, MaxViaDrillNm),
@@ -229,7 +239,21 @@ pub(crate) fn relationships(values: &Rules) -> Vec<(Vec<Property>, &'static str)
     }
     let diameter = values.get(&PreferredViaDiameterNm).copied();
     let drill = values.get(&PreferredViaDrillNm).copied();
-    if (diameter.is_some() || drill.is_some()) && diameter.unwrap_or(max_diameter) < drill.unwrap_or(min_drill) + margin {
+    if pinned {
+        // A preferred drill below the floor cannot make a small diameter feasible.
+        // Likewise an oversized preferred diameter cannot make room for a large drill.
+        if diameter.is_some_and(|d| d < min_drill + margin) {
+            result.push((vec![PreferredViaDiameterNm, MinViaDrillNm, MinAnnularRingNm], "Preferred diameter is too small for drill and ring."));
+        }
+        if drill.is_some_and(|d| d + margin > max_diameter) {
+            result.push((vec![PreferredViaDrillNm, MaxViaDiameterNm, MinAnnularRingNm], "Preferred drill and ring exceed maximum diameter."));
+        }
+        if let (Some(diameter), Some(drill)) = (diameter, drill)
+            && diameter < drill + margin
+        {
+            result.push((vec![PreferredViaDiameterNm, PreferredViaDrillNm, MinAnnularRingNm], "Preferred via dimensions leave too little ring."));
+        }
+    } else if (diameter.is_some() || drill.is_some()) && diameter.unwrap_or(max_diameter) < drill.unwrap_or(min_drill) + margin {
         result.push((
             vec![PreferredViaDiameterNm, PreferredViaDrillNm, MinViaDrillNm, MaxViaDiameterNm, MinAnnularRingNm],
             "Preferred via dimensions cannot satisfy drill and annular ring requirements.",
@@ -333,12 +357,12 @@ impl Project {
             .iter()
             .map(|id| self.net_classes.get(*id).ok_or_else(|| CommandError::NotFound(format!("Unknown net class {id}."))))
             .collect::<Result<Vec<_>, _>>()?;
-        let authored = match board {
-            Some(target) => {
-                self.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown or foreign board target.".into()))?.authored_rules()
-            }
+        let view = match board {
+            Some(target) => Some(self.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown or foreign board target.".into()))?),
             None => None,
         };
+        let pinned = view.is_some_and(|view| view.fabrication_profile().is_some());
+        let authored = view.and_then(|view| view.authored_rules());
         let (defaults, source) = authored
             .map_or((crate::board::rules::Values::default(), Source::Builtin), |settings| (settings.values, Source::Board { rule: settings.id }));
         let defaults = baseline.map_or(defaults, |effective| effective.values);
@@ -384,7 +408,7 @@ impl Project {
             }
         }
         let resolved: Rules = result.values.iter().filter_map(|(&property, &value)| value.map(|n| (property, n))).collect();
-        for (properties, message) in relationships(&resolved) {
+        for (properties, message) in relationships(&resolved, pinned) {
             result.conflict(properties, message);
         }
         Ok(result)

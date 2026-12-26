@@ -330,7 +330,7 @@ pub(crate) fn validate_rules(rules: &Rules) -> Result<(), String> {
             return Err(format!("{} must be integer nanometres from {min} to {max}.", property.as_str()));
         }
     }
-    if !resolve::relationships(rules).is_empty() {
+    if !resolve::relationships(rules, false).is_empty() {
         return Err("Class dimensions contain contradictory bounds or preferences.".into());
     }
     Ok(())
