@@ -661,10 +661,11 @@ impl Server {
         self.handle_message(msg, None)
     }
 
-    fn notification(&mut self, method: &str, params: &Value) {
+    fn notification(&mut self, method: &str, params: &Value, version: Option<&Value>) {
         if method == "notifications/initialized" {
             self.initialized = true;
         } else if method == "notifications/cancelled"
+            && version.is_none_or(|v| v == "2.0")
             && let Some(id) = params.get("requestId")
         {
             // The reader already consumed these in mixed batches. Keep the original wire
@@ -702,7 +703,7 @@ impl Server {
         };
         let params = o.get("params").cloned().unwrap_or(Value::Null);
         let Some(id) = id else {
-            self.notification(method, &params);
+            self.notification(method, &params, o.get("jsonrpc"));
             return None;
         };
         if self.cancelled_ids.take(&request_id_key(&id)) {
@@ -1142,7 +1143,7 @@ impl Server {
         };
         let params = o.get("params").cloned().unwrap_or(Value::Null);
         let Some(id) = id else {
-            self.notification(method, &params);
+            self.notification(method, &params, o.get("jsonrpc"));
             return None;
         };
         if self.cancelled_ids.take(&request_id_key(&id)) {
@@ -1388,6 +1389,7 @@ fn consume_cancellations(text: &str, state: &Mutex<Cancellations>) -> bool {
     let mut only_cancellations = true;
     for msg in messages {
         if msg.get("id").is_none()
+            && msg.get("jsonrpc").is_none_or(|v| v == "2.0")
             && msg.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
             && let Some(id) = msg.get("params").and_then(|p| p.get("requestId"))
         {
@@ -1461,6 +1463,9 @@ mod cancellation_tests {
     fn decoded_notifications_reach_active_and_pending_without_consuming_mixed_batches() {
         let flag = Arc::new(AtomicBool::new(false));
         let state = Mutex::new(Cancellations { active: Some(("17".into(), flag.clone())), ..Default::default() });
+        let wrong_version = r#"{"jsonrpc":"1.0","method":"notifications/cancelled","params":{"requestId":17}}"#;
+        assert!(!consume_cancellations(wrong_version, &state));
+        assert!(!flag.load(Ordering::Acquire));
         let mixed = r#"[{"method":"ping","id":1},{"method":"notifications\/cancelled","params":{"requestId":17}}]"#;
         assert!(!consume_cancellations(mixed, &state));
         assert!(flag.load(Ordering::Acquire));
