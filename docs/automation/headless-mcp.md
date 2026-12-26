@@ -1126,7 +1126,8 @@ this release; live editor sessions do not list it and return `unavailable`).
   The reply adds `dry_run: true` and `changes` with `{created, changed, deleted}`
   counts for `project` (name), `component` (logical part), `symbol` (placed
   unit), `wire`, `junction` (including free ends), `no_connect_end`, `net`
-  (persistent registry record) and `pair` (differential pair). Counts compare
+  (persistent registry record), `pair` (differential pair) and `net_branch`
+  ([board net branch](../pcb/net-branches.md)). Counts compare
   the final scratch state with the starting snapshot by stable ID, including
   wire healing and net reconciliation during placement. A retained net that
   becomes retired or a pair flagged for review counts as changed, not deleted.
@@ -1142,6 +1143,9 @@ this release; live editor sessions do not list it and return `unavailable`).
   before waiting for space, since it cannot read further cancellation notices
   while blocked. Send calls sequentially to avoid this overload cancellation.
   Replies remain in request order.
+- **Net branches:** `net_branches.create`, `.update`, `.remove`, `.inspect` and
+  `.apply` are allowed. Use `net_branches.apply` directly when you need a large
+  ordered preview without the batch step result cap.
 - **Annotation previews and warnings:** `annotate.apply` is excluded from batch
   execution because steps carry fixed arguments and scratch review tokens do not
   cross sessions. `annotate.preview` runs as a display-only preview inside a

@@ -720,6 +720,10 @@ naming the corner, when the radius does not fit or clearance would break, and
 `dry_run: true` previews the report. The report is kept with `inspect: false`;
 see [Round track corners](pcb/round-corners.md).
 
+[Net branches](pcb/net-branches.md) record sizing and current for overlapping
+subsets of a net's pads without changing connectivity. Search for `branch`, then
+use `net_branches.inspect` and preview `net_branches.apply` with `dry_run: true`.
+
 `pcb.matching_group_report` evaluates a board's
 [length-matching groups](formats/matching-groups.md#evaluating-groups), or one
 `group`, against routed lengths: each member net's routed length between its

@@ -3,7 +3,7 @@
 mod commands;
 mod membership;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use super::{matching_groups::PadRef, track};
 use crate::{
@@ -107,9 +107,9 @@ pub(crate) fn stored<'de, D: de::Deserializer<'de>>(de: D) -> Result<Option<Vec<
 /// Later class/rule changes do not rewrite or invalidate already saved intent.
 pub(crate) fn validate_stored(rows: &[NetBranch], project: &Project) -> Result<(), String> {
     let splits = membership::split_counts(project);
-    let local = membership::local_ids(project);
+    let local: std::collections::BTreeSet<_> = membership::local_ids(project).into_values().collect();
     for row in rows {
-        if !project.net_registry.has_canonical_record(row.net) && !local.values().any(|id| *id == row.net) {
+        if !project.net_registry.has_canonical_record(row.net) && !local.contains(&row.net) {
             return Err("Unknown persistent net in net_branches".into());
         }
         if row.net_splits_seen > splits.get(&row.net).copied().unwrap_or_default() {

@@ -49,7 +49,7 @@ impl Membership {
         nets.extend(local);
         let names = nets.iter().filter_map(|(&idx, &id)| Some((id, view.net_membership_name(idx)?))).collect();
         let mut pads = BTreeMap::new();
-        for placed in view.footprints() {
+        for placed in view.footprints_for_copper() {
             for item in placed.pads {
                 let Some(pad) = Pad::parse(&placed.id, &item.number) else { continue };
                 let actual = item.net_membership.and_then(|idx| nets.get(&idx).copied());
@@ -164,7 +164,8 @@ impl Session {
                 membership.inspect(project, row)
             })
             .collect();
-        let mut reply = json!({"revision":self.revision(),"board":target.board,"net_branches":branches});
+        let mut reply = json!({"revision":self.revision(),"board":target.board});
+        reply["net_branches"] = Value::Array(branches);
         if params["include_uncovered_pads"] == true {
             reply["uncovered_pads"] = membership
                 .pads

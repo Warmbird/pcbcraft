@@ -20,7 +20,7 @@ fn run(s: &mut Session, command: &str, mut params: Value) -> Value {
 
 /// Two independent, registered two-pad nets. Build the candidate records from uncovered pads,
 /// without assuming placement IDs or registry ordering.
-fn fixture() -> (Session, Vec<Value>) {
+pub(crate) fn fixture() -> (Session, Vec<Value>) {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     for i in 0..4 {
@@ -76,6 +76,95 @@ fn only(s: &mut Session) -> Value {
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(rows.as_array().unwrap().len(), 1);
     rows[0].clone()
+}
+
+#[test]
+fn assigned_class_constrains_width_and_annular_feasibility() {
+    let (mut s, rows) = fixture();
+    run(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{"min_track_width_nm":400000,"min_annular_ring_nm":200000}}));
+    let p = s.project().unwrap();
+    let class = p.net_classes().definitions[0].id;
+    let target = json!({"kind":"persistent","project":p.id(),"scope":p.net_scope(),"net":rows[0]["net"]});
+    run(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+    let mut args = rows[0].clone();
+    args["expected_revision"] = json!(s.revision());
+    args["preferred_width_nm"] = json!(399999);
+    assert_eq!(s.execute(CREATE, &args).unwrap_err().details()["reason"], "invalid_width");
+    args["preferred_width_nm"] = json!(400000);
+    args["min_via_diameter_nm"] = json!(600000);
+    args["min_via_drill_nm"] = json!(300000);
+    assert_eq!(s.execute(CREATE, &args).unwrap_err().details()["reason"], "annular_ring");
+    args["min_via_diameter_nm"] = json!(700000);
+    s.execute(CREATE, &args).unwrap();
+}
+
+#[test]
+fn two_lands_of_one_terminal_have_distinct_addresses() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    run(&mut s, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let part = &s.project().unwrap().symbols[0];
+    let component = format!("component-{}", part.component);
+    let pin = crate::Terminal::parse(&json!({"symbol":part.id(),"terminal":"1"})).unwrap();
+    let at = s.project().unwrap().terminal_position(pin).unwrap();
+    run(&mut s, crate::net_labels::ADD, json!({"name":"POWER","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    let package = crate::board::definition::basic_components("header-1x03-254").unwrap();
+    run(
+        &mut s,
+        ASSIGN_FOOTPRINT,
+        json!({"component":component,"library":package.library,"definition":package.id,"definition_revision":package.revision,"mapping":{"1":["1","2"],"2":"3"}}),
+    );
+    run(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":0}));
+    run(&mut s, INITIALIZE_BASELINE, json!({}));
+    let found = s.execute(INSPECT, &json!({"include_uncovered_pads":true})).unwrap();
+    let pads = &found["uncovered_pads"];
+    let footprint = &pads[0]["footprint"];
+    run(
+        &mut s,
+        CREATE,
+        json!({"name":"Feed","current_a":"1","net":pads[0]["actual_net"],"pads":[{"footprint":footprint,"pad":"1"},{"footprint":footprint,"pad":"2"}]}),
+    );
+    assert_eq!(only(&mut s)["health"], "active");
+}
+
+#[test]
+fn imported_board_only_pads_use_stable_local_identity_not_a_matching_name() {
+    use crate::board::local_nets::{LocalNets, Row};
+    let (mut s, _) = fixture();
+    let mut p = s.project().unwrap().clone();
+    let id = p.numeric_id_high_water.unwrap() + 1;
+    p.numeric_id_high_water = Some(id);
+    let board = Arc::make_mut(&mut p.board);
+    let mut standalone = board.footprints()[0].clone();
+    standalone.id = id;
+    standalone.component = 0;
+    standalone.board_reference = Some("J42".into());
+    standalone.mapping = Some(BTreeMap::new());
+    standalone.unconnected_pads = vec!["1".into(), "2".into()];
+    standalone.x_nm = 42_000_000;
+    board.append(standalone).unwrap();
+    let local = vec![
+        Row::Net { id: 7, name: "SUPPLY".into() },
+        Row::Pad { footprint: id, pad: "1".into(), net: 7 },
+        Row::Pad { footprint: id, pad: "2".into(), net: 7 },
+    ];
+    board.local_nets = Arc::new(LocalNets::from_rows(local, board).unwrap());
+    s.open_snapshot(Arc::new(p));
+    let info = s.execute(INSPECT, &json!({"include_uncovered_pads":true})).unwrap();
+    let first = info["uncovered_pads"].as_array().unwrap().iter().find(|pad| pad["reference"] == "J42").unwrap();
+    let net = &first["actual_net"];
+    assert!(s.project().unwrap().net_registry.records.iter().all(|record| json!(record.id) != *net));
+    let footprint = format!("footprint-{id}");
+    run(
+        &mut s,
+        CREATE,
+        json!({"name":"Local","current_a":"1","net":net,"pads":[{"footprint":footprint,"pad":"1"},{"footprint":footprint,"pad":"2"}]}),
+    );
+    s.open_snapshot(decode_documents(&save(&s)).unwrap());
+    let row = only(&mut s);
+    assert_eq!(row["health"], "active");
+    assert_eq!(row["net"], *net);
+    assert_eq!(row["net_name"], "SUPPLY");
 }
 
 #[test]

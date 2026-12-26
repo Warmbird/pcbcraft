@@ -197,10 +197,10 @@ fn edit(
     }
     fields.insert("id".into(), json!(id));
     fields.insert("revision".into(), json!(revision));
-    let mut row: NetBranch = serde_json::from_value(Value::Object(fields)).map_err(|_| Refusal::InvalidRecord)?;
-    if row.pads.len() > MAX_PADS {
+    if fields.get("pads").and_then(Value::as_array).is_some_and(|pads| pads.len() > MAX_PADS) {
         return Err(Refusal::TooManyPads);
     }
+    let mut row: NetBranch = serde_json::from_value(Value::Object(fields)).map_err(|_| Refusal::InvalidRecord)?;
     row.pads.sort_unstable();
     row.validate()?;
     live.confirm(view, &mut row)?;
@@ -246,7 +246,7 @@ pub(crate) fn plan(project: &Project, target: BoardTarget, command: &str, params
         previews.push(json!({"index":index,"op":op,"id":branch.id,"revision":branch.revision,"net_branch":branch}));
     }
     let result = if command == APPLY {
-        json!({"operations":previews})
+        Value::Object(Map::from_iter([("operations".into(), Value::Array(previews))]))
     } else {
         let preview = &previews[0];
         json!({"id":preview["id"],"branch_revision":preview["revision"],"net_branch":preview["net_branch"]})
