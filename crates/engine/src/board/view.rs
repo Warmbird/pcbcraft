@@ -441,6 +441,18 @@ impl PadView {
         self.cut_land_on(layer, |_| true)
     }
 
+    /// Individually addressable loose faces, indexed as in [`super::track::Copper::loose`].
+    pub fn loose_lands_on(&self, layer: Uuid) -> impl Iterator<Item = (usize, PadLand)> + '_ {
+        self.pieces_on(layer).into_iter().flatten().enumerate().filter_map(move |(index, piece)| {
+            if piece.barrel_connected {
+                return None;
+            }
+            let mut land = self.copper_land_on(layer)?;
+            land.analytic = Some(piece.material.clone());
+            Some((index, land))
+        })
+    }
+
     /// The part of [`board_land_on`](Self::board_land_on) that conducts to the pad.
     pub fn joined_land_on(&self, layer: Uuid) -> Option<PadLand> {
         self.cut_land_on(layer, |piece| piece.barrel_connected)

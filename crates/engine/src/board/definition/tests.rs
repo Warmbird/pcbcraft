@@ -2371,6 +2371,15 @@ fn body_with_fabrication_layer_uses_effective_pads_with_holes_and_slots() {
 /// y = 22 mm, 0 to 1.65 mm from the edge. R1 at (5, 22) mm is wired to pad 10 only when `wired`;
 /// R2 at (10, 5) mm is wired to pad 1. Return the session and the module's placement ID.
 pub(crate) fn split_castellation(wired: bool) -> (Session, String) {
+    split_castellation_net(wired.then_some((0, "2")), true)
+}
+
+/// Wire just the two remote terminals, leaving the owner of their bridge out of the net.
+pub(crate) fn split_castellation_bridge() -> (Session, String) {
+    split_castellation_net(Some((2, "1")), false)
+}
+
+fn split_castellation_net(peer: Option<(usize, &str)>, connect_module: bool) -> (Session, String) {
     use crate::{
         ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR,
         board::{
@@ -2430,18 +2439,20 @@ pub(crate) fn split_castellation(wired: bool) -> (Session, String) {
         )
         .unwrap();
     }
-    if wired {
+    if let Some((source, pin)) = peer {
         s.apply(
             CONNECT_PINS,
-            &json!({"from":{"symbol":symbols[0].0,"terminal":"2"},"to":{"symbol":symbols[1].0,"terminal":"1"},"expected_revision":s.revision()}),
+            &json!({"from":{"symbol":symbols[source].0,"terminal":pin},"to":{"symbol":symbols[1].0,"terminal":"1"},"expected_revision":s.revision()}),
         )
         .unwrap();
     }
-    s.apply(
-        CONNECT_PINS,
-        &json!({"from":{"symbol":symbols[0].0,"terminal":"1"},"to":{"symbol":symbols[2].0,"terminal":"1"},"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    if connect_module {
+        s.apply(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[0].0,"terminal":"1"},"to":{"symbol":symbols[2].0,"terminal":"1"},"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
     s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
     s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
     s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[0].1,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();

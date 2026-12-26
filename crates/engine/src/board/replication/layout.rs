@@ -264,15 +264,7 @@ fn clearance_findings(next: BoardView<'_>, moved: &BTreeSet<String>, copied: &Co
 /// Tracks of `before` that ended on a pad of a moved part and are off that pad in `next`, also
 /// when the end now lies on another pad.
 fn detached(before: BoardView<'_>, next: BoardView<'_>, moved: &BTreeSet<String>, removed: &BTreeSet<Uuid>) -> BTreeSet<Uuid> {
-    let now = super::super::track::touched_pads(next, moved);
-    let old = super::super::track::touched_pads(before, moved);
-    old.into_iter()
-        .filter(|(id, pads)| {
-            let stayed = now.get(id).is_some_and(|now| pads.iter().zip(now).all(|(old, now)| old.is_subset(now)));
-            !removed.contains(id) && !stayed
-        })
-        .map(|(id, _)| id)
-        .collect()
+    super::super::track::detached_tracks(before, next, moved, removed)
 }
 
 impl Session {

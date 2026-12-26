@@ -397,11 +397,17 @@ pub(super) struct CopperItems<'a> {
     pub(super) arcs: &'a [ArcTrack],
 }
 
+/// A severed piece in one snapshot: owning artwork, physical layer and clipped component index.
+/// This addresses material, not a terminal. Component indices do not identify pieces across edits.
+pub type LoosePiece = ((String, String), Uuid, usize);
+
 /// Copper islands for one board snapshot: which pads, tracks, vias and arcs are joined by copper.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Copper {
     /// Island index for each physical pad, keyed by footprint ID and pad number.
     pub pads: BTreeMap<(String, String), usize>,
+    /// Island index for each independently conducting face left by profiling.
+    pub loose: BTreeMap<LoosePiece, usize>,
     /// Island index for each track segment.
     pub tracks: BTreeMap<Uuid, usize>,
     /// Island index for each via.
@@ -411,6 +417,18 @@ pub struct Copper {
 }
 
 impl Copper {
+    fn insert_land(&mut self, land: &Land, island: usize) {
+        if let Some(key) = land.loose_piece() {
+            self.loose.insert(key, island);
+        } else if land.barrel_connected {
+            self.pads.insert(land.key.clone(), island);
+        }
+    }
+
+    pub(super) fn land_island(&self, land: &Land) -> Option<usize> {
+        if land.barrel_connected { self.pads.get(&land.key).copied() } else { self.loose.get(&land.loose_piece()?).copied() }
+    }
+
     /// Look up a routed object in any supported copper geometry collection.
     pub fn island_for(&self, id: &Uuid) -> Option<usize> {
         self.tracks.get(id).or_else(|| self.vias.get(id)).or_else(|| self.arcs.get(id)).copied()
@@ -489,7 +507,8 @@ pub(crate) struct Land {
     /// Whether this retained piece connects to the pad's plated barrel (always true for
     /// ordinary lands; false for a clipped castellated lobe severed by profiling).
     pub(super) barrel_connected: bool,
-    pub(super) contact: Option<(usize, super::view::AnalyticLand)>,
+    /// Bound edge, retained component index and material.
+    pub(super) contact: Option<(usize, usize, super::view::AnalyticLand)>,
     pub(super) center: Point,
     shape: PadShape,
     analytic: Option<super::view::AnalyticLand>,
@@ -498,6 +517,13 @@ pub(crate) struct Land {
 }
 
 impl Land {
+    fn loose_piece(&self) -> Option<LoosePiece> {
+        if self.barrel_connected {
+            return None;
+        }
+        Some((self.key.clone(), *self.layers.first()?, self.contact.as_ref()?.1))
+    }
+
     pub(super) fn validate_material(&self) -> Result<(), String> {
         if self.shape.uses_analytic_material() && self.analytic.is_none() {
             return Err(format!("Compound material for {} pad {} could not be placed in the board coordinate range.", self.key.0, self.key.1));
@@ -512,7 +538,7 @@ impl Land {
 
     /// Connectivity and routing see only the copper left by the finished profile.
     pub(super) fn contour(&self) -> PadContour {
-        if let Some((_, material)) = &self.contact {
+        if let Some((_, _, material)) = &self.contact {
             return PadContour::from_regions(material.regions.clone(), self.center);
         }
         self.plated_contour()
@@ -894,7 +920,8 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
             let mut kept_drill = false;
             return pieces
                 .iter()
-                .flat_map(|piece| {
+                .enumerate()
+                .flat_map(|(index, piece)| {
                     if piece.barrel_connected {
                         let drill = if !kept_drill {
                             kept_drill = true;
@@ -905,7 +932,7 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
                         vec![Land {
                             castellated: pad.castellated,
                             barrel_connected: true,
-                            contact: Some((c.edge, piece.material.clone())),
+                            contact: Some((c.edge, index, piece.material.clone())),
                             key: key.clone(),
                             corners: land.corners,
                             layers: layers.clone(),
@@ -927,7 +954,7 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
                             .map(|&layer| Land {
                                 castellated: pad.castellated,
                                 barrel_connected: false,
-                                contact: Some((c.edge, piece.material.clone())),
+                                contact: Some((c.edge, index, piece.material.clone())),
                                 key: key.clone(),
                                 corners: land.corners,
                                 layers: vec![layer],
@@ -1637,9 +1664,7 @@ impl IslandBuilder {
         for (island, nodes) in members.iter().enumerate() {
             for &node in nodes {
                 if let Some(land) = lands.get(node) {
-                    if land.barrel_connected {
-                        copper.pads.insert(land.key.clone(), island);
-                    }
+                    copper.insert_land(land, island);
                 } else if let Some(track) = tracks.get(node - lands.len()) {
                     copper.tracks.insert(track.id, island);
                 } else if let Some(via) = vias.get(node - lands.len() - tracks.len()) {
@@ -1671,9 +1696,7 @@ impl IslandBuilder {
             }
             members[island].push(node);
             if let Some(land) = lands.get(node) {
-                if land.barrel_connected {
-                    copper.pads.insert(land.key.clone(), island);
-                }
+                copper.insert_land(land, island);
             } else if let Some(track) = tracks.get(node - lands.len()) {
                 copper.tracks.insert(track.id, island);
             } else if let Some(via) = vias.get(node - lands.len() - tracks.len()) {
@@ -2172,21 +2195,30 @@ fn carrying_lands(view: BoardView<'_>, moved: &BTreeSet<String>) -> Vec<(Land, P
         .collect()
 }
 
-/// A pad by footprint and pad name, and whether the touched copper still connects to its barrel.
-pub(super) type TouchedPad = ((String, String), bool);
-
-/// The pads of the `moved` footprints that each track end lies on. Copper that profiling cut off
-/// a pad's barrel counts apart from the pad. Tracks that touch none are left out.
-pub(super) fn touched_pads(view: BoardView<'_>, moved: &BTreeSet<String>) -> BTreeMap<Uuid, [BTreeSet<TouchedPad>; 2]> {
-    if view.tracks().is_empty() || moved.is_empty() {
-        return BTreeMap::new();
+/// Find stationary ends that lose a moved pad or a separate finger of its copper. The barrel
+/// joins its pieces. For a loose finger, the piece holding the stationary end must also hold
+/// its former contact in the new pad frame; clipping order can change on a turn or flip.
+pub(super) fn detached_tracks(before: BoardView<'_>, after: BoardView<'_>, moved: &BTreeSet<String>, removed: &BTreeSet<Uuid>) -> BTreeSet<Uuid> {
+    if before.tracks().is_empty() || moved.is_empty() {
+        return BTreeSet::new();
     }
-    let pads = PadContacts::new(carrying_lands(view, moved));
-    let at = |track: &Track, end: Point| {
-        pads.holding(track.layer, track.width_nm, end).map(|land| (land.key.clone(), land.barrel_connected)).collect::<BTreeSet<_>>()
+    let old = PadContacts::new(carrying_lands(before, moved));
+    let new = PadContacts::new(carrying_lands(after, moved));
+    let lost = |track: &Track, end: Point| {
+        old.holding(track.layer, track.width_nm, end).any(|from| {
+            !new.holding(track.layer, track.width_nm, end).any(|to| {
+                if from.key != to.key || from.barrel_connected != to.barrel_connected {
+                    return false;
+                }
+                if from.barrel_connected {
+                    return true;
+                }
+                let carried = reframe(end, &from.corners, &to.corners);
+                to.contour().overlaps_segment(carried, carried, track.width_nm as f64 / 2.)
+            })
+        })
     };
-    let ends = |track: &Track| [at(track, track.start), at(track, track.end)];
-    view.tracks().iter().map(|track| (track.id, ends(track))).filter(|(_, ends)| ends.iter().any(|pads| !pads.is_empty())).collect()
+    before.tracks().iter().filter(|t| !removed.contains(&t.id) && (lost(t, t.start) || lost(t, t.end))).map(|t| t.id).collect()
 }
 
 /// Capture which track ends follow selected pads, outside pointer-motion frames.

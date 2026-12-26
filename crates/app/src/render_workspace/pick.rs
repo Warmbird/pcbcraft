@@ -259,7 +259,8 @@ pub(super) fn pad_faces(
                         if !painted(Some(layer_id)) {
                             continue;
                         }
-                        let Some(land) = pad.board_land_on(layer_id) else { continue };
+                        // A severed face is visible copper, but not a pad target for its former owner.
+                        let Some(land) = pad.joined_land_on(layer_id) else { continue };
                         let z = stock.max.z + face.z - center.z;
                         push_face(&mut faces, number, z, land);
                     }

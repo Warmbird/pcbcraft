@@ -270,11 +270,11 @@ impl BoardView<'_> {
         }
 
         let mut touched_nodes = Vec::new();
-        for land in super::track::lands(self).into_iter().filter(|land| land.barrel_connected) {
-            let terminal_nodes = pad_nodes.get(&land.key);
+        for land in super::track::lands(self) {
+            let terminal_nodes = if land.barrel_connected { pad_nodes.get(&land.key) } else { None };
             // Non-terminal lands (for example an unmapped pad touching a routed track) can
             // belong to the routed net's copper island without being MST endpoints themselves.
-            let copper_node = copper.pads.get(&land.key).and_then(|raw| islands.raw_to_node.get(raw)).copied();
+            let copper_node = copper.land_island(&land).and_then(|raw| islands.raw_to_node.get(&raw)).copied();
             if terminal_nodes.is_none() && copper_node.is_none() {
                 continue;
             }
@@ -423,6 +423,11 @@ impl BoardView<'_> {
                 touched_raw.insert(raw);
             }
         }
+        for (((id, _), _, _), &raw) in &copper.loose {
+            if id == footprint {
+                touched_raw.insert(raw);
+            }
+        }
         for track in &carried {
             if let Some(raw) = copper.island_for(&track.id) {
                 touched_raw.insert(raw);
@@ -457,11 +462,13 @@ impl BoardView<'_> {
             // checks actual layers and contours; these boxes only select candidate nets.
             if ready.is_some() || !carried.is_empty() {
                 for land in super::track::lands(self) {
-                    if land.barrel_connected && land.key.0 != footprint && near_moved(land.contour().bounds()) {
-                        if let Some(&raw) = copper.pads.get(&land.key) {
+                    if land.key.0 != footprint && near_moved(land.contour().bounds()) {
+                        if let Some(raw) = copper.land_island(&land) {
                             touched_raw.insert(raw);
                         }
-                        nearby_pads.insert(land.key);
+                        if land.barrel_connected {
+                            nearby_pads.insert(land.key);
+                        }
                     }
                 }
             }
@@ -596,7 +603,15 @@ impl BoardView<'_> {
             let near_moved = |b: [f64; 4]| moved_boxes.iter().any(|&m| boxes_overlap(b, m));
             let mut relevant_raw = BTreeSet::new();
             for land in &net_lands {
-                if let Some(&raw) = copper.pads.get(&land.key) {
+                if land.barrel_connected
+                    && let Some(&raw) = copper.pads.get(&land.key)
+                {
+                    relevant_raw.insert(raw);
+                }
+            }
+            // Select the old faces by footprint, not by the new clipping order after a move.
+            for (((id, _), _, _), &raw) in &copper.loose {
+                if crate::schematic::wiring::parse_id(id, "footprint-").is_some_and(|id| net_fp_ids.contains(&id)) {
                     relevant_raw.insert(raw);
                 }
             }
@@ -627,10 +642,9 @@ impl BoardView<'_> {
             // none of the selected copper. Seed that island without adding terminals.
             if !carried_by_id.is_empty() {
                 for land in super::track::lands(self) {
-                    if land.barrel_connected
-                        && land.key.0 != footprint
+                    if land.key.0 != footprint
                         && near_moved(land.contour().bounds())
-                        && let Some(&raw) = copper.pads.get(&land.key)
+                        && let Some(raw) = copper.land_island(&land)
                     {
                         relevant_raw.insert(raw);
                     }
@@ -641,6 +655,7 @@ impl BoardView<'_> {
             let bridges: BTreeSet<_> = copper
                 .pads
                 .iter()
+                .chain(copper.loose.iter().map(|((key, _, _), raw)| (key, raw)))
                 .filter(|(_, raw)| relevant_raw.contains(*raw))
                 .filter_map(|((id, _), _)| crate::schematic::wiring::parse_id(id, "footprint-"))
                 .filter(|id| !net_fp_ids.contains(id))
@@ -648,7 +663,7 @@ impl BoardView<'_> {
             if !bridges.is_empty() {
                 let extra = super::track::lands_from_footprints(after.footprints_where(|f| bridges.contains(&f.id)));
                 extra.iter().try_for_each(super::track::Land::validate_material)?;
-                net_lands.extend(extra.into_iter().filter(|land| copper.pads.get(&land.key).is_some_and(|raw| relevant_raw.contains(raw))));
+                net_lands.extend(extra.into_iter().filter(|land| copper.land_island(land).is_some_and(|raw| relevant_raw.contains(&raw))));
             }
             let net_tracks: Vec<super::track::Track> = self
                 .tracks()

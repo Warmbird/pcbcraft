@@ -20,6 +20,8 @@ pub(super) enum Tag {
     Via(Uuid),
     Pour(Uuid),
     Pad(bool, Option<usize>),
+    /// Footprint, pad and clipped component in unfiltered snapshot order; the face supplies the layer.
+    Loose(usize, usize, usize),
     Plating([i64; 2]),
     Art,
     Component,
@@ -37,6 +39,7 @@ pub(super) struct Membership {
     routed: BTreeMap<Uuid, usize>,
     pours: BTreeMap<Uuid, usize>,
     barrels: BTreeMap<[i64; 2], usize>,
+    loose: BTreeMap<(Tag, Uuid), usize>,
 }
 
 impl Membership {
@@ -52,19 +55,38 @@ impl Membership {
             .chain(board.vias().iter().map(|v| v.id))
             .filter_map(|id| Some((id, copper.net_memberships.get(copper.copper.island_for(&id)?)?.as_ref().copied()?)))
             .collect();
-        pours.extend(copper.net_ids.into_iter().zip(copper.net_memberships).filter_map(|(id, m)| id.zip(m)));
 
         let mut barrels: BTreeMap<_, _> =
             board.vias().iter().filter(|v| v.span.is_none()).filter_map(|v| Some((board1_xy(v.at), *routed.get(&v.id)?))).collect();
-        barrels.extend(
-            board.footprints().flat_map(|fp| fp.pads).filter(|p| p.drill_nm.is_some()).filter_map(|p| Some((board1_xy(p.center), p.net_membership?))),
-        );
-        Ok(Self { routed, pours, barrels })
+        let mut cut_pads = BTreeMap::new();
+        for (fp_index, fp) in board.footprints().enumerate() {
+            for (pad_index, pad) in fp.pads.into_iter().enumerate() {
+                if pad.drill_nm.is_some()
+                    && let Some(net) = pad.net_membership
+                {
+                    barrels.insert(board1_xy(pad.center), net);
+                }
+                if pad.is_cut() {
+                    cut_pads.insert((fp.id.clone(), pad.number), (fp_index, pad_index));
+                }
+            }
+        }
+        let mut loose = BTreeMap::new();
+        for ((key, layer, piece), island) in copper.copper.loose {
+            if let Some(&(fp, pad)) = cut_pads.get(&key)
+                && let Some(&Some(net)) = copper.net_memberships.get(island)
+            {
+                loose.insert((Tag::Loose(fp, pad, piece), layer), net);
+            }
+        }
+        pours.extend(copper.net_ids.into_iter().zip(copper.net_memberships).filter_map(|(id, m)| id.zip(m)));
+        Ok(Self { routed, pours, barrels, loose })
     }
 
     /// Look up the electrical group for a drawable face, if any.
-    fn member(&self, tag: Tag) -> Option<usize> {
+    fn member(&self, tag: Tag, layer: Option<Uuid>) -> Option<usize> {
         match tag {
+            Tag::Loose(..) => self.loose.get(&(tag, layer?)).copied(),
             Tag::Track(id) | Tag::Via(id) => self.routed.get(&id).copied(),
             Tag::Plating(xy) => self.barrels.get(&xy).copied(),
             Tag::Pour(id) => self.pours.get(&id).copied(),
@@ -87,18 +109,18 @@ impl Inspection {
             Tag::Track(_) => o.tracks,
             Tag::Via(_) => o.vias,
             Tag::Pour(_) => o.pours,
-            Tag::Pad(true, _) => o.through_hole,
+            Tag::Pad(true, _) | Tag::Loose(..) => o.through_hole,
             Tag::Pad(false, _) => o.smd,
             Tag::Plating(_) => o.plating,
             Tag::Component => o.components,
             Tag::Art => 100,
         };
-        let layer = layer.and_then(|id| self.layers.get(&id).copied()).unwrap_or(100);
+        let layer_opacity = layer.and_then(|id| self.layers.get(&id).copied()).unwrap_or(100);
         // Preserve the layer and category settings when clearing the temporary isolation.
         let strength = if let Some(net) = self.net {
             let member = match tag {
                 Tag::Pad(_, id) => id,
-                _ => members.and_then(|m| m.member(tag)),
+                _ => members.and_then(|m| m.member(tag, layer)),
             };
             if member == Some(net) {
                 rgba = [255, 225, 117, 255];
@@ -112,7 +134,7 @@ impl Inspection {
         } else {
             255
         };
-        rgba[3] = ((strength * u32::from(filter) * u32::from(layer) + 5000) / 10000) as u8;
+        rgba[3] = ((strength * u32::from(filter) * u32::from(layer_opacity) + 5000) / 10000) as u8;
         rgba
     }
 }

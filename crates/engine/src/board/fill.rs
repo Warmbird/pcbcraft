@@ -1106,8 +1106,14 @@ fn join_contacts(members: &[Vec<usize>], island_of: impl Fn(usize) -> usize, fil
                 .collect()
         })
         .collect();
-    for value in
-        fill.copper.pads.values_mut().chain(fill.copper.tracks.values_mut()).chain(fill.copper.vias.values_mut()).chain(fill.copper.arcs.values_mut())
+    for value in fill
+        .copper
+        .pads
+        .values_mut()
+        .chain(fill.copper.loose.values_mut())
+        .chain(fill.copper.tracks.values_mut())
+        .chain(fill.copper.vias.values_mut())
+        .chain(fill.copper.arcs.values_mut())
     {
         *value = canonical[&roots[*value]];
     }

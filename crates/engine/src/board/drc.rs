@@ -1792,7 +1792,7 @@ impl BoardView<'_> {
             let subject = if item.mechanical { "Non-plated hole" } else { "Copper" };
             let rules = context.map_or(rules, |context| context.limits_for(&item.name, rules));
             if let Some(land) = lands.get(i)
-                && let Some((bound, _)) = &land.contact
+                && let Some((bound, _, _)) = &land.contact
             {
                 let plated = land.plated_contour();
                 let mut worst: Option<(f64, bool)> = None;

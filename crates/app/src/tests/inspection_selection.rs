@@ -1095,6 +1095,11 @@ pub(crate) fn castellated_board<'a>() -> Harness<'a, PcbApp> {
 
 /// The castellated board, with both pads on one accepted net when `joined`.
 pub(crate) fn castellated_board_with<'a>(joined: bool) -> Harness<'a, PcbApp> {
+    castellated_board_geometry(joined, false)
+}
+
+/// Optionally cut a loose finger off pad 1 and add front copper artwork to pad 2.
+pub(crate) fn castellated_board_geometry<'a>(joined: bool, split: bool) -> Harness<'a, PcbApp> {
     use pcbcraft_engine::{
         authoring::{Action, Item, Kind, Primitive, Session as AuthoringSession},
         board::definition::{CopperBinding, PadShape, RectPad},
@@ -1103,8 +1108,9 @@ pub(crate) fn castellated_board_with<'a>(joined: bool) -> Harness<'a, PcbApp> {
 
     let mut editor = AuthoringSession::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
     editor.execute(editor.revision(), Action::Delete { objects: vec![1, 2] }).unwrap();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
     for (index, x_nm) in [(1, 0_i64), (2, 2_540_000_i64)] {
-        let pad = RectPad {
+        let mut pad = RectPad {
             number: index.to_string(),
             center: Point { x_nm, y_nm: 0 },
             width_nm: 1_500_000,
@@ -1122,7 +1128,34 @@ pub(crate) fn castellated_board_with<'a>(joined: bool) -> Harness<'a, PcbApp> {
             castellated: true,
             finished_hole: None,
         };
+        if split && index == 1 {
+            use pcbcraft_engine::board::compound_pad::{Anchor, CompoundPad, Primitive::Line};
+            let u = CompoundPad {
+                anchor: Anchor::Circle,
+                primitives: vec![
+                    Line { start: p(0, 0), end: p(0, -1_500_000), stroke_nm: 300_000 },
+                    Line { start: p(0, -1_500_000), end: p(-3_000_000, -1_500_000), stroke_nm: 300_000 },
+                    Line { start: p(-3_000_000, -1_500_000), end: p(-3_000_000, 1_500_000), stroke_nm: 300_000 },
+                ],
+            };
+            pad.shape = PadShape::Compound { geometry: std::sync::Arc::new(u), offset_nm: 0, paste_anchor_height_nm: None };
+        }
         editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
+    }
+    if split {
+        use pcbcraft_engine::{
+            board::user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+            library_graphics::{Fill, Geometry, Graphic},
+        };
+        let art = Artwork::Shape {
+            layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "2".into() } },
+            shape: Graphic {
+                geometry: Geometry::Rectangle { min: p(2_300_000, -2_000_000), max: p(2_800_000, 1_000_000) },
+                stroke_nm: 0,
+                fill: Fill::Solid,
+            },
+        };
+        editor.execute(editor.revision(), Action::SetUserArtwork { user_layers: vec![], layer_artwork: vec![art] }).unwrap();
     }
     let item = editor.snapshot();
     let def = item.footprint().unwrap();

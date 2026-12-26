@@ -29,6 +29,8 @@ struct WireFill {
     zones: Vec<WireZone>,
     problems: Vec<Problem>,
     pads: Vec<((String, String), usize)>,
+    #[serde(default)]
+    loose: Vec<(super::super::track::LoosePiece, usize)>,
     tracks: BTreeMap<Uuid, usize>,
     vias: BTreeMap<Uuid, usize>,
     #[serde(default)]
@@ -253,6 +255,7 @@ fn encode_fill(fill: &Fill) -> Result<WireFill, String> {
         zones,
         problems: fill.problems.clone(),
         pads: fill.copper.pads.iter().map(|(key, value)| (key.clone(), *value)).collect(),
+        loose: fill.copper.loose.iter().map(|(key, value)| (key.clone(), *value)).collect(),
         tracks: fill.copper.tracks.clone(),
         vias: fill.copper.vias.clone(),
         arcs: fill.copper.arcs.clone(),
@@ -321,10 +324,17 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
     {
         return Err("Invalid fill worker copper addresses.".into());
     }
-    let copper = Copper { pads: wire.pads.into_iter().collect(), tracks: wire.tracks, vias: wire.vias, arcs: wire.arcs };
+    let copper = Copper {
+        pads: wire.pads.into_iter().collect(),
+        loose: wire.loose.into_iter().collect(),
+        tracks: wire.tracks,
+        vias: wire.vias,
+        arcs: wire.arcs,
+    };
     if copper
         .pads
         .values()
+        .chain(copper.loose.values())
         .chain(copper.tracks.values())
         .chain(copper.vias.values())
         .chain(copper.arcs.values())

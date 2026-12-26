@@ -1638,6 +1638,100 @@ fn castellated_loose_piece_does_not_lend_its_net_to_the_hole() {
 
 /// A proposal may route a split pad's plated part and its loose pieces, which carry no net to protect.
 #[test]
+fn castellated_live_route_reaches_the_island_of_one_loose_face() {
+    use crate::board::ratsnest::RoutePreview;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (mut s, module) = split_castellation(true);
+    let layers = copper_layers(&s);
+    let peer = view(&s).footprints().find(|f| f.position == p(5_000_000, 22_000_000)).unwrap();
+    let end = peer.pads.iter().find(|pad| pad.number == "1").unwrap().center;
+    add_tracks(&mut s, layers[0], &[end, p(1_200_000, 22_000_000)]);
+    let board = view(&s);
+    let net = board.footprint(&module).unwrap().pads.iter().find(|pad| pad.number == "10").unwrap().net_membership.unwrap();
+    let copper = board.copper().unwrap();
+    assert_eq!(board.ratsnest().unwrap().lines.iter().filter(|line| line.net == net).count(), 1);
+    let (start, tip) = (p(500_000, 19_000_000), p(500_000, 22_000_000));
+    for &layer in &layers {
+        let draft = RoutePreview { segments: vec![(layer, start, tip, 150_000)], arcs: vec![], vias: vec![], tip, tip_layer: Some(layer) };
+        let live = board.ratsnest_live_for_net(&copper, net, &draft).unwrap();
+        assert_eq!(live.is_empty(), layer == layers[0]);
+    }
+    add_tracks(&mut s, layers[0], &[start, tip]);
+    assert!(!view(&s).ratsnest().unwrap().lines.iter().any(|line| line.net == net));
+}
+
+#[test]
+fn castellated_drag_preserves_a_stationary_loose_bridge_without_fill() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (mut s, module) = crate::board::definition::tests::split_castellation_bridge();
+    let front = copper_layers(&s)[0];
+    let peer = |at| {
+        let fp = view(&s).footprints().find(|f| f.position == at).unwrap();
+        let end = fp.pads.iter().find(|pad| pad.number == "1").unwrap().center;
+        (fp.id, end)
+    };
+    let (id, a) = peer(p(5_000_000, 22_000_000));
+    let (_, b) = peer(p(10_000_000, 5_000_000));
+    let net = view(&s).ratsnest().unwrap().lines[0].net;
+    add_tracks(&mut s, front, &[a, p(1_200_000, 22_000_000)]);
+    add_tracks(&mut s, front, &[b, p(2_500_000, b.y_nm), p(2_500_000, 20_500_000), p(500_000, 20_500_000), p(500_000, 22_000_000)]);
+    let board = view(&s);
+    assert!(board.filled_zones().is_none());
+    let copper = board.copper().unwrap();
+    let bridge = copper.tracks[&board.tracks()[0].id];
+    assert_ne!(bridge, copper.pads[&(module, "10".into())]);
+    assert_eq!(copper.loose.values().filter(|&&island| island == bridge).count(), 1);
+    assert!(board.ratsnest().unwrap().lines.is_empty());
+    let pos = p(5_100_000, 22_000_000);
+    let affected = board.ratsnest_moved_footprint_nets(&copper, &id, pos, 0, false).unwrap();
+    assert!(affected.contains(&net));
+    let live = board.ratsnest_live_for_moved_footprint(&copper, &affected, &id, pos, 0, false).unwrap();
+    assert!(live.is_empty());
+    s.apply(
+        crate::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":id,"x_nm":pos.x_nm,"y_nm":pos.y_nm,"rotation":0,"side":"front","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    assert_eq!(view(&s).ratsnest().unwrap().lines, live);
+}
+
+#[test]
+fn castellated_layout_reports_a_stationary_end_switching_loose_fingers() {
+    use crate::board::compound_pad::{Anchor, CompoundPad, Primitive};
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let item = module_with_pads(true, |pad| {
+        if pad.number == "10" {
+            let line = |start, end| Primitive::Line { start, end, stroke_nm: 300_000 };
+            let e = CompoundPad {
+                anchor: Anchor::Circle,
+                primitives: vec![
+                    line(p(0, 0), p(-1_500_000, 0)),
+                    line(p(-1_500_000, 0), p(-1_500_000, 4_000_000)),
+                    line(p(-1_500_000, 3_000_000), p(1_500_000, 3_000_000)),
+                    line(p(-1_500_000, 4_000_000), p(1_500_000, 4_000_000)),
+                ],
+            };
+            pad.shape = PadShape::Compound { geometry: std::sync::Arc::new(e), offset_nm: 0, paste_anchor_height_nm: None };
+        }
+    });
+    let mut s = place_castellated_board(&item, 0);
+    s.apply(BIND_CASTELLATIONS, &json!({"board":view(&s).target.board,"expected_revision":s.revision()})).unwrap();
+    let front = copper_layers(&s)[0];
+    add_tracks(&mut s, front, &[p(1_000_000, 16_700_000), p(3_000_000, 16_700_000)]);
+    let before = view(&s);
+    let moved = [before.footprints().next().unwrap().id].into();
+    let track = before.tracks()[0].id;
+    for (shift, switched) in [(50_000, false), (1_000_000, true)] {
+        let mut candidate = s.project().unwrap().clone();
+        std::sync::Arc::make_mut(&mut candidate.board).footprints[0].y_nm += shift;
+        let after = candidate.board_view(before.target).unwrap();
+        assert_eq!(after.copper().unwrap().loose.len(), 4);
+        let lost = track::detached_tracks(before, after, &moved, &Default::default());
+        assert_eq!(lost.contains(&track), switched);
+    }
+}
+
+#[test]
 fn castellated_split_pad_accepts_a_routing_proposal() {
     use crate::board::routing_proposal::RoutingProposal;
     let p = |x_nm, y_nm| Point { x_nm, y_nm };

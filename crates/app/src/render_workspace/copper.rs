@@ -140,11 +140,12 @@ pub(super) fn visit(
     }
 
     let shows_pad = |pad: &pcbcraft_engine::board::view::PadView| if pad.through_hole { visibility.through_hole } else { visibility.smd };
-    for footprint in footprints {
+    for (fp_index, footprint) in footprints.into_iter().enumerate() {
         if visibility.tracks || visibility.smd || visibility.through_hole {
             use pcbcraft_engine::board::user_artwork::CopperOwner;
             let shows_artwork = |owner: &CopperOwner| match owner {
-                CopperOwner::Pad { number } => footprint.pads.iter().any(|pad| pad.number == *number && shows_pad(pad)),
+                // A bound pad already includes this artwork in its clipped layer geometry.
+                CopperOwner::Pad { number } => footprint.pads.iter().any(|pad| pad.number == *number && !pad.is_cut() && shows_pad(pad)),
                 CopperOwner::NetTie { .. } => true,
             };
             for graphic in footprint.user_graphics.iter().filter(|graphic| graphic.copper_owner.as_ref().is_some_and(shows_artwork)) {
@@ -159,9 +160,8 @@ pub(super) fn visit(
                 visit_face(&copper.display_mesh(chord_nm)?, face, &mut emit);
             }
         }
-        for pad in footprint.pads.into_iter().filter(shows_pad) {
+        for (pad_index, pad) in footprint.pads.into_iter().enumerate().filter(|(_, pad)| shows_pad(pad)) {
             let tag = Tag::pad(&pad);
-            let mut emit = |layer, points| emit(layer, points, tag);
             let Some(base) = pad.default_copper_land() else { continue };
             let overrides = pad.copper_overrides();
             let sides: Vec<_> = match &pad.copper_layers {
@@ -174,7 +174,8 @@ pub(super) fn visit(
                 },
                 _ => Vec::new(),
             };
-            let mut emit_land = |land: pcbcraft_engine::board::view::PadLand, faces: &[Face]| -> Result<()> {
+            let mut emit_land = |land: pcbcraft_engine::board::view::PadLand, faces: &[Face], tag: Tag| -> Result<()> {
+                let mut emit = |layer, points| emit(layer, points, tag);
                 if faces.is_empty() {
                     return Ok(());
                 }
@@ -199,16 +200,20 @@ pub(super) fn visit(
             // The board edge cuts a castellated pad, so nothing of it shows outside the board.
             if let Some(CopperLayers::Resolved { layers, .. }) = pad.copper_layers.as_ref().filter(|_| pad.is_cut()) {
                 for layer in layers {
-                    if let (Some(land), Some(face)) = (pad.board_land_on(*layer), faces.get(layer)) {
-                        emit_land(land, std::slice::from_ref(face))?;
+                    let Some(face) = faces.get(layer) else { continue };
+                    if let Some(land) = pad.joined_land_on(*layer) {
+                        emit_land(land, std::slice::from_ref(face), tag)?;
+                    }
+                    for (piece, land) in pad.loose_lands_on(*layer) {
+                        emit_land(land, std::slice::from_ref(face), Tag::Loose(fp_index, pad_index, piece))?;
                     }
                 }
                 continue;
             }
-            emit_land(base, &sides)?;
+            emit_land(base, &sides, tag)?;
             for (layer, land) in overrides {
                 if let (Some(land), Some(face)) = (land, faces.get(layer)) {
-                    emit_land(land.clone(), std::slice::from_ref(face))?;
+                    emit_land(land.clone(), std::slice::from_ref(face), tag)?;
                 }
             }
         }
@@ -450,6 +455,58 @@ mod tests {
         session.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":revision})).unwrap();
         assert!(top(session).abs() < 1e-3, "{}", top(session));
         assert!(!picked(session, 0.6) && picked(session, -0.6));
+    }
+
+    #[test]
+    fn castellated_artwork_and_loose_faces_follow_the_profile_and_their_own_nets() {
+        use crate::render_workspace::inspection::{Inspection, Membership};
+        use pcbcraft_engine::{ADD_DRAWING, ADD_TRACKS, BIND_CASTELLATIONS, board::setup::LayerPurpose};
+        use serde_json::json;
+        let mut h = crate::tests::inspection_selection::castellated_board_geometry(false, true);
+        let session = &mut h.state_mut().session;
+        let board = session.project().unwrap().boards().next().unwrap();
+        let outline = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let front = layers(board)[0].id;
+        let id = board.target.board;
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let points = [p(-5_000_000, 0), p(10_000_000, 0), p(10_000_000, 15_000_000), p(-5_000_000, 15_000_000)];
+        session.apply(ADD_DRAWING, &json!({"layer":outline,"closed":true,"points":points,"expected_revision":session.revision()})).unwrap();
+        session.apply(BIND_CASTELLATIONS, &json!({"board":id,"expected_revision":session.revision()})).unwrap();
+        for routed in [false, true] {
+            if routed {
+                let points = [p(2_540_000, 600_000), p(2_540_000, 1_300_000), p(-3_000_000, 1_300_000)];
+                session.apply(ADD_TRACKS, &json!({"layer":front,"width_nm":150_000,"points":points,"expected_revision":session.revision()})).unwrap();
+            }
+            let board = session.project().unwrap().boards().next().unwrap();
+            let fp = board.footprints().next().unwrap();
+            assert!(fp.pad_copper_error.is_none());
+            let net = |number| fp.pads.iter().find(|pad| pad.number == number).unwrap().net_membership.unwrap();
+            let (owner, other) = (net("1"), net("2"));
+            assert_ne!(owner, other);
+            let members = Membership::collect(board, None).unwrap();
+            let mut loose = BTreeSet::new();
+            let mut artwork = false;
+            visit(board, 1_600_000, RASTER_OFFSET_MM, CHORD_NM, u128::MAX, Visibility::ALL, |layer, points, tag| {
+                assert!(points.iter().all(|v| v.y <= 1e-6), "no raw artwork beyond the cut");
+                if matches!(tag, Tag::Pad(_, Some(n)) if n == other) && points.iter().any(|v| v.y < -0.9) {
+                    assert_eq!(layer, Some(front));
+                    artwork = true;
+                }
+                if points.iter().all(|v| v.x < -2.8) && !matches!(tag, Tag::Track(_)) {
+                    assert!(matches!(tag, Tag::Loose(..)));
+                    loose.insert(layer.unwrap());
+                    let lit = |net| {
+                        let inspect = Inspection { net: Some(net), ..Default::default() };
+                        inspect.color(tag, layer, [0; 4], Some(&members))[0] == 255
+                    };
+                    assert!(!lit(owner));
+                    assert_eq!(lit(other), routed && layer == Some(front));
+                }
+            })
+            .unwrap();
+            assert!(artwork);
+            assert_eq!(loose.len(), 2);
+        }
     }
 
     /// Every copper category leaves a slot owned by a different footprint open.
