@@ -16,7 +16,7 @@ use pcbcraft_chrome::{
 };
 use pcbcraft_engine::{
     board::{
-        statistics::{Captured, Quantity, Row, STATISTICS},
+        statistics::{Captured, Input, Quantity, Row, STATISTICS},
         view::BoardTarget,
         work::{Progress, Source},
     },
@@ -34,7 +34,7 @@ const FORMATS: [(&str, &str); 2] = [("csv", "CSV"), ("json", "JSON")];
 
 /// The desktop snapshot queue keeps copper and ratsnest work off the UI thread.
 struct Job {
-    source: Source,
+    input: Input,
     output: Option<Result<(Captured, Vec<Row>), String>>,
 }
 
@@ -43,7 +43,27 @@ impl Work for Job {
     type Output = (Captured, Vec<Row>);
 
     fn source(&self) -> &Source {
-        &self.source
+        self.input.source()
+    }
+
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.input.cancellation()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn browser_request(&mut self) -> Option<Result<String, String>> {
+        self.input.browser_request()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn browser_prepares(&self) -> bool {
+        true
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn browser_response(&mut self, response: &str) -> Result<Option<Self::Output>, String> {
+        self.input.browser_response(response)?;
+        Ok(None)
     }
 
     fn progress(&self) -> Progress {
@@ -52,7 +72,8 @@ impl Work for Job {
 
     fn step(&mut self, _budget: usize) -> bool {
         self.output = Some(
-            Captured::derive(self.source.clone())
+            self.input
+                .derive()
                 .map(|report| {
                     let rows = report.statistics.rows();
                     (report, rows)
@@ -134,9 +155,9 @@ impl PcbApp {
     pub(super) fn open_statistics(&mut self) {
         let Some(board) = self.views.active.board.target else { return };
         match self.session.statistics_source(board) {
-            Ok(source) => {
+            Ok(input) => {
                 let mut work = Queue::default();
-                work.submit(Request { id: source.revision(), job: Job { source, output: None } });
+                work.submit(Request { id: input.source().revision(), job: Job { input, output: None } });
                 self.dialog = Dialog::Statistics(Box::new(Report {
                     view: self.views.active.id(),
                     board,

@@ -8,8 +8,10 @@
 use super::{
     clearance::ClearanceQuery,
     fabrication::DrillPlating,
+    fill::CheckerFill,
     setup::LayerPurpose,
-    view::{BoardView, CopperLayers},
+    view::{BoardTarget, BoardView, CopperLayers},
+    work::Source,
 };
 use crate::{CommandError, Session, schematic::Point};
 use serde::Serialize;
@@ -287,8 +289,8 @@ fn midpoint([a, b]: [Point; 2]) -> Point {
 impl BoardView<'_> {
     /// Derive the report from this snapshot. `query` supplies copper spacing, or the reason it
     /// cannot be prepared; every other figure is independent of it. The query must be prepared
-    /// from this same snapshot, so only [`Session::board_statistics`] calls this.
-    fn statistics(self, query: Result<&ClearanceQuery, String>) -> Statistics {
+    /// from this same snapshot, along with the checker fill slot or suppression decision.
+    fn statistics(self, query: Result<&ClearanceQuery, String>, fill: &mut CheckerFill) -> Statistics {
         let setup = self.setup();
         let area_nm2 = Figure::from_result(self.outline_edges().material_area_nm2().map(Some));
         // A complete clearance query already passed DRC's geometry gates and built the same
@@ -297,7 +299,16 @@ impl BoardView<'_> {
         let connectivity = match &query {
             Ok(_) => Ok(()),
             Err(_) => self.design_check_geometry().map(drop),
-        };
+        }
+        .map(|()| {
+            // As in CheckJob, a failed pour leaves only direct contacts. Use the worker's
+            // canonical result, not a second observation of the live board's fill cache.
+            if let Some(mut job) = fill.worker.take() {
+                job.step(1);
+                fill.ready = job.take_result().ok().flatten();
+            }
+            fill.ready.as_deref()
+        });
         Statistics {
             layout: Layout::derive(self, &area_nm2, connectivity),
             size: Figure::from_result(
@@ -455,25 +466,76 @@ impl BoardView<'_> {
     }
 }
 
+/// Inputs for a deferred report. Capture the same slot as a design check before leaving the
+/// editor, so an obsolete worker can never claim a newer board's slot.
+pub struct Input {
+    source: Source,
+    fill: CheckerFill,
+    format: Option<String>,
+}
+
+impl Input {
+    /// Authority for publishing the report or exporting its files.
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+
+    /// Allow the snapshot queue to interrupt a pending pour.
+    pub fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.fill.worker.as_ref().map(super::fill::FillJob::cancellation)
+    }
+
+    /// Send cold pours to the isolated browser worker, never the foreground frame.
+    pub fn browser_request(&mut self) -> Option<Result<String, String>> {
+        self.fill.worker.as_mut().filter(|job| !job.is_ready()).map(super::fill::FillJob::worker_request)
+    }
+
+    /// Accept canonical material or the checker's direct-contact fallback for a refused pour.
+    ///
+    /// # Errors
+    /// Rejects unexpected, invalid or obsolete worker responses.
+    pub fn browser_response(&mut self, response: &str) -> Result<(), String> {
+        let mut worker = self.fill.worker.take().ok_or("Unexpected statistics fill response.")?;
+        self.fill.ready = worker.accept_worker_fill(response)?.ok();
+        Ok(())
+    }
+
+    /// Derive the same figures as the command without borrowing the live session.
+    ///
+    /// # Errors
+    /// Refuses a missing board, cancellation or an obsolete pour.
+    pub fn derive(&mut self) -> Result<Captured, CommandError> {
+        let query = ClearanceQuery::for_source(&self.source).map_err(|error| error.to_string());
+        self.with_query(query.as_ref().map_err(Clone::clone))
+    }
+
+    fn with_query(&mut self, query: Result<&ClearanceQuery, String>) -> Result<Captured, CommandError> {
+        let view = self.source.snapshot.board_view(self.source.target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
+        let cancellation = self.cancellation();
+        let statistics = view.statistics(query, &mut self.fill);
+        if !self.source.fill_current() || cancellation.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(CommandError::Unavailable("Board statistics canceled or copper fill changed.".into()));
+        }
+        Ok(Captured { source: self.source.clone(), statistics })
+    }
+
+    /// Derive and serialize a live command reply on the snapshot worker.
+    ///
+    /// # Errors
+    /// Refuses a missing board or serialization failure.
+    pub fn reply(&mut self) -> Result<Value, CommandError> {
+        self.derive()?.reply(self.format.as_deref())
+    }
+}
+
 /// Figures computed away from the editor, tied to the snapshot that produced them.
 #[derive(Clone, Debug)]
 pub struct Captured {
-    source: super::work::Source,
+    source: Source,
     pub statistics: Statistics,
 }
 
 impl Captured {
-    /// Derive the same figures as the command without borrowing the live session.
-    ///
-    /// # Errors
-    /// Returns `NotFound` if the captured board is missing.
-    pub fn derive(source: super::work::Source) -> Result<Self, CommandError> {
-        let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
-        let query = ClearanceQuery::for_source(&source).map_err(|error| error.to_string());
-        let statistics = view.statistics(query.as_ref().map_err(Clone::clone));
-        Ok(Self { source, statistics })
-    }
-
     /// Save the exact displayed figures without repeating clearance or connectivity work.
     ///
     /// # Errors
@@ -482,7 +544,33 @@ impl Captured {
         if !self.source.is_current(session) {
             return Err(CommandError::Unavailable("The board changed. Reopen Statistics.".into()));
         }
-        session.write_statistics_file(self.source.target, &self.statistics, format)
+        self.write_file(format)
+    }
+
+    fn reply(&self, format: Option<&str>) -> Result<Value, CommandError> {
+        let mut reply = self.statistics_reply()?;
+        if let Some(format) = format {
+            let (name, contents) = self.write_file(format)?;
+            reply["file"] = json!({"name": name, "encoding": "utf-8", "contents": contents});
+        }
+        Ok(reply)
+    }
+
+    fn statistics_reply(&self) -> Result<Value, CommandError> {
+        let mut value = serde_json::to_value(&self.statistics).map_err(|error| CommandError::Unavailable(error.to_string()))?;
+        value["version"] = json!(REPORT_VERSION);
+        value["board"] = json!(self.source.target.board);
+        Ok(json!({"revision": self.source.revision(), "statistics": value}))
+    }
+
+    fn write_file(&self, format: &str) -> Result<(String, String), CommandError> {
+        let name = format!("{}-Statistics.{format}", super::fabrication::file_part(&self.source.snapshot.name));
+        let contents = match format {
+            "csv" => self.statistics.csv(self.source.revision()),
+            "json" => serde_json::to_string_pretty(&self.statistics_reply()?).map_err(|error| CommandError::Unavailable(error.to_string()))? + "\n",
+            _ => return Err(format_error()),
+        };
+        Ok((name, contents))
     }
 }
 
@@ -491,19 +579,33 @@ impl Session {
     ///
     /// # Errors
     /// Refuses a missing project or unknown board.
-    pub fn statistics_source(&self, target: super::view::BoardTarget) -> Result<super::work::Source, CommandError> {
+    pub fn statistics_source(&self, target: BoardTarget) -> Result<Input, CommandError> {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
-        Ok(super::work::Source {
+        let fill = self.capture_checker_fill(view, &snapshot);
+        let source = Source {
             effective: view.effective_rules(),
-            fill_authority: snapshot.fill_authority(),
-            fill_slot_stamp: None,
+            fill_authority: fill.authority.clone(),
+            fill_slot_stamp: fill.stamp.clone(),
             snapshot,
             session: self.clearance_identity.clone(),
             opening: self.history_root_revision(),
             revision: self.revision(),
             target,
-        })
+        };
+        Ok(Input { source, fill, format: None })
+    }
+
+    /// Validate the live command before handing its inputs to the shared check queue.
+    ///
+    /// # Errors
+    /// Refuses the same parameters and board targets as [`STATISTICS`].
+    pub fn statistics_job(&self, params: &Value) -> Result<Input, CommandError> {
+        self.validate_project_command(STATISTICS, params)?;
+        let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let mut input = self.statistics_source(target)?;
+        input.format = params.get("format").and_then(Value::as_str).map(str::to_owned);
+        Ok(input)
     }
 
     /// Answer [`STATISTICS`] without changing revision, history or saved bytes. Figures that
@@ -511,22 +613,7 @@ impl Session {
     /// written from the same report, which is derived once.
     pub(crate) fn statistics_query(&self, params: &Value) -> Result<Value, CommandError> {
         let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let statistics = self.board_statistics(target)?;
-        let mut reply = self.statistics_reply(target, &statistics)?;
-        if let Some(format) = params.get("format").and_then(Value::as_str) {
-            let (name, contents) = self.write_statistics_file(target, &statistics, format)?;
-            reply["file"] = json!({"name": name, "encoding": "utf-8", "contents": contents});
-        }
-        Ok(reply)
-    }
-
-    /// The [`STATISTICS`] reply for one derived report: the revision and the report, with its
-    /// format version and board ID.
-    fn statistics_reply(&self, target: super::view::BoardTarget, statistics: &Statistics) -> Result<Value, CommandError> {
-        let mut value = serde_json::to_value(statistics).map_err(|error| CommandError::Unavailable(error.to_string()))?;
-        value["version"] = json!(REPORT_VERSION);
-        value["board"] = json!(target.board);
-        Ok(json!({"revision": self.revision(), "statistics": value}))
+        self.capture_statistics(target)?.reply(params.get("format").and_then(Value::as_str))
     }
 
     /// The suggested name and text of the report file in one of [`FORMATS`]. The JSON file holds
@@ -535,7 +622,7 @@ impl Session {
     /// # Errors
     ///
     /// As [`Self::board_statistics`], and [`CommandError::InvalidParams`] for another format.
-    pub fn statistics_file(&self, target: super::view::BoardTarget, format: &str) -> Result<(String, String), CommandError> {
+    pub fn statistics_file(&self, target: BoardTarget, format: &str) -> Result<(String, String), CommandError> {
         // The JSON reply resolves only the board ID, which a foreign target could share.
         if self.open_project()?.board_view(target).is_none() {
             return Err(CommandError::NotFound("unknown board target".into()));
@@ -543,31 +630,14 @@ impl Session {
         if !FORMATS.contains(&format) {
             return Err(format_error());
         }
-        self.write_statistics_file(target, &self.board_statistics(target)?, format)
+        self.capture_statistics(target)?.write_file(format)
     }
 
-    /// Name and write the file of an already derived report.
-    ///
-    /// # Errors
-    ///
-    /// [`CommandError::Unavailable`] when no project is open or the report cannot be serialized,
-    /// and [`CommandError::InvalidParams`] for a format outside [`FORMATS`].
-    fn write_statistics_file(
-        &self,
-        target: super::view::BoardTarget,
-        statistics: &Statistics,
-        format: &str,
-    ) -> Result<(String, String), CommandError> {
-        let name = format!("{}-Statistics.{format}", super::fabrication::file_part(&self.open_project()?.name));
-        let contents = match format {
-            "csv" => statistics.csv(self.revision()),
-            "json" => {
-                let reply = self.statistics_reply(target, statistics)?;
-                serde_json::to_string_pretty(&reply).map_err(|error| CommandError::Unavailable(error.to_string()))? + "\n"
-            }
-            _ => return Err(format_error()),
-        };
-        Ok((name, contents))
+    /// Synchronous callers can reuse the session's cached clearance geometry.
+    fn capture_statistics(&self, target: BoardTarget) -> Result<Captured, CommandError> {
+        let mut input = self.statistics_source(target)?;
+        let query = self.clearance_query_with_rules(target, &json!({})).map_err(|error| error.to_string());
+        input.with_query(query.as_ref().map_err(Clone::clone))
     }
 
     /// Derive the typed report of one board.
@@ -576,10 +646,8 @@ impl Session {
     ///
     /// [`CommandError::Unavailable`] when no project is open and [`CommandError::NotFound`] when
     /// the project has no such board.
-    pub fn board_statistics(&self, target: super::view::BoardTarget) -> Result<Statistics, CommandError> {
-        let view = self.open_project()?.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
-        let query = self.clearance_query_with_rules(target, &json!({})).map_err(|error| error.to_string());
-        Ok(view.statistics(query.as_ref().map_err(Clone::clone)))
+    pub fn board_statistics(&self, target: BoardTarget) -> Result<Statistics, CommandError> {
+        Ok(self.capture_statistics(target)?.statistics)
     }
 }
 

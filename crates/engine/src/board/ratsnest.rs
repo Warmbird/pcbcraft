@@ -166,12 +166,23 @@ impl BoardView<'_> {
     /// copper islands: K-1 edges for K unjoined islands, none once copper joins every terminal.
     /// Unplaced or unmapped terminals are reported separately, without phantom endpoints.
     pub fn ratsnest(self) -> Result<Ratsnest, String> {
+        self.ratsnest_for_check(self.ratsnest_ready_fill().as_deref())
+    }
+
+    /// Use the exact pour prepared for a check. A failed or suppressed fill contributes no
+    /// material, even if another worker publishes a new fill while contacts are being built.
+    pub(super) fn ratsnest_for_check(self, fill: Option<&super::fill::Fill>) -> Result<Ratsnest, String> {
         self.require_no_teardrops()?;
         if !self.has_accepted_connectivity() {
             return Err("board has no accepted connectivity".into());
         }
-        let copper = if self.ratsnest_uses_copper() { self.copper()? } else { super::track::Copper::default() };
-        self.ratsnest_with_copper(&copper)
+        if !self.ratsnest_uses_copper() {
+            return self.ratsnest_with_copper(&super::track::Copper::default());
+        }
+        match fill {
+            Some(fill) => self.ratsnest_with_copper(&fill.copper),
+            None => self.ratsnest_with_copper(&self.copper_without_zones()?),
+        }
     }
 
     /// Reuse completed copper connectivity when checking the same immutable snapshot.

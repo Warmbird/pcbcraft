@@ -84,6 +84,11 @@ footprint/pad addresses. CSV lists the net and terminal pairs in **Objects**.
 The table and CSV append the class ID in brackets to distinguish classes with
 the same name. **Unclassified** without an ID means no assigned class.
 
+Like a design check, the report calculates enabled copper pours if needed
+before listing connections. A failed pour or **Remove pours** leaves only
+contacts between pads, tracks, arcs and vias. Reading the report does not
+turn pours back on.
+
 A net in several classes appears under each, using the width resolved across
 all its classes. Do not sum those classes for a board total. Conflicting
 preferences leave the width unavailable but keep the connections visible.
