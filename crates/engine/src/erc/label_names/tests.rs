@@ -441,6 +441,72 @@ fn only_a_global_name_used_once_is_lone() {
     assert_eq!(at[0]["object"], mixed);
 }
 
+/// Compare label reports while exercising the cooperative rules sharing their name indexes.
+fn check_global_uses(s: &Session) -> erc::Report {
+    let mut job = s.prepare_erc(&json!({"severities":{"lone_global_label":"warning"}})).unwrap();
+    loop {
+        erc::reset_observed();
+        let done = job.step(1);
+        assert!(erc::observed_count() <= 1);
+        if done {
+            break;
+        }
+    }
+    let report = job.take_report().unwrap();
+    let expected = s.project().unwrap().check_label_names_with(&report.severities);
+    assert_eq!(json!(report.label_names().unwrap()), json!(expected));
+    report
+}
+
+/// A hierarchical pin can identify a bus member without becoming another global use.
+#[test]
+fn global_uses_exclude_sheet_pins_even_when_they_name_bus_members() {
+    use crate::{buses, hierarchy};
+    let (mut s, parent, child) = session();
+    apply(&mut s, hierarchy::PLACE_SHEET, json!({"sheet":parent.id(),"child":child.id(),"x_nm":0,"y_nm":0}));
+    apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"D0","direction":"input","x_nm":0,"y_nm":0}));
+    label(&mut s, child, "D0", "global", 10 * G);
+    let p = s.project().unwrap().for_sheet(parent).unwrap();
+    let at = p.sheet_pins(&p.subsheets[0]).next().unwrap().at;
+    let x = at.x_nm - 2 * G;
+    let y = at.y_nm + 2 * G;
+    let points = json!([{"x_nm":x,"y_nm":y-4*G},{"x_nm":x,"y_nm":y+4*G}]);
+    apply(&mut s, buses::DRAW, json!({"sheet":parent.id(),"points":points}));
+    label_at(&mut s, parent, "D[0..1]", "bus", x, y - 4 * G);
+    apply(&mut s, buses::PLACE_ENTRY, json!({"sheet":parent.id(),"x_nm":x,"y_nm":y,"direction":"up_right"}));
+    let report = check_global_uses(&s);
+    assert_eq!(report.bus().unwrap().total_findings, 0);
+    assert_eq!(report.label_names().unwrap().findings[0].key, "lone_global_label/D0");
+}
+
+/// A power symbol is a global use even if its terminal type would normally compete as a driver.
+#[test]
+fn global_uses_include_power_names_without_counting_them_as_competing_drivers() {
+    use crate::library::{bundled_documents, sources};
+    let (mut s, main, second) = session();
+    let (_, docs) = bundled_documents().find(|(id, _)| *id == "power").unwrap();
+    let mut symbol: Value = serde_json::from_str(&docs["symbols/gnd.json"]).unwrap();
+    symbol["terminals"][0]["electrical_type"] = json!("power_out");
+    let mut manifest: Value = serde_json::from_str(&docs["library.json"]).unwrap();
+    manifest["id"] = json!("rails");
+    let documents = json!({"library.json":manifest.to_string(),"symbols/gnd.json":symbol.to_string()});
+    s.execute(sources::LOAD, &json!({"source":"custom","documents":documents})).unwrap();
+    let definition = s.libraries().latest_symbol("rails", "gnd").unwrap();
+    let digest = sources::symbol_digest(&definition).unwrap();
+    label(&mut s, main, "RETURN", "global", 0);
+    for x in [0, 20 * G] {
+        apply(
+            &mut s,
+            PLACE_SYMBOL,
+            json!({"sheet":second.id(),"library":"rails","definition":"gnd","definition_revision":definition.revision(),
+                "definition_digest":digest,"value":"RETURN","x_nm":x,"y_nm":0}),
+        );
+    }
+    let report = check_global_uses(&s);
+    assert_eq!(report.label_names().unwrap().total_findings, 0);
+    assert_eq!(report.multiply_driven().unwrap().total_findings, 0);
+}
+
 /// The parameter is checked before the run: unknown rules and severities are refused, and a
 /// refused call keeps the previous report.
 #[test]
