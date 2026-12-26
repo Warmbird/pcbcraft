@@ -152,6 +152,8 @@ pub struct Layer {
     /// every other layer, through-hole drill files included.
     pub drilled: Option<[u8; 2]>,
     pub marks: Vec<Mark>,
+    /// Indices of XNC hits made by a CastellatedDrill tool, in file order.
+    pub castellated_hits: Vec<usize>,
     pub tools: Vec<Tool>,
     /// The marks of each component pin the plot named with a Gerber X2 `.P` object attribute
     /// (Ucamco 2026.05 §5.6.14), in plot order. Any Gerber plot can carry them, outer copper
@@ -168,6 +170,8 @@ pub struct PadMarks {
     pub reference: String,
     /// The pin number, unescaped; empty for a pad the board declares unconnected.
     pub pin: String,
+    /// The aperture or region carries the CastellatedPad function.
+    pub castellated: bool,
     /// The indices of these marks in [`Layer::marks`].
     pub marks: std::ops::Range<usize>,
 }

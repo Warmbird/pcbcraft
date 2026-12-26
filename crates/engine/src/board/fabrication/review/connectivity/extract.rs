@@ -4,8 +4,9 @@
 //! Each copper layer is the union of its plotted marks, less the non-plated openings drilled or
 //! routed through it, clipped to the board the profile encloses. Its separate islands are the
 //! nodes; a plated hole joins every island its barrel meets, on every layer. A pad named by a
-//! `.P` attribute lies on every island its marks meet; it does not join them, so two pieces of
-//! one pad, or two pads with one name, are connected only through copper or holes. A pad or hole
+//! `.P` attribute normally lies on every island its marks meet; it does not join them. For a
+//! CastellatedPad only its retained plated barrel identifies the pin, not lobes cut loose by
+//! the profile. They remain in the layer union and conduct independently. A pad or hole
 //! that only touches an island at its boundary does not meet it.
 
 use super::super::{LayerRole, Mark, Package, gerber::trapezoids};
@@ -115,6 +116,29 @@ pub(crate) fn extract(package: &Package) -> Result<Extracted, Gap> {
     }
 
     let mut groups = Groups(Vec::new());
+    // Match the actual pin artwork to the retained portion of one marked through hit, not
+    // to an arbitrary drill elsewhere on the same copper island. Reuse its node below.
+    let mut barrels = BTreeMap::new();
+    for (file, layer) in package.layers.iter().enumerate().filter(|(_, layer)| layer.role == LayerRole::PlatedDrill) {
+        for &index in &layer.castellated_hits {
+            let invalid = || unsupported("A castellated drill is not a circular through hit crossing the profile.".into());
+            let mark = layer.marks.get(index).ok_or_else(invalid)?;
+            if layer.drilled.is_some() || !matches!(mark, Mark::Stroke { ends: [a, b], .. } if a == b) {
+                return Err(invalid());
+            }
+            let hole = region(mark).map_err(geometry)?.ok_or_else(invalid)?;
+            if hole.boolean(&board, Operation::Difference).map_err(geometry)?.is_empty() {
+                return Err(invalid());
+            }
+            let mut retained = hole.boolean(&board, Operation::Intersection).map_err(geometry)?;
+            if let Some(cut) = &cut {
+                retained = retained.boolean(cut, Operation::Difference).map_err(geometry)?;
+            }
+            let barrel = Island::new(groups.node(), retained).map_err(geometry)?.ok_or_else(invalid)?;
+            barrels.insert((file, index), barrel);
+        }
+    }
+    let mut pin_barrels = BTreeMap::new();
     let mut layers = Vec::with_capacity(copper.len());
     let mut pads = BTreeMap::<PadKey, Vec<usize>>::new();
     for layer in &copper {
@@ -141,26 +165,40 @@ pub(crate) fn extract(package: &Package) -> Result<Extracted, Gap> {
             if pad.pin.is_empty() {
                 continue;
             }
-            let mut met = Vec::new();
+            let key = (pad.reference.clone(), pad.pin.clone());
+            let mut met = BTreeSet::new();
             for index in pad.marks.clone() {
                 let (Some(mark), Some(Some(shape))) = (layer.marks.get(index), shapes.get(index)) else { continue };
-                for island in &islands {
+                let record = |island: &Island| -> Result<(), Gap> {
                     if touches(island, mark, shape).map_err(geometry)? {
-                        met.push(island.node);
+                        met.insert(island.node);
                     }
+                    Ok(())
+                };
+                if pad.castellated {
+                    barrels.values().try_for_each(record)?;
+                } else {
+                    islands.iter().try_for_each(record)?;
                 }
             }
-            pads.entry((pad.reference.clone(), pad.pin.clone())).or_default().extend(met);
+            if pad.castellated {
+                let ambiguous = || unsupported(format!("Castellated pad {}.{} does not identify one retained plated hit.", pad.reference, pad.pin));
+                let node = met.first().copied().ok_or_else(ambiguous)?;
+                if met.len() != 1 || pin_barrels.insert(key.clone(), node).is_some_and(|previous| previous != node) {
+                    return Err(ambiguous());
+                }
+            }
+            pads.entry(key).or_default().extend(met);
         }
         layers.push((layer.copper, islands));
     }
 
     let mut plated_holes = 0;
-    for layer in package.layers.iter().filter(|layer| layer.role == LayerRole::PlatedDrill) {
-        for mark in &layer.marks {
+    for (file, layer) in package.layers.iter().enumerate().filter(|(_, layer)| layer.role == LayerRole::PlatedDrill) {
+        for (index, mark) in layer.marks.iter().enumerate() {
             plated_holes += 1;
             let Some(hole) = region(mark).map_err(geometry)? else { continue };
-            let node = groups.node();
+            let node = barrels.get(&(file, index)).map_or_else(|| groups.node(), |barrel| barrel.node);
             // A blind or buried via joins only the copper layers its file names.
             let reached =
                 |copper: &Option<u8>| layer.drilled.is_none_or(|[first, last]| copper.is_some_and(|number| (first..=last).contains(&number)));

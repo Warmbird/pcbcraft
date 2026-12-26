@@ -51,6 +51,9 @@ struct Plot {
     pour_vertices: usize,
     /// The attribute dictionary's aperture function is Conductor, which only pours give regions.
     conductor: bool,
+    /// Regions take the current dictionary; flashes take the function saved at AD.
+    castellated: bool,
+    castellated_apertures: std::collections::BTreeSet<u32>,
     /// G75 has selected multi-quadrant arcs, the only arc mode the writer uses.
     multi_quadrant: bool,
     /// The circular interpolation direction, clockwise when true, while G02 or G03 is active.
@@ -108,7 +111,9 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
         } else {
             let before = plot.marks.len();
             plot.record(line, budget).map_err(|error| format!("{error} ({})", line.chars().take(75).collect::<String>()))?;
-            plot.attribute_pin(before);
+            let castellated =
+                if line == "G37*" { plot.castellated } else { plot.selected.is_some_and(|id| plot.castellated_apertures.contains(&id)) };
+            plot.attribute_pin(before, castellated);
         }
     }
     let role = plot.role.ok_or("Gerber file function is missing")?;
@@ -117,19 +122,33 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
     if lines.next().is_some() || plot.region.is_some() || plot.pour.is_some() || !plot.ready() || plot.polarity != Some(!is_mask) {
         return Err("Incomplete or unsupported PCBcraft Gerber plot".into());
     }
-    Ok((Layer { name: String::new(), role, copper: plot.copper, drilled: None, marks: plot.marks, tools: Vec::new(), pads: plot.pads }, frame))
+    Ok((
+        Layer {
+            name: String::new(),
+            role,
+            copper: plot.copper,
+            drilled: None,
+            marks: plot.marks,
+            castellated_hits: Vec::new(),
+            tools: Vec::new(),
+            pads: plot.pads,
+        },
+        frame,
+    ))
 }
 
 impl Plot {
     /// Credit the marks one record added, from index `before` on, to the `.P` pin in force.
     /// Consecutive objects of the same pin extend one entry; marks drawn with no pin in force,
     /// or none at all, change nothing.
-    fn attribute_pin(&mut self, before: usize) {
+    fn attribute_pin(&mut self, before: usize, castellated: bool) {
         let end = self.marks.len();
         let Some((reference, pin)) = self.pin.as_ref().filter(|_| end > before) else { return };
         match self.pads.last_mut() {
-            Some(last) if last.marks.end == before && last.reference == *reference && last.pin == *pin => last.marks.end = end,
-            _ => self.pads.push(PadMarks { reference: reference.clone(), pin: pin.clone(), marks: before..end }),
+            Some(last) if last.marks.end == before && last.reference == *reference && last.pin == *pin && last.castellated == castellated => {
+                last.marks.end = end
+            }
+            _ => self.pads.push(PadMarks { reference: reference.clone(), pin: pin.clone(), castellated, marks: before..end }),
         }
     }
 
@@ -225,6 +244,7 @@ impl Plot {
             {
                 if r.starts_with("%TA.AperFunction,") || r == "%TD.AperFunction*%" || r == "%TD*%" {
                     self.conductor = r == "%TA.AperFunction,Conductor*%";
+                    self.castellated = r == "%TA.AperFunction,CastellatedPad*%";
                 }
                 if let Some(value) = r.strip_prefix("%TO.P,").and_then(|value| value.strip_suffix("*%")) {
                     self.pin = pin_attribute(value);
@@ -234,6 +254,9 @@ impl Plot {
             }
             r if r.starts_with("%ADD") => {
                 let (id, aperture) = aperture(r, &self.macros)?;
+                if self.castellated {
+                    self.castellated_apertures.insert(id);
+                }
                 if self.apertures.insert(id, aperture).is_some() {
                     return Err("Duplicate Gerber aperture".into());
                 }

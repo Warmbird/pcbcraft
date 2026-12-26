@@ -173,7 +173,7 @@ impl BoardView<'_> {
         let clearance_nm = applied.map_or(values, |policy| policy.hard_values(values)).edge_clearance_nm;
         let outline = self.outline_edges();
         let half_nm = width_nm as f64 / 2.;
-        let fits = |at: &Point| outline.allows_copper(&Contour::capsule(*at, *at, half_nm), clearance_nm);
+        let fits = |at: &Point| pad.outside_bore(*at) && outline.allows_copper(&Contour::capsule(*at, *at, half_nm), clearance_nm);
         if nominal.as_ref().is_some_and(fits) {
             return Ok(nominal);
         }
@@ -188,7 +188,7 @@ impl BoardView<'_> {
                 let near = Regions::rounded_core(&[[edge.start.x_nm, edge.start.y_nm], [edge.end.x_nm, edge.end.y_nm]], reach_nm).ok()?;
                 rest = rest.boolean(&near, Operation::Difference).ok()?;
             }
-            AnalyticLand::new(rest).contact_point(pad.center).filter(fits)
+            pad.annular_contact(&rest).filter(fits)
         };
         pieces.find_map(open).map(Some).ok_or_else(|| {
             CommandError::InvalidParams(format!(

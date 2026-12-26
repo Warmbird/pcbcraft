@@ -493,7 +493,7 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
             let mut anchored = false;
             for &n in &component {
                 yield_unit().await;
-                if n < lands.len() || (n >= via_start && (vias[n - via_start].locked || vias[n - via_start].net_assignment.is_some())) {
+                if lands.get(n).is_some_and(|land| land.barrel_connected) || assigned(n) || (n >= via_start && vias[n - via_start].locked) {
                     anchored = true;
                     break;
                 }
@@ -501,7 +501,9 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
             if !anchored {
                 for n in component {
                     yield_unit().await;
-                    remove[n] = true;
+                    if n >= lands.len() {
+                        remove[n] = true;
+                    }
                 }
             }
         }

@@ -128,11 +128,10 @@ pub(super) struct ContactPiece {
 }
 
 impl ContactPiece {
-    /// Place the contact straight inside the cut `edge` from the hole, at three quarters of the
-    /// copper's depth there, so a track end has room for the edge clearance on one side and copper
-    /// on the other. Where that spot is bare, use the middle of the piece's largest triangle.
-    pub(super) fn new(material: AnalyticLand, barrel_connected: bool, hole: Point, edge: [Point; 2]) -> Self {
-        let contact = if barrel_connected { material.set_back(hole, edge).or_else(|| material.contact_point(hole)) } else { None };
+    /// Keep filled contours for plating, obstacles and click targets. Tracks, unlike clicks,
+    /// must end outside the bore, including when the ordinary setback falls in the drill.
+    pub(super) fn new(material: AnalyticLand, barrel_connected: bool, pad: &PadView, edge: [Point; 2]) -> Self {
+        let contact = if barrel_connected { material.set_back(pad, edge).or_else(|| pad.annular_contact(&material.regions)) } else { None };
         Self { material, barrel_connected, contact }
     }
 }
@@ -210,7 +209,8 @@ impl AnalyticLand {
 
     /// The covered point at three quarters of the depth of this copper, measured square to the cut
     /// `edge` from the foot of `hole` on it. All of this copper is on one side of the edge there.
-    fn set_back(&self, hole: Point, [a, b]: [Point; 2]) -> Option<Point> {
+    fn set_back(&self, pad: &PadView, [a, b]: [Point; 2]) -> Option<Point> {
+        let hole = pad.center;
         let (dx, dy) = (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
         let length = (dx as f64).hypot(dy as f64);
         if length == 0. {
@@ -222,9 +222,13 @@ impl AnalyticLand {
             .into_iter()
             .filter_map(|normal| Some((self.regions.last_ray_contact_nm(foot, normal).ok()??, normal)))
             .max_by(|a, b| a.0.total_cmp(&b.0))?;
-        let step = depth * 0.75 / length;
-        let point = Point { x_nm: (foot[0] + nx as f64 * step).round() as i64, y_nm: (foot[1] + ny as f64 * step).round() as i64 };
-        self.contains_point(hole, point).then_some(point)
+        let at = |distance: f64| Point {
+            x_nm: (foot[0] + nx as f64 * distance / length).round() as i64,
+            y_nm: (foot[1] + ny as f64 * distance / length).round() as i64,
+        };
+        let offset = ((hole.x_nm as f64 - foot[0]) * nx as f64 + (hole.y_nm as f64 - foot[1]) * ny as f64) / length;
+        let rim = offset + pad.drill_nm? as f64 / 2.;
+        [at(depth * 0.75), at((rim + depth) / 2.)].into_iter().find(|&point| pad.outside_bore(point) && self.contains_point(hole, point))
     }
 
     /// Transform the cached profile about its old anchor. Failure to place or transform it invalidates the preview land.
@@ -450,6 +454,21 @@ impl PadView {
             land.analytic = Some(AnalyticLand::new(copper));
         }
         Some(land)
+    }
+
+    /// The bore wall conducts, but the void inside it cannot hold a route endpoint.
+    pub(super) fn outside_bore(&self, at: Point) -> bool {
+        let dx = i128::from(at.x_nm) - i128::from(self.center.x_nm);
+        let dy = i128::from(at.y_nm) - i128::from(self.center.y_nm);
+        4 * (dx * dx + dy * dy) >= i128::from(self.drill_nm.unwrap_or_default()).pow(2)
+    }
+
+    /// Choose a point after removing the drill from the remaining legal end positions.
+    pub(super) fn annular_contact(&self, copper: &pcbcraft_geometry::planar::Regions) -> Option<Point> {
+        use pcbcraft_geometry::planar::{Operation, Regions};
+        let drill = Regions::circle([self.center.x_nm, self.center.y_nm], self.drill_nm?).ok()?;
+        let ring = AnalyticLand::new(copper.boolean(&drill, Operation::Difference).ok()?);
+        ring.contact_point(self.center).filter(|&at| self.outside_bore(at))
     }
 
     /// Where a track on `layer` meets this pad: for an active bound castellation, a point on its

@@ -1444,7 +1444,7 @@ impl BoardView<'_> {
                 .filter_map(|i| self.vias().get(i))
                 .find(|v| v.net_assignment.is_some_and(|a| project.via_net_state(a) == "active"));
             if let Some(via) = assigned
-                && !island.iter().any(|n| *n < lands.len())
+                && !island.iter().any(|&n| lands.get(n).is_some_and(|land| land.barrel_connected))
             {
                 let net = via.net_assignment.and_then(|address| intent.ids.get(&address.net).copied());
                 let name = net.and_then(|net| intent.names.get(&net).cloned().or_else(|| baseline.and_then(|baseline| baseline.net_name(net))));

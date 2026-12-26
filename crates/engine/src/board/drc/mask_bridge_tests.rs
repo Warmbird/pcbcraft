@@ -224,6 +224,27 @@ fn check_openings(s: &Session, front: Vec<silkscreen::Shape>, page: Page, budget
     found.finish(board, board.effective_rules(), None)
 }
 
+/// The loose arm exposes the net of the track on it, but not the drilled pad's terminal.
+#[test]
+fn castellated_mask_bridge_does_not_lend_the_pin_to_the_loose_arm() {
+    let (mut s, module) = crate::board::definition::tests::split_castellation(true);
+    let front = copper_layers(&s)[0];
+    let p = |y| Point { x_nm: 500_000, y_nm: y * MM };
+    let arm = Point { x_nm: 1_200_000, y_nm: 22 * MM };
+    let peer = view(&s).footprints().find(|f| f.position.x_nm == 10 * MM).unwrap();
+    let pad = peer.pads.iter().find(|pad| pad.number == "1").unwrap();
+    let foreign = pad.net_membership.unwrap();
+    let points = [pad.center, Point { x_nm: arm.x_nm, y_nm: pad.center.y_nm }, arm];
+    s.apply(ADD_TRACKS, &json!({"layer":front,"width_nm":150_000,"points":points,"expected_revision":s.revision()})).unwrap();
+    let openings = vec![strip(0, p(19), p(21), 100_000.), strip(1, p(21), p(22), 100_000.)];
+    let report = check_openings(&s, openings, Page::default(), 1);
+    let bridge = report.violations.iter().find(|v| v.kind == Kind::SolderMaskBridge).unwrap();
+    assert!(bridge.items.contains(&format!("{module}:10")));
+    assert_eq!(bridge.nets.len(), 2);
+    assert!(bridge.nets.iter().find(|net| net.net == foreign).unwrap().terminals.is_empty());
+    assert_eq!(bridge.nets.iter().find(|net| net.net != foreign).unwrap().terminals.len(), 1);
+}
+
 #[test]
 fn mask_contact_below_one_nm_matches_on_linear_and_packed_queries() {
     let s = resistors_board(2, 2, 4 * MM, false);

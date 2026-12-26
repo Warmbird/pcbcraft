@@ -851,7 +851,7 @@ pub(super) fn clip_contact(
         let mut pieces = Vec::new();
         for island in clipped.islands() {
             let gap = island.material_gap_nm(&retained_barrel).ok()??;
-            pieces.push(super::view::ContactPiece::new(super::view::AnalyticLand::new(island), gap <= 0.0, pad.center, cut));
+            pieces.push(super::view::ContactPiece::new(super::view::AnalyticLand::new(island), gap <= 0.0, pad, cut));
         }
         if !pieces.iter().any(|piece| piece.barrel_connected) {
             return None;

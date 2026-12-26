@@ -540,7 +540,7 @@ impl Check {
                                     component.nonlocal = true;
                                 }
                                 component.items.insert(Arc::from(item.name.as_str()));
-                                let pad_name = (item.kind == ObjectKind::Pad).then_some(item.name.as_str());
+                                let pad_name = (item.kind == ObjectKind::Pad && !item.piece.detached).then_some(item.name.as_str());
                                 component.nets.entry(entry.net).or_default().record(&face.openings[current], pad_name);
                             }
                             Ok(false) => {}

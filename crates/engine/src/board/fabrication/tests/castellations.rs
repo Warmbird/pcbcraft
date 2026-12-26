@@ -515,12 +515,26 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
 /// A bound module at the origin whose pads 1 and 2, at y = 1.9 and 3.8 mm, are the start of a saved
 /// differential pair, with the left board edge at `edge_x`. Returns the module's ID and the pair.
 fn pair_module(edge_x: i64) -> (Session, String, Uuid) {
+    pair_with_bore(edge_x, false)
+}
+
+fn pair_with_bore(edge_x: i64, large: bool) -> (Session, String, Uuid) {
     use crate::{
         ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR,
         board::{definition::basic_components, power::resolve_net_membership, setup::LayerPurpose},
         nets::{CREATE_PAIR, ClassTarget, PROMOTE, State, new_pair_id},
     };
-    let item = module_with_pads(true, |pad| pad.center.y_nm = (pad.center.y_nm / 1_270_000) * 1_900_000);
+    let item = module_with_pads(true, |pad| {
+        pad.center.y_nm = (pad.center.y_nm / 1_270_000) * 1_900_000;
+        if large && matches!(pad.number.as_str(), "1" | "2") {
+            pad.width_nm = 2_400_000;
+            pad.height_nm = 2_400_000;
+            pad.drill_nm = Some(2_000_000);
+            pad.center.y_nm = if pad.number == "1" { 1_500_000 } else { 4_200_000 };
+        } else if large {
+            pad.center.y_nm += 1_000_000;
+        }
+    });
     let definition = item.footprint().unwrap();
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
@@ -611,9 +625,15 @@ fn pair_module(edge_x: i64) -> (Session, String, Uuid) {
 
 /// Route pads 1 and 2 of [`pair_module`] as a bundle and then as a pair under the default rules,
 /// each time without an edge finding. Every end keeps `width_nm / 2` and 0.3 mm from the edge.
-fn route_both_ways(edge_x: i64, width_nm: i64) {
+fn route_both_ways(edge_x: i64, width_nm: i64, large: bool) {
     use crate::{ROUTE_PAIR, board::track::bundle_route::ROUTE_BUNDLE};
-    let (mut s, module, pair) = pair_module(edge_x);
+    let (mut s, module, pair) = pair_with_bore(edge_x, large);
+    if large {
+        let dsn = view(&s).specctra_dsn().unwrap();
+        let pins: Vec<_> = dsn.file.contents.lines().filter(|line| line.trim_start().starts_with("(pin Round_2400 ")).collect();
+        assert_eq!(pins.len(), 2, "{}", dsn.file.contents);
+        assert!(pins.iter().all(|pin| pin.split_whitespace().nth(3) == Some("1100")), "{pins:?}");
+    }
     let front = copper_layers(&s)[0];
     let [first, second] = ["1", "2"].map(|pad| json!({"footprint":module,"pad":pad}));
     let centerline = [Point { x_nm: 4_000_000, y_nm: 2_850_000 }, Point { x_nm: 10_000_000, y_nm: 2_850_000 }];
@@ -629,7 +649,12 @@ fn route_both_ways(edge_x: i64, width_nm: i64) {
         assert!(!board.tracks().is_empty());
         assert!(board.tracks().iter().all(|track| track.start.x_nm.min(track.end.x_nm) >= inside), "{command}: {:?}", board.tracks());
         for pad in board.footprints().find(|f| f.id == module).unwrap().pads.iter().take(2) {
-            let joined = board.tracks().iter().any(|track| [track.start, track.end].into_iter().any(|end| pad.contact_covers(front, end)));
+            let joined = board.tracks().iter().any(|track| {
+                [track.start, track.end].into_iter().any(|end| {
+                    let radius = ((end.x_nm - pad.center.x_nm) as f64).hypot((end.y_nm - pad.center.y_nm) as f64);
+                    pad.contact_covers(front, end) && radius >= pad.drill_nm.unwrap() as f64 / 2.
+                })
+            });
             assert!(joined, "{command}: a track ends on the copper left of pad {}", pad.number);
         }
         let report = board.check_design(Rules::default());
@@ -640,9 +665,11 @@ fn route_both_ways(edge_x: i64, width_nm: i64) {
 
 #[test]
 fn castellated_pads_cut_through_the_hole_centre_route_at_the_default_edge_clearance() {
-    route_both_ways(0, 150_000);
+    route_both_ways(0, 150_000, false);
+    // Three quarters of the 1.2 mm radius is in the 1 mm bore, not on its ring.
+    route_both_ways(0, 150_000, true);
     // The usual contact is too near the edge for this width, but the copper reaches far enough.
-    route_both_ways(0, 600_000);
+    route_both_ways(0, 600_000, false);
 }
 
 #[test]
@@ -673,7 +700,7 @@ fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
         .unwrap_err()
         .to_string();
     assert!(discarded_err.contains("has no copper on this layer"), "{discarded_err}");
-    route_both_ways(200_000, 150_000);
+    route_both_ways(200_000, 150_000, false);
 }
 
 /// A pad without room is named with the clearance, and nothing is routed.
@@ -1224,6 +1251,109 @@ fn castellated_delete_footprints_and_drawing_prune_stale_bindings() {
 
 fn add_tracks(s: &mut Session, layer: Uuid, points: &[Point]) {
     s.apply(crate::ADD_TRACKS, &json!({"layer":layer,"width_nm":150_000,"points":points,"expected_revision":s.revision()})).unwrap();
+}
+
+/// Place a via assigned to the module's terminal 2 (pad 10) on a branch to its loose arm.
+fn assigned_on_branch(s: &mut Session, at: Point) -> String {
+    let symbol = s.project().unwrap().symbols[0].id();
+    let target = json!({"kind":"derived","anchor":{"symbol":symbol,"terminal":"2"}});
+    s.apply(crate::ADD_VIA, &json!({"at":at,"target":target,"expected_revision":s.revision()})).unwrap();
+    view(s).vias()[0].id.to_string()
+}
+
+#[test]
+fn castellated_loose_arm_is_not_a_pad_for_an_assigned_via() {
+    let (mut s, _) = split_castellation(true);
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let front = copper_layers(&s)[0];
+    let at = p(1_200_000, 21_000_000);
+    let via = assigned_on_branch(&mut s, at);
+    add_tracks(&mut s, front, &[at, p(1_200_000, 22_000_000)]);
+    let unconnected = |s: &Session| {
+        check_in_steps(s);
+        view(s).check_design(Default::default()).violations.iter().any(|v| v.kind == Kind::Unconnected && v.items.contains(&via))
+    };
+    assert!(unconnected(&s));
+    add_tracks(&mut s, front, &[at, p(1_200_000, 19_000_000), p(500_000, 19_000_000)]);
+    assert!(!unconnected(&s));
+}
+
+#[test]
+fn castellated_hole_spacing_checks_loose_copper_with_the_same_name() {
+    let (mut s, module) = split_castellation(true);
+    let board = view(&s).target.board;
+    let rules = view(&s).effective_rules().values;
+    let hole = format!("{module}:10");
+    // 3 mm pitch less the 0.4 mm drill radius and 0.15 mm half stroke.
+    for (limit, count) in [(2_400_000, 0), (2_500_000, 1)] {
+        s.apply(crate::SET_RULES, &json!({"board":board,"rules":rules,"hole_spacing":{"hole_to_copper_nm":limit},"expected_revision":s.revision()}))
+            .unwrap();
+        let report = s.check_design(&json!({})).unwrap();
+        let hits =
+            report["violations"].as_array().unwrap().iter().filter(|v| v["kind"] == "hole_to_copper" && v["items"] == json!([hole, hole])).count();
+        assert_eq!(hits, count, "{report:#}");
+        check_in_steps(&s);
+    }
+}
+
+fn route_barrel(s: &mut Session) -> String {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let front = copper_layers(s)[0];
+    let peer = view(s).footprints().find(|f| f.position == p(5_000_000, 22_000_000)).unwrap();
+    let end = peer.pads.iter().find(|pad| pad.number == "1").unwrap().center;
+    let id = peer.id.clone();
+    add_tracks(s, front, &[p(500_000, 19_000_000), p(end.x_nm, 19_000_000), end]);
+    id
+}
+
+#[test]
+fn castellated_unroute_drops_a_spur_to_loose_copper_unless_a_via_anchors_it() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    for assigned in [false, true] {
+        let (mut s, module) = split_castellation(true);
+        let front = copper_layers(&s)[0];
+        if assigned {
+            assigned_on_branch(&mut s, p(1_200_000, 21_000_000));
+        }
+        let peer = route_barrel(&mut s);
+        add_tracks(&mut s, front, &[p(1_200_000, 19_000_000), p(1_200_000, 22_000_000)]);
+        let mut params = json!({"board":view(&s).target.board,"from":{"footprint":module,"pad":"10"},"to":{"footprint":peer,"pad":"1"},"expected_revision":s.revision(),"dry_run":true});
+        let preview = s.execute(crate::UNROUTE_CONNECTION, &params).unwrap();
+        assert_eq!(preview["removed"]["tracks"].as_array().unwrap().len(), 3 - usize::from(assigned));
+        params["dry_run"] = json!(false);
+        let applied = s.execute(crate::UNROUTE_CONNECTION, &params).unwrap();
+        assert_eq!(applied["removed"], preview["removed"]);
+        assert_eq!(view(&s).tracks().len(), usize::from(assigned));
+        assert_eq!(track::lands(view(&s)).iter().filter(|land| !land.barrel_connected).count(), 2);
+    }
+}
+
+#[test]
+fn castellated_package_credits_only_the_barrel_and_not_the_loose_arm() {
+    let (mut s, module) = split_castellation(true);
+    route_barrel(&mut s);
+    let peer = view(&s).footprints().find(|f| f.position.x_nm == 10_000_000).unwrap().id;
+    for touching in [false, true] {
+        if touching {
+            s.apply(
+                crate::SET_FOOTPRINT_TRANSFORM,
+                &json!({"footprint":peer,"x_nm":2_000_000,"y_nm":22_000_000,"rotation":0,"side":"front","expected_revision":s.revision()}),
+            )
+            .unwrap();
+        }
+        let board = view(&s);
+        let reference = board.footprints().find(|f| f.id == module).unwrap().reference.into_owned();
+        let archive = Archive::new(&board.fabrication_outputs().unwrap()).unwrap();
+        let mut package = review::Package::read(archive.bytes()).unwrap();
+        let report = board.check_fabrication_package(&package);
+        assert!(report.incomplete.is_empty() && report.shorts.is_empty() && report.missing_pads.is_empty(), "{report:?}");
+        assert_eq!(report.opens.len(), 1, "only the unrouted net of pin 1 stays open: {report:?}");
+        assert!(!report.opens[0].fragments.iter().flatten().any(|p| p.reference == reference && p.pad == "10"));
+        for layer in &mut package.layers {
+            layer.castellated_hits.clear();
+        }
+        assert!(!board.check_fabrication_package(&package).incomplete.is_empty());
+    }
 }
 
 /// Net-tie artwork may touch the plated part of a member pad, not copper cut off it.

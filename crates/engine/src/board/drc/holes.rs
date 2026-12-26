@@ -297,7 +297,7 @@ impl HoleCheck {
         let item = &geometry.items[candidate];
         if item.mechanical
             || !matches!(item.kind, ObjectKind::Pad | ObjectKind::Track | ObjectKind::Via)
-            || item.name == hole.name
+            || owners.contains(&candidate)
             // The index also returns copper on other layers for an object that spans several.
             || hole.layers.as_ref().is_some_and(|layers| !item.layers.iter().any(|layer| layers.contains(layer)))
             || owners.iter().any(|&owner| same_net(&geometry.items[owner], item))

@@ -16,6 +16,8 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
     let mut function = None;
     let mut tools = BTreeMap::<u32, Tool>::new();
     let mut finished = FinishedHole::default();
+    let mut castellated = false;
+    let mut castellated_tools = std::collections::BTreeSet::new();
     loop {
         let record = lines.next().ok_or("Incomplete Excellon header")?;
         if let Some(value) = record.strip_prefix("; #@! TF.SameCoordinates,") {
@@ -37,10 +39,12 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
         }
         if let Some(value) = record.strip_prefix("; #@! TA.AperFunction,") {
             finished.press_fit = value == "ComponentDrill,PressFit";
+            castellated = value == "CastellatedDrill";
             continue;
         }
         if record == "; #@! TD" {
             finished = FinishedHole::default();
+            castellated = false;
             continue;
         }
         match record {
@@ -55,6 +59,9 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
                 let (number, diameter) = c.strip_prefix('T').and_then(|s| s.split_once('C')).ok_or("Unsupported Excellon header record")?;
                 let number = number.parse::<u32>().map_err(|_| "Invalid drill tool number")?;
                 let diameter_nm = decimal(diameter)?;
+                if castellated {
+                    castellated_tools.insert(number);
+                }
                 let finished_hole = (finished != FinishedHole::default()).then_some(finished);
                 if number == 0
                     || diameter_nm <= 0
@@ -75,6 +82,7 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
     }
     let mut active = None;
     let mut marks = Vec::new();
+    let mut castellated_hits = Vec::new();
     loop {
         let record = lines.next().ok_or("Missing Excellon end record")?;
         if record == "M30" {
@@ -101,6 +109,9 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
             } else {
                 [xy(record, decimal)?; 2]
             };
+            if castellated_tools.contains(&tool.number) {
+                castellated_hits.push(marks.len());
+            }
             add(&mut marks, Mark::Stroke { ends, diameter_nm: tool.diameter_nm }, budget)?;
             tool.hits += 1;
         }
@@ -109,7 +120,8 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
         return Err("Unexpected records after Excellon end".into());
     }
     let drilled = function.and_then(|(_, span)| span);
-    let layer = Layer { name: String::new(), role, copper: None, drilled, marks, tools: tools.into_values().collect(), pads: Vec::new() };
+    let layer =
+        Layer { name: String::new(), role, copper: None, drilled, marks, castellated_hits, tools: tools.into_values().collect(), pads: Vec::new() };
     Ok((layer, frame.unwrap_or(CoordinateFrame::Legacy)))
 }
 
