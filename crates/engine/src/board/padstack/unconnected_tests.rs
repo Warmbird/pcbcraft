@@ -3615,6 +3615,9 @@ fn automatic_via_inherits_zone_net_through_restored_endpoint() {
     assert_eq!(layer_entry(&inspected[0], in1)["state"], "land");
     assert_eq!(layer_entry(&inspected[0], in2)["state"], "none");
     s.open_snapshot(decode_documents(&saved).unwrap());
+    // Reopening restores authored intent, not the derived pour required for Gerber export.
+    assert!(view(&s).completed_zone_fill().is_none());
+    view(&s).fill_for_check().unwrap();
     check(&s);
     let mut job = s.prepare_zone_fill(view(&s).target, true).unwrap();
     let request = job.worker_request().unwrap();
