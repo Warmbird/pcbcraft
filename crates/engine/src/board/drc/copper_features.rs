@@ -1038,8 +1038,7 @@ async fn precedes(v: &Violation, index: usize, other: (Kind, i64, i64, &[String]
 }
 
 /// Stream the same JSON bytes as Fingerprint::add, including any trailing fields such as
-/// `measure`, after applying board waivers. Only the retained page gets duplicate keys, at
-/// report finish.
+/// `measure`, after applying board waivers. Reuse the digest for cursor identity.
 async fn publish(pass: &mut CopperPass<'_>, mut v: Violation) {
     use sha2::{Digest, Sha256};
     let index = pass.ordinal;
@@ -1085,6 +1084,8 @@ async fn publish(pass: &mut CopperPass<'_>, mut v: Violation) {
     hash.update(suffix);
     let digest = hash.finalize();
     found.fingerprint.add_digest(&digest);
+    let mut identity = Fingerprint::default();
+    identity.add_digest(&digest);
     found.total += 1;
     *found.counts.entry(v.kind).or_default() += 1;
     // Only an unwaived finding with the same position, ordinal AND content can
@@ -1093,8 +1094,6 @@ async fn publish(pass: &mut CopperPass<'_>, mut v: Violation) {
         && pass.cursor_items.is_some()
         && (v.kind, v.at.x_nm, v.at.y_nm, index) == (*kind, *x, *y, *order)
     {
-        let mut identity = Fingerprint::default();
-        identity.add_digest(&digest);
         found.stale_compact = tag.as_slice() != [identity.to_string()];
     }
     if let Some(Cursor((kind, x, y, _, order))) = &found.page.after
@@ -1106,19 +1105,19 @@ async fn publish(pass: &mut CopperPass<'_>, mut v: Violation) {
         while lo < hi {
             yield_unit().await;
             let mid = (lo + hi) / 2;
-            let (order, other) = &found.copper[mid];
+            let (order, other, _) = &found.copper[mid];
             if precedes(&v, index, (other.kind, other.at.x_nm, other.at.y_nm, &other.items, *order)).await {
                 hi = mid;
             } else {
                 lo = mid + 1;
             }
         }
-        found.copper.insert(lo, (index, v));
+        found.copper.insert(lo, (index, v, identity));
         if found.copper.len() + found.listed.len() <= found.page.retained() {
             return;
         }
         // No other check produces either copper kind, so kind alone orders the two tails.
-        if let (Some((key, _)), Some((_, tail))) = (found.listed.last_key_value(), found.copper.last())
+        if let (Some((key, _)), Some((_, tail, _))) = (found.listed.last_key_value(), found.copper.last())
             && key.0 > tail.kind
         {
             if let Some((mut key, mut removed)) = found.listed.pop_last() {
@@ -1135,7 +1134,7 @@ async fn publish(pass: &mut CopperPass<'_>, mut v: Violation) {
             } else {
                 return;
             }
-        } else if let Some((_, removed)) = found.copper.pop() {
+        } else if let Some((_, removed, _)) = found.copper.pop() {
             v = removed;
         } else {
             return;

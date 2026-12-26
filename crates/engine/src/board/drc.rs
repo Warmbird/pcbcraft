@@ -498,8 +498,9 @@ type Key = (Kind, i64, i64, Vec<String>, usize);
 #[derive(Default)]
 struct Findings {
     listed: BTreeMap<Key, Violation>,
-    /// Sorted separately so comparing long copper item lists can suspend between names.
-    copper: Vec<(usize, Violation)>,
+    /// Sorted separately so comparing and hashing long copper item lists can suspend
+    /// between names. Keep the streamed digest for the next cursor.
+    copper: Vec<(usize, Violation, Fingerprint)>,
     counts: BTreeMap<Kind, usize>,
     ambiguous_outlines: std::collections::BTreeSet<Vec<String>>,
     total: usize,
@@ -558,10 +559,21 @@ impl Findings {
         }
     }
 
-    fn merge_copper(&mut self) {
-        for (index, v) in self.copper.drain(..) {
-            self.listed.insert((v.kind, v.at.x_nm, v.at.y_nm, v.items.clone(), index), v);
-        }
+    /// Only the copper stream emits connection widths and copper slivers. Merge the two
+    /// sorted streams by kind without copying, comparing or rehashing their item lists.
+    fn merge_copper(
+        listed: BTreeMap<Key, Violation>,
+        copper: Vec<(usize, Violation, Fingerprint)>,
+    ) -> impl Iterator<Item = (usize, Violation, Option<Fingerprint>)> {
+        let mut listed = listed.into_iter().peekable();
+        let mut copper = copper.into_iter().peekable();
+        std::iter::from_fn(move || {
+            if copper.peek().is_some_and(|(_, v, _)| listed.peek().is_none_or(|(key, _)| v.kind < key.0)) {
+                copper.next().map(|(index, v, digest)| (index, v, Some(digest)))
+            } else {
+                listed.next().map(|(key, v)| (key.4, v, None))
+            }
+        })
     }
 
     /// Finish either checker with the advisory from its exact board snapshot. Both sections
@@ -571,19 +583,23 @@ impl Findings {
     /// offset mode, and names the next page's offset and cursor while findings remain. A page
     /// at or past the end lists nothing and has no next page. A page that names a fingerprint
     /// is marked stale when this check's fingerprint differs.
-    fn finish(mut self, view: BoardView<'_>, effective: super::rules::Effective, class_rules: Option<super::class_rules::Context>) -> Report {
-        self.merge_copper();
+    fn finish(self, view: BoardView<'_>, effective: super::rules::Effective, class_rules: Option<super::class_rules::Context>) -> Report {
         let Page { offset, after, limit, fingerprint: requested } = self.page;
         let (offset, skip) = if after.is_some() { (self.before, 0) } else { (offset, offset) };
-        let listed: Vec<_> = self.listed.into_iter().skip(skip).take(limit).collect();
+        let listed: Vec<_> = Self::merge_copper(self.listed, self.copper).skip(skip).take(limit).collect();
         let end = offset.saturating_add(listed.len());
         let more = end < self.total;
-        let next = listed.last().filter(|_| more).map(|(key, violation)| {
-            if Cursor::is_compact_kind(key.0) { Cursor((key.0, key.1, key.2, Cursor::compact_tag(violation), key.4)) } else { Cursor(key.clone()) }
+        let next = listed.last().filter(|_| more).map(|(index, v, digest)| {
+            let items = match digest {
+                Some(identity) => vec![identity.to_string()],
+                None if Cursor::is_compact_kind(v.kind) => Cursor::compact_tag(v),
+                None => v.items.clone(),
+            };
+            Cursor((v.kind, v.at.x_nm, v.at.y_nm, items, *index))
         });
         let complete = !self.counts.keys().any(|kind| kind.is_incomplete());
         let (mut waived, stale_waivers) = self.waivers.finish(view, complete);
-        let mut violations: Vec<_> = listed.into_iter().map(|(_, violation)| violation).collect();
+        let mut violations: Vec<_> = listed.into_iter().map(|(_, violation, _)| violation).collect();
         for finding in violations.iter_mut().chain(waived.iter_mut().map(|entry| &mut entry.finding)) {
             finding.identify(effective.values);
         }

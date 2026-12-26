@@ -538,11 +538,18 @@ impl Drc {
                     ("hole to hole", report.hole_spacing.hole_to_hole_nm),
                     ("hole to copper", report.hole_spacing.hole_to_copper_nm),
                     ("mask sliver", report.solder_mask.min_mask_sliver_nm),
+                ] {
+                    if let Some(value) = value {
+                        rules.push_str(&format!(" · {name} ≥ {}", units::label(value, unit)));
+                    }
+                }
+                // Keep the same nanometre precision as the copper finding and Board defaults.
+                for (name, value) in [
                     ("connection width", report.copper_features.min_connection_width_nm),
                     ("copper sliver", report.copper_features.min_copper_sliver_nm),
                 ] {
                     if let Some(value) = value {
-                        rules.push_str(&format!(" · {name} ≥ {}", units::label(value, unit)));
+                        rules.push_str(&format!(" · {name} ≥ {}", units::edit_label(value, unit)));
                     }
                 }
                 ui.label(shell::dim(rules));
