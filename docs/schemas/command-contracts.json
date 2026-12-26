@@ -19456,6 +19456,35 @@
         "type": "object"
       }
     },
+    "pcb.placement_forces": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "footprints": {
+            "items": {
+              "pattern": "^footprint-[1-9][0-9]*$",
+              "type": "string"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "limit": {
+            "default": 20,
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.placement_report": {
       "params": {
         "additionalProperties": false,
@@ -39338,6 +39367,9 @@
               }
             ]
           },
+          "join_nets": {
+            "type": "boolean"
+          },
           "sheet": {
             "format": "uuid",
             "type": "string"
@@ -39384,6 +39416,9 @@
                 "type": "string"
               }
             ]
+          },
+          "join_nets": {
+            "type": "boolean"
           },
           "pin": {
             "anyOf": [
@@ -41268,6 +41303,9 @@
                 "type": "string"
               }
             ]
+          },
+          "join_nets": {
+            "type": "boolean"
           },
           "sheet": {
             "format": "uuid",
@@ -46713,6 +46751,26 @@
         "required": [
           "view",
           "dim"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.set_force_vectors": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "visible": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "view",
+          "visible"
         ],
         "type": "object"
       },
