@@ -414,8 +414,10 @@ other files you would get from the current settings:
 | Assembly with neither | The default Gerber and drill files, and those of each saved recipe of the board |
 
 The compared files are not generated, and their names end in
-`(not generated, from current settings)`. Names without that ending are files of this
-export. Each finding uses this export's files as the reference, so there is one warning
+`(not generated, from current settings)`. The check names projected Gerbers and drill
+files as a set by source, adding the recipe ID if names repeat. Names without that
+ending are files of this export (previewed only for `dry_run: true`). Each finding
+uses this export's files as the reference, so there is one warning
 per different origin. For example, a board whose placement origin is 10 mm to the
 right of the `board_zero` origin in the `configuration` gives:
 
@@ -428,9 +430,11 @@ right of the `board_zero` origin in the `configuration` gives:
 }]}
 ```
 
-(`outputs` and the finding's `origins` are left out here.) To fix it, pass the same
-`configuration` or `recipe` to both exports, or give both the same origin with
-`pcb.set_placement_origin` or the configuration's `origin`. Then generate both again.
+(The top-level `outputs` and the finding's `origins` are left out here.) To clear
+this warning, use the same saved `recipe` for both exports, or set the board's
+placement origin to `board_zero` with `pcb.set_placement_origin` and generate both
+again. Passing the same inline `configuration` to both exports aligns their files,
+but fabrication still checks against the board's **unconfigured** placement file.
 
 When the other files' origin cannot be worked out, `status` is `unverified` and
 `unverified_reasons` gives a `reason` for each `name`, for example a recipe whose

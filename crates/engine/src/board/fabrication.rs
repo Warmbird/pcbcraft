@@ -1220,18 +1220,20 @@ impl BoardView<'_> {
 
     /// The origin each source's Gerber and drill files would be written from, in order, without
     /// generating them. A source whose board setup, layers, units, profile or outline would refuse
-    /// the export gives that reason. All sources share one reading of the layers and profile.
+    /// the export gives that reason. Reuse the board layers and resolved contours for each selection.
     pub(super) fn gerber_origins(self, sources: &[GerberSource<'_>]) -> Vec<Result<OriginRecord, String>> {
         let layers = self.layers();
-        let profile = self.profile_drawings();
+        let profile = self.profile_drawings().map(|mut drawings| {
+            drawings.retain(|drawing| drawing.closed);
+            drawings
+        });
         sources
             .iter()
             .map(|source| {
                 self.setup().ok_or(SETUP_REQUIRED)?;
                 let selection = source.selection();
                 Self::validate_selection(selection, &layers)?;
-                let profile = profile.as_ref().map_err(String::clone)?;
-                self.select_profile(selection, &layers, profile)?.0.record()
+                self.select_profile(selection, &layers, profile.clone()?)?.0.record()
             })
             .collect()
     }
@@ -1258,20 +1260,25 @@ impl BoardView<'_> {
 
     /// Only the closed contours plotted in the profile file can move its lower-left anchor.
     fn selected_profile(self, selection: Selection<'_>, layers: &[Layer]) -> Result<(Resolved, Option<Vec<Drawing>>), String> {
-        self.select_profile(selection, layers, &self.profile_drawings()?)
+        self.select_profile(selection, layers, self.profile_drawings()?)
     }
 
-    /// [`Self::selected_profile`] over an already resolved board `profile`. Without a selected
-    /// outline layer, the board-wide closed contours locate a lower-left anchor and none are returned.
-    fn select_profile(self, selection: Selection<'_>, layers: &[Layer], profile: &[Drawing]) -> Result<(Resolved, Option<Vec<Drawing>>), String> {
+    /// [`Self::selected_profile`] over an already resolved board `profile`.
+    fn select_profile(
+        self,
+        selection: Selection<'_>,
+        layers: &[Layer],
+        mut profile: Vec<Drawing>,
+    ) -> Result<(Resolved, Option<Vec<Drawing>>), String> {
         let selected = selection.purpose(layers, LayerPurpose::Outline, None);
-        let profile: Vec<_> = profile.iter().filter(|drawing| drawing.closed && (!selected || selection.layer(drawing.layer))).cloned().collect();
+        profile.retain(|drawing| drawing.closed && selection.layer(drawing.layer));
         if selected && profile.is_empty() {
             return Err(OUTLINE_REQUIRED.into());
         }
+        let profile = selected.then_some(profile);
         let configured_origin = selection.0.and_then(|configured| configured.content.origin.map(|anchor| (anchor, configured.origin_source)));
-        let origin = self.resolve_output_origin(configured_origin, (!profile.is_empty()).then_some(profile.as_slice()))?;
-        Ok((origin, selected.then_some(profile)))
+        let origin = self.resolve_output_origin(configured_origin, profile.as_deref())?;
+        Ok((origin, profile))
     }
 
     /// [`Self::fabrication_selection`], also adding what each Gerber layer draws to `plots`, so

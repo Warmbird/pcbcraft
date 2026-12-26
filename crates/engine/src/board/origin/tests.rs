@@ -897,6 +897,24 @@ fn fabrication_export_warns_about_a_shifted_placement_file() {
     assert_eq!(default["fabrication"]["origin_check"]["status"], "aligned");
 }
 
+/// A drill-only export with its own datum still succeeds when the board's placement datum is missing.
+#[test]
+fn fabrication_export_reports_an_unresolved_placement_origin() {
+    let mut s = routed_fixture();
+    set(&mut s, json!({"kind":"outline_lower_left"})).unwrap();
+    let content = json!({"board":view(&s).target.board,"name":"Drill","units":"mm","file_stem":"holes",
+        "gerber_layers":[],"drill":true,"origin":{"kind":"board_zero"}});
+    let result = s.execute(EXPORT_FABRICATION, &json!({"configuration":content})).unwrap();
+    assert_eq!(result["fabrication"]["files"][0]["name"], "holes-PTH.drl");
+    let check = &result["fabrication"]["origin_check"];
+    assert_eq!(check["status"], "unverified");
+    assert_eq!(check["findings"], json!([]));
+    let missing = &check["unverified_reasons"][0];
+    assert_eq!(missing["name"], check["unverified"][0]);
+    assert!(missing["name"].as_str().unwrap().ends_with("-Placement.csv (not generated, from current settings)"));
+    assert_eq!(missing["reason"], view(&s).placement_origin().unwrap_err());
+}
+
 /// One recipe or one inline setup used for both exports agrees with itself, also away from the
 /// board's origin, and a differently named origin at the same point is no mismatch.
 #[test]
@@ -941,6 +959,22 @@ fn assembly_export_accepts_a_recorded_bottom_side_convention() {
     assert_eq!(check["status"], "aligned", "{check}");
     assert_eq!(check["outputs"][0]["origin"]["bottom_side"], "viewed_from_bottom");
     assert_eq!(check["outputs"][1]["origin"]["bottom_side"], "viewed_from_top");
+}
+
+/// Two recipes can share a name and file stem. Identify both even when they share one warning.
+#[test]
+fn assembly_warning_distinguishes_same_named_recipes() {
+    let mut s = synced_manufacturing_board();
+    let layer = outline_layer(&s);
+    let archive = s.export_assembly_archive(&json!({})).unwrap();
+    let recipes = [0x6100, 0x6101].map(|id| save_recipe(&mut s, id, "Prototype", layer, json!({"kind":"point","x_nm":MM,"y_nm":0})));
+    let check = assembly_check(&mut s, json!({}));
+    assert_eq!(check["findings"].as_array().unwrap().len(), 1);
+    let message = check["findings"][0]["message"].as_str().unwrap();
+    for recipe in recipes {
+        assert!(message.contains(&format!("recipe \"Prototype\" ({recipe}) (not generated, from current settings)")), "{message}");
+    }
+    assert_eq!(s.export_assembly_archive(&json!({})).unwrap(), archive);
 }
 
 /// Without a recipe or setup, the placement file is compared with every saved recipe. Recipes

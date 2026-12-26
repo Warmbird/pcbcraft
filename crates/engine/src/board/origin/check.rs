@@ -115,7 +115,7 @@ fn check_export_origins(exported: Vec<NamedOrigin>, current: Vec<NamedOrigin>) -
 
 impl GerberSource<'_> {
     /// Name the files this source would give by what it selects.
-    fn describe(self) -> String {
+    fn describe(self, recipes: &[Recipe]) -> String {
         let content = match self {
             Self::Defaults => return "default Gerber and drill files".into(),
             Self::Configuration(content) => content,
@@ -127,7 +127,15 @@ impl GerberSource<'_> {
             (true, _) => "drill files",
         };
         match self {
-            Self::Recipe(_) => format!("{files} of recipe \"{}\"", content.name),
+            Self::Recipe(recipe) => {
+                // Recipe IDs are unique, but names and file stems need not be.
+                let label = format!("{files} of recipe \"{}\"", content.name);
+                if recipes.iter().any(|other| other.id != recipe.id && other.content.name == content.name) {
+                    format!("{label} ({})", recipe.id)
+                } else {
+                    label
+                }
+            }
             _ => format!("{files} of this configuration"),
         }
     }
@@ -163,14 +171,15 @@ impl BoardView<'_> {
         origin: Result<OriginRecord, String>,
         source: Option<GerberSource<'_>>,
     ) -> ExportOriginCheck {
+        let recipes = self.project().output_recipes();
         let sources = match source {
             Some(source) => vec![source],
             None => {
-                let recipes = self.project().output_recipes().iter().filter(|recipe| recipe.content.board == self.target.board);
-                std::iter::once(GerberSource::Defaults).chain(recipes.map(GerberSource::Recipe)).collect()
+                let saved = recipes.iter().filter(|recipe| recipe.content.board == self.target.board);
+                std::iter::once(GerberSource::Defaults).chain(saved.map(GerberSource::Recipe)).collect()
             }
         };
-        let current = sources.iter().map(|source| source.describe()).zip(self.gerber_origins(&sources)).collect();
+        let current = sources.iter().map(|source| source.describe(recipes)).zip(self.gerber_origins(&sources)).collect();
         check_export_origins(vec![(placement, origin)], current)
     }
 }
