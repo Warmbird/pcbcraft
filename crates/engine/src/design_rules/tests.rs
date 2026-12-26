@@ -872,6 +872,51 @@ fn routing_layers_retry_compact_memberships_and_refuse_overflow_before_publicati
     assert_eq!(decode_documents(&saved).unwrap().routing_layers, before.routing_layers);
 }
 
+#[test]
+fn routing_vias_retry_compact_memberships_and_refuse_overflow_before_publication() {
+    use crate::persistence::MAX_DOCUMENT_BYTES;
+    let (project, owner) = near_limit_project();
+    let id = project.id();
+    let policy = |vias: Value| json!({"project":id,"kind":"net_class","owner":owner,"vias":vias});
+    let mut session = Session::default();
+    session.open_snapshot(Arc::new(project));
+    edit(&mut session, layers::SET_VIAS, policy(json!(["through"]))).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(String::from_utf8_lossy(&saved[ENTRY_POINT]).contains("\"compact_part_group_memberships\""));
+
+    // Pad the compact encoding to one byte below the document limit so clearing still succeeds
+    // while widening the via list overflows and must be refused before publishing.
+    let mut tight = Project::clone(session.project().unwrap());
+    let mut remaining = MAX_DOCUMENT_BYTES - 1 - saved[ENTRY_POINT].len();
+    for part in Arc::make_mut(&mut tight.components).values_mut() {
+        for field in part.metadata.fields.values_mut() {
+            let room = 2048usize.saturating_sub(field.value.len());
+            let count = remaining.min(room);
+            if count > 0 {
+                field.value.push_str(&"x".repeat(count));
+                remaining -= count;
+            }
+        }
+    }
+    assert_eq!(remaining, 0);
+    let tight_saved = encode_documents(Arc::new(tight.clone())).unwrap();
+    assert_eq!(tight_saved[ENTRY_POINT].len(), MAX_DOCUMENT_BYTES - 1);
+
+    let mut session = Session::default();
+    session.open_snapshot(Arc::new(tight));
+    // Leave a real redo entry so publishing even a temporary edit would drop history.
+    edit(&mut session, layers::SET_VIAS, policy(json!([]))).unwrap();
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let before = session.snapshot().unwrap();
+    let history = (session.revision(), session.undo.len(), session.redo.len());
+    let error = edit(&mut session, layers::SET_VIAS, policy(json!(["through", "blind", "buried", "microvia"]))).unwrap_err();
+    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), history);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), tight_saved);
+    assert_eq!(decode_documents(&tight_saved).unwrap().routing_vias, before.routing_vias);
+}
+
 /// The writer retries an expanded membership encoding once with compact memberships when a byte
 /// limit is exceeded, and geometry checks give the omitted rule bytes the same retry. In a
 /// schematic project whose expanded `project.json` is one byte under the limit, the most rules

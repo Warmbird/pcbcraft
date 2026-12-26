@@ -1212,3 +1212,97 @@ fn routing_layer_policies_merge_one_by_one() {
     let none = merge(&both, &no_first, &no_second, None).unwrap().documents;
     assert!(parse(&none).unwrap()[ENTRY_POINT].get("routing_layers_v1").is_none());
 }
+
+fn set_vias(session: &mut Session, kind: &str, owner: &Value, body: Value) {
+    let project = session.project().unwrap().id();
+    let mut params = json!({"project":project,"kind":kind,"owner":owner});
+    for (key, value) in body.as_object().unwrap() {
+        params[key] = value.clone();
+    }
+    apply(session, crate::design_rules::layers::SET_VIAS, params);
+}
+
+/// Allowed via policies survive a merge in which both copies add parts. The endpoint fingerprint
+/// and via category names never count as object numbers.
+#[test]
+fn routing_via_policies_survive_colliding_additions() {
+    let base = edited(&base(), |session| {
+        apply(session, crate::net_classes::CREATE, json!({"name":"ViaNet","rules":{}}));
+        let class = session.project().unwrap().net_classes().definitions[0].id;
+        let anchor = session.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+        apply(session, crate::nets::SET_CLASSES, json!({"target":{"kind":"derived","anchor":anchor},"classes":[class]}));
+        let net = saved_net(session);
+        set_vias(session, "net", &net, json!({"vias":["through","blind"]}));
+    });
+    let policies = |documents: &Documents| parse(documents).unwrap()[ENTRY_POINT]["routing_vias_v1"].clone();
+    let saved = policies(&base);
+    assert_eq!(saved[0]["endpoints"].as_str().unwrap().len(), 64);
+    let mut entry = parse(&base).unwrap()[ENTRY_POINT].clone();
+    let everything = Renumber { after: 0, last: 1_000, shift: 5 };
+    let mut list = json!({"routing_vias_v1":entry["routing_vias_v1"].take()});
+    everything.document(ENTRY_POINT, &mut list).unwrap();
+    assert_eq!(list["routing_vias_v1"], saved);
+
+    let add = |name: &'static str, column: i64| {
+        edited(&base, move |session| {
+            let part = resistor(session, column);
+            rename(session, &part, name);
+            update_board(session);
+        })
+    };
+    let merged = merge(&base, &add("R50", 3), &add("R60", 4), None).unwrap();
+    assert!(merged.renumbered > 0 && merged.settled.is_empty());
+    assert_eq!(policies(&merged.documents), saved);
+    assert_eq!(save(&open(&merged.documents)), merged.documents);
+}
+
+/// Via policies merge by scope (project-wide vs board), owner kind and owner. Project-wide and
+/// board-specific policies for the same owner merge independently; divergent edits on the same
+/// scope and owner conflict and name it; clearing all policies omits the list.
+#[test]
+fn routing_via_policies_merge_one_by_one() {
+    let mut session = open(&base());
+    apply(&mut session, crate::net_classes::CREATE, json!({"name":"ViaClass","rules":{}}));
+    let class = json!(session.project().unwrap().net_classes().definitions[0].id);
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let empty = save(&session);
+    let set = |from: &Documents, body: Value| edited(from, |session| set_vias(session, "net_class", &class, body));
+    let rows = |documents: &Documents| parse(documents).unwrap()[ENTRY_POINT]["routing_vias_v1"].clone();
+
+    // Project-wide and board-specific policies for the same class are distinct and sort project-wide first.
+    let project_wide = set(&empty, json!({"vias":["through","blind"]}));
+    let board_only = set(&empty, json!({"board":board,"vias":["through"]}));
+    for (ours, theirs) in [(&project_wide, &board_only), (&board_only, &project_wide)] {
+        let both = merge(&empty, ours, theirs, None).unwrap().documents;
+        let list = rows(&both);
+        assert_eq!(list.as_array().unwrap().len(), 2);
+        assert!(list[0].get("board").is_none());
+        assert_eq!(list[1]["board"], json!(board));
+        assert_eq!(save(&open(&both)), both);
+    }
+
+    // Divergent edits to the same project-wide policy conflict and name the owner.
+    let theirs_proj = set(&empty, json!({"vias":["buried"]}));
+    let found = conflicts(merge(&empty, &project_wide, &theirs_proj, None));
+    let proj_name = format!("The allowed via types of net_class {}", class.as_str().unwrap());
+    assert!(found.len() == 1 && found[0].contains(&proj_name), "{found:?}");
+    let settled = merge(&empty, &project_wide, &theirs_proj, Some(Side::Theirs)).unwrap().documents;
+    assert_eq!(rows(&settled)[0]["vias"], json!(["buried"]));
+    assert_eq!(save(&open(&settled)), settled);
+
+    // Divergent edits to the same board-specific policy conflict and name the board as well.
+    let theirs_board = set(&empty, json!({"board":board,"vias":["microvia"]}));
+    let found = conflicts(merge(&empty, &board_only, &theirs_board, None));
+    let board_name = format!("The allowed via types of net_class {} on board {board}", class.as_str().unwrap());
+    assert!(found.len() == 1 && found[0].contains(&board_name), "{found:?}");
+    let settled = merge(&empty, &board_only, &theirs_board, Some(Side::Ours)).unwrap().documents;
+    assert_eq!(rows(&settled)[0]["vias"], json!(["through"]));
+    assert_eq!(save(&open(&settled)), settled);
+
+    // Clearing both independent policies across the two copies omits routing_vias_v1.
+    let both = merge(&empty, &project_wide, &board_only, None).unwrap().documents;
+    let no_proj = set(&both, json!({"vias":[]}));
+    let no_board = set(&both, json!({"board":board,"vias":[]}));
+    let none = merge(&both, &no_proj, &no_board, None).unwrap().documents;
+    assert!(parse(&none).unwrap()[ENTRY_POINT].get("routing_vias_v1").is_none());
+}

@@ -30,10 +30,13 @@ const OMITTED_WHEN_EMPTY: &[&str] = &[
     "assembly_variants",
     "part_group_memberships",
     ROUTING_LAYERS,
+    ROUTING_VIAS,
     TIES,
 ];
 /// One policy per owner. Only a region's identity includes its board.
 const ROUTING_LAYERS: &str = "routing_layers_v1";
+/// One policy per scope (project-wide or board) and owner.
+const ROUTING_VIAS: &str = "routing_vias_v1";
 /// The project's decoupling record, which is omitted while it holds no tie and no default distance.
 const DECOUPLING: &str = "decoupling";
 /// The decoupling ties in that record, one per capacitor.
@@ -147,8 +150,8 @@ impl Merger {
                 match (records(key, before), records(key, left), records(key, right)) {
                     (Some(before), Some(left), Some(right)) => {
                         let mut merged = self.list(key, &before, &left, &right);
-                        if key == ROUTING_LAYERS {
-                            // Mapping changes a policy's storage position, not its identity.
+                        if key == ROUTING_LAYERS || key == ROUTING_VIAS {
+                            // Mapping or scope-keyed identity may differ from canonical storage order.
                             merged.sort_unstable_by(|a, b| policy_order(a).cmp(&policy_order(b)));
                         }
                         // Both sides deleted the last records between them: omit the list as
@@ -293,6 +296,13 @@ impl Merger {
                 let text = |field: &str| record.and_then(|record| record.get(field)?.as_str()).unwrap_or("unknown");
                 format!("The allowed routing layers of {} {}", text("kind"), text("owner"))
             }
+            (ROUTING_VIAS, _) => {
+                let text = |field: &str| record.and_then(|record| record.get(field)?.as_str()).unwrap_or("unknown");
+                match record.and_then(|record| record.get("board")?.as_str()) {
+                    Some(board) => format!("The allowed via types of {} {} on board {board}", text("kind"), text("owner")),
+                    None => format!("The allowed via types of {} {}", text("kind"), text("owner")),
+                }
+            }
             ("components", Key::Number(id)) => self.part(*id),
             ("footprints", Key::Number(id)) => with(format!("footprint-{id}")),
             ("symbols", Key::Number(id)) => with(format!("symbol-{id}")),
@@ -346,6 +356,15 @@ fn records<'v>(list: &str, items: &'v [Value]) -> Option<Vec<(Key, &'v Value)>> 
             let scope = match kind.as_str()? {
                 "net" | "net_class" => scalar(kind)?,
                 "region" => Key::Pair(Box::new(scalar(kind)?), Box::new(scalar(fields.get("board")?)?)),
+                _ => return None,
+            };
+            Some(Key::Pair(Box::new(scope), Box::new(scalar(fields.get("owner")?)?)))
+        }
+        Value::Object(fields) if list == ROUTING_VIAS => {
+            let kind = fields.get("kind")?;
+            let scope = match (kind.as_str()?, fields.get("board")) {
+                ("net" | "net_class", None) => scalar(kind)?,
+                ("net" | "net_class" | "region", Some(board)) => Key::Pair(Box::new(scalar(kind)?), Box::new(scalar(board)?)),
                 _ => return None,
             };
             Some(Key::Pair(Box::new(scope), Box::new(scalar(fields.get("owner")?)?)))

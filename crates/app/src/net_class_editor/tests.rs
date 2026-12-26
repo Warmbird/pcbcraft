@@ -883,3 +883,127 @@ fn net_rules_ui_inspects_routing_layers_and_agrees_with_mcp() {
     h.run();
     assert!(status_shown(&h, "Routing layer evaluation: Not evaluated (authoring target only)"));
 }
+
+/// Net Rules inspection displays saved via-type policies through the shared engine inspector,
+/// covering schematic-only project intent, board conflicts, conditional regions, MCP parity,
+/// and cached report reuse across idle frames.
+#[test]
+fn net_rules_ui_inspects_via_policies_and_reuses_cached_report() {
+    use pcbcraft_engine::{board::setup::LayerPurpose, design_rules::layers};
+    use pcbcraft_mcp::Backend;
+
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    for x in [0, 25_400_000] {
+        app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":app.session.revision()}));
+    }
+    let symbols: Vec<_> = app.session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    app.run(
+        pcbcraft_engine::CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":app.session.revision()}),
+    );
+    app.run(net_classes::CREATE, &json!({"name":"ViaClass","rules":{},"expected_revision":app.session.revision()}));
+    let class_id = app.session.project().unwrap().net_classes().definitions[0].id;
+    let anchor = app.session.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    app.run(
+        pcbcraft_engine::nets::SET_CLASSES,
+        &json!({"target":{"kind":"derived","anchor":anchor},"classes":[class_id],"expected_revision":app.session.revision()}),
+    );
+    let project_id = app.session.project().unwrap().id();
+    let net_id: Uuid = serde_json::from_value(app.session.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["id"].clone()).unwrap();
+    let wire_id = app.session.project().unwrap().wires()[0].id();
+
+    // Schematic-only project via targets intersect cleanly without requiring a board.
+    app.run(
+        layers::SET_VIAS,
+        &json!({"project":project_id,"kind":"net","owner":net_id,"vias":["through","blind"],"expected_revision":app.session.revision()}),
+    );
+    app.run(
+        layers::SET_VIAS,
+        &json!({"project":project_id,"kind":"net_class","owner":class_id,"vias":["through"],"expected_revision":app.session.revision()}),
+    );
+    assert!(app.message.is_none());
+    app.views.active.schematic.selection.wires.insert(wire_id);
+    app.begin_net_rules();
+    h.run();
+
+    let mut headless = pcbcraft_mcp::Headless::with_project(h.state().session.snapshot().unwrap());
+    let mcp_project = headless
+        .call("engine.execute", json!({"command":layers::INSPECT_VIAS,"params":{"project":project_id,"net":net_id},"inspect":false}))
+        .unwrap();
+    assert_eq!(mcp_project["allowed_vias"], json!(["through"]));
+    assert_eq!(mcp_project["conflict"], false);
+    assert_eq!(mcp_project["requires_review"], false);
+    assert_eq!(mcp_project["evaluation"], "not_evaluated");
+    assert!(h.query_by_label("Saved via targets · not evaluated").is_some());
+    assert!(h.query_by_label("Net and classes (before regions): through").is_some());
+    assert!(h.query_by_label(&format!("Project net {net_id}: through, blind")).is_some());
+    assert!(h.query_by_label(&format!("Project net_class {class_id}: through")).is_some());
+    assert!(h.query_by_label("Conflicting via types").is_none());
+    click(&mut h, "Cancel");
+
+    // Add a board with a conflicting board-specific net policy and a conditional rule-area policy.
+    let app = h.state_mut();
+    app.run(pcbcraft_engine::board::identity::CREATE_BOARD, &json!({"expected_revision":app.session.revision()}));
+    app.run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":app.session.revision()}));
+    let board_target = app.session.project().unwrap().board_target().unwrap();
+    let board_id = board_target.board;
+    let copper_ids: Vec<Uuid> = app
+        .session
+        .project()
+        .unwrap()
+        .board_view(board_target)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .filter(|layer| layer.purpose == LayerPurpose::Copper)
+        .map(|layer| layer.id)
+        .collect();
+    let area_id = Uuid::from_u128(88);
+    let region = json!({"id":area_id,"name":"ViaArea","layers":copper_ids,"containment":"center",
+        "outline":{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":2_000_000,"y_nm":2_000_000}},"clearance_nm":300_000});
+    app.run(
+        pcbcraft_engine::SET_RULES,
+        &json!({"board":board_id,"rules":pcbcraft_engine::board::rules::Values::default(),"rule_areas":[region],"expected_revision":app.session.revision()}),
+    );
+    app.run(
+        layers::SET_VIAS,
+        &json!({"project":project_id,"board":board_id,"kind":"net","owner":net_id,"vias":["buried"],"expected_revision":app.session.revision()}),
+    );
+    app.run(
+        layers::SET_VIAS,
+        &json!({"project":project_id,"board":board_id,"kind":"region","owner":area_id,"vias":["microvia"],"expected_revision":app.session.revision()}),
+    );
+    assert!(app.message.is_none());
+    app.begin_net_rules();
+    h.run();
+
+    let mut headless = pcbcraft_mcp::Headless::with_project(h.state().session.snapshot().unwrap());
+    let mcp_board = headless
+        .call("engine.execute", json!({"command":layers::INSPECT_VIAS,"params":{"project":project_id,"board":board_id,"net":net_id},"inspect":false}))
+        .unwrap();
+    assert_eq!(mcp_board["allowed_vias"], json!([]));
+    assert_eq!(mcp_board["conflict"], true);
+    assert_eq!(mcp_board["evaluation"], "not_evaluated");
+    assert!(h.query_by_label("Conflicting via types").is_some());
+    assert!(h.query_by_label(&format!("Board net {net_id}: buried")).is_some());
+    assert!(h.query_by_label(&format!("Board region {area_id}: microvia · conditional")).is_some());
+
+    // Idle frames reuse the cached via_report until the captured project refreshes.
+    {
+        let Dialog::Rules(edit) = &mut h.state_mut().dialog else { panic!("Rules is open") };
+        let report = edit.via_report.as_mut().unwrap().as_mut().unwrap();
+        report["conflict"] = json!(false);
+        report["allowed_vias"] = json!(["stored"]);
+    }
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.query_by_label("Net and classes (before regions): stored").is_some());
+    let project = h.state().session.snapshot().unwrap();
+    let Dialog::Rules(edit) = &mut h.state_mut().dialog else { panic!("Rules is open") };
+    let source = edit.source();
+    edit.context_after_owned_command(source, project);
+    h.run();
+    assert!(h.query_by_label("Conflicting via types").is_some());
+}

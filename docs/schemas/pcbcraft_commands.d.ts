@@ -5822,6 +5822,12 @@ export interface CommandSignatures {
     "project": string;
     "regions"?: Array<string>;
   }): unknown;
+  "rules.inspect_vias"(options: {
+    "board"?: string;
+    "net"?: string;
+    "project": string;
+    "regions"?: Array<string>;
+  }): unknown;
   "rules.kinds"(options: Record<string, never>): unknown;
   "rules.preview_set_import"(options: {
     "apply_looser_limits"?: boolean;
@@ -5845,6 +5851,14 @@ export interface CommandSignatures {
     "logical_layers"?: Array<string>;
     "owner": string;
     "project": string;
+  }): unknown;
+  "rules.set_vias"(options: {
+    "board"?: string;
+    "expected_revision": number;
+    "kind": ("net" | "net_class" | "region");
+    "owner": string;
+    "project": string;
+    "vias": Array<("through" | "blind" | "buried" | "microvia")>;
   }): unknown;
   "rules.update"(options: {
     "definition": {

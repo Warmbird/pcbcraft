@@ -38,6 +38,9 @@ text conflict. This command matches objects by their saved numbers, gives collid
 - [Allowed routing layers](../pcb/design-rules.md#allowed-routing-layers), matched by owner kind
   and ID, plus board for regions. Mapping a net or class to copper edits its existing policy.
   If one copy clears that policy and the other maps it, the merge reports a conflict.
+- [Allowed via types](../pcb/design-rules.md#allowed-via-types), matched by scope (project-wide or
+  board), owner kind and ID. Project-wide and board-specific policies for the same net or class
+  merge independently; two different edits to the same scope and owner are a conflict.
 - Different fields of one part, symbol or footprint: one person changes the value, another moves the
   footprint. A position with its rotation and side counts as one field.
 - [Review comments](../review-comments.md), each matched by its ID. Replies that both copies wrote to
