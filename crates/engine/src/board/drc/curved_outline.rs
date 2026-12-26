@@ -550,27 +550,26 @@ fn contour_material(points: &[Point]) -> Result<Regions, String> {
 /// # Errors
 /// Refuses a contour that needs more points than remain in `budget`.
 fn flatten(contour: &OutlineContour, budget: &mut usize, tolerance: i64) -> Result<Vec<Point>, String> {
-    let check = |_: usize, total: usize| if total > *budget { Err(too_many_points(tolerance)) } else { Ok(()) };
-    let (mut polygons, spent) = flatten_disjoint_checked(&[contour], tolerance, check, |_| Ok(()), std::convert::identity)?;
+    let check = |_: usize, total: usize, _: u64| if total > *budget { Err(too_many_points(tolerance)) } else { Ok(()) };
+    let (mut polygons, spent) = flatten_disjoint_checked(&[contour], tolerance, check, std::convert::identity)?;
     *budget -= spent;
     Ok(polygons.pop().unwrap_or_default())
 }
 
 /// Flatten one or more disjoint closed contours, refining arc chords that touch or cross
-/// another edge of the same contour, touch or cross a chord of another contour, or cause
-/// another disjoint contour's vertex to fall inside a flattened curved contour. Before
-/// appending each source edge's chords, `check` sees the old and new total subdivision
-/// counts across all contours for this pass. Any cross-contour containment scan charges
-/// `spend` before testing edges. The returned count includes subdivisions collapsed by
-/// rounding.
+/// another edge of the same contour, touch or cross another contour's chords or true arcs,
+/// or cause another disjoint contour's vertex to fall inside a flattened curved contour.
+/// Before appending each source edge's chords, `check` sees the old and new total
+/// subdivision counts across all contours for this pass (with `extra = 0`). Cross-contour
+/// arc and containment scans call `check(0, 0, steps)` before testing edges. The returned
+/// count includes subdivisions collapsed by rounding.
 ///
 /// # Errors
 /// Propagates the caller's budget refusal or an invalid or unresolvable outline.
 pub(in crate::board) fn flatten_disjoint_checked<E>(
     contours: &[&OutlineContour],
     tolerance: i64,
-    mut check: impl FnMut(usize, usize) -> Result<(), E>,
-    mut spend: impl FnMut(u64) -> Result<(), E>,
+    mut check: impl FnMut(usize, usize, u64) -> Result<(), E>,
     invalid: impl Fn(String) -> E,
 ) -> Result<(Vec<Vec<Point>>, usize), E> {
     // Even an accurate chord can cross a shallow notch's return or another outer contour.
@@ -590,7 +589,7 @@ pub(in crate::board) fn flatten_disjoint_checked<E>(
                     ContourEdge::Arc(arc) => (arc_chords(arc, tolerance, counts[index]).map_err(&invalid)?, arc.end),
                 };
                 counts[index] = inside.len() + 1;
-                check(spent, spent + counts[index])?;
+                check(spent, spent + counts[index], 0)?;
                 spent += counts[index];
                 for point in inside.into_iter().chain([end]) {
                     if start != point {
@@ -609,7 +608,7 @@ pub(in crate::board) fn flatten_disjoint_checked<E>(
         for ((segments, contour), refine) in all_segments.iter().zip(contours).zip(&mut refine) {
             mark_same_contour_crossings(segments, contour, refine).map_err(&invalid)?;
         }
-        mark_cross_contour_conflicts(contours, &all_segments, &all_bounds, &mut refine, &mut spend, &invalid)?;
+        mark_cross_contour_conflicts(contours, &all_segments, &all_bounds, &mut refine, &mut |steps| check(0, 0, steps), &invalid)?;
         let mut any = false;
         for (counts, refine) in counts.iter_mut().zip(&refine) {
             for (count, &split) in counts.iter_mut().zip(refine) {
@@ -696,18 +695,32 @@ fn mark_cross_contour_conflicts<E>(
             }
         }
     }
-    // Two disjoint contours whose flattened chords do not meet can still nest if one sits
-    // wholly inside the circular segment between a curved edge of the other and its chords.
+    // Two disjoint contours whose flattened chords do not meet can still overlap a facing
+    // true arc (when both are curved) or enclose a piece inside an arc's chord sagitta.
     spend((contours.len() as u64).saturating_mul(contours.len().saturating_sub(1) as u64))?;
-    for c1 in 0..contours.len() {
-        let Some(&(first_seg, _)) = all_segments[c1].first() else {
-            continue;
-        };
-        let vertex = first_seg.start();
+    for (c1, segments1) in all_segments.iter().enumerate() {
+        let vertex = segments1.first().map(|&(first_seg, _)| first_seg.start());
         for c2 in 0..contours.len() {
             if c1 == c2 || !contours[c2].curved {
                 continue;
             }
+            if contours[c1].curved && super::bounds_meet(all_bounds[c1], contours[c2].bounds) {
+                spend(contours[c2].edges.len() as u64)?;
+                let c2_arcs: Vec<ContourEdge> = contours[c2].edges.iter().copied().filter(|edge| matches!(edge, ContourEdge::Arc(_))).collect();
+                if !c2_arcs.is_empty() {
+                    spend((segments1.len() as u64).saturating_mul(c2_arcs.len() as u64))?;
+                    for &(segment, edge_index) in segments1 {
+                        if matches!(contours[c1].edges[edge_index], ContourEdge::Arc(_))
+                            && c2_arcs.iter().any(|&arc| super::contour_edges_meet(segment, arc))
+                        {
+                            refine[c1][edge_index] = true;
+                        }
+                    }
+                }
+            }
+            let Some(vertex) = vertex else {
+                continue;
+            };
             let b = all_bounds[c2];
             if vertex.x_nm < b[0] || vertex.x_nm > b[2] || vertex.y_nm < b[1] || vertex.y_nm > b[3] {
                 continue;

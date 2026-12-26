@@ -1384,3 +1384,35 @@ fn disjoint_outer_piece_wholly_inside_chord_sagitta_refines_arc() {
     let report = measure_command(&mut session, json!({"class_a":mains,"class_b":selv})).unwrap();
     assert_eq!(report["cut_outs_ignored"], 0, "{report}");
 }
+
+/// Facing outward-bowing and inward-bowing arcs on two disjoint outer pieces (chords 50 nm
+/// apart, true arcs 50 nm apart) refine the inward-bowing piece's chord so it cannot enter
+/// the other piece's true interior and falsely bridge copper across the air gap.
+#[test]
+fn facing_curved_disjoint_pieces_refine_chord_crossing_true_arc() {
+    let (mut session, mains, selv) = classified_pair([at(-10_000_000, 0), at(-14_000_000, 0), at(15_000_000, 0), at(20_000_000, 0)]);
+    let front = copper_layers(&session)[0];
+    let mains_pad = pad(&session, 0, "1");
+    // Mains track stays strictly inside Piece 0's true outward arc (x = +80 nm), reaching x = +65 nm.
+    apply(&mut session, ADD_TRACKS, json!({"layer":front,"width_nm":10_000,"points":[mains_pad, at(-5_000_000, 0), at(-4_935, 0)]}));
+    let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    // Piece 0: outward-bowing arc from (0, -100_000) to (0, 100_000) peaking at x = +80 nm (chord at x = 0).
+    let piece0 = [at(-20_000_000, -10_000_000), at(0, -10_000_000), at(0, -100_000), at(0, 100_000), at(0, 10_000_000), at(-20_000_000, 10_000_000)];
+    let arcs0 = json!([{"edge":2,"center":at(-62_500_000, 0),"direction":"clockwise"}]);
+    // Piece 1: inward-bowing arc from (50, 100_000) to (50, -100_000) bowing right to x = +130 nm (chord at x = +50 nm).
+    let piece1 =
+        [at(50, 10_000_000), at(50, 100_000), at(50, -100_000), at(50, -10_000_000), at(25_000_000, -10_000_000), at(25_000_000, 10_000_000)];
+    let arcs1 = json!([{"edge":1,"center":at(-62_499_950, 0),"direction":"counterclockwise"}]);
+    apply(&mut session, ADD_DRAWING, json!({"layer":layer,"closed":true,"points":piece0,"arcs":arcs0}));
+    apply(&mut session, ADD_DRAWING, json!({"layer":layer,"closed":true,"points":piece1,"arcs":arcs1}));
+
+    let (boards, cut_outs) = surfaces(view(&session), &mut budget()).unwrap();
+    assert_eq!(boards.len(), 2);
+    assert_eq!(cut_outs, 0);
+    assert!(!boards[1].contains((65.0, 0.0), &mut budget()).unwrap());
+    let limits = json!([{"class_a":mains,"class_b":selv,"required_creepage_nm":4_000_000}]);
+    let report = measure_command(&mut session, json!({"layer":front,"limits":limits})).unwrap();
+    assert_eq!(report["cut_outs_ignored"], 0, "{report}");
+    assert_eq!(report["pairs"][0]["faces"][0]["state"], "no_surface_path", "{report}");
+    assert_eq!(report["findings"], json!([]), "{report}");
+}

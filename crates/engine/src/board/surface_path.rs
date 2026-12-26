@@ -1177,8 +1177,7 @@ fn surfaces(view: BoardView<'_>, budget: &mut Budget) -> Result<(Vec<Surface>, u
     let (flattened, _) = flatten_disjoint_checked(
         &outer_contours,
         OUTLINE_TOLERANCE_NM as i64,
-        |old, new| budget.spend(work(new) - work(old)),
-        |steps| budget.spend(steps),
+        |old, new, extra| budget.spend((work(new) - work(old)).saturating_add(extra)),
         CommandError::Unavailable,
     )?;
     let outer: Vec<Surface> = flattened.into_iter().filter_map(|points| Surface::new(points.into_iter().map(xy).collect())).collect();
