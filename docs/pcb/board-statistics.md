@@ -57,9 +57,10 @@ courtyard area, using its fabrication body outline only when it has no
 courtyard. Closed outlines of one part are combined before measuring, ignoring
 stroke width and height. Overlap **between** parts still counts toward both,
 so `board_percent` (100 times the sum divided by board material area) can exceed
-100%. A missing or unmeasurable outline names the placement and leaves that
-side's area and percentage unavailable, not a partial sum. Without a usable
-board outline only the percentage needs the board area.
+100%. A missing, degenerate or self-intersecting outline names the placement
+and leaves that side's area and percentage unavailable, not a partial sum.
+Without a usable board outline, part area can still be reported but the
+percentage is unavailable.
 
 The `test_points` on each side count marked pads and vias by **test face**, not
 placement side. A point marked for both processes on a face counts once there;
@@ -80,13 +81,16 @@ the net class ID and name, the effective preferred routing width in
 `track_width_nm`, a `count` and the `connections`. Each connection gives the
 accepted net index and name, both component/terminal addresses and their
 footprint/pad addresses. CSV lists the net and terminal pairs in **Objects**.
+The table and CSV append the class ID in brackets to distinguish classes with
+the same name. **Unclassified** without an ID means no assigned class.
 
 A net in several classes appears under each, using the width resolved across
 all its classes. Do not sum those classes for a board total. Conflicting
 preferences leave the width unavailable but keep the connections visible.
 Unclassified nets use the board width. With no opens the list is `[]` and the
-table shows zero. Missing accepted connectivity on a populated board gives a
-reason instead of zero.
+table shows zero. If design checks cannot use the board geometry, or a
+populated board lacks accepted connectivity, the report gives the reason
+instead of an open count.
 
 ## Smallest features
 

@@ -126,6 +126,9 @@ fn outline_region(shape: &Graphic) -> Result<Regions, String> {
     if points.first() == points.last() {
         points.pop();
     }
+    if !crate::board::geometry::polygon::simple(&points) {
+        return Err("outline is degenerate or self-intersecting".into());
+    }
     Regions::polygon(&points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string())
 }
 
@@ -260,13 +263,13 @@ fn unrouted(view: BoardView<'_>) -> Result<Vec<Unrouted>, String> {
 }
 
 impl Layout {
-    pub(super) fn derive(view: BoardView<'_>, board: &Figure<f64>) -> Self {
+    pub(super) fn derive(view: BoardView<'_>, board: &Figure<f64>, connectivity: Result<(), String>) -> Self {
         let [front_density, back_density] = densities(view, board);
         Self {
             front_density,
             back_density,
             vias_by_span: Figure::from_result(via_pairs(view).map(Some)),
-            unrouted_by_class: Figure::from_result(unrouted(view).map(Some)),
+            unrouted_by_class: Figure::from_result(connectivity.and_then(|()| unrouted(view)).map(Some)),
         }
     }
 
@@ -308,7 +311,9 @@ impl Layout {
             Some([]) => add("unrouted".into(), "Unrouted", "Unrouted connections".into(), Quantity::Count(0), Vec::new()),
             Some(groups) => {
                 for (index, group) in groups.iter().enumerate() {
+                    // Class names are not unique, and even "Unclassified" is a legal name.
                     let class = group.class_name.as_deref().unwrap_or("Unclassified");
+                    let identity = group.class.map_or_else(String::new, |id| format!(" [{id}]"));
                     let width = match group.track_width_nm.value {
                         Some(nm) => format!("{} mm", crate::board::fabrication::mm(nm, 6)),
                         None => format!("width unavailable: {}", group.track_width_nm.unavailable.as_deref().unwrap_or_default()),
@@ -316,7 +321,7 @@ impl Layout {
                     add(
                         format!("unrouted_{index}"),
                         "Unrouted",
-                        format!("Unrouted: {class} at {width}"),
+                        format!("Unrouted: {class} at {width}{identity}"),
                         Quantity::Count(group.count),
                         group.connections.iter().map(Connection::label).collect(),
                     );
