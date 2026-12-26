@@ -221,13 +221,13 @@ impl<'a> Context<'a> {
     }
 }
 
+struct PolicyTargets {
+    targets: BTreeSet<(Kind, Uuid)>,
+    inherited: BTreeSet<Uuid>,
+}
+
 impl Project {
-    fn resolve_policy_targets(
-        &self,
-        context: &Context<'_>,
-        net: Option<Uuid>,
-        regions: &[Uuid],
-    ) -> Result<(BTreeSet<(Kind, Uuid)>, BTreeSet<Uuid>), CommandError> {
+    fn resolve_policy_targets(&self, context: &Context<'_>, net: Option<Uuid>, regions: &[Uuid]) -> Result<PolicyTargets, CommandError> {
         let mut targets = BTreeSet::new();
         let mut inherited = BTreeSet::new();
         if let Some(net) = net {
@@ -255,14 +255,14 @@ impl Project {
                 targets.insert((Kind::Region, region));
             }
         }
-        Ok((targets, inherited))
+        Ok(PolicyTargets { targets, inherited })
     }
 
     /// Inspect routing layer policies for an optional board, persistent net, and rule areas.
     /// Shared by engine/MCP `rules.inspect_layers` and the Rules editor UI.
     pub fn inspect_routing_layers(&self, board: Option<Uuid>, net: Option<Uuid>, regions: &[Uuid]) -> Result<Value, CommandError> {
         let context = Context::for_board(self, board)?;
-        let (targets, inherited) = self.resolve_policy_targets(&context, net, regions)?;
+        let PolicyTargets { targets, inherited } = self.resolve_policy_targets(&context, net, regions)?;
         let rows = self.routing_layers.iter().filter(|p| p.board == context.board || p.board.is_none());
         let endpoints = self.routing_endpoints(rows.clone().filter(|p| p.kind == Kind::Net).map(|p| p.owner))?;
         let mut allowed = context.copper.clone();
@@ -314,7 +314,7 @@ impl Project {
     /// Shared by engine/MCP `rules.inspect_vias` and the Rules editor UI.
     pub fn inspect_routing_vias(&self, board: Option<Uuid>, net: Option<Uuid>, regions: &[Uuid]) -> Result<Value, CommandError> {
         let context = Context::for_board(self, board)?;
-        let (targets, inherited) = self.resolve_policy_targets(&context, net, regions)?;
+        let PolicyTargets { targets, inherited } = self.resolve_policy_targets(&context, net, regions)?;
         let rows = self.routing_vias.iter().filter(|p| p.board.is_none() || p.board == context.board);
         let endpoints = self.routing_endpoints(rows.clone().filter(|p| p.kind == Kind::Net).map(|p| p.owner))?;
         let mut vias = BTreeSet::from(VIA_TYPES);
