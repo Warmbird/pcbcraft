@@ -87,8 +87,10 @@ fn unrouted_row_lists_the_same_endpoints_as_the_command() {
     click_tab(&mut h, "Analyze");
     click(&mut h, crate::board_statistics::DESCRIPTION);
     scroll_to(&mut h, "Front parts: 2");
-    scroll_to(&mut h, "Unrouted: Unclassified");
-    h.get_by_label_contains("Unrouted: Unclassified").click();
+    // Include the count to select the accessible row, not its first cell.
+    let group = "Unrouted: Unclassified at 0.250000 mm: 1";
+    scroll_to(&mut h, group);
+    h.get_by_label_contains(group).click();
     h.run();
     for end in terminals {
         let label = format!("component-{}:{}", end["component"], end["terminal"].as_str().unwrap());
