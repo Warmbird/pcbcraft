@@ -1,6 +1,6 @@
 [workspace]
 members = ["snapshot"]
-exclude = ["vendor/malachite-bigint", "vendor/rustpython-common"]
+exclude = ["vendor/malachite-bigint", "vendor/rustpython-common", "vendor/rustpython-derive-impl"]
 resolver = "3"
 
 [package]
@@ -34,6 +34,8 @@ wit-bindgen = { version = "=0.57.1", default-features = false, features = ["macr
 [patch.crates-io]
 malachite-bigint = { path = "vendor/malachite-bigint" }
 rustpython-common = { path = "vendor/rustpython-common" }
+# Sort macro output before rustc sees it; see the build-only patch's PATCH.md.
+rustpython-derive-impl = { path = "vendor/rustpython-derive-impl" }
 
 [profile.release]
 opt-level = "s"

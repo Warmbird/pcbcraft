@@ -17,7 +17,7 @@ cargo test --locked -p pcbcraft-mcp --features plugins --lib bundled_python_uses
 cargo build --locked -p pcbcraft --features plugins
 ```
 
-`build.py` always runs Wizer and validates the wrapped component before writing `plugin.wasm`. With `--verify` it also compares two clean builds and injects forbidden entropy and host calls into separate negative controls. Plain and snapshot cores run the same expression twice each in fresh instances. `hash('x')` must match RustPython's `HashSecret::new(42).hash_str("x")` on wasm32; both dict and set iterate the probe's `z, x, y` in that order. The build uses a fixed hash seed, not random data. No WASI is linked, and both Craft imports trap during snapshotting. The guest-only compiler wrapper normalizes RustPython's build timestamp strings. The app links neither the wrapper nor Wizer.
+`build.py` always runs Wizer and validates the wrapped component before writing `plugin.wasm`. With `--verify` it also compares two clean builds and injects forbidden entropy and host calls into separate negative controls. Plain and snapshot cores run the same expression twice each in fresh instances. `hash('x')` must match RustPython's `HashSecret::new(42).hash_str("x")` on wasm32; both dict and set iterate the probe's `z, x, y` in that order. The build uses a fixed hash seed, not random data. No WASI is linked, and both Craft imports trap during snapshotting. The guest-only compiler wrapper normalizes RustPython's build timestamp strings. A [build-only derive patch](vendor/rustpython-derive-impl/PATCH.md) orders macro-generated property registrations and frozen modules. The app links neither the wrapper nor Wizer.
 
 ## Runtime limits
 

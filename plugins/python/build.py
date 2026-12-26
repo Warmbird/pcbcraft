@@ -31,17 +31,28 @@ def build(verify):
     out = TARGET / 'verified'
     with tempfile.TemporaryDirectory(dir=TARGET) as temp:
         first = Path(temp) / 'a' if verify else TARGET
-        subprocess.run([tool, guest(first), out], check=True)
+        module = guest(first)
+        subprocess.run([tool, module, out], check=True)
         for name in ['plain.wasm', 'snapshot.core.wasm', 'plugin.wasm']:
             data = (out / name).read_bytes()
             print(name, 'bytes', len(data), 'gzip', len(gzip.compress(data, mtime=0)),
                   'sha256', hashlib.sha256(data).hexdigest(), flush=True)
         if verify:
             second = Path(temp) / 'b'
-            subprocess.run([tool, guest(second), second], check=True)
-            for name in ['snapshot.core.wasm', 'plugin.wasm']:
-                if (out / name).read_bytes() != (second / name).read_bytes():
-                    raise RuntimeError(f'clean builds differ: {name}')
+            other = guest(second)
+            subprocess.run([tool, other, second], check=True)
+            differences = []
+            for a, b in [(module, other), (out / 'snapshot.core.wasm', second / 'snapshot.core.wasm'),
+                         (out / 'plugin.wasm', second / 'plugin.wasm')]:
+                left, right = a.read_bytes(), b.read_bytes()
+                if left != right:
+                    offset = next((i for i, (x, y) in enumerate(zip(left, right)) if x != y), min(len(left), len(right)))
+                    print(a.name, 'first mismatch at', offset, 'lengths', len(left), len(right), flush=True)
+                    for label, data in [('a', left), ('b', right)]:
+                        (out / f'{label}-{a.name}').write_bytes(data)
+                    differences.append(a.name)
+            if differences:
+                raise RuntimeError(f'clean builds differ: {differences}; see {out}')
             print('byte-identical clean snapshots and components', flush=True)
             for feature, cause in [('probe-entropy', 'unreachable'), ('probe-host', 'unknown imported function')]:
                 core = guest(second, '--features', feature)

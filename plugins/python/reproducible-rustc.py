@@ -8,5 +8,5 @@ import sys
 if os.environ.get('CARGO_PKG_NAME') == 'rustpython-vm' and 'RUSTPYTHON_BUILD_INFO' in os.environ:
     os.environ.update(RUSTPYTHON_BUILD_INFO='RustPython 0.6.0 (PCBcraft)',
                       RUSTPYTHON_VERSION_LEFT='3.14.0.alpha (RustPython 0.6.0, PCBcraft)',
-                      RUSTPYTHON_GIT_HASH='', RUSTPYTHON_GIT_IDENTIFIER='0.6.0')
+                      RUSTPYTHON_GIT_HASH='', RUSTPYTHON_GIT_IDENTIFIER='0.6.0', RUSTPYTHON_GIT_TIMESTAMP='0')
 os.execvp(sys.argv[1], sys.argv[1:])
