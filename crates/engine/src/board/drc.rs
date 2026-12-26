@@ -551,10 +551,17 @@ impl Findings {
             return;
         }
         let retained = self.page.retained();
-        if self.listed.len() < retained || self.listed.last_key_value().is_some_and(|(last, _)| key < *last) {
+        if self.listed.len() + self.copper.len() < retained
+            || self.listed.last_key_value().is_some_and(|(last, _)| key < *last)
+            || self.copper.last().is_some_and(|(_, tail, _)| key.0 < tail.kind)
+        {
             self.listed.insert(key, violation);
-            if self.listed.len() > retained {
-                self.listed.pop_last();
+            if self.listed.len() + self.copper.len() > retained {
+                if self.copper.last().is_some_and(|(_, tail, _)| self.listed.last_key_value().is_none_or(|(last, _)| tail.kind > last.0)) {
+                    self.copper.pop();
+                } else {
+                    self.listed.pop_last();
+                }
             }
         }
     }

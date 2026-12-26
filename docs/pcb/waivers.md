@@ -15,7 +15,7 @@ each, and waivers are [saved with the board](../formats/native-project-storage.m
 ## When a waiver stops applying
 
 A waiver accepts the finding as it was: its kind, the objects it names, the measured value and the
-limit, and for thermal spokes the zone layer. The waiver moves to **Stale waivers** when it no
+limit, and for thermal spokes, connection widths and copper slivers the copper layer. The waiver moves to **Stale waivers** when it no
 longer covers a finding. A finding that is still on the board then counts again; one that is gone
 leaves only the stale waiver, with the status `resolved` or `object_missing`:
 
@@ -73,8 +73,8 @@ Rules, areas and electrical rule check findings cannot be waived.
 lists them in `waived`, with the `waiver` UUID, the `reason` and the `finding`, and lists stale
 waivers in `stale_waivers` with their `status`. Both are omitted when empty. Findings that compare a
 value with a limit have a `measure` with `value` and `limit` in nanometres, or numbers of spokes for
-`thermal_spokes`. A `parallel_run` measure also has the `gap_limit`, a `thermal_spokes` measure
-the zone `layer`, and an `edge_clearance` measure `crosses: true` when the copper crosses the Board
+`thermal_spokes`. A `parallel_run` measure also has the `gap_limit`, a `thermal_spokes`,
+`connection_width` or `copper_sliver` measure the copper `layer`, and an `edge_clearance` measure `crosses: true` when the copper crosses the Board
 Outline. Touching the outline and crossing it both measure zero, so a waiver for contact does not
 accept a crossing.
 

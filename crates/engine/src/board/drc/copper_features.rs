@@ -82,6 +82,8 @@ struct Piece {
     bounds: [f64; 4],
     /// Contact group including direct pad-to-pad joins, before the layer-local union.
     item_island: Option<usize>,
+    /// Placed net-tie group for pads whose direct contact is omitted from `geometry.members`.
+    tie_group: Option<usize>,
 }
 
 /// Converted planar geometry of one member in the active cluster.
@@ -237,7 +239,9 @@ async fn scan(
         yield_unit().await;
         for &node in nodes {
             yield_unit().await;
-            groups_by_item[node] = group;
+            if let Some(slot) = groups_by_item.get_mut(node) {
+                *slot = group;
+            }
         }
     }
     for layer in view.layers() {
@@ -252,7 +256,13 @@ async fn scan(
         for (idx, item) in geometry.items.iter().enumerate() {
             yield_unit().await;
             if !item.mechanical && item.layers.contains(&layer.id) {
-                pieces.push(Piece { source: PieceSource::Item(idx), bounds: item.contour.bounds(), item_island: Some(groups_by_item[idx]) });
+                let tie_group = geometry.net_tie_group(&item.name).map(|(group, _)| group);
+                pieces.push(Piece {
+                    source: PieceSource::Item(idx),
+                    bounds: item.contour.bounds(),
+                    item_island: Some(groups_by_item[idx]),
+                    tie_group,
+                });
             }
         }
         if let Some(fill) = fill {
@@ -264,7 +274,12 @@ async fn scan(
                 for (island_idx, island) in z.islands.iter().enumerate() {
                     yield_unit().await;
                     if let Some(bounds) = island.region.bounds_nm() {
-                        pieces.push(Piece { source: PieceSource::ZoneIsland { zone_id: z.id, zone_idx, island_idx }, bounds, item_island: None });
+                        pieces.push(Piece {
+                            source: PieceSource::ZoneIsland { zone_id: z.id, zone_idx, island_idx },
+                            bounds,
+                            item_island: None,
+                            tie_group: None,
+                        });
                     }
                 }
             }
@@ -272,7 +287,7 @@ async fn scan(
         for (i, tie) in ties.iter().enumerate() {
             yield_unit().await;
             if tie.layer == layer.id {
-                pieces.push(Piece { source: PieceSource::NetTie(i), bounds: tie.bounds, item_island: None });
+                pieces.push(Piece { source: PieceSource::NetTie(i), bounds: tie.bounds, item_island: None, tie_group: None });
             }
         }
         let mut groups = clusters(pieces, fill).await;
@@ -370,7 +385,7 @@ thread_local! {
 #[cfg(test)]
 #[test]
 fn dense_overlap_visits_at_most_one_pair_per_poll() {
-    let pieces = (0..65).map(|i| Piece { source: PieceSource::Item(i), bounds: [0., 0., 10., 10.], item_island: Some(0) }).collect();
+    let pieces = (0..65).map(|i| Piece { source: PieceSource::Item(i), bounds: [0., 0., 10., 10.], item_island: Some(0), tie_group: None }).collect();
     let mut task = std::pin::pin!(clusters(pieces, None));
     let mut cx = Context::from_waker(Waker::noop());
     PAIR_VISITS.set(0);
@@ -538,6 +553,15 @@ async fn inspect_island(
                         publish(found, width_finding(Kind::ConnectionWidth, layer, width, limit, at, items)).await;
                     }
                 }
+                for (width, mid) in grazing_necks(island, &result, limit).await {
+                    yield_unit().await;
+                    if is_duplicate_neck(None, mid, &markers, &reported_regions).await {
+                        continue;
+                    }
+                    markers.push(mid);
+                    let items = items_at(mid, members).await;
+                    publish(found, width_finding(Kind::ConnectionWidth, layer, width, limit, point_round(mid), items)).await;
+                }
                 while result.diff.pop().is_some() {
                     yield_unit().await;
                 }
@@ -585,7 +609,7 @@ async fn grazing_necks(island: &Regions, result: &OpenedIsland, limit: i64) -> V
             cores.push((core, bounds));
         }
     }
-    let reach = result.radius + WIDTH_TOL_NM;
+    let reach = result.radius + 1.0;
     let mut contacts = BTreeMap::<(usize, usize), Vec<[f64; 2]>>::new();
     for boundary in &boundaries {
         yield_unit().await;
@@ -612,6 +636,7 @@ async fn grazing_necks(island: &Regions, result: &OpenedIsland, limit: i64) -> V
     release_boundaries(boundaries).await;
     while let Some(((left, right), vertices)) = contacts.pop_first() {
         yield_unit().await;
+        let mut pair_necks: Vec<(f64, [f64; 2])> = Vec::new();
         for (i, &a) in vertices.iter().enumerate() {
             yield_unit().await;
             for &b in &vertices[i + 1..] {
@@ -622,8 +647,9 @@ async fn grazing_necks(island: &Regions, result: &OpenedIsland, limit: i64) -> V
                 }
                 let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
                 // Reject chords through air, across corners, or between unrelated
-                // contacts of the same pair. The diameter disk must fit in copper
-                // and the midpoint must lie in both regrown bodies.
+                // contacts of the same pair. The diameter disk must fit in copper,
+                // the midpoint must lie in both regrown bodies, and the two cores
+                // must sit on opposite sides of the chord.
                 if !island.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| -m + WIDTH_TOL_NM >= width * 0.5) {
                     continue;
                 }
@@ -632,10 +658,44 @@ async fn grazing_necks(island: &Regions, result: &OpenedIsland, limit: i64) -> V
                     continue;
                 }
                 yield_unit().await;
-                if cores[right].0.signed_point_margin_nm(mid).ok().flatten().is_some_and(|d| d <= reach) {
-                    necks.push((width, mid));
+                if !cores[right].0.signed_point_margin_nm(mid).ok().flatten().is_some_and(|d| d <= reach) {
+                    continue;
+                }
+                let normal = [-(b[1] - a[1]) / width, (b[0] - a[0]) / width];
+                let step = (width * 0.05).min(100.0);
+                let pos = [mid[0] + normal[0] * step, mid[1] + normal[1] * step];
+                let neg = [mid[0] - normal[0] * step, mid[1] - normal[1] * step];
+                yield_unit().await;
+                let Some(left_pos) = cores[left].0.signed_point_margin_nm(pos).ok().flatten() else { continue };
+                yield_unit().await;
+                let Some(left_neg) = cores[left].0.signed_point_margin_nm(neg).ok().flatten() else { continue };
+                yield_unit().await;
+                let Some(right_pos) = cores[right].0.signed_point_margin_nm(pos).ok().flatten() else { continue };
+                yield_unit().await;
+                let Some(right_neg) = cores[right].0.signed_point_margin_nm(neg).ok().flatten() else { continue };
+                if (left_pos - left_neg) * (right_pos - right_neg) >= -1e-6 {
+                    continue;
+                }
+                pair_necks.push((width, mid));
+            }
+        }
+        pair_necks.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1[0].total_cmp(&y.1[0])).then_with(|| x.1[1].total_cmp(&y.1[1])));
+        let mut kept: Vec<(f64, [f64; 2])> = Vec::new();
+        for (width, mid) in pair_necks {
+            yield_unit().await;
+            let mut duplicate = false;
+            for &(kw, kmid) in &kept {
+                yield_unit().await;
+                if dist(mid, kmid) <= (width + kw) * 0.5 + CONTACT_TOL_NM {
+                    duplicate = true;
+                    break;
                 }
             }
+            if duplicate {
+                continue;
+            }
+            kept.push((width, mid));
+            necks.push((width, mid));
         }
     }
     while cores.pop().is_some() {
@@ -1232,7 +1292,7 @@ fn publishing_many_items_streams_names_and_preserves_pages() {
                 message: format!("narrow {}", input.len()),
                 clearance: None,
                 nets: Vec::new(),
-                measure: Some(Measure::new(100_000.0, 150_000)),
+                measure: Some(Measure { layer: Some(Uuid::from_u128(1)), ..Measure::new(100_000.0, 150_000) }),
             };
             expected.push(v.clone());
             input.push(v);
@@ -1356,7 +1416,7 @@ async fn points_bounds(points: &[[i64; 2]]) -> Option<[f64; 4]> {
 /// Whether two spatially overlapping pieces on one copper layer can physically touch.
 async fn pieces_may_connect(a: &Piece, b: &Piece, fill: Option<&Fill>) -> bool {
     match (&a.source, &b.source) {
-        (PieceSource::Item(_), PieceSource::Item(_)) => a.item_island == b.item_island,
+        (PieceSource::Item(_), PieceSource::Item(_)) => a.item_island == b.item_island || (a.tie_group.is_some() && a.tie_group == b.tie_group),
         (PieceSource::Item(item_idx), PieceSource::ZoneIsland { zone_idx, island_idx, .. })
         | (PieceSource::ZoneIsland { zone_idx, island_idx, .. }, PieceSource::Item(item_idx)) => {
             let Some(island) = fill.and_then(|f| f.zones.get(*zone_idx)).and_then(|z| z.islands.get(*island_idx)) else { return false };

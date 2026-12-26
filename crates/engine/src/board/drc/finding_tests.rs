@@ -406,6 +406,9 @@ fn every_kind_has_a_valid_serialized_fixture() {
                         assert_eq!(json!(effective)[id], m.limit);
                     }
                 }
+                Kind::ConnectionWidth | Kind::CopperSliver => {
+                    assert!(row["measure"]["layer"].is_string());
+                }
                 Kind::ThermalSpokes => {
                     assert_eq!(row["measure"]["value"], 1);
                     assert_eq!(row["measure"]["limit"], 2);
