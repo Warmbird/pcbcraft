@@ -166,12 +166,12 @@ impl BoardView<'_> {
     /// copper islands: K-1 edges for K unjoined islands, none once copper joins every terminal.
     /// Unplaced or unmapped terminals are reported separately, without phantom endpoints.
     pub fn ratsnest(self) -> Result<Ratsnest, String> {
-        self.ratsnest_for_check(self.ratsnest_ready_fill().as_deref())
+        self.ratsnest_for_check(self.ratsnest_ready_fill().as_ref().map(|fill| &fill.copper))
     }
 
-    /// Use the exact pour prepared for a check. A failed or suppressed fill contributes no
-    /// material, even if another worker publishes a new fill while contacts are being built.
-    pub(super) fn ratsnest_for_check(self, fill: Option<&super::fill::Fill>) -> Result<Ratsnest, String> {
+    /// Use the captured pour or the checker's prepared direct contacts, never a newer fill.
+    /// A pads-only board starts from empty islands even after an explicit zero-zone refill.
+    pub(super) fn ratsnest_for_check(self, prepared: Option<&super::track::Copper>) -> Result<Ratsnest, String> {
         self.require_no_teardrops()?;
         if !self.has_accepted_connectivity() {
             return Err("board has no accepted connectivity".into());
@@ -179,8 +179,8 @@ impl BoardView<'_> {
         if !self.ratsnest_uses_copper() {
             return self.ratsnest_with_copper(&super::track::Copper::default());
         }
-        match fill {
-            Some(fill) => self.ratsnest_with_copper(&fill.copper),
+        match prepared {
+            Some(copper) => self.ratsnest_with_copper(copper),
             None => self.ratsnest_with_copper(&self.copper_without_zones()?),
         }
     }

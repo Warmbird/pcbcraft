@@ -214,7 +214,7 @@ fn unrouted(view: BoardView<'_>, fill: Option<&Fill>) -> Result<Vec<Unrouted>, S
     if project.board.footprints().is_empty() {
         return Ok(Vec::new());
     }
-    let lines = view.ratsnest_for_check(fill)?.lines;
+    let lines = view.ratsnest_for_check(fill.map(|fill| &fill.copper))?.lines;
     if lines.is_empty() {
         return Ok(Vec::new());
     }

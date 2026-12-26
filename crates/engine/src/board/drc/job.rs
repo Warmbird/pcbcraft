@@ -378,7 +378,7 @@ impl CheckJob {
             }
             6 => {
                 let copper = self.zone_fill.as_ref().map_or(&self.copper, |fill| &fill.copper);
-                super::push_unrouted(view, view.ratsnest_with_copper(copper), &mut self.found);
+                super::push_unrouted(view, view.ratsnest_for_check(Some(copper)), &mut self.found);
             }
             7 => {
                 if let Some(g) = &self.geometry {

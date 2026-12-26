@@ -87,7 +87,8 @@ the same name. **Unclassified** without an ID means no assigned class.
 Like a design check, the report calculates enabled copper pours if needed
 before listing connections. A failed pour or **Remove pours** leaves only
 contacts between pads, tracks, arcs and vias. Reading the report does not
-turn pours back on.
+turn pours back on. On a board with no tracks, arcs, vias or zones, overlapping
+pads alone do not clear an airwire, even after an explicit refill.
 
 A net in several classes appears under each, using the width resolved across
 all its classes. Do not sum those classes for a board total. Conflicting
