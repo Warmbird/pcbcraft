@@ -2223,6 +2223,49 @@ fn matching_group_report_shares_live_and_headless_reports() {
     assert!(!padless["reasons"].as_array().unwrap().is_empty());
 }
 
+/// Compare the reports with inspection suppressed. Start both editors from one saved branch so
+/// update, apply, inspect and remove agree even on identity; only create allocates fresh UUIDs.
+#[test]
+fn net_branches_share_live_and_headless_edits() {
+    use pcbcraft_engine::board::net_branches::{APPLY, CREATE, INSPECT, REMOVE, UPDATE};
+    let RoutedPair { project, source, load, target, .. } = routed_pair();
+    let mut session = Session::default();
+    session.open_snapshot(project.clone());
+    let mut editor = OpenEditor { session, blocked: false };
+    let mut headless = Headless::with_project(project);
+    let mut fields = json!({"net":target["net"],"pads":[source,load],"name":"Trunk","current_a":"3"});
+    let run = |editor: &mut OpenEditor, headless: &mut Headless, command: &str, mut params: Value| {
+        if command != INSPECT {
+            params["expected_revision"] = json!(editor.session.revision());
+        }
+        let request = json!({"command":command,"inspect":false,"params":params});
+        let live = call_editor(editor, &json!({"method":"engine.execute","params":request})).unwrap();
+        let mut other = headless.call("engine.execute", request).unwrap();
+        if command == CREATE {
+            assert_eq!(other["id"], other["net_branch"]["id"]);
+            other["id"] = live["id"].clone();
+            other["net_branch"]["id"] = live["id"].clone();
+        }
+        assert_eq!(other, live);
+        live
+    };
+    let created = run(&mut editor, &mut headless, CREATE, fields.clone());
+    fields["id"] = created["id"].clone();
+    let snapshot = editor.session.snapshot().unwrap();
+    headless = Headless::with_project(snapshot.clone());
+    let mut session = Session::default();
+    session.open_snapshot(snapshot);
+    editor.session = session;
+    fields["name"] = json!("Sense");
+    assert_eq!(run(&mut editor, &mut headless, UPDATE, fields.clone())["net_branch"]["revision"], 2);
+    fields["op"] = json!("update");
+    fields["current_a"] = json!("1");
+    assert_eq!(run(&mut editor, &mut headless, APPLY, json!({"operations":[fields]}))["operations"][0]["revision"], 3);
+    assert_eq!(run(&mut editor, &mut headless, INSPECT, json!({}))["net_branches"][0]["health"], "active");
+    run(&mut editor, &mut headless, REMOVE, json!({"id":created["id"]}));
+    assert_eq!(run(&mut editor, &mut headless, INSPECT, json!({}))["net_branches"], json!([]));
+}
+
 /// The signal-path measurement is one engine command on both hosts: live and
 /// headless MCP list it with its required pads and return the same report with
 /// inspection suppressed. Two pads of one net are a path with no series parts.

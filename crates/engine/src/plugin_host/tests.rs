@@ -52,6 +52,13 @@ fn resistor(revision: u64) -> Value {
 
 #[test]
 fn catalog_is_exactly_the_runnable_contracts() {
+    use crate::board::net_branches as branch;
+    // Board intent needs actual persistent nets, not the empty schematic fixture.
+    let (board, rows) = branch::tests::fixture();
+    let mut board_revision = board.revision();
+    let mut board_host = host(&Arc::new(Mutex::new(board)));
+    board_host.begin_transaction().unwrap();
+    let mut branch_id = Value::Null;
     let live = open();
     let mut host = host(&live);
     let catalog = host.command_catalog();
@@ -70,15 +77,40 @@ fn catalog_is_exactly_the_runnable_contracts() {
             "project.rename" => (Effect::Edit, json!({"name":"Guest"})),
             PLACE_SYMBOL => (Effect::Edit, resistor(revision + 1)),
             annotation::APPLY => (Effect::Edit, json!({"token":token})),
+            branch::CREATE | branch::UPDATE => {
+                let mut input = rows[0].clone();
+                input["expected_revision"] = json!(board_revision);
+                if id == branch::UPDATE {
+                    input["id"] = branch_id.clone();
+                    input["name"] = json!("Sense");
+                }
+                (Effect::Edit, input)
+            }
+            branch::REMOVE => (Effect::Edit, json!({"id":branch_id,"expected_revision":board_revision})),
+            branch::INSPECT => (Effect::Read, json!({})),
+            branch::APPLY => {
+                let mut create = rows[1].clone();
+                create["op"] = json!("create");
+                (Effect::Edit, json!({"operations":[create],"expected_revision":board_revision}))
+            }
             _ => (Effect::Open, Value::Null), // No unreviewed additions.
         };
         assert_ne!(effect, Effect::Open);
         assert_eq!(schema.effect, effect);
+        if branch::is_edit(id) || id == branch::INSPECT {
+            let reply = board_host.run_command(id, &args).unwrap();
+            board_revision = reply["revision"].as_u64().unwrap();
+            if id == branch::CREATE {
+                branch_id = reply["id"].clone();
+            }
+            continue;
+        }
         let result = host.run_command(id, &args).unwrap();
         if id == annotation::PREVIEW {
             token = result["token"].clone();
         }
     }
+    board_host.commit_transaction().unwrap();
     host.commit_transaction().unwrap();
     assert_eq!(live.lock().unwrap().project().unwrap().symbols().len(), 1);
 }

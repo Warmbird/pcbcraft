@@ -2010,6 +2010,21 @@ fn bad_arguments_are_a_protocol_error() {
 }
 
 #[test]
+fn net_branches_are_searchable_and_described_together() {
+    use pcbcraft_engine::board::net_branches::{APPLY, CREATE, INSPECT, REMOVE, UPDATE};
+    let mut s = server();
+    let ids = [CREATE, UPDATE, REMOVE, INSPECT, APPLY];
+    let hits = body(&call(&mut s, "list_commands", json!({"filter":"branch"})));
+    let descriptions = body(&call(&mut s, "describe_commands", json!({"commands":ids})));
+    assert_eq!(descriptions.as_array().unwrap().len(), ids.len());
+    for (index, id) in ids.iter().enumerate() {
+        assert!(hits.as_array().unwrap().iter().any(|hit| hit["id"] == *id), "{id}");
+        assert_eq!(descriptions[index]["id"], *id);
+        assert_eq!(descriptions[index]["params"], pcbcraft_engine::command(id).unwrap().to_json()["params"]);
+    }
+}
+
+#[test]
 fn list_commands_filters() {
     let result = call(&mut server(), "list_commands", json!({"filter": "EDIT.UNDO"}));
     let all = body(&result);

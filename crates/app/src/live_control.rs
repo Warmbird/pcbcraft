@@ -17,7 +17,7 @@ use pcbcraft_engine::{
     board::{
         drc,
         matching_groups::{self, MatchingGroupEditJob, PreparedMatchingGroupEdit},
-        model_states, reference_check,
+        model_states, net_branches, reference_check,
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
         work::{Progress, Source},
     },
@@ -502,7 +502,10 @@ fn is_copper_job(body: &Value) -> bool {
     let call = &body["params"];
     body["method"] == "engine.execute"
         && call["command"].as_str().is_some_and(|command| {
-            command == APPLY_FOOTPRINT_REVISION || matching_groups::is_edit(command) || can_prepare_copper_edit(command, &call["params"])
+            command == APPLY_FOOTPRINT_REVISION
+                || matching_groups::is_edit(command)
+                || net_branches::is_edit(command)
+                || can_prepare_copper_edit(command, &call["params"])
         })
 }
 
@@ -972,6 +975,8 @@ impl PreparedRemoteEdit {
 fn edit_subject(command: &str) -> &'static str {
     if command == APPLY_FOOTPRINT_REVISION {
         "Footprint revision"
+    } else if net_branches::is_edit(command) {
+        "Net branch edit"
     } else if matching_groups::is_edit(command) {
         "Matching group edit"
     } else {
@@ -981,7 +986,9 @@ fn edit_subject(command: &str) -> &'static str {
 
 /// The edit named in request-level refusals: expiry, a busy worker and lost publication.
 fn edit_request_subject(command: &str) -> &'static str {
-    if matching_groups::is_edit(command) {
+    if net_branches::is_edit(command) {
+        "Net branch edit"
+    } else if matching_groups::is_edit(command) {
         "Matching group edit"
     } else if command == APPLY_FOOTPRINT_REVISION {
         "Footprint revision"
@@ -1378,7 +1385,11 @@ impl PcbApp {
             if let Some(started) = dispatch_start {
                 request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
             }
-            let subject = if command == APPLY_FOOTPRINT_REVISION || matching_groups::is_edit(&command) { "An edit" } else { "A copper edit" };
+            let subject = if command == APPLY_FOOTPRINT_REVISION || matching_groups::is_edit(&command) || net_branches::is_edit(&command) {
+                "An edit"
+            } else {
+                "A copper edit"
+            };
             request.answer(Err(Failure::new(ErrorCode::Busy, format!("{subject} is already preparing; retry after it completes"))));
             return;
         }
@@ -1402,7 +1413,7 @@ impl PcbApp {
         let exec_start = timed.then(Instant::now);
         let job = if command == APPLY_FOOTPRINT_REVISION {
             self.session.prepare_footprint_revision(&request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
-        } else if matching_groups::is_edit(&command) {
+        } else if matching_groups::is_edit(&command) || net_branches::is_edit(&command) {
             self.session
                 .prepare_matching_group_edit(&command, &request.body()["params"]["params"])
                 .map(|job| RemoteEditJob::MatchingGroup(Box::new(job)))

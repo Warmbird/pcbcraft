@@ -62,6 +62,7 @@ pub mod materials;
 pub mod model_states;
 pub mod movement;
 pub mod near;
+pub mod net_branches;
 pub mod orientation;
 pub mod origin;
 pub mod outline;
@@ -586,6 +587,8 @@ pub(crate) struct Board {
     pub(crate) teardrops: Vec<teardrop::Record>,
     /// Authored length-matching groups in UUID order, shared across history snapshots.
     pub(crate) matching_groups: Arc<Vec<matching_groups::MatchingGroup>>,
+    /// Board-local sizing and current intent; never an electrical connection.
+    pub(crate) net_branches: Arc<Vec<net_branches::NetBranch>>,
     /// Accepted design check findings in UUID order, shared across history snapshots.
     pub(crate) waivers: Arc<Vec<drc::waivers::Waiver>>,
     pub(crate) definitions: BTreeMap<definition::Key, Arc<definition::FootprintDefinition>>,
@@ -593,9 +596,9 @@ pub(crate) struct Board {
     by_component: BTreeMap<u64, usize>,
 }
 impl Board {
-    /// Return whether two boards have identical physical state. Three authored records are not
-    /// physical copper and are ignored: reference-only `relations`, `reference_intent` (plane
-    /// defaults and profiles) and `waivers`, so editing one alone never counts as a physical change.
+    /// Return whether two boards have identical physical state. Reference-only relations,
+    /// dimension follow, reference intent, net branch intent and waivers are not physical copper;
+    /// editing one alone never counts as a physical change.
     /// Exhaustively destructures `Board` so new physical fields are never missed.
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
         let Self {
@@ -622,6 +625,7 @@ impl Board {
             arcs,
             teardrops,
             matching_groups,
+            net_branches: _,
             waivers: _,
             definitions,
             footprints,

@@ -118,6 +118,13 @@ pub struct PadRef {
     pad: crate::schematic::PinNumber,
 }
 
+impl From<super::Pad> for PadRef {
+    /// Within a board-owned record, only the placement and pad number are needed.
+    fn from(pad: super::Pad) -> Self {
+        Self { footprint: pad.footprint, pad: pad.number }
+    }
+}
+
 impl PadRef {
     /// The `footprint-N:pad` geometry name the route-length measurements address pads by.
     pub(crate) fn geometry_name(self) -> String {
@@ -753,6 +760,11 @@ struct Planned {
 /// and pair-net overlap. A remove only
 /// resolves `group`. Every changed candidate then passes the saved group-list validation.
 fn plan(project: &Project, target: Option<BoardTarget>, command: &str, params: &Value) -> Result<Planned, CommandError> {
+    if super::net_branches::is_edit(command) {
+        let target = target.ok_or_else(|| CommandError::Unavailable("Net branches require a physical board.".into()))?;
+        let (candidate, report) = super::net_branches::plan(project, target, command, params)?;
+        return Ok(Planned { candidate, report });
+    }
     let registry = &project.net_registry;
     let mut groups = (*project.board.matching_groups).clone();
     let changed = match command {
@@ -837,6 +849,13 @@ impl PreparedMatchingGroupEdit {
     /// The command reply at `revision`: the board, whether this was a dry run, and the created,
     /// updated or removed group with its `historical_members`.
     fn reply(&self, revision: u64) -> Value {
+        if super::net_branches::is_edit(self.command) {
+            let mut result = self.report.clone();
+            result["revision"] = json!(revision);
+            result["board"] = json!(self.source.target().board);
+            result["dry_run"] = json!(self.dry_run);
+            return result;
+        }
         json!({"revision":revision,"board":self.source.target().board,"dry_run":self.dry_run,"matching_group":self.report})
     }
 }
@@ -851,11 +870,11 @@ impl MatchingGroupEditJob {
     pub fn progress(&self) -> Progress {
         Progress {
             stage: if self.done {
-                "Prepared matching group edit"
+                "Prepared board intent edit"
             } else if self.pending.is_some() {
                 "Checking the board document size"
             } else {
-                "Preparing matching group edit"
+                "Preparing board intent edit"
             },
             completed: if self.done { 2 } else { usize::from(self.pending.is_some()) },
             total: 2,
@@ -925,7 +944,8 @@ impl MatchingGroupEditJob {
 
 impl Session {
     /// Check session scope, a stale `expected_revision` and the command parameters, then capture
-    /// the open snapshot and addressed board for a [`MatchingGroupEditJob`]. Nothing is validated
+    /// the open snapshot and addressed board for a matching group or net branch edit.
+    /// Both use [`MatchingGroupEditJob`] for the identical size, currency and commit checks. Nothing is validated
     /// against the board or serialized here, so a live host can call this on its editor thread.
     ///
     /// # Errors
@@ -934,8 +954,8 @@ impl Session {
     pub fn prepare_matching_group_edit(&self, command: &str, params: &Value) -> Result<MatchingGroupEditJob, CommandError> {
         self.authorize_command(command)?;
         self.refuse_stale(command, params)?;
-        if !is_edit(command) {
-            return Err(CommandError::InvalidParams("Command does not edit a matching group.".into()));
+        if !is_edit(command) && !super::net_branches::is_edit(command) {
+            return Err(CommandError::InvalidParams("Command does not edit a matching group or net branch.".into()));
         }
         self.validate_project_command(command, params)?;
         self.matching_group_job(command, params)

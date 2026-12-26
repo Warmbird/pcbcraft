@@ -1160,6 +1160,7 @@ fn board_cases(coverage: &mut Coverage) {
     coverage.run(&s, &[("pcb.inspect_pad_openings", Payload("openings"), json!({"target":pad(0),"side":"front"}))]);
     let series = parts[1].1.clone();
     coverage.run(&s, &[("pcb.measure_signal_path", Payload("signal_path"), json!({"from":pad(0),"to":pad(2),"through":[series]}))]);
+    coverage.run(&s, &[("net_branches.inspect", Payload("net_branches"), json!({"include_uncovered_pads":true}))]);
     // A board without matching groups still answers with the full report envelope.
     coverage.run(&s, &[("pcb.matching_group_report", Payload("matching_group_report"), json!({}))]);
 
@@ -1559,6 +1560,10 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
         &["matching_groups.create", "matching_groups.remove", "matching_groups.update"],
     ),
     ("no authored matching group in the board fixture", &["matching_groups.inspect"]),
+    (
+        "board intent edits use the desktop worker; covered by net_branches_share_live_and_headless_edits",
+        &["net_branches.create", "net_branches.remove", "net_branches.update", "net_branches.apply"],
+    ),
     ("no authored assembly profile in the board fixture", &["pcb.set_assembly_profile"]),
     (
         "no editable dangling junction, routed segment, corner or explicit healing scenario in the wire fixture",

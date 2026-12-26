@@ -22,7 +22,17 @@ use crate::{
 ///
 /// `annotate.apply` is excluded because JSON batch steps have fixed arguments (no intra-batch
 /// token forwarding) and review tokens remain isolated to the disposable scratch session.
-pub const BATCH_COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW];
+pub const BATCH_COMMANDS: &[&str] = &[
+    INSPECT_SHEET,
+    "project.rename",
+    PLACE_SYMBOL,
+    annotation::PREVIEW,
+    crate::board::net_branches::CREATE,
+    crate::board::net_branches::UPDATE,
+    crate::board::net_branches::REMOVE,
+    crate::board::net_branches::INSPECT,
+    crate::board::net_branches::APPLY,
+];
 
 /// Tool and journal command name (RFC `docs/RFC/plugin-host.md` §11 question 8).
 pub const EXECUTE_BATCH: &str = "engine.execute_batch";
@@ -332,6 +342,7 @@ fn preview_changes(tx: &super::Transaction) -> Option<Value> {
         "no_connect_end": counts(no_connect_ends(before), no_connect_ends(after)),
         "net": counts(before.net_registry.records.iter().map(|n| (n.id, n)), after.net_registry.records.iter().map(|n| (n.id, n))),
         "pair": counts(before.net_registry.pairs.iter().map(|p| (p.id, p)), after.net_registry.pairs.iter().map(|p| (p.id, p))),
+        "net_branch": counts(before.board.net_branches.iter().map(|b| (b.id, b)), after.board.net_branches.iter().map(|b| (b.id, b))),
     }))
 }
 

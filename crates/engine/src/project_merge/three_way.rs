@@ -17,6 +17,7 @@ const COMPACT_MEMBERSHIPS: &str = "compact_part_group_memberships";
 const OMITTED_WHEN_EMPTY: &[&str] = &[
     "zones",
     "waivers",
+    "net_branches",
     "arcs",
     "teardrops",
     "tracks",

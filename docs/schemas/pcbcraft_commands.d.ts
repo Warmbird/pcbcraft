@@ -1142,6 +1142,130 @@ export interface CommandSignatures {
       "length_nm": number;
     });
   }): unknown;
+  "net_branches.apply"(options: {
+    "board"?: string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "operations": Array<({
+      "current_a"?: string;
+      "id"?: never;
+      "max_width_nm"?: number;
+      "min_via_count"?: number;
+      "min_via_diameter_nm"?: number;
+      "min_via_drill_nm"?: number;
+      "min_width_nm"?: number;
+      "name": string;
+      "net": string;
+      "note"?: string;
+      "op": "create";
+      "origin"?: ("user" | "agent" | "import");
+      "pads": Array<{
+        "footprint": string;
+        "pad": string;
+      }>;
+      "preferred_via_diameter_nm"?: number;
+      "preferred_via_drill_nm"?: number;
+      "preferred_width_nm"?: number;
+      "temp_rise_k"?: string;
+    } | {
+      "current_a"?: string;
+      "id": string;
+      "max_width_nm"?: number;
+      "min_via_count"?: number;
+      "min_via_diameter_nm"?: number;
+      "min_via_drill_nm"?: number;
+      "min_width_nm"?: number;
+      "name": string;
+      "net": string;
+      "note"?: string;
+      "op": "update";
+      "origin"?: ("user" | "agent" | "import");
+      "pads": Array<{
+        "footprint": string;
+        "pad": string;
+      }>;
+      "preferred_via_diameter_nm"?: number;
+      "preferred_via_drill_nm"?: number;
+      "preferred_width_nm"?: number;
+      "temp_rise_k"?: string;
+    } | {
+      "current_a"?: never;
+      "id": string;
+      "max_width_nm"?: never;
+      "min_via_count"?: never;
+      "min_via_diameter_nm"?: never;
+      "min_via_drill_nm"?: never;
+      "min_width_nm"?: never;
+      "name"?: never;
+      "net"?: never;
+      "note"?: never;
+      "op": "remove";
+      "origin"?: never;
+      "pads"?: never;
+      "preferred_via_diameter_nm"?: never;
+      "preferred_via_drill_nm"?: never;
+      "preferred_width_nm"?: never;
+      "temp_rise_k"?: never;
+    })>;
+  }): unknown;
+  "net_branches.create"(options: {
+    "board"?: string;
+    "current_a"?: string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "max_width_nm"?: number;
+    "min_via_count"?: number;
+    "min_via_diameter_nm"?: number;
+    "min_via_drill_nm"?: number;
+    "min_width_nm"?: number;
+    "name": string;
+    "net": string;
+    "note"?: string;
+    "origin"?: ("user" | "agent" | "import");
+    "pads": Array<{
+      "footprint": string;
+      "pad": string;
+    }>;
+    "preferred_via_diameter_nm"?: number;
+    "preferred_via_drill_nm"?: number;
+    "preferred_width_nm"?: number;
+    "temp_rise_k"?: string;
+  }): unknown;
+  "net_branches.inspect"(options: {
+    "board"?: string;
+    "include_uncovered_pads"?: boolean;
+    "net"?: string;
+  }): unknown;
+  "net_branches.remove"(options: {
+    "board"?: string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "id": string;
+  }): unknown;
+  "net_branches.update"(options: {
+    "board"?: string;
+    "current_a"?: string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "id": string;
+    "max_width_nm"?: number;
+    "min_via_count"?: number;
+    "min_via_diameter_nm"?: number;
+    "min_via_drill_nm"?: number;
+    "min_width_nm"?: number;
+    "name": string;
+    "net": string;
+    "note"?: string;
+    "origin"?: ("user" | "agent" | "import");
+    "pads": Array<{
+      "footprint": string;
+      "pad": string;
+    }>;
+    "preferred_via_diameter_nm"?: number;
+    "preferred_via_drill_nm"?: number;
+    "preferred_width_nm"?: number;
+    "temp_rise_k"?: string;
+  }): unknown;
   "net_classes.create"(options: {
     "clearance_to"?: Record<string, number>;
     "expected_revision": number;

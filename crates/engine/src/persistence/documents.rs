@@ -392,6 +392,8 @@ pub(crate) const HOLE_LIMIT_BOARD_FORMAT: &str = "pcbcraft-board/98";
 pub(crate) const VIA_SPAN_BOARD_FORMAT: &str = "pcbcraft-board/99";
 /// Format 99 records are optional. A saved jumper waiver is required, even if it is stale.
 pub(crate) const JUMPER_WAIVER_BOARD_FORMAT: &str = "pcbcraft-board/100";
+/// Format 101 adds board-owned pad subsets and makes jumper waivers optional.
+pub(crate) const NET_BRANCH_BOARD_FORMAT: &str = "pcbcraft-board/101";
 /// Keep reading reference dimensions under the headers written before format 96.
 pub(crate) const READ_EARLY_RELATION_HEADERS: bool = true;
 /// Format 95 vocabulary with every record optional (hatched zones included) plus the `waivers`
@@ -1114,6 +1116,8 @@ struct BoardDocument {
     /// Accepted design check findings, written only under the waiver board header.
     #[serde(default, deserialize_with = "present")]
     waivers: Option<Vec<crate::board::drc::waivers::Waiver>>,
+    #[serde(default, deserialize_with = "crate::board::net_branches::stored")]
+    net_branches: Option<Vec<crate::board::net_branches::NetBranch>>,
     footprints: Vec<Footprint>,
 }
 
@@ -2239,6 +2243,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             test_points: None,
             matching_groups: None,
             waivers: None,
+            net_branches: None,
             teardrops: None,
             baseline: None,
             footprints: vec![],
@@ -2275,8 +2280,12 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let hole_limit_format = board.format == HOLE_LIMIT_BOARD_FORMAT;
     let has_hole_limits = board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits());
     let has_hole_waiver = board.waivers.as_deref().is_some_and(has_hole_limit_waiver);
-    let jumper_format = board.format == JUMPER_WAIVER_BOARD_FORMAT;
-    if jumper_format != board.waivers.as_deref().is_some_and(has_jumper_waiver) {
+    let branch_format = board.format == NET_BRANCH_BOARD_FORMAT;
+    if branch_format != board.net_branches.is_some() {
+        return Err(format!("board.json: net_branches require {NET_BRANCH_BOARD_FORMAT}, and that format requires net_branches."));
+    }
+    let jumper_format = branch_format || board.format == JUMPER_WAIVER_BOARD_FORMAT;
+    if !branch_format && jumper_format != board.waivers.as_deref().is_some_and(has_jumper_waiver) {
         return Err(format!("board.json: jumper waivers require board format {JUMPER_WAIVER_BOARD_FORMAT}, and that format requires one."));
     }
     let span_format = board.format == VIA_SPAN_BOARD_FORMAT;
@@ -2849,7 +2858,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            JUMPER_WAIVER_BOARD_FORMAT
+            NET_BRANCH_BOARD_FORMAT
+            | JUMPER_WAIVER_BOARD_FORMAT
             | VIA_SPAN_BOARD_FORMAT
             | HOLE_LIMIT_BOARD_FORMAT
             | DIMENSION_FOLLOW_BOARD_FORMAT
@@ -2893,7 +2903,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            JUMPER_WAIVER_BOARD_FORMAT
+            NET_BRANCH_BOARD_FORMAT
+            | JUMPER_WAIVER_BOARD_FORMAT
             | VIA_SPAN_BOARD_FORMAT
             | HOLE_LIMIT_BOARD_FORMAT
             | DIMENSION_FOLLOW_BOARD_FORMAT
@@ -3521,6 +3532,10 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         Arc::make_mut(&mut project_data.board).matching_groups = Arc::new(groups);
         crate::board::matching_groups::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
     }
+    if let Some(branches) = board.net_branches {
+        crate::board::net_branches::validate_stored(&branches, project_data).map_err(|e| format!("board.json: {e}"))?;
+        Arc::make_mut(&mut project_data.board).net_branches = Arc::new(branches);
+    }
     if let Some(waivers) = board.waivers {
         crate::board::drc::waivers::validate(&waivers).map_err(|e| format!("board.json: {e}"))?;
         Arc::make_mut(&mut project_data.board).waivers = Arc::new(waivers);
@@ -3770,7 +3785,7 @@ impl Versioned for SheetDocument {
 
 impl Versioned for BoardDocument {
     // The highest board format number this reader knows; the newer-format refusal compares numbers.
-    const NEWEST: &'static str = JUMPER_WAIVER_BOARD_FORMAT;
+    const NEWEST: &'static str = NET_BRANCH_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -6044,6 +6059,7 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
             || crate::board::matching_groups::has_pair_matching(&board.matching_groups)
             || board.silkscreen.is_some_and(|settings| !settings.text_readability.is_default())
             || board.zones.iter().any(|zone| zone.options.hatch.is_some())
+            || !board.net_branches.is_empty()
             || !board.waivers.is_empty()
             || board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits())
             || board.vias.iter().any(|via| via.span.is_some()))
@@ -6077,11 +6093,13 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
     Ok(())
 }
 
-/// Resumable writer for the optional `matching_groups` and `waivers` arrays, shared by Save and
+/// Resumable writer for optional net branches, matching groups and waivers, shared by Save and
 /// [`BoardSizeCheck`] so both produce the same bytes. An empty list writes nothing, so boards
 /// without them keep their bytes.
 #[derive(Default)]
 struct AuthoredListSteps {
+    /// Net branches precede the other two lists when present.
+    branches_done: bool,
     /// Whether the groups are done and the waivers are being written.
     waivers: bool,
     /// Index of the next record of the current list.
@@ -6096,7 +6114,7 @@ impl AuthoredListSteps {
     /// Units a board's lists take: one per record plus the closing framing of each list in use.
     fn steps(board: &crate::board::Board) -> usize {
         let list = |len: usize| if len == 0 { 0 } else { len.saturating_add(1) };
-        list(board.matching_groups.len()).saturating_add(list(board.waivers.len()))
+        list(board.net_branches.len()).saturating_add(list(board.matching_groups.len())).saturating_add(list(board.waivers.len()))
     }
 
     /// Write at most one record and return `Ok(true)` once the last array is closed, or at once
@@ -6105,6 +6123,14 @@ impl AuthoredListSteps {
     /// caller abandons the whole document.
     fn step(&mut self, bytes: &mut impl Write, project: &Project) -> Result<bool, String> {
         let board = &project.board;
+        if !self.branches_done && !board.net_branches.is_empty() {
+            // Validated on ingress. A later connectivity edit must not prevent saving historical intent.
+            if self.list(bytes, "net_branches", &board.net_branches, || Ok(()))? {
+                *self = Self { branches_done: true, ..Self::default() };
+                return Ok(board.matching_groups.is_empty() && board.waivers.is_empty());
+            }
+            return Ok(false);
+        }
         if !self.waivers && board.matching_groups.is_empty() {
             self.waivers = true;
         }
@@ -6112,7 +6138,7 @@ impl AuthoredListSteps {
             return self.list(bytes, "waivers", &board.waivers, || crate::board::drc::waivers::validate(&board.waivers));
         }
         if self.list(bytes, "matching_groups", &board.matching_groups, || crate::board::matching_groups::validate(project))? {
-            *self = Self { waivers: true, ..Self::default() };
+            *self = Self { branches_done: true, waivers: true, ..Self::default() };
             return Ok(board.waivers.is_empty());
         }
         Ok(false)
@@ -6268,7 +6294,9 @@ fn board_write_format(
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if has_jumper_waiver(&board.waivers) {
+    if !board.net_branches.is_empty() {
+        NET_BRANCH_BOARD_FORMAT
+    } else if has_jumper_waiver(&board.waivers) {
         JUMPER_WAIVER_BOARD_FORMAT
     } else if board.vias.iter().any(|via| via.span.is_some()) {
         VIA_SPAN_BOARD_FORMAT

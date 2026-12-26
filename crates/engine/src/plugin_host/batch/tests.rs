@@ -125,7 +125,8 @@ fn preview_matches_real_steps_and_discards_changes_and_tokens() {
             "junction":{"created":0,"changed":0,"deleted":0},
             "no_connect_end":{"created":0,"changed":0,"deleted":0},
             "net":{"created":0,"changed":0,"deleted":0},
-            "pair":{"created":0,"changed":0,"deleted":0}
+            "pair":{"created":0,"changed":0,"deleted":0},
+            "net_branch":{"created":0,"changed":0,"deleted":0}
         })
     );
     for dry_run in [true, false] {

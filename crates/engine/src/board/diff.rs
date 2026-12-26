@@ -107,6 +107,8 @@ pub enum BoardData {
     Setup,
     Rules,
     MatchingGroups,
+    /// Pad subsets with sizing or current intent.
+    NetBranches,
     /// Accepted design check findings.
     Waivers,
     PourKeepouts,
@@ -262,6 +264,7 @@ fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
         assembly_profiles,
         via_protection,
         matching_groups,
+        net_branches,
         waivers,
         definitions,
         // Reported as objects.
@@ -292,6 +295,7 @@ fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
         (setup != &after.setup, BoardData::Setup),
         (rules != &after.rules, BoardData::Rules),
         (matching_groups != &after.matching_groups, BoardData::MatchingGroups),
+        (net_branches != &after.net_branches, BoardData::NetBranches),
         (waivers != &after.waivers, BoardData::Waivers),
         (pour_keepouts != &after.pour_keepouts, BoardData::PourKeepouts),
         (via_protection != &after.via_protection, BoardData::ViaProtection),

@@ -574,6 +574,9 @@ impl Encoder {
         if !project.erc_waivers.is_empty() {
             return Err("ERC waivers require split documents or a packed archive.".into());
         }
+        if !project.board.net_branches.is_empty() {
+            return Err("Net branches require split documents or a packed archive.".into());
+        }
         if !project.schematic_matching_groups().is_empty() {
             return Err("Matching groups require split documents or a packed archive.".into());
         }

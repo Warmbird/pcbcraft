@@ -32,7 +32,7 @@ pub struct IntentV1 {
 /// Validated exact decimal; the containing field supplies the dimension.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-struct ExactDecimal(String);
+pub(crate) struct ExactDecimal(String);
 
 /// A voltage and its reference are one value: neither can be authored without the other.
 /// Saved values are read through [`present_named`], which accepts named fields only.
@@ -341,6 +341,11 @@ pub(crate) fn validate_intent(value: &Value) -> Result<(), &'static str> {
 }
 
 impl ExactDecimal {
+    /// Strictly positive, canonical and exact, for dimensioned intent such as branch current.
+    pub(crate) fn positive(&self) -> bool {
+        self.0 != "0" && self.valid(false)
+    }
+
     /// Accept only the field's explicit canonical unit and an exact, in-range decimal spelling.
     /// A peak magnitude cannot be negative; DC may be signed.
     fn checked(input: QuantityInput, quantity: Quantity, signed: bool) -> Result<Self, CommandError> {
