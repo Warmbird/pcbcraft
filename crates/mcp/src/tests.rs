@@ -8103,8 +8103,8 @@ fn erc_differential_pair_shared_net_is_reported_through_mcp() {
     assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(ran["status"], "current");
     assert_eq!(ran["erc_report"]["total_findings"], 3);
-    let dp_rule = &ran["erc_report"]["rules"][7];
-    assert_eq!(dp_rule["rule"], "differential_pair");
+    let rules = ran["erc_report"]["rules"].as_array().unwrap();
+    let dp_rule = rules.iter().find(|rule| rule["rule"] == "differential_pair").unwrap();
     assert_eq!(dp_rule["total_findings"], 3);
     let shared = &dp_rule["result"]["differential_pair_check"]["shared_net_findings"];
     assert_eq!(shared.as_array().unwrap().len(), 1);

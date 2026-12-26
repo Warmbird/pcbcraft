@@ -14,7 +14,7 @@
 //! hierarchical-interface conflicts ([`Project::check_pin_conflicts`]). The seventh compares part
 //! voltage ratings with declared net voltages ([`voltage_rating::check`]). The eighth compares
 //! the signed DC potentials of polarized capacitor terminals ([`capacitor_polarity`]). The ninth
-//! checks explicit differential pairs for missing member nets ([`differential_pair::screen`]).
+//! checks explicit differential pairs for missing members and shared nets ([`differential_pair::screen`]).
 //! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
 //! `schematic.check_no_connects` ignores waivers and still reports them.
 
@@ -127,7 +127,7 @@ fn multiply_driven_rule(project: &Project, revision: u64, screen: &mut Screen) -
     RuleResult::MultiplyDrivenCheck(multiply_driven::screen(project, revision, screen))
 }
 
-/// Check declared differential pairs for missing members without editing project state.
+/// Check declared differential pairs for missing members and shared nets without editing project state.
 fn differential_pair_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
     RuleResult::DifferentialPairCheck(differential_pair::screen(project, revision, screen))
 }
@@ -148,7 +148,7 @@ fn voltage_rating_rule(project: &Project, revision: u64, screen: &mut Screen) ->
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
-    /// Missing members of explicit differential pairs.
+    /// Missing members and nets shared by distinct explicit differential pairs.
     DifferentialPairCheck(differential_pair::Report),
     /// The bus rule's findings.
     BusCheck(buses::Report),
@@ -221,7 +221,7 @@ impl RuleResult {
         }
     }
 
-    /// Missing pair members, if this is the differential-pair result.
+    /// Missing members and shared nets, if this is the differential-pair result.
     pub fn differential_pair(&self) -> Option<&differential_pair::Report> {
         match self {
             Self::DifferentialPairCheck(report) => Some(report),

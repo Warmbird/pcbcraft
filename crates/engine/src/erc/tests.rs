@@ -1094,7 +1094,9 @@ fn a_member_merged_into_another_pairs_net_reports_the_shared_net() {
     let finding = &dp.shared_net_findings[0];
     assert_eq!((finding.net, finding.net_name.as_str()), (*merged, "USB_P"));
     assert_eq!(finding.pairs.iter().map(|m| (m.pair, m.member)).collect::<Vec<_>>(), [(usb.id, usb.positive), (b.id, b_p)]);
-    assert_eq!(ran["erc_report"]["rules"][7]["result"]["differential_pair_check"]["shared_net_findings"][0], json!(finding));
+    let rules = ran["erc_report"]["rules"].as_array().unwrap();
+    let dp_rule = rules.iter().find(|rule| rule["rule"] == "differential_pair").unwrap();
+    assert_eq!(dp_rule["result"]["differential_pair_check"]["shared_net_findings"][0], json!(finding));
 
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "stale");

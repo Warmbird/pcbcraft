@@ -371,14 +371,12 @@ fn differential_pair_errors_are_listed_and_pass_when_waived() {
     );
     assert!(!summary.contains("not listed in detail"), "{summary}");
 
-    let dp = &session.execute(erc::RUN, &json!({})).unwrap()["erc_report"]["rules"][7]["result"]["differential_pair_check"];
-    let keys = dp["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .chain(dp["shared_net_findings"].as_array().unwrap())
-        .map(|finding| finding["key"].clone())
-        .collect::<Vec<_>>();
+    session.apply(erc::RUN, &json!({})).unwrap();
+    let (report, _) = session.erc_report().unwrap();
+    let dp = report.differential_pair().unwrap();
+    let missing = dp.findings.iter().map(|finding| &finding.key);
+    let shared = dp.shared_net_findings.iter().map(|finding| &finding.key);
+    let keys = missing.chain(shared).collect::<Vec<_>>();
     assert_eq!(keys.len(), 3);
     for key in keys {
         let waiver = json!({"finding": {"key": key}, "reason": "Reviewed pair topology", "expected_revision": session.revision()});
