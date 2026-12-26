@@ -349,8 +349,10 @@ resolved net identity. Incremental design checking (with zone fill on zoned boar
 site that would add a finding and reports it in `fence.skipped`, while keeping zone fill
 consistent and never joining different nets. The result's `fence` object reports `sites`,
 `occupied`, `placed`, `vias` (`at` in preview, `id` and `at` on apply), and `skipped` (`at`, `rule`).
-Applying the preview at the same revision uses the same coordinates. Boards with teardrops
-or unfilled zones return `unavailable`.
+`fence.net` is the shielding net UUID, or `null` if the target is an unregistered derived
+anchor and the request only previews or places no vias. Preview checks the same document
+size limit as apply. Applying the preview at the same revision uses the same coordinates.
+Boards with teardrops or unfilled zones return `unavailable`.
 
 `pcb.stitch_zones` takes `board`, `expected_revision`, `zones` (two or more zone
 UUIDs of one active net on at least two copper layers), `pitch_nm` (larger than the

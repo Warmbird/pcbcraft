@@ -40,6 +40,10 @@ struct FenceFixture {
 /// footprints tucked along y = 20 mm well clear of the [-6..16 mm, -4..10 mm] routing corridor,
 /// and a closed outline [-10..30 mm, -10..30 mm].
 fn fence_fixture(copper_layers_count: u8) -> FenceFixture {
+    fence_fixture_with_outline(copper_layers_count, rect_mm(-10, -10, 30, 30))
+}
+
+fn fence_fixture_with_outline(copper_layers_count: u8, points: Vec<Point>) -> FenceFixture {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":copper_layers_count,"expected_revision":s.revision()})).unwrap();
@@ -67,7 +71,7 @@ fn fence_fixture(copper_layers_count: u8) -> FenceFixture {
     let layers = view(&s).layers();
     let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
     let copper: Vec<_> = view(&s).setup().unwrap().copper_stack().map(|c| c.layer).collect();
-    s.apply(ADD_DRAWING, &json!({"layer":outline,"points":rect_mm(-10, -10, 30, 30),"closed":true,"expected_revision":s.revision()})).unwrap();
+    s.apply(ADD_DRAWING, &json!({"layer":outline,"points":points,"closed":true,"expected_revision":s.revision()})).unwrap();
 
     let fps: Vec<_> = view(&s).footprints().map(|fp| fp.id.clone()).collect();
     let mut promote_net = |index: usize| -> (Uuid, Value) {
@@ -153,6 +157,7 @@ fn floating_fence_sites_are_skipped_without_editing() {
     let before = fx.session.snapshot().unwrap();
     let result = fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [leg]})).unwrap();
     assert_eq!(result["fence"]["placed"], 0);
+    assert_eq!(result["fence"]["net"], json!(fx.gnd_net));
     let skipped = result["fence"]["skipped"].as_array().unwrap();
     assert_eq!(skipped.len(), 8);
     assert!(skipped.iter().all(|site| site["rule"] == json!(Kind::Unconnected)));
@@ -262,6 +267,7 @@ fn single_side_dry_run_occupied_and_admission_guards() {
     assert!(Arc::ptr_eq(&before, &fx.session.snapshot().unwrap()));
     assert_eq!(fx.session.revision(), rev);
     assert_eq!(preview["fence"]["dry_run"], true);
+    assert_eq!(preview["fence"]["net"], json!(fx.gnd_net));
     assert_eq!(preview["fence"]["sides"], "right");
     assert_eq!(preview["fence"]["sites"], 4);
     assert_eq!(preview["fence"]["occupied"], 1);
@@ -366,6 +372,36 @@ fn prepared_fence_dry_run_flag_matches_request() {
             assert_eq!(report["fence"]["dry_run"], true);
             assert!(report["fence"]["vias"].as_array().unwrap().iter().all(|via| via.get("id").is_none() && via["at"].is_object()));
         }
+    }
+}
+
+/// A preview must refuse the same unsavable fence as apply, not just run placement DRC.
+#[test]
+fn dry_run_and_apply_share_document_size_limit() {
+    // Include the far-away padding footprints inside the outline so they add no edge violations.
+    let mut fx = fence_fixture_with_outline(2, rect_mm(-750, -650, 50, 50));
+    add_net_via(&mut fx.session, pt(-5_000_000, 0), &fx.sig_p_target);
+    add_track(&mut fx.session, fx.copper[0], pt(-5_000_000, 0), pt(0, 0));
+    let leg = add_track(&mut fx.session, fx.copper[0], pt(0, 0), pt(3_000_000, 0));
+    reference_plane(&mut fx);
+
+    let s = &mut fx.session;
+    let mut project = s.project().unwrap().clone();
+    let path = project.board_document_path().unwrap();
+    crate::board::track::capacity_tests::fill_board_to_slack(&mut project, 32);
+    let saved = encode_documents(Arc::new(project)).unwrap();
+    assert_eq!(saved[&path].len(), crate::persistence::MAX_DOCUMENT_BYTES - 32);
+    s.open_snapshot(decode_documents(&saved).unwrap());
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let history = (s.undo.len(), s.redo.len());
+    let limit_mib = format!("{} MiB", crate::persistence::MAX_DOCUMENT_BYTES >> 20);
+    for dry_run in [true, false] {
+        let err = fence(s, json!({"target": fx.gnd_target, "tracks": [leg], "dry_run": dry_run})).unwrap_err();
+        assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.contains(&limit_mib)), "dry_run={dry_run}: {err:?}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!(s.revision(), revision);
+        assert_eq!((s.undo.len(), s.redo.len()), history);
     }
 }
 
@@ -1068,14 +1104,31 @@ fn unpromoted_derived_shield_target_promotes_working_registry_and_fences_cleanly
     );
     assert_eq!(s.project().unwrap().net_registry.records.len(), before_records);
 
-    // 2. Fencing the signal track on the right side with the unpromoted derived target previews
-    //    without mutating the session registry, then commits cleanly and promotes the registry.
-    let preview = fence(&mut s, json!({"target": derived_shield, "tracks": [sig_leg], "sides": "right", "dry_run": true})).unwrap();
+    // A row on the left misses the shield track. Neither an all-skipped apply nor a preview
+    // publishes a private registry promotion, even though the right-hand row is placeable.
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let skipped = fence(&mut s, json!({"target": derived_shield, "tracks": [sig_leg], "sides": "left"})).unwrap();
+    assert_eq!(skipped["fence"]["placed"], 0);
+    assert_eq!(skipped["fence"]["skipped"].as_array().unwrap().len(), 4);
+    assert_eq!(skipped["fence"].get("net"), Some(&Value::Null));
+    let params = json!({"target": derived_shield, "tracks": [sig_leg], "sides": "right", "dry_run": true});
+    let preview = fence(&mut s, params.clone()).unwrap();
     assert_eq!(preview["fence"]["placed"], 4);
+    assert_eq!(preview["fence"].get("net"), Some(&Value::Null));
+    assert_eq!(fence(&mut s, params).unwrap(), preview);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
     assert_eq!(s.project().unwrap().net_registry.records.len(), before_records);
 
     let applied = fence(&mut s, json!({"target": derived_shield, "tracks": [sig_leg], "sides": "right"})).unwrap();
     assert_eq!(applied["fence"]["placed"], 4);
-    assert_eq!(s.project().unwrap().net_registry.records.len(), before_records + 1);
+    let net: Uuid = serde_json::from_value(applied["fence"]["net"].clone()).unwrap();
+    let saved = decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap();
+    assert_eq!(saved.net_registry.records.len(), before_records + 1);
+    assert_ne!(net, zone_net);
+    assert!(saved.net_registry.record(net).is_some());
+    assert_eq!(saved.board.vias.len(), 4);
+    assert!(saved.board.vias.iter().all(|via| via.net_assignment.is_some_and(|assignment| assignment.net == net)));
     assert_eq!(findings(&s), baseline);
 }

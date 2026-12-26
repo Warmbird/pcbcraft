@@ -370,11 +370,15 @@ pub(super) async fn prepare(
     let skipped_json: Vec<_> = skipped.iter().map(|(at, rule)| json!({"at": at, "rule": rule})).collect();
     // Trial IDs identify vias during DRC, but only committed vias have public IDs.
     let vias_json: Vec<_> = placed.iter().map(|via| if dry_run { json!({"at": via.at}) } else { json!({"id": via.id, "at": via.at}) }).collect();
+    // A derived shield can acquire its first UUID in the private working registry. Only a
+    // nonempty apply publishes that promotion; previews and no-ops report existing nets only.
+    let publishes = !dry_run && !placed.is_empty();
+    let net = (publishes || project.net_registry.record(shield_address.net).is_some()).then_some(shield_address.net);
     let mut report = json!({
         "board": target.board,
         "dry_run": dry_run,
         "group": group,
-        "net": shield_address.net,
+        "net": net,
         "sides": sides.as_str(),
         "offset_nm": offset_nm,
         "pitch_nm": pitch_nm,
@@ -394,7 +398,8 @@ pub(super) async fn prepare(
             report["negative_tracks"] = json!(negative_tracks);
         }
     }
-    Ok(((!dry_run && !placed.is_empty()).then_some(next), json!({"fence": report})))
+    // CopperEditJob validates the candidate (including document size) before dropping a preview.
+    Ok(((!placed.is_empty()).then_some(next), json!({"fence": report})))
 }
 
 #[cfg(test)]
