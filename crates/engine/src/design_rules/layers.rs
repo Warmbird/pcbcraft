@@ -110,7 +110,7 @@ fn decode_set(value: Value, via_policy: bool) -> Result<Vec<Policy>, String> {
     if policies.windows(2).any(|pair| pair[0].key() >= pair[1].key())
         || policies.iter().any(|p| {
             let payload_invalid = if via_policy {
-                p.board.is_some_and(Uuid::is_nil)
+                p.board.as_ref().is_some_and(Uuid::is_nil)
                     || (p.board.is_none() && p.kind == Kind::Region)
                     || !p.layers.is_empty()
                     || !p.logical_layers.is_empty()
