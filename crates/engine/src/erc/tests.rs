@@ -1700,13 +1700,12 @@ fn differential_partners_clear_on_duplicate_array_and_paste() {
     let mut editor = authoring::Session::new(item.clone(), true).unwrap();
 
     let offset = Point { x_nm: 0, y_nm: 5_080_000 };
+    let array = |objects| Action::Array { objects, columns: 1, rows: 2, column_step: Point { x_nm: 0, y_nm: 0 }, row_step: offset, numbering: None };
     let cases = [
         (Action::Duplicate { objects: vec![1], offset }, vec!["3"]),
         (Action::Duplicate { objects: vec![1, 2], offset }, vec!["3", "4"]),
-        (
-            Action::Array { objects: vec![1, 2], columns: 1, rows: 2, column_step: Point { x_nm: 0, y_nm: 0 }, row_step: offset, numbering: None },
-            vec!["3", "4"],
-        ),
+        (array(vec![2]), vec!["3"]),
+        (array(vec![1, 2]), vec!["3", "4"]),
         (Action::Paste { primitives: vec![item.objects[&1].clone(), item.objects[&2].clone()], offset }, vec!["3", "4"]),
     ];
 
@@ -1727,7 +1726,7 @@ fn differential_partners_clear_on_duplicate_array_and_paste() {
         ));
         let mut added = Vec::new();
         for (&id, primitive) in &snapshot.objects {
-            if id <= 3 {
+            if item.objects.contains_key(&id) {
                 continue;
             }
             let Primitive::Pin { number, partner_terminal_id, role, .. } = primitive else { panic!("pin expected") };
