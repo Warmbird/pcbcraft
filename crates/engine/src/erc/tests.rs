@@ -1786,9 +1786,9 @@ fn differential_partners_clear_on_duplicate_array_and_paste() {
 
     // Pasting a paired pin into an unmarked symbol must not copy polarity or upgrade its format.
     let mut unmarked = authoring::Session::new(authoring::Item::new(Kind::Symbol).unwrap(), false).unwrap();
-    let original_format = unmarked.snapshot().format.clone();
+    let original_format = unmarked.snapshot().format().to_owned();
     unmarked.execute(0, Action::Paste { primitives: vec![item.objects[&1].clone()], offset }).unwrap();
-    assert_eq!(unmarked.snapshot().format, original_format);
+    assert_eq!(unmarked.snapshot().format(), original_format);
     assert_eq!(unmarked.snapshot().export_native().unwrap()["format"], library::SYMBOL_FORMAT_V5);
     assert!(unmarked.snapshot().objects.values().all(|primitive| {
         !matches!(primitive, Primitive::Pin { partner_terminal_id: Some(_), .. } | Primitive::Pin { role: Some(_), .. })
