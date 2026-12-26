@@ -365,6 +365,7 @@ struct Transaction {
 /// A scratch transaction captured on the live session thread so guest execution can run
 /// completely off the UI thread and later adopt once on the live session.
 pub struct DetachedTransaction {
+    #[cfg_attr(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))), allow(dead_code))]
     transaction: Transaction,
     begin: Duration,
 }
@@ -575,7 +576,7 @@ impl Transaction {
 }
 
 /// Off-thread [`PluginHost`] backed solely by a captured [`DetachedTransaction`].
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 struct DetachedHost {
     transaction: Option<Transaction>,
     cancelled: Arc<AtomicBool>,
@@ -587,7 +588,7 @@ struct DetachedHost {
     logs: Vec<(LogLevel, String)>,
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 impl DetachedHost {
     fn new(tx: DetachedTransaction, cancelled: Arc<AtomicBool>, sink: impl FnMut(Event<'_>) + Send + 'static) -> Self {
         Self {
@@ -611,7 +612,7 @@ impl DetachedHost {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 impl PluginHost for DetachedHost {
     fn command_catalog(&self) -> Vec<CommandSchema> {
         build_command_catalog()
@@ -929,6 +930,6 @@ impl PluginHost for SessionHost {
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod runtime_tests;
