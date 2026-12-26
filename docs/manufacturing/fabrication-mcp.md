@@ -416,10 +416,14 @@ other files you would get from the current settings:
 The compared files are not generated, and their names end in
 `(not generated, from current settings)`. The check names projected Gerbers and drill
 files as a set by source, adding the recipe ID if names repeat. Names without that
-ending are files of this export (previewed only for `dry_run: true`). Each finding
-uses this export's files as the reference, so there is one warning
-per different origin. For example, a board whose placement origin is 10 mm to the
-right of the `board_zero` origin in the `configuration` gives:
+ending are files of this export (previewed only for `dry_run: true`). As in the
+separate check, the largest group is the reference, with ties broken by increasing
+board X then Y. The reference can therefore be a set of projected files. Each other
+origin gives one warning. When a warning compares two projected sets, its message
+also names the placement file for this export; the offset is between the two sets.
+
+For example, a board whose placement origin is 10 mm to the right of the
+`board_zero` origin in the `configuration` gives:
 
 ```json
 {"status":"warning","unverified":[],"unverified_reasons":[],"findings":[{

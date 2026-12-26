@@ -840,9 +840,24 @@ fn outline_layer(s: &Session) -> Uuid {
     view(s).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id
 }
 
+/// Replaying the same records must reproduce the report except for the export's added context.
+fn assert_origin_replay(s: &mut Session, check: &Value) {
+    let separate = s.execute(CHECK_OUTPUT_ORIGINS, &json!({"outputs":check["outputs"]})).unwrap();
+    let separate = &separate["origin_check"];
+    let mut replay = check.clone();
+    replay.as_object_mut().unwrap().remove("unverified_reasons");
+    for (index, finding) in replay["findings"].as_array_mut().unwrap().iter_mut().enumerate() {
+        let message = &separate["findings"][index]["message"];
+        assert!(finding["message"].as_str().unwrap().starts_with(message.as_str().unwrap()));
+        finding["message"] = message.clone();
+    }
+    assert_eq!(&replay, separate);
+}
+
 /// The origin check of an assembly export, after checking that its preview gives the same one.
 fn assembly_check(s: &mut Session, mut params: Value) -> Value {
     let full = s.execute(crate::EXPORT_ASSEMBLY, &params).unwrap()["assembly"]["origin_check"].clone();
+    assert_origin_replay(s, &full);
     params["dry_run"] = json!(true);
     assert_eq!(s.execute(crate::EXPORT_ASSEMBLY, &params).unwrap()["assembly"]["origin_check"], full);
     full
@@ -877,11 +892,7 @@ fn fabrication_export_warns_about_a_shifted_placement_file() {
     assert!(message.starts_with(&placement) && message.contains("X -10000000 nm, Y +0 nm"), "{message}");
     assert!(message.ends_with("the others are from this export."), "{message}");
 
-    let separate = s.execute(CHECK_OUTPUT_ORIGINS, &json!({"outputs":check["outputs"]})).unwrap()["origin_check"].clone();
-    for field in ["code", "severity", "outputs", "origins", "reference_count", "offset", "units"] {
-        assert_eq!(separate["findings"][0][field], findings[0][field], "{field}");
-    }
-    assert!(message.starts_with(separate["findings"][0]["message"].as_str().unwrap()));
+    assert_origin_replay(&mut s, check);
 
     let files = s.export_fabrication(&params).unwrap();
     assert_eq!(reply["files"], json!(files));
@@ -891,6 +902,17 @@ fn fabrication_export_warns_about_a_shifted_placement_file() {
     assert!(reply["manifest"].get("origin_check").is_none());
     assert_eq!(crate::board::fabrication::Archive::with_manifest(&files, &manifest).unwrap(), archive);
     assert_eq!(s.revision(), revision);
+
+    // With one Gerber, placement wins the tie by board X even though it wasn't generated.
+    let mut single = params;
+    single["configuration"]["drill"] = json!(false);
+    single["configuration"]["test_netlist"] = json!(false);
+    single["configuration"]["origin"] = json!({"kind":"point","x_nm":20 * MM,"y_nm":0});
+    let single = s.execute(EXPORT_FABRICATION, &single).unwrap();
+    let check = &single["fabrication"]["origin_check"];
+    assert_origin_replay(&mut s, check);
+    assert_eq!(check["findings"][0]["outputs"], json!([placement, single["fabrication"]["files"][0]["name"]]));
+    assert_eq!(check["findings"][0]["offset"], json!({"x_nm":-10 * MM,"y_nm":0}));
 
     // The default files follow the board's own origin, so they match its placement file.
     let default = s.execute(EXPORT_FABRICATION, &json!({})).unwrap();
@@ -978,8 +1000,8 @@ fn assembly_warning_distinguishes_same_named_recipes() {
 }
 
 /// Without a recipe or setup, the placement file is compared with every saved recipe. Recipes
-/// that share an origin share a warning, each other origin adds one, every warning includes the
-/// exported file, and a recipe that cannot be generated is unverified with its reason.
+/// that share an origin share a warning, each other origin adds one, every message identifies
+/// the placement file, and a recipe that cannot be generated is unverified with its reason.
 #[test]
 fn default_assembly_export_checks_every_saved_recipe() {
     let mut s = synced_manufacturing_board();
@@ -994,12 +1016,12 @@ fn default_assembly_export_checks_every_saved_recipe() {
     assert_eq!(check["status"], "warning");
     let findings = check["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 1, "{check}");
-    let mut names = vec![placement.clone(), "default Gerber and drill files (not generated, from current settings)".to_owned()];
+    let mut names = [placement.clone(), "default Gerber and drill files (not generated, from current settings)".to_owned()];
     names.sort();
-    names.extend(["A", "B", "C"].map(recipe_files));
-    assert_eq!(findings[0]["outputs"], json!(names));
-    assert_eq!(findings[0]["reference_count"], 2);
-    assert_eq!(findings[0]["offset"], json!({"x_nm":-10 * MM,"y_nm":0}));
+    let reference = ["A", "B", "C"].map(recipe_files);
+    assert_eq!(findings[0]["outputs"], json!([reference[0], reference[1], reference[2], names[0], names[1]]));
+    assert_eq!(findings[0]["reference_count"], 3);
+    assert_eq!(findings[0]["offset"], json!({"x_nm":10 * MM,"y_nm":0}));
 
     // A drill-only recipe still participates, even though it selects no Gerber layers.
     let drill = json!({"board":view(&s).target.board,"name":"Holes","units":"mm","file_stem":"holes",
@@ -1009,9 +1031,11 @@ fn default_assembly_export_checks_every_saved_recipe() {
     let check = assembly_check(&mut s, json!({}));
     let findings = check["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 2);
-    assert!(findings.iter().all(|finding| finding["outputs"].as_array().unwrap()[..2].contains(&json!(placement))), "{check}");
-    assert_eq!(findings[1]["outputs"][2], "drill files of recipe \"Holes\" (not generated, from current settings)");
-    assert_eq!(findings[1]["offset"], json!({"x_nm":0,"y_nm":MM}));
+    let context = format!("Placement for this export: {placement} (preview only in a dry run).");
+    assert!(findings.iter().all(|finding| finding["message"].as_str().unwrap().contains(&context)), "{check}");
+    let holes = "drill files of recipe \"Holes\" (not generated, from current settings)";
+    assert_eq!(findings[1]["outputs"], json!([reference[0], reference[1], reference[2], holes]));
+    assert_eq!(findings[1]["offset"], json!({"x_nm":10 * MM,"y_nm":MM}));
 
     let missing = Uuid::from_u128(0x6fff);
     let broken = save_recipe(&mut s, 0x6025, "Broken", missing, json!({"kind":"board_zero"}));

@@ -407,13 +407,17 @@ keeps the board's usual placement origin.
 `pcb.export_assembly` checks this for you. `assembly.origin_check` compares the
 placement file with the Gerber and drill files that the same recipe or configuration
 would give or, with neither, with the default files and those of every saved recipe of
-the board. If a saved recipe "Prototype" has its origin 10 mm to the right of the
-board's placement origin, a plain export returns `status: "warning"` and one finding
+the board. If the board's only saved recipe, "Prototype", has its origin 10 mm to the
+right of the board's placement origin, a plain export returns `status: "warning"` and one finding
 with this message:
 
 ```text
-Gerber and drill files of recipe "Prototype" (not generated, from current settings) (placement_origin (10.000000 mm, 0.000000 mm)) relative to Demo-Placement.csv, default Gerber and drill files (not generated, from current settings) (board_origin (0.000000 mm, 0.000000 mm)): X -10000000 nm, Y +0 nm (top view, Y up). Files marked "not generated" are what the current settings would give; the others are from this export.
+Gerber and drill files of recipe "Prototype" (not generated, from current settings) (placement_origin (10.000000 mm, 0.000000 mm)) relative to Demo-Placement.csv, default Gerber and drill files (not generated, from current settings) (board_origin (0.000000 mm, 0.000000 mm)): X -10000000 nm, Y +0 nm (top view, Y up). Placement for this export: Demo-Placement.csv (preview only in a dry run). Gerber and drill files are not generated.
 ```
+
+The largest group at one point is the reference. If several recipes share a different
+origin, they may be the reference instead of the placement file. Read the offset as
+the displacement of the first group in the message relative to the second.
 
 To fix it, export the placement file with `recipe` set to the recipe that made the
 Gerbers, or give the recipe and the board the same origin and generate both again. The

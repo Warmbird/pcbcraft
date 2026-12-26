@@ -93,8 +93,7 @@ const NOT_GENERATED: &str = "(not generated, from current settings)";
 
 /// Run the shared origin check on the files of one export, `exported`, and on the outputs the
 /// current settings would give, `current`, whose names are marked as not generated.
-fn check_export_origins(exported: Vec<NamedOrigin>, current: Vec<NamedOrigin>) -> ExportOriginCheck {
-    let exported_count = exported.len();
+fn check_export_origins(exported: Vec<NamedOrigin>, current: Vec<NamedOrigin>, context: &str) -> ExportOriginCheck {
     let current = current.into_iter().map(|(name, origin)| (format!("{name} {NOT_GENERATED}"), origin));
     let mut unverified_reasons = Vec::new();
     let outputs: Vec<_> = exported
@@ -106,9 +105,9 @@ fn check_export_origins(exported: Vec<NamedOrigin>, current: Vec<NamedOrigin>) -
         })
         .collect();
     unverified_reasons.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut report = compare(&outputs, exported_count);
+    let mut report = check_output_origins(&outputs);
     for finding in &mut report.findings {
-        finding.message.push_str(" Files marked \"not generated\" are what the current settings would give; the others are from this export.");
+        finding.message.push_str(context);
     }
     ExportOriginCheck { report, unverified_reasons }
 }
@@ -159,7 +158,9 @@ impl BoardView<'_> {
             Some(saved) => (format!("{}{}", saved.content.file_stem, assembly::variant_suffix(project, variant)), self.recipe_assembly_origin(saved)),
             None => (assembly::stem(project, variant), self.placement_origin()),
         };
-        check_export_origins(exported, vec![(format!("{stem}-Placement.csv"), origin.and_then(Resolved::record))])
+        let current = vec![(format!("{stem}-Placement.csv"), origin.and_then(Resolved::record))];
+        let context = " Files marked \"not generated\" are what the current settings would give; the others are from this export.";
+        check_export_origins(exported, current, context)
     }
 
     /// Compare a placement file with the Gerber and drill files `source` would give. Without a
@@ -180,21 +181,16 @@ impl BoardView<'_> {
             }
         };
         let current = sources.iter().map(|source| source.describe(recipes)).zip(self.gerber_origins(&sources)).collect();
-        check_export_origins(vec![(placement, origin)], current)
+        // The largest group may consist of recipes, so a finding can compare two projected
+        // sets. Identify this export separately without changing the reference or the offset.
+        let context = format!(" Placement for this export: {placement} (preview only in a dry run). Gerber and drill files are not generated.");
+        check_export_origins(vec![(placement, origin)], current, &context)
     }
 }
 
 /// Group by the resolved physical origin, not the name used to select it. Break
 /// equal-size ties by board X then Y; sort names inside each group for stable warnings.
 pub fn check_output_origins(outputs: &[OutputOrigin]) -> OriginCheckReport {
-    compare(outputs, 0)
-}
-
-/// [`check_output_origins`], with the group that holds the first `exported` outputs as the
-/// reference whatever its size, so every finding names the files an export wrote. The files of
-/// one export share one origin; with none, the largest group is the reference.
-fn compare(outputs: &[OutputOrigin], exported: usize) -> OriginCheckReport {
-    let anchor = outputs[..exported].iter().find_map(|output| Some(output.origin?.at)).map(|at| (at.x_nm, at.y_nm));
     let mut groups = BTreeMap::<_, Vec<(&str, OriginRecord)>>::new();
     let mut unverified = Vec::new();
     for output in outputs {
@@ -208,12 +204,11 @@ fn compare(outputs: &[OutputOrigin], exported: usize) -> OriginCheckReport {
         }
     }
     unverified.sort();
-    let mut groups: Vec<_> = groups.into_iter().collect();
-    groups.sort_by_key(|(at, group)| (Some(*at) != anchor, std::cmp::Reverse(group.len())));
-    let mut groups: Vec<_> = groups.into_iter().map(|(_, group)| group).collect();
+    let mut groups: Vec<_> = groups.into_values().collect();
     for group in &mut groups {
         group.sort_by_key(|&(name, origin)| (name, origin.kind));
     }
+    groups.sort_by_key(|group| std::cmp::Reverse(group.len()));
     let mut findings = Vec::new();
     if let Some((reference, others)) = groups.split_first() {
         for shifted in others {
