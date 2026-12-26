@@ -1,4 +1,4 @@
-//! Board-owned impedance targets and declared layer dimensions. No solver or verification.
+//! Board-owned impedance targets, declared dimensions and optional board-stack calculations.
 //! Net classes bound to a profile take its declared width (and pair gap) on each layer.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,14 +78,59 @@ pub struct CalculationBinding {
     pub topology: Topology,
     pub reference_layers: Vec<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub selector: Option<super::DielectricSelector>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub z0_milliohm: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zdiff_milliohm: Option<u32>,
-    /// Engine-owned SHA-256 hex digest of the relevant board stackup inputs when bound.
+    /// Engine-owned digest tying the trial and its result to the relevant stack inputs.
     pub stack_fingerprint: String,
 }
 
-/// One signal copper layer. Reference assignments belong exclusively to reference intent.
+impl CalculationBinding {
+    fn fingerprint(&self, stack: &str, signal: Uuid, dimensions: &Dimensions) -> String {
+        let payload = json!([
+            stack, signal, dimensions, self.topology, self.reference_layers, self.selector,
+            self.method, self.status, self.z0_milliohm, self.zdiff_milliohm
+        ]);
+        format!("{:x}", Sha256::digest(payload.to_string().as_bytes()))
+    }
+
+    /// The caller can submit a result to bind, not confer a status. Reproduce it using the
+    /// board-stack forward command's solver and defaults, including missing/unsupported states.
+    fn reproduce(&self, setup: &BoardSetup, signal: Uuid, dimensions: &Dimensions) -> Result<Self, CommandError> {
+        let request = super::ImpedanceRequest {
+            signal_layer: signal,
+            reference_layers: self.reference_layers.clone(),
+            topology: self.topology,
+            mode: super::CalculationMode::Forward,
+            width_nm: Some(i64::from(dimensions.width_nm)),
+            gap_nm: dimensions.gap_nm.map(i64::from),
+            target_z0_milliohm: None,
+            target_zdiff_milliohm: None,
+            selector: self.selector.clone().unwrap_or_default(),
+            model: None,
+            cover_height_nm: None,
+            cover_dk_millionths: None,
+            uncoated: false,
+        };
+        let result = super::calculate_impedance(Some(setup), &request, super::command_solver(self.topology))?;
+        let milliohms = |ohms: f64| (ohms * 1000.0).round() as u32;
+        let estimate = result.estimate.unwrap_or_default();
+        Ok(Self {
+            status: result.status,
+            method: result.method.name,
+            topology: self.topology,
+            reference_layers: request.reference_layers,
+            selector: self.selector.clone(),
+            z0_milliohm: estimate.z0_ohms.map(milliohms),
+            zdiff_milliohm: estimate.zdiff_ohms.map(milliohms),
+            stack_fingerprint: String::new(),
+        })
+    }
+}
+
+/// One signal copper layer. Calculation references do not assign routing reference intent.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Layer {
     pub signal: Uuid,
@@ -267,11 +312,34 @@ fn relevant_materials_changed(before: &BoardSetup, after: &BoardSetup) -> bool {
     })
 }
 
+/// All signals share the physical stack; only the two outer layers add a mask. Avoid
+/// serializing the same material catalog for every bound row, including during reopen.
+#[derive(Default)]
+struct StackFingerprints {
+    front: OnceLock<String>,
+    back: OnceLock<String>,
+    inner: OnceLock<String>,
+}
+
+impl StackFingerprints {
+    fn get(&self, setup: &BoardSetup, signal: Uuid) -> &str {
+        let strata = &setup.stackup().strata;
+        let slot = if matches!(strata.first(), Some(Stratum::Copper { layer, .. }) if *layer == signal) {
+            &self.front
+        } else if matches!(strata.last(), Some(Stratum::Copper { layer, .. }) if *layer == signal) {
+            &self.back
+        } else {
+            &self.inner
+        };
+        slot.get_or_init(|| relevant_stack_fingerprint(setup, signal))
+    }
+}
+
 /// Deterministic SHA-256 fingerprint of the board stackup inputs relevant to `signal`:
 /// stratum order/identity, copper finished thickness/tolerance/basis, dielectric
 /// thickness/tolerance/material/construction, referenced material dielectric reports,
 /// and the corresponding surface solder mask when `signal` is an outer copper layer.
-pub(crate) fn relevant_stack_fingerprint(setup: &BoardSetup, signal: Uuid) -> String {
+fn relevant_stack_fingerprint(setup: &BoardSetup, signal: Uuid) -> String {
     let stackup = setup.stackup();
     let strata: Vec<Value> = stackup
         .strata
@@ -337,8 +405,7 @@ pub(crate) fn affected_profiles(profiles: &[Profile], before: &BoardSetup, after
 }
 
 /// After a three-way project merge, mark any profile stale whose source copy had a different
-/// relevant stackup from the merged board, or whose bound calculation fingerprint no longer
-/// matches the merged stackup.
+/// relevant stackup from the merged board.
 pub(crate) fn reconcile_merged_staleness(
     profiles: &mut [Profile],
     merged_setup: Option<&BoardSetup>,
@@ -346,16 +413,10 @@ pub(crate) fn reconcile_merged_staleness(
     theirs: (&[Profile], Option<&BoardSetup>),
 ) {
     let Some(after) = merged_setup else { return };
+    // The document reader has already reconciled calculation fingerprints. Declarations
+    // without a calculation still need to be checked against the copy they came from.
     for profile in profiles.iter_mut() {
-        if profile.layers.is_empty() {
-            continue;
-        }
-        if profile
-            .layers
-            .iter()
-            .any(|row| row.calculation.as_ref().is_some_and(|calc| calc.stack_fingerprint != relevant_stack_fingerprint(after, row.signal)))
-        {
-            profile.mark_stale();
+        if profile.layers.is_empty() || profile.is_stale() {
             continue;
         }
         let in_ours = ours.0.iter().find(|p| p.id == profile.id);
@@ -385,7 +446,7 @@ pub(crate) fn reconcile_merged_staleness(
 /// stored profile declaration, and `bound_calculation_current` reports whether any bound
 /// calculation fingerprint on that row still matches the current stack.
 pub(super) fn matches_for_trial(project: &Project, signal: Uuid, width: i64, gap: Option<i64>) -> Vec<Value> {
-    let current_fp = project.board_setup().map(|setup| relevant_stack_fingerprint(setup, signal));
+    let fingerprints = StackFingerprints::default();
     project
         .impedance_profiles()
         .iter()
@@ -401,7 +462,11 @@ pub(super) fn matches_for_trial(project: &Project, signal: Uuid, width: i64, gap
                 });
                 if let Some(calc) = &layer.calculation {
                     entry["bound_calculation_status"] = json!(calc.status);
-                    entry["bound_calculation_current"] = json!(current_fp.as_deref() == Some(calc.stack_fingerprint.as_str()));
+                    let current = !profile.is_stale()
+                        && project.board_setup().is_some_and(|setup| {
+                            calc.stack_fingerprint == calc.fingerprint(fingerprints.get(setup, signal), signal, dimensions)
+                        });
+                    entry["bound_calculation_current"] = json!(current);
                 }
                 entry
             })
@@ -495,6 +560,12 @@ fn profile_ids<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<
     Vec::<Entry>::deserialize(deserializer).map(|ids| ids.into_iter().map(|id| id.0).collect())
 }
 
+fn selector<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<super::DielectricSelector>, D::Error> {
+    let value = Value::deserialize(de)?;
+    super::check_selector_shape(&value).map_err(serde::de::Error::custom)?;
+    super::DielectricSelector::deserialize(value).map(Some).map_err(serde::de::Error::custom)
+}
+
 impl<'de> Deserialize<'de> for CalculationBinding {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -505,6 +576,8 @@ impl<'de> Deserialize<'de> for CalculationBinding {
             topology: Topology,
             #[serde(deserialize_with = "profile_ids")]
             reference_layers: Vec<Uuid>,
+            #[serde(default, deserialize_with = "selector")]
+            selector: Option<super::DielectricSelector>,
             #[serde(default, deserialize_with = "crate::persistence::present")]
             z0_milliohm: Option<u32>,
             #[serde(default, deserialize_with = "crate::persistence::present")]
@@ -518,6 +591,7 @@ impl<'de> Deserialize<'de> for CalculationBinding {
             method: fields.method,
             topology: fields.topology,
             reference_layers: fields.reference_layers,
+            selector: fields.selector,
             z0_milliohm: fields.z0_milliohm,
             zdiff_milliohm: fields.zdiff_milliohm,
             stack_fingerprint: fields.stack_fingerprint.unwrap_or_default(),
@@ -605,7 +679,8 @@ pub(crate) fn schema() -> Value {
     let name = json!({"type":"string","minLength":1,"maxLength":MAX_NAME,"pattern":format!("^{edge}(?:[\\s\\S]*{edge})?$"),"not":{"pattern":r"[\u0000-\u001F\u007F-\u009F]"}});
     let method = json!({"type":"string","minLength":1,"maxLength":MAX_METHOD_NAME,"pattern":format!("^{edge}(?:[\\s\\S]*{edge})?$"),"not":{"pattern":r"[\u0000-\u001F\u007F-\u009F]"}});
     let dimension = integer_schema(1, MAX_DIMENSION_NM);
-    let impedance_value = integer_schema(1, u32::MAX);
+    let impedance_value = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+    let selector = crate::ParamKind::ImpedanceSelector.schema();
     let profile = |mode: &str, differential: bool| {
         let dimensions = if differential {
             json!({"type":"object","additionalProperties":false,"required":["width_nm","gap_nm"],"properties":{"width_nm":dimension,"gap_nm":dimension}})
@@ -619,6 +694,7 @@ pub(crate) fn schema() -> Value {
                     "method":method,
                     "topology":{"type":"string","enum":["edge_coupled_microstrip","edge_coupled_stripline"]},
                     "reference_layers":{"type":"array","minItems":1,"maxItems":2,"items":uuid},
+                    "selector":selector,
                     "zdiff_milliohm":impedance_value
                 }
             })
@@ -629,6 +705,7 @@ pub(crate) fn schema() -> Value {
                     "method":method,
                     "topology":{"type":"string","enum":["surface_microstrip","embedded_microstrip","symmetric_stripline","asymmetric_stripline"]},
                     "reference_layers":{"type":"array","minItems":1,"maxItems":2,"items":uuid},
+                    "selector":selector,
                     "z0_milliohm":impedance_value
                 }
             })
@@ -736,13 +813,15 @@ pub(crate) fn validate(profiles: &[Profile], setup: Option<&BoardSetup>) -> Resu
                         "impedance profile {name}: bound calculation reference_layers must list {expected_refs} distinct copper layer(s) different from signal"
                     ));
                 }
-                let has_number = matches!(calc.status, CalculationStatus::Estimated | CalculationStatus::Qualified | CalculationStatus::External);
-                let invalid_figure = if !has_number {
+                if row.dimensions.is_none() {
+                    return Err(format!("impedance profile {name}: bound calculation requires declared dimensions"));
+                }
+                let invalid_figure = if !calc.status.has_number() {
                     calc.z0_milliohm.is_some() || calc.zdiff_milliohm.is_some()
                 } else {
                     match target.mode {
-                        Mode::SingleEnded => calc.zdiff_milliohm.is_some() || calc.z0_milliohm == Some(0),
-                        Mode::Differential => calc.z0_milliohm.is_some() || calc.zdiff_milliohm == Some(0),
+                        Mode::SingleEnded => calc.zdiff_milliohm.is_some() || calc.z0_milliohm.unwrap_or_default() == 0,
+                        Mode::Differential => calc.z0_milliohm.is_some() || calc.zdiff_milliohm.unwrap_or_default() == 0,
                     }
                 };
                 if invalid_figure {
@@ -774,7 +853,16 @@ pub(crate) fn validate(profiles: &[Profile], setup: Option<&BoardSetup>) -> Resu
 /// Validate once, then put profiles and layer rows in stable identity order for no-op comparisons and saves.
 pub(crate) fn canonicalize(profiles: &mut [Profile], setup: Option<&BoardSetup>) -> Result<(), String> {
     validate(profiles, setup)?;
+    let fingerprints = StackFingerprints::default();
     for profile in profiles.iter_mut() {
+        if let Some(setup) = setup
+            && profile.layers.iter().any(|row| {
+                let (Some(calc), Some(dimensions)) = (&row.calculation, &row.dimensions) else { return false };
+                calc.stack_fingerprint != calc.fingerprint(fingerprints.get(setup, row.signal), row.signal, dimensions)
+            })
+        {
+            profile.mark_stale();
+        }
         profile.layers.sort_by_key(|layer| layer.signal);
         if let Some(classes) = &mut profile.classes {
             classes.sort();
@@ -904,27 +992,6 @@ impl Session {
     }
 }
 
-/// Compare two layer lists ignoring the engine-owned `stack_fingerprint` on bound calculations.
-fn layers_match_ignoring_fingerprint(old: &[Layer], new: &[Layer]) -> bool {
-    old.len() == new.len()
-        && old.iter().zip(new).all(|(a, b)| {
-            a.signal == b.signal
-                && a.dimensions == b.dimensions
-                && match (&a.calculation, &b.calculation) {
-                    (None, None) => true,
-                    (Some(ca), Some(cb)) => {
-                        ca.status == cb.status
-                            && ca.method == cb.method
-                            && ca.topology == cb.topology
-                            && ca.reference_layers == cb.reference_layers
-                            && ca.z0_milliohm == cb.z0_milliohm
-                            && ca.zdiff_milliohm == cb.zdiff_milliohm
-                    }
-                    _ => false,
-                }
-        })
-}
-
 async fn prepare(source: Source, params: Value) -> Result<PreparedProfiles, CommandError> {
     let project = &source.snapshot;
     let value = &params["profiles"];
@@ -976,28 +1043,46 @@ async fn prepare(source: Source, params: Value) -> Result<PreparedProfiles, Comm
         return Err(CommandError::InvalidParams("review_profiles must name profiles in the submitted catalog".into()));
     }
     let setup = project.board.setup.as_ref();
+    let fingerprints = StackFingerprints::default();
     for profile in &mut profiles {
         profile.layers.sort_by_key(|layer| layer.signal);
         let reviewed = review_set.contains(&profile.id);
         let old = project.board.impedance_profiles.iter().find(|old| old.id == profile.id);
-        let layers_changed = old.is_none_or(|old| !layers_match_ignoring_fingerprint(&old.layers, &profile.layers));
-        if layers_changed || reviewed {
-            if let Some(setup) = setup {
-                for row in &mut profile.layers {
-                    if let Some(calc) = &mut row.calculation {
-                        calc.stack_fingerprint = relevant_stack_fingerprint(setup, row.signal);
-                    }
+        // Restore fingerprints only on previously saved summaries. Merely renaming a profile
+        // or changing a class must not certify its old results against a different stack.
+        for row in &mut profile.layers {
+            if let Some(calc) = &mut row.calculation
+                && let Some(previous) = old.and_then(|p| p.layers.iter().find(|layer| layer.signal == row.signal))
+                && let Some(saved) = &previous.calculation
+            {
+                calc.stack_fingerprint.clone_from(&saved.stack_fingerprint);
+                if calc != saved {
+                    calc.stack_fingerprint.clear();
                 }
             }
-        } else if let Some(old) = old {
-            for (row, old_row) in profile.layers.iter_mut().zip(&old.layers) {
-                if let (Some(calc), Some(old_calc)) = (&mut row.calculation, &old_row.calculation) {
-                    calc.stack_fingerprint = old_calc.stack_fingerprint.clone();
-                }
-            }
+        }
+        if let Some(old) = old
+            && old.layers == profile.layers
+            && !reviewed
+        {
             if !profile.layers.is_empty() && (old.is_stale() || old.target != profile.target) {
                 profile.mark_stale();
             }
+            continue;
+        }
+        for row in &mut profile.layers {
+            let Some(calc) = &mut row.calculation else { continue };
+            yield_unit().await;
+            let setup = setup.ok_or_else(|| CommandError::InvalidParams("impedance profiles require board setup".into()))?;
+            let Some(dimensions) = &row.dimensions else {
+                return Err(CommandError::InvalidParams("bound calculation requires declared dimensions".into()));
+            };
+            let mut actual = calc.reproduce(setup, row.signal, dimensions)?;
+            if calc.stack_fingerprint.is_empty() && *calc != actual {
+                return Err(CommandError::InvalidParams("bound calculation must match the board-stack forward result for these dimensions".into()));
+            }
+            actual.stack_fingerprint = actual.fingerprint(fingerprints.get(setup, row.signal), row.signal, dimensions);
+            *calc = actual;
         }
     }
     canonicalize(&mut profiles, setup).map_err(CommandError::InvalidParams)?;

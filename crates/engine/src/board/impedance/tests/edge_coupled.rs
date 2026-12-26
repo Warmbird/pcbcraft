@@ -26,6 +26,38 @@ fn stack(front: i64, back: i64, thickness: i64, dk: u32) -> TestResult<(Session,
     Ok((session, forward_request(*signal, vec![*back_ref, *front_ref], Topology::EdgeCoupledStripline)))
 }
 
+/// A review must run the solver again, not stamp a saved number as current on a new stack.
+#[test]
+fn profile_review_recalculates_the_bound_differential_result() -> TestResult {
+    let (mut session, mut request) = stack(200_000, 200_000, 5_000, 4_300_000)?;
+    request.width_nm = Some(200_000);
+    request.gap_nm = Some(100_000);
+    let result = query(&mut session, &request)?;
+    let zdiff = result.estimate.ok_or("missing estimate")?.zdiff_ohms.ok_or("missing zdiff")?;
+    let id = Uuid::from_u128(42);
+    let profiles = json!([{
+        "id": id, "name": "Coupled", "target": {"mode":"differential", "nominal_milliohm":100000, "tolerance_milliohm":5000},
+        "layers": [{"signal":request.signal_layer, "dimensions":{"width_nm":request.width_nm, "gap_nm":request.gap_nm},
+            "calculation": {"topology":request.topology, "reference_layers":request.reference_layers, "method":result.method.name,
+                "selector":request.selector, "status":result.status, "zdiff_milliohm":(zdiff * 1000.0).round() as u32}}]
+    }]);
+    session.apply(SET, &json!({"profiles":profiles,"expected_revision":session.revision()}))?;
+    let mut setup = json!(session.project().and_then(|project| project.board_setup()).ok_or("missing setup")?);
+    setup["stackup"]["strata"][1]["thickness_nm"] = json!(210_000);
+    apply_setup(&mut session, setup);
+    let saved = &session.project().ok_or("missing project")?.impedance_profiles()[0];
+    assert!(saved.is_stale());
+    assert_eq!(saved.layers[0].calculation.as_ref().ok_or("missing result")?.status, CalculationStatus::Estimated);
+    assert_eq!(query(&mut session, &request)?.status, CalculationStatus::Unsupported);
+    session.apply(SET, &json!({"profiles":profiles,"review_profiles":[id],"expected_revision":session.revision()}))?;
+    let reviewed = &session.project().ok_or("missing project")?.impedance_profiles()[0];
+    assert!(!reviewed.is_stale());
+    let bound = reviewed.layers[0].calculation.as_ref().ok_or("missing refreshed result")?;
+    assert_eq!(bound.status, CalculationStatus::Unsupported);
+    assert_eq!(bound.zdiff_milliohm, None);
+    Ok(())
+}
+
 struct SessionState {
     inspect: serde_json::Value,
     snapshot: Arc<crate::Project>,

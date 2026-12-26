@@ -30281,6 +30281,49 @@
                                 "minItems": 1,
                                 "type": "array"
                               },
+                              "selector": {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "axis": {
+                                    "enum": [
+                                      "x",
+                                      "y",
+                                      "z"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "basis": {
+                                    "enum": [
+                                      "typical",
+                                      "minimum",
+                                      "maximum",
+                                      "measured"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "frequency_hz": {
+                                    "maximum": 18446744073709551615,
+                                    "minimum": 1,
+                                    "type": "integer"
+                                  },
+                                  "method": {
+                                    "type": "string"
+                                  },
+                                  "report_index": {
+                                    "maximum": 4294967295,
+                                    "minimum": 0,
+                                    "type": "integer"
+                                  },
+                                  "value_kind": {
+                                    "enum": [
+                                      "test",
+                                      "design"
+                                    ],
+                                    "type": "string"
+                                  }
+                                },
+                                "type": "object"
+                              },
                               "status": {
                                 "enum": [
                                   "estimated",
@@ -30442,6 +30485,49 @@
                                 "maxItems": 2,
                                 "minItems": 1,
                                 "type": "array"
+                              },
+                              "selector": {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "axis": {
+                                    "enum": [
+                                      "x",
+                                      "y",
+                                      "z"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "basis": {
+                                    "enum": [
+                                      "typical",
+                                      "minimum",
+                                      "maximum",
+                                      "measured"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "frequency_hz": {
+                                    "maximum": 18446744073709551615,
+                                    "minimum": 1,
+                                    "type": "integer"
+                                  },
+                                  "method": {
+                                    "type": "string"
+                                  },
+                                  "report_index": {
+                                    "maximum": 4294967295,
+                                    "minimum": 0,
+                                    "type": "integer"
+                                  },
+                                  "value_kind": {
+                                    "enum": [
+                                      "test",
+                                      "design"
+                                    ],
+                                    "type": "string"
+                                  }
+                                },
+                                "type": "object"
                               },
                               "status": {
                                 "enum": [

@@ -2304,7 +2304,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     }
     if !stale_format && binding_format != crate::board::impedance::has_bindings(&impedance_profiles) {
         return Err(format!(
-            "board.json: impedance profile class bindings require {IMPEDANCE_BINDING_BOARD_FORMAT}, and that format requires a binding."
+            "board.json: impedance profile class bindings require {IMPEDANCE_BINDING_BOARD_FORMAT} or {STALE_IMPEDANCE_BOARD_FORMAT}, and {IMPEDANCE_BINDING_BOARD_FORMAT} requires a binding."
         ));
     }
     let hole_limit_format = board.format == HOLE_LIMIT_BOARD_FORMAT;

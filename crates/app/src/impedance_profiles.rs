@@ -217,6 +217,7 @@ impl Draft {
         if previous_mode != profile.target.mode {
             changed = true;
             for row in &mut profile.layers {
+                row.calculation = None; // The stored topology belongs to the previous mode.
                 if let Some(dims) = &mut row.dimensions {
                     dims.gap_nm = (profile.target.mode == Mode::Differential).then_some(150_000);
                 }
@@ -240,7 +241,10 @@ impl Draft {
                 ui.push_id(i, |ui| {
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
-                        changed |= layer_choice(ui, &mut row.signal, &self.copper);
+                        if layer_choice(ui, &mut row.signal, &self.copper) {
+                            changed = true;
+                            row.calculation = None;
+                        }
                         if ui.button("Remove layer").clicked() {
                             remove = Some(i);
                         }
@@ -249,6 +253,7 @@ impl Draft {
                         let mut has_dimensions = row.dimensions.is_some();
                         if ui.checkbox(&mut has_dimensions, "Declare dimensions").changed() {
                             changed = true;
+                            row.calculation = None;
                             row.dimensions = has_dimensions
                                 .then_some(Dimensions { width_nm: 150_000, gap_nm: (profile.target.mode == Mode::Differential).then_some(150_000) });
                         }
@@ -259,6 +264,13 @@ impl Draft {
                             }
                         }
                     });
+                    if let Some(calc) = &row.calculation {
+                        ui.label(format!("Saved calculation: {} ({:?})", calc.method, calc.status));
+                        if ui.button("Unbind calculation").clicked() {
+                            row.calculation = None;
+                            changed = true;
+                        }
+                    }
                 });
             }
             if let Some(i) = remove {
@@ -321,7 +333,7 @@ impl PcbApp {
         let mut submit = None;
         let mut cancel = false;
         let closing = shell::dialog(ctx, "impedance_profiles", "Impedance Profiles", |ui| {
-            ui.label("Board-owned target declarations. No calculation or electrical verification.");
+            ui.label("Declared dimensions are routing defaults, not electrical verification.");
             if ui.add_enabled_ui(current && !draft.pending.busy(), |ui| draft.fields(ui)).inner {
                 draft.notice = None;
                 draft.error = None;

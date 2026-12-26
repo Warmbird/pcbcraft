@@ -27,7 +27,8 @@
   thermal gap and spoke width for pads of a class's nets; pad and footprint overrides still win.
 - Board-owned [impedance profiles](../automation/board-commands.md#impedance-profiles)
   retain named targets and declared layer dimensions through native save/reopen.
-  The command supports dry run and Undo; no calculation is implied. Net classes
+  Bind a board-stack forward result to a row or leave it uncalculated. Relevant
+  stack edits flag profiles for review. The command supports dry run and Undo. Net classes
   bound to a profile default new routes to that profile's width on each layer.
 
 ### Remaining scope

@@ -5071,6 +5071,14 @@ export interface CommandSignatures {
         "calculation"?: {
           "method": string;
           "reference_layers": Array<string>;
+          "selector"?: {
+            "axis"?: ("x" | "y" | "z");
+            "basis"?: ("typical" | "minimum" | "maximum" | "measured");
+            "frequency_hz"?: number;
+            "method"?: string;
+            "report_index"?: number;
+            "value_kind"?: ("test" | "design");
+          };
           "status": ("estimated" | "qualified" | "external" | "missing_input" | "unsupported");
           "topology": ("surface_microstrip" | "embedded_microstrip" | "symmetric_stripline" | "asymmetric_stripline");
           "z0_milliohm"?: number;
@@ -5093,6 +5101,14 @@ export interface CommandSignatures {
         "calculation"?: {
           "method": string;
           "reference_layers": Array<string>;
+          "selector"?: {
+            "axis"?: ("x" | "y" | "z");
+            "basis"?: ("typical" | "minimum" | "maximum" | "measured");
+            "frequency_hz"?: number;
+            "method"?: string;
+            "report_index"?: number;
+            "value_kind"?: ("test" | "design");
+          };
           "status": ("estimated" | "qualified" | "external" | "missing_input" | "unsupported");
           "topology": ("edge_coupled_microstrip" | "edge_coupled_stripline");
           "zdiff_milliohm"?: number;

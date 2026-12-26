@@ -164,7 +164,17 @@ or `5e4`, even though JSON Schema classifies those values as integers. The
 engine also checks that names are unique after Unicode default case folding,
 UUIDs are unique, the target range is positive without overflow, and signal
 layers belong to the board’s copper stack. Reference assignments remain in
-board reference intent; impedance profiles do not select references.
+board reference intent; a calculation's reference layers describe its trial,
+not routing requirements.
+
+To bind a result, run `pcb.calculate_impedance` in `forward` mode on that signal
+and its declared dimensions, using the board stack without cover overrides.
+Supply the row's `calculation` with `topology`, `reference_layers`, `status`,
+and `method` (the result's `method.name`). Copy the trial's `selector` to select
+the same dielectric data; omitting it leaves Dk unselected. For a numeric result, include
+`z0_milliohm` or `zdiff_milliohm` for the mode, rounded to the nearest milliohm.
+Omit the figure for `missing_input` and `unsupported`. The engine reproduces the
+trial and rejects a different result. This is not an external-result import.
 
 `dry_run: true` returns `revision`, `changed`, `before`, and `after` without
 editing. Apply returns `revision` and `changed`, replaces the catalog in one
@@ -205,8 +215,10 @@ never marked stale. Review `status: "stale"` in inspection, the profile editor o
 applied route rules, and omit read-only `status` and `calculation.stack_fingerprint`
 from edits. Updating a profile's layer rows or passing its UUID in
 `review_profiles` (or checking "Mark reviewed for current stack" in the editor)
-clears `status: "stale"` and refreshes any bound calculation's stack fingerprint
-under the same UUID. Routing still uses declared dimensions.
+clears `status: "stale"` under the same UUID and recomputes retained calculations
+on the current stack. Editing only a name or class does not count as review.
+Changing mode, selecting another signal or removing dimensions in the editor
+removes the incompatible binding. Routing still uses declared dimensions.
 
 
 ## Test-point marks
