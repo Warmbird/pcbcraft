@@ -93,6 +93,24 @@ fn one_width_over_many_tracks_is_one_undo_step() {
 }
 
 #[test]
+fn without_inspection_keeps_the_property_report_for_preview_and_apply() {
+    let (mut s, tracks, _) = fixture();
+    let mut params = args(&s, &tracks, "width_nm", 400_000);
+    let (before, revision, undo) = (s.snapshot().unwrap(), s.revision(), s.undo.len());
+    params["dry_run"] = json!(true);
+    let mut expected = s.execute(SET_PROPERTY, &params).unwrap();
+    assert_eq!(s.execute_without_inspection(SET_PROPERTY, &params).unwrap(), expected);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!((s.revision(), s.undo.len()), (revision, undo));
+
+    params["dry_run"] = json!(false);
+    expected["revision"] = json!(revision + 1);
+    expected["set_property"]["dry_run"] = json!(false);
+    assert_eq!(s.execute_without_inspection(SET_PROPERTY, &params).unwrap(), expected);
+    assert_eq!((s.revision(), s.undo.len()), (revision + 1, undo + 1));
+}
+
+#[test]
 fn a_via_size_keeps_the_other_size() {
     let (mut s, _, vias) = fixture();
     set(&mut s, &vias, "diameter_nm", 800_000);

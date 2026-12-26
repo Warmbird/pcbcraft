@@ -871,13 +871,23 @@ fn property_edits_batch_into_one_undo_and_preview_by_kind() {
         step(json!([via, tracks[0]]), "locked", json!(true)),
     ]});
 
-    let preview = execute_batch(&mut session, &params).unwrap().changes.unwrap();
+    let preview = execute_batch(&mut session, &params).unwrap();
     before.assert_unchanged(&session);
-    assert_eq!(preview["track"], json!({"created":0,"changed":2,"deleted":0}));
-    assert_eq!(preview["via"], json!({"created":0,"changed":1,"deleted":0}));
+    let changes = preview.changes.unwrap();
+    assert_eq!(changes["track"], json!({"created":0,"changed":2,"deleted":0}));
+    assert_eq!(changes["via"], json!({"created":0,"changed":1,"deleted":0}));
+
+    // A batch preview applies both steps to scratch, then discards it. Neither step is itself a dry run.
+    let board = view(&session).target.board;
+    let widths: Vec<_> = view(&session).tracks().iter().map(|t| json!({"id":t.id,"old":t.width_nm,"new":400_000})).collect();
+    let locks = json!([{"id":via,"old":false,"new":true},{"id":tracks[0],"old":false,"new":true}]);
+    assert_eq!(preview.steps[0]["result"]["set_property"], json!({"board":board,"property":"width_nm","changes":widths,"dry_run":false}));
+    assert_eq!(preview.steps[1]["result"]["set_property"], json!({"board":board,"property":"locked","changes":locks,"dry_run":false}));
 
     params["dry_run"] = json!(false);
-    assert!(execute_batch(&mut session, &params).unwrap().committed);
+    let outcome = execute_batch(&mut session, &params).unwrap();
+    assert!(outcome.committed);
+    assert_eq!(outcome.steps, preview.steps);
     assert_eq!(session.undo.len(), before.undo + 1);
     assert!(view(&session).tracks().iter().all(|track| track.width_nm == 400_000));
     assert!(view(&session).vias()[0].locked);
@@ -888,5 +898,24 @@ fn property_edits_batch_into_one_undo_and_preview_by_kind() {
     let before = SnapshotState::capture(&session);
     let failing = json!({"steps":[step(json!(tracks), "width_nm", json!(400_000)), step(json!([via]), "width_nm", json!(400_000))]});
     assert!(execute_batch(&mut session, &failing).is_err());
+    before.assert_unchanged(&session);
+}
+
+#[test]
+fn oversized_property_preview_uses_the_step_truncation_marker() {
+    use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let points: Vec<_> = (0..=64).map(|i| crate::schematic::Point { x_nm: i * 1_000_000, y_nm: 30_000_000 }).collect();
+    route(&mut session, layer, &points).unwrap();
+    let tracks: Vec<_> = view(&session).tracks().iter().map(|track| track.id).collect();
+    let before = SnapshotState::capture(&session);
+    let args = json!({"ids":tracks,"property":"locked","value":true,"dry_run":true,"expected_revision":before.revision});
+    let bytes = json_byte_len(&session.execute(SET_PROPERTY, &args).unwrap());
+    assert!(bytes > MAX_STEP_RESULT_BYTES);
+    let outcome = execute_batch(&mut session, &json!({"steps":[{"command":SET_PROPERTY,"args":args}]})).unwrap();
+    assert!(!outcome.committed);
+    assert_eq!(outcome.steps[0]["result"], json!({"truncated":true,"bytes":bytes}));
+    assert!(json_byte_len(&outcome.steps[0]["result"]) <= MAX_STEP_RESULT_BYTES);
     before.assert_unchanged(&session);
 }
