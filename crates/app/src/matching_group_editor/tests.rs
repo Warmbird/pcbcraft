@@ -501,7 +501,7 @@ fn matching_group_undo_label_belongs_to_apply_not_the_move_that_polls_it() {
         let unit = window(h).unit;
         type_into(h, &format!("{scope}:tolerance"), &units::edit_label(2 * MM, unit));
         let revision = h.state().session.revision();
-        let Dialog::MatchingGroups(edit) = &mut h.state_mut().dialog else { unreachable!() };
+        let Dialog::MatchingGroups(edit) = &mut h.state_mut().dialog else { panic!("Matching groups closed before Apply") };
         edit.pause_publication = true;
         let actor = if manual {
             crate::tests::click(h, "Apply");
@@ -516,7 +516,7 @@ fn matching_group_undo_label_belongs_to_apply_not_the_move_that_polls_it() {
         let live = h.state().live_control.as_ref().unwrap();
         live.renew_history_session();
         assert_ne!(Some(live.automation_owner(false, live.current()).source), actor);
-        let Dialog::MatchingGroups(edit) = &mut h.state_mut().dialog else { unreachable!() };
+        let Dialog::MatchingGroups(edit) = &mut h.state_mut().dialog else { panic!("Matching groups closed during Apply") };
         edit.pause_publication = false;
         for _ in 0..100 {
             dispatch_input(h, "ui.move", json!({"window":0,"target":{"handle":"dialog:matching_groups:cancel"}}));
