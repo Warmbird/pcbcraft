@@ -105,7 +105,7 @@ Nothing is dropped silently. A Board Outline with arc edges is refused. These ar
 | Kind | Content |
 | --- | --- |
 | `track`, `arc`, `via`, `teardrop` | Existing copper; the `wiring` section is empty, so locked copper is not written as fixed wiring yet |
-| `zone`, `pour_keepout`, `footprint_rule_area` | Zones and keepouts; Specctra keepouts are a follow-up |
+| `zone`, `pour_keepout`, `footprint_rule_area`, `board_rule_area` | Zones, keepouts and board rule areas; Specctra keepouts and rule regions are a follow-up |
 | `outline_contour`, `open_outline` | Further closed outline contours (cut-outs or separate pieces) and open outline paths |
 | `net_tie` | Copper bridges of net ties inside footprints, which belong to no pad |
 | `rule_left_out` | Copper-to-edge clearance and hole spacing, with `rule` and `value_nm`; `nets` when a net class sets its own value |

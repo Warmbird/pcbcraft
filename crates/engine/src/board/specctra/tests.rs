@@ -308,6 +308,44 @@ fn unwritten_spacing_rules_are_reported() {
     assert!(findings(&export(&mut s), "rule_left_out").iter().all(|finding| finding["rule"] != "edge_clearance_nm"));
 }
 
+/// Board-level rule areas are not written to the DSN file and are reported with their count.
+#[test]
+fn board_rule_areas_are_reported_not_exported() {
+    let mut s = two_resistors();
+    let before = text(&export(&mut s));
+    assert!(findings(&export(&mut s), "board_rule_area").is_empty());
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let front = view(&s).setup().unwrap().layers().iter().find(|layer| layer.name == "Top").unwrap().id;
+    let rules = view(&s).effective_rules().values;
+    let area = |id: u128, name: &str, clearance_nm: i64| {
+        json!({
+            "id": Uuid::from_u128(id),
+            "name": name,
+            "layers": [front],
+            "containment": "entire",
+            "outline": {
+                "min": Point { x_nm: 0, y_nm: 0 },
+                "max": Point { x_nm: 5_000_000, y_nm: 5_000_000 }
+            },
+            "clearance_nm": clearance_nm
+        })
+    };
+    apply(
+        &mut s,
+        crate::board::rules::SET_RULES,
+        json!({"board":board,"rules":rules,"rule_areas":[area(1, "BGA", 100_000), area(2, "High voltage", 500_000)]}),
+    );
+    let report = export(&mut s);
+    let reported = findings(&report, "board_rule_area");
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0]["count"], 2);
+    assert_eq!(reported[0]["message"], "Not exported: 2 board rule areas.");
+    assert_eq!(text(&report), before);
+
+    apply(&mut s, crate::board::rules::SET_RULES, json!({"board":board,"rules":rules,"rule_areas":[]}));
+    assert!(findings(&export(&mut s), "board_rule_area").is_empty());
+}
+
 /// The copper bridge of a net tie belongs to no pad, so it is not in the padstacks and is
 /// reported once for each placed footprint that has it.
 #[test]

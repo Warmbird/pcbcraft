@@ -96,7 +96,8 @@ enum Group {
 impl Project {
     /// Compare the complete logical membership, not just the retained registry anchors.
     /// Project and board are already qualified by the policy key and can change on template copy.
-    pub(crate) fn routing_endpoints(&self, ids: impl IntoIterator<Item = uuid::Uuid>) -> Result<BTreeMap<uuid::Uuid, [u8; 32]>, CommandError> {
+    /// The result is lowercase SHA-256 hex, as saved.
+    pub(crate) fn routing_endpoints(&self, ids: impl IntoIterator<Item = uuid::Uuid>) -> Result<BTreeMap<uuid::Uuid, String>, CommandError> {
         use sha2::{Digest, Sha256};
         let mut result = BTreeMap::new();
         let mut ids = ids.into_iter().peekable();
@@ -115,7 +116,7 @@ impl Project {
                         serde_json::to_vec(&(a.kind, a.occurrence, a.object, &a.terminal)).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
                     digest.update(key);
                 }
-                result.insert(id, digest.finalize().into());
+                result.insert(id, digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect());
             }
         }
         Ok(result)
@@ -370,6 +371,11 @@ impl Graph {
                 return Ok(graph);
             }
         }
+    }
+
+    /// Lookup an authored endpoint in its declaring sheet without reparsing a command target.
+    pub(super) fn endpoint_network(&self, sheet: SheetTarget, endpoint: WireEndpoint) -> Option<usize> {
+        self.endpoints.get(&(sheet.id(), endpoint)).and_then(|anchor| self.network(anchor))
     }
 
     /// Resolve a validated terminal/label/port command target in its explicit sheet context.

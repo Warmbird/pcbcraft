@@ -354,7 +354,7 @@ impl Regeneration {
                 // authored pad clearance raises the requirement for that pad.
                 let spacing = self.geometry.spacing_memberships(obstacle.source);
                 let required_nm =
-                    self.rules.as_ref().map_or(probe.clearance, |rules| probe.clearance.max(rules.clearance(spacing))).max(item.local_clearance_nm);
+                    self.rules.as_ref().map_or(probe.clearance, |rules| rules.between(&probe.members, spacing)).max(item.local_clearance_nm);
                 let required_nm = if item.mechanical {
                     required_nm
                 } else {
