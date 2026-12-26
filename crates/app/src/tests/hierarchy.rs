@@ -90,7 +90,7 @@ fn point_click(h: &mut Harness<'_, PcbApp>, point: egui::Pos2) {
 /// Accepting the suggested name succeeds after deletion and skips consecutive names
 /// regardless of case; creating the child still occupies exactly one undo step.
 #[test]
-fn default_child_sheet_name_skips_existing_names() {
+fn default_name_for_child_sheet_skips_existing_names() {
     use pcbcraft_engine::sheets::{CREATE_SHEET, DELETE_SHEET};
 
     for (names, delete, expected) in
