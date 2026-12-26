@@ -1720,7 +1720,10 @@ fn rounded_pad_macros_read_back_radius_and_orientation() {
             let fabrication = view(&s).fabrication().unwrap();
             if (local, placed) == (0, 37) {
                 let revision = s.revision();
-                let returned = s.execute(EXPORT_FABRICATION, &json!({})).unwrap();
+                let mut returned = s.execute(EXPORT_FABRICATION, &json!({})).unwrap();
+                let check = returned["fabrication"].as_object_mut().unwrap().remove("origin_check").unwrap();
+                assert_eq!(check["status"], "aligned");
+                assert_eq!(check["findings"], json!([]));
                 let capture = s.export_fabrication_archive(&json!({})).unwrap();
                 assert_eq!(
                     returned["fabrication"],
