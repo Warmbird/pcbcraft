@@ -369,6 +369,7 @@ mod plugin_tests {
 
     #[test]
     fn smoke_10_ops_all_columns_match_snapshot() -> Result<()> {
+        let started = Instant::now();
         let report = run_suite(&[10], 1, "CI")?;
         assert_eq!(report.rows.len(), 5);
         for (row, turns) in report.rows.iter().zip([10, 1, 1, 1, 0]) {
@@ -380,6 +381,7 @@ mod plugin_tests {
             }
         }
         assert!(format_markdown(&report).contains("Python/WASM"));
+        eprintln!("10-edit smoke including guest build and snapshot checks: {:?}", started.elapsed());
         Ok(())
     }
 }

@@ -54,7 +54,11 @@ Replace the machine label with a CPU description for comparisons. The output mus
 not exist. Use `report.json` instead for the individual samples and medians in
 nanoseconds. The harness accepts odd run counts from 1 to 99. The full native
 Rust component CI job runs the 10-edit case once, checking the snapshots and
-measurements without imposing a timing threshold.
+measurements without imposing a timing threshold. The five timed paths added
+**371 ms** of work on the release machine (median of the three per-trial sums:
+360, 377 and 371 ms). That excludes setup and snapshot checks. The CI log prints
+its own elapsed time for the smoke, including guest compilation and comparisons;
+it does not include building the native test binary.
 
 ## What is compared
 
