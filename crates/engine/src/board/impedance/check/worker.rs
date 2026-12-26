@@ -7,7 +7,7 @@ use crate::board::definition::{self, FootprintDefinition, RectPad};
 use crate::board::identity::{Ownership, Registration};
 use crate::board::impedance::{Layer as ProfileLayer, Target as ProfileTarget};
 use crate::board::local_nets::{LocalNets, Row as LocalNetRow};
-use crate::board::padstack::{CopperOverride, LayerFeature, OffsetLand, PadStack};
+use crate::board::padstack::{CopperOverride, LandGeometry, LayerFeature, OffsetLand, PadStack};
 use crate::board::setup::{BoardSetup, Layer as SetupLayer, Stackup, Stratum, ThicknessBasis};
 use crate::board::track::{Track, Via};
 use crate::board::update::{Baseline, NetOrigin, NetState, PartInstanceState, SourceCapture, TerminalKey};
@@ -20,7 +20,8 @@ use std::ops::Bound;
 /// Stream channel key carried over the existing chunked worker transport.
 const STREAM: &str = "width";
 /// Maximum atomic input units encoded on the editor thread in one poll step.
-/// Pad-stack copper overrides and paste openings are emitted one per record and charged by their
+/// Base and opposite lands, process features, copper overrides and paste openings are emitted
+/// one per record and charged by their
 /// nested polygon/compound point weight; a single atomic `PadShape::Compound` land has a schema
 /// ceiling of 64 primitives * 64 points = 4,096 points (`compound_pad.rs`) and occupies a step on
 /// its own when it exceeds `STEP_ITEMS`, so one step never multiplies that ceiling by `STEP_ITEMS`.
@@ -59,8 +60,9 @@ pub struct Upload {
     last_step_pads: usize,
 }
 
+#[derive(Default)]
 struct PadStream {
-    /// 1 = pad_stack.copper, 2 = mounting_paste_openings, 3 = opposite_paste_openings.
+    /// Opposite copper, four single process features, then the three variable-length lists.
     stage: u8,
     offset: usize,
 }
@@ -406,33 +408,31 @@ impl Upload {
                 _ => {
                     if let Some(pad) = def.pads.get(stream.index) {
                         if let Some(ps) = stream.pad_stream.as_mut() {
-                            if let Some(stack) = pad.pad_stack.as_deref() {
-                                match next_pad_stack_chunk(stack, ps, budget) {
-                                    PadChunk::Emit(chunk, cost) => {
-                                        self.current_fp_def = Some(stream);
-                                        self.push_record(&WireRecord::FootprintDefPadStack(chunk))?;
-                                        return Ok((cost, 0));
-                                    }
-                                    PadChunk::Defer => {
-                                        self.current_fp_def = Some(stream);
-                                        return Ok((0, 0));
-                                    }
-                                    PadChunk::Done => {}
+                            match next_pad_stack_chunk(pad, ps, budget) {
+                                PadChunk::Emit(chunk, cost) => {
+                                    self.current_fp_def = Some(stream);
+                                    self.push_record(&WireRecord::FootprintDefPadStack(chunk))?;
+                                    return Ok((cost, 0));
                                 }
+                                PadChunk::Defer => {
+                                    self.current_fp_def = Some(stream);
+                                    return Ok((0, 0));
+                                }
+                                PadChunk::Done => {}
                             }
                             stream.pad_stream = None;
                             stream.index += 1;
                             self.current_fp_def = Some(stream);
                             return Ok((1, 0));
                         }
-                        let weight = pad_weight(pad);
+                        let weight = shape_weight(&pad.shape);
                         if weight > budget && budget < STEP_ITEMS {
                             self.current_fp_def = Some(stream);
                             return Ok((0, 0));
                         }
                         let (stripped, has_more) = strip_pad_stack(pad);
                         if has_more {
-                            stream.pad_stream = Some(PadStream { stage: 1, offset: 0 });
+                            stream.pad_stream = Some(PadStream::default());
                         } else {
                             stream.index += 1;
                         }
@@ -528,11 +528,9 @@ impl Upload {
                                     thickness_tolerance_nm: *thickness_tolerance_nm,
                                     thickness_basis: *thickness_basis,
                                 },
-                                Stratum::Dielectric { id, thickness_nm, thickness_tolerance_nm, .. } => WireStratum::Dielectric {
-                                    id: *id,
-                                    thickness_nm: *thickness_nm,
-                                    thickness_tolerance_nm: *thickness_tolerance_nm,
-                                },
+                                Stratum::Dielectric { id, thickness_nm, thickness_tolerance_nm, .. } => {
+                                    WireStratum::Dielectric { id: *id, thickness_nm: *thickness_nm, thickness_tolerance_nm: *thickness_tolerance_nm }
+                                }
                             })
                             .collect();
                         let cost = chunk.len().max(1);
@@ -689,21 +687,19 @@ impl Upload {
                         if let Some((pad_number, pad)) = next_str_entry(&footprint.pad_overrides, self.key_cursor.as_deref()) {
                             let pad_number = pad_number.clone();
                             if let Some(ps) = self.override_pad_stream.as_mut() {
-                                if let Some(stack) = pad.pad_stack.as_deref() {
-                                    match next_pad_stack_chunk(stack, ps, budget) {
-                                        PadChunk::Emit(chunk, cost) => {
-                                            self.push_record(&WireRecord::FootprintPadOverrideStack { pad_number, chunk })?;
-                                            return Ok((cost, 0));
-                                        }
-                                        PadChunk::Defer => return Ok((0, 0)),
-                                        PadChunk::Done => {}
+                                match next_pad_stack_chunk(pad, ps, budget) {
+                                    PadChunk::Emit(chunk, cost) => {
+                                        self.push_record(&WireRecord::FootprintPadOverrideStack { pad_number, chunk })?;
+                                        return Ok((cost, 0));
                                     }
+                                    PadChunk::Defer => return Ok((0, 0)),
+                                    PadChunk::Done => {}
                                 }
                                 self.override_pad_stream = None;
                                 self.key_cursor = Some(pad_number);
                                 return Ok((1, 0));
                             }
-                            let weight = pad_weight(pad);
+                            let weight = shape_weight(&pad.shape);
                             if weight > budget && budget < STEP_ITEMS {
                                 return Ok((0, 0));
                             }
@@ -712,7 +708,7 @@ impl Upload {
                                 WireRecord::FootprintPadOverride(Box::new(WirePadOverride { pad_number: pad_number.clone(), pad: stripped }));
                             self.push_record(&record)?;
                             if has_more {
-                                self.override_pad_stream = Some(PadStream { stage: 1, offset: 0 });
+                                self.override_pad_stream = Some(PadStream::default());
                             } else {
                                 self.key_cursor = Some(pad_number);
                             }
@@ -924,11 +920,7 @@ impl Upload {
                 if let Some((&ordinal, part)) = next_u64_entry(&self.project.components, self.id_cursor) {
                     let key = (part.definition.library.clone(), part.definition.id.clone(), part.definition.revision());
                     self.wanted_sym_defs.entry(key).or_insert_with(|| part.definition.clone());
-                    let value = if part.definition.power_terminal().is_some() {
-                        part.value.clone()
-                    } else {
-                        part.display_value().into_owned()
-                    };
+                    let value = if part.definition.power_terminal().is_some() { part.value.clone() } else { part.display_value().into_owned() };
                     let has_fields = !part.metadata.fields.is_empty();
                     let record = WireRecord::Component(Box::new(WireComponent {
                         ordinal,
@@ -1177,26 +1169,27 @@ fn feature_weight(feature: &LayerFeature) -> usize {
     }
 }
 
-fn pad_weight(pad: &RectPad) -> usize {
-    let mut weight = shape_weight(&pad.shape);
-    if let Some(stack) = pad.pad_stack.as_deref() {
-        for feature in [&stack.mounting_mask, &stack.opposite_mask, &stack.mounting_paste, &stack.opposite_paste].into_iter().flatten() {
-            weight = weight.saturating_add(feature_weight(feature));
-        }
-    }
-    weight.max(1)
-}
-
+/// Build just the base land: cloning a pad and clearing its lists would still walk the entire stack.
 fn strip_pad_stack(pad: &RectPad) -> (RectPad, bool) {
-    let mut stripped = pad.clone();
-    let Some(stack) = stripped.pad_stack.as_deref_mut() else {
-        return (stripped, false);
+    let stripped = RectPad {
+        number: pad.number.clone(),
+        center: pad.center,
+        width_nm: pad.width_nm,
+        height_nm: pad.height_nm,
+        rotation: pad.rotation,
+        shape: pad.shape.clone(),
+        copper: pad.copper,
+        corner_radius_nm: pad.corner_radius_nm,
+        drill_nm: pad.drill_nm,
+        plated_slot: pad.plated_slot,
+        machining: pad.machining.clone(),
+        opposite_copper: None,
+        pad_stack: pad.pad_stack.as_ref().map(|_| Box::<PadStack>::default()),
+        process: pad.process,
+        finished_hole: pad.finished_hole,
+        castellated: pad.castellated,
     };
-    let has_more = !stack.copper.is_empty() || !stack.mounting_paste_openings.is_empty() || !stack.opposite_paste_openings.is_empty();
-    stack.copper.clear();
-    stack.mounting_paste_openings.clear();
-    stack.opposite_paste_openings.clear();
-    (stripped, has_more)
+    (stripped, pad.opposite_copper.is_some() || pad.pad_stack.is_some())
 }
 
 enum PadChunk {
@@ -1205,55 +1198,55 @@ enum PadChunk {
     Done,
 }
 
-fn next_pad_stack_chunk(stack: &PadStack, stream: &mut PadStream, budget: usize) -> PadChunk {
+fn next_pad_stack_chunk(pad: &RectPad, stream: &mut PadStream, budget: usize) -> PadChunk {
+    use WirePadStackChunk as Chunk;
+    let stack = pad.pad_stack.as_deref();
     loop {
-        match stream.stage {
-            1 => {
-                if let Some(item) = stack.copper.get(stream.offset) {
-                    let weight = feature_weight(&item.feature);
-                    if weight > budget && budget < STEP_ITEMS {
-                        return PadChunk::Defer;
-                    }
-                    stream.offset += 1;
-                    return PadChunk::Emit(WirePadStackChunk::Copper(Box::new(item.clone())), weight.min(budget));
-                }
-                stream.stage = 2;
-                stream.offset = 0;
-            }
-            2 => {
-                if let Some(item) = stack.mounting_paste_openings.get(stream.offset) {
-                    let weight = shape_weight(&item.geometry.shape);
-                    if weight > budget && budget < STEP_ITEMS {
-                        return PadChunk::Defer;
-                    }
-                    stream.offset += 1;
-                    return PadChunk::Emit(WirePadStackChunk::MountingPasteOpening(Box::new(item.clone())), weight.min(budget));
-                }
-                stream.stage = 3;
-                stream.offset = 0;
-            }
-            3 => {
-                if let Some(item) = stack.opposite_paste_openings.get(stream.offset) {
-                    let weight = shape_weight(&item.geometry.shape);
-                    if weight > budget && budget < STEP_ITEMS {
-                        return PadChunk::Defer;
-                    }
-                    stream.offset += 1;
-                    return PadChunk::Emit(WirePadStackChunk::OppositePasteOpening(Box::new(item.clone())), weight.min(budget));
-                }
-                return PadChunk::Done;
-            }
+        let item = match stream.stage {
+            0 => pad.opposite_copper.clone().map(Chunk::OppositeCopper),
+            1 => stack.and_then(|s| s.mounting_mask.clone()).map(|f| Chunk::MountingMask(Box::new(f))),
+            2 => stack.and_then(|s| s.opposite_mask.clone()).map(|f| Chunk::OppositeMask(Box::new(f))),
+            3 => stack.and_then(|s| s.mounting_paste.clone()).map(|f| Chunk::MountingPaste(Box::new(f))),
+            4 => stack.and_then(|s| s.opposite_paste.clone()).map(|f| Chunk::OppositePaste(Box::new(f))),
+            5 => stack.and_then(|s| s.copper.get(stream.offset)).map(|c| Chunk::Copper(Box::new(c.clone()))),
+            6 => stack.and_then(|s| s.mounting_paste_openings.get(stream.offset)).map(|l| Chunk::MountingPasteOpening(Box::new(l.clone()))),
+            7 => stack.and_then(|s| s.opposite_paste_openings.get(stream.offset)).map(|l| Chunk::OppositePasteOpening(Box::new(l.clone()))),
             _ => return PadChunk::Done,
+        };
+        let Some(item) = item else {
+            stream.stage += 1;
+            stream.offset = 0;
+            continue;
+        };
+        let weight = match &item {
+            Chunk::OppositeCopper(land) => shape_weight(&land.shape),
+            Chunk::MountingMask(f) | Chunk::OppositeMask(f) | Chunk::MountingPaste(f) | Chunk::OppositePaste(f) => feature_weight(f),
+            Chunk::Copper(c) => feature_weight(&c.feature),
+            Chunk::MountingPasteOpening(l) | Chunk::OppositePasteOpening(l) => shape_weight(&l.geometry.shape),
+        };
+        if weight > budget && budget < STEP_ITEMS {
+            return PadChunk::Defer;
         }
+        if stream.stage < 5 {
+            stream.stage += 1;
+        } else {
+            stream.offset += 1;
+        }
+        return PadChunk::Emit(item, weight.min(budget));
     }
 }
 
 fn apply_pad_stack_chunk(pad: &mut RectPad, chunk: WirePadStackChunk) -> Result<(), String> {
-    let stack = pad.pad_stack.as_deref_mut().ok_or("pad stack chunk without pad stack")?;
+    let stack = pad.pad_stack.as_deref_mut().ok_or("pad stack chunk without pad stack");
     match chunk {
-        WirePadStackChunk::Copper(item) => stack.copper.push(*item),
-        WirePadStackChunk::MountingPasteOpening(item) => stack.mounting_paste_openings.push(*item),
-        WirePadStackChunk::OppositePasteOpening(item) => stack.opposite_paste_openings.push(*item),
+        WirePadStackChunk::OppositeCopper(land) => pad.opposite_copper = Some(land),
+        WirePadStackChunk::MountingMask(f) => stack?.mounting_mask = Some(*f),
+        WirePadStackChunk::OppositeMask(f) => stack?.opposite_mask = Some(*f),
+        WirePadStackChunk::MountingPaste(f) => stack?.mounting_paste = Some(*f),
+        WirePadStackChunk::OppositePaste(f) => stack?.opposite_paste = Some(*f),
+        WirePadStackChunk::Copper(item) => stack?.copper.push(*item),
+        WirePadStackChunk::MountingPasteOpening(item) => stack?.mounting_paste_openings.push(*item),
+        WirePadStackChunk::OppositePasteOpening(item) => stack?.opposite_paste_openings.push(*item),
     }
     Ok(())
 }
@@ -1301,17 +1294,8 @@ struct WireHeader {
 
 #[derive(Serialize, Deserialize)]
 enum WireStratum {
-    Copper {
-        layer: Uuid,
-        thickness_nm: Option<i64>,
-        thickness_tolerance_nm: Option<i64>,
-        thickness_basis: Option<ThicknessBasis>,
-    },
-    Dielectric {
-        id: Uuid,
-        thickness_nm: Option<i64>,
-        thickness_tolerance_nm: Option<i64>,
-    },
+    Copper { layer: Uuid, thickness_nm: Option<i64>, thickness_tolerance_nm: Option<i64>, thickness_basis: Option<ThicknessBasis> },
+    Dielectric { id: Uuid, thickness_nm: Option<i64>, thickness_tolerance_nm: Option<i64> },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1339,6 +1323,11 @@ struct WirePadOverride {
 
 #[derive(Serialize, Deserialize)]
 enum WirePadStackChunk {
+    OppositeCopper(Box<LandGeometry>),
+    MountingMask(Box<LayerFeature>),
+    OppositeMask(Box<LayerFeature>),
+    MountingPaste(Box<LayerFeature>),
+    OppositePaste(Box<LayerFeature>),
     Copper(Box<CopperOverride>),
     MountingPasteOpening(Box<OffsetLand>),
     OppositePasteOpening(Box<OffsetLand>),
@@ -1589,14 +1578,9 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
             WireRecord::SetupLayers(layers) => setup_layers.extend(layers),
             WireRecord::SetupStrata(strata) => {
                 setup_strata.extend(strata.into_iter().map(|stratum| match stratum {
-                    WireStratum::Copper { layer, thickness_nm, thickness_tolerance_nm, thickness_basis } => Stratum::Copper {
-                        layer,
-                        thickness_nm,
-                        role: None,
-                        base_copper: None,
-                        thickness_tolerance_nm,
-                        thickness_basis,
-                    },
+                    WireStratum::Copper { layer, thickness_nm, thickness_tolerance_nm, thickness_basis } => {
+                        Stratum::Copper { layer, thickness_nm, role: None, base_copper: None, thickness_tolerance_nm, thickness_basis }
+                    }
                     WireStratum::Dielectric { id, thickness_nm, thickness_tolerance_nm } => {
                         Stratum::Dielectric { id, material: None, construction: None, thickness_tolerance_nm, thickness_nm }
                     }

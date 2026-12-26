@@ -148,6 +148,23 @@ fn a_narrow_segment_on_a_bound_net_is_reported_until_widened() {
     assert_eq!((report["checked_tracks"].as_u64(), report["total_findings"].as_u64()), (Some(3), Some(0)));
 }
 
+#[test]
+fn one_120_um_segment_against_a_150_um_profile_has_one_finding() {
+    let (mut s, front, _, pad, _, tracks) = routed();
+    set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(150_000))])]));
+    for (ids, width) in [(&tracks[..2], 150_000), (&tracks[2..], 120_000)] {
+        s.apply(SET_TRACK_WIDTH, &json!({"tracks":ids,"width_nm":width,"expected_revision":s.revision()})).unwrap();
+    }
+    let report = check(&mut s, json!([{"copper":pad,"profile":PROFILE}])).unwrap();
+    assert_eq!(report["total_findings"], 1);
+    let finding = &report["findings"][0];
+    assert_eq!(finding["kind"], "width_mismatch");
+    assert_eq!(finding["track"], json!(tracks[2]));
+    assert_eq!(finding["layer"], json!(front));
+    assert_eq!(finding["measured_width_nm"], 120_000);
+    assert_eq!(finding["required_width_nm"], 150_000);
+}
+
 /// A via at the route bend identifies the same intended net as its pad; only tracks are measured.
 #[test]
 fn a_via_uuid_binds_the_same_tracks_as_a_pad() {
@@ -800,15 +817,13 @@ fn json_shape_weight(shape: &Value) -> usize {
         return poly["points"].as_array().map_or(1, Vec::len).max(1);
     }
     if let Some(compound) = shape.get("compound") {
-        return compound["geometry"]["primitives"]
-            .as_array()
-            .map_or(1, |primitives| {
-                primitives
-                    .iter()
-                    .map(|p| if p["kind"] == "polygon" { p["points"].as_array().map_or(1, Vec::len).max(1) } else { 1 })
-                    .sum::<usize>()
-                    .max(1)
-            });
+        return compound["geometry"]["primitives"].as_array().map_or(1, |primitives| {
+            primitives
+                .iter()
+                .map(|p| if p["kind"] == "polygon" { p["points"].as_array().map_or(1, Vec::len).max(1) } else { 1 })
+                .sum::<usize>()
+                .max(1)
+        });
     }
     1
 }
@@ -818,18 +833,20 @@ fn json_feature_weight(feature: &Value) -> usize {
 }
 
 fn json_pad_weight(pad: &Value) -> usize {
-    let mut weight = json_shape_weight(&pad["shape"]);
-    if let Some(stack) = pad.get("pad_stack").and_then(Value::as_object) {
-        for key in ["mounting_mask", "opposite_mask", "mounting_paste", "opposite_paste"] {
-            if let Some(feature) = stack.get(key) {
-                weight = weight.saturating_add(json_feature_weight(feature));
-            }
-        }
-    }
-    weight.max(1)
+    assert!(pad.get("opposite_copper").is_none());
+    assert!(pad.get("pad_stack").is_none_or(|stack| stack == &json!({})));
+    json_shape_weight(&pad["shape"])
 }
 
 fn json_pad_stack_chunk_weight(chunk: &Value) -> usize {
+    if let Some(land) = chunk.get("OppositeCopper") {
+        return json_shape_weight(&land["shape"]);
+    }
+    for key in ["MountingMask", "OppositeMask", "MountingPaste", "OppositePaste"] {
+        if let Some(feature) = chunk.get(key) {
+            return json_feature_weight(feature);
+        }
+    }
     if let Some(copper) = chunk.get("Copper") {
         return json_feature_weight(&copper["feature"]);
     }
@@ -1362,11 +1379,7 @@ fn worker_matches_headless_on_unbaselined_variable_net_names() {
     // Ensure the sheet has paper so sheet parameters can be set via the command path.
     if s.project().unwrap().page().is_none() {
         let rev = s.revision();
-        s.apply(
-            crate::sheets::page::SET_PAGE,
-            &json!({"sheet":sheet.id(),"paper":"a4","orientation":"landscape","expected_revision":rev}),
-        )
-        .unwrap();
+        s.apply(crate::sheets::page::SET_PAGE, &json!({"sheet":sheet.id(),"paper":"a4","orientation":"landscape","expected_revision":rev})).unwrap();
     }
     let rev = s.revision();
     s.apply(crate::parameters::SET, &json!({"scope":"project","name":"RAIL","value":"VCC","expected_revision":rev})).unwrap();
@@ -1397,16 +1410,13 @@ fn worker_matches_headless_on_unbaselined_variable_net_names() {
     let pwr_id = pwr_sym.id();
     let pwr_ref = s.project().unwrap().reference(pwr_sym);
     let rev = s.revision();
-    s.apply(
-        crate::SET_SYMBOL_FIELDS,
-        &json!({"sheet":sheet.id(),"symbol":pwr_id,"reference":pwr_ref,"value":"${PWR_RAIL}","expected_revision":rev}),
-    )
-    .unwrap();
+    s.apply(crate::SET_SYMBOL_FIELDS, &json!({"sheet":sheet.id(),"symbol":pwr_id,"reference":pwr_ref,"value":"${PWR_RAIL}","expected_revision":rev}))
+        .unwrap();
 
     // Drop the baseline so connectivity and display names come from the schematic + parameters,
     // and set up labels exercising:
     //  - `${RAIL}` (project param -> VCC) joining literal `VCC` on the first two resistors' pin 1
-    //  - `${SHEET_RAIL}` (sheet param -> DATA_0) on the second resistor's pin 2
+    //  - `${TITLE}` (sheet param -> DATA_0) on the first two resistors' pin 2
     //  - `${PWR_RAIL}` (power symbol -> VDD_3V3) wired to the third resistor's pin 2
     let symbols: Vec<_> =
         s.project().unwrap().symbols().iter().map(|sym| (sym.ordinal, sym.terminals()[0], sym.terminals().get(1).copied())).collect();
@@ -1482,10 +1492,11 @@ fn worker_matches_headless_on_unbaselined_variable_net_names() {
         let pad = fp.pads.iter().find(|p| p.number == num).unwrap();
         (pad.center, format!("{}:{}", fp.id, pad.number))
     };
-    let (r1_1_pos, r1_1_addr) = pad_pos(0, "1");
-    let (r2_1_pos, _) = pad_pos(1, "1");
-    let (r2_2_pos, r2_2_addr) = pad_pos(1, "2");
-    let (r3_2_pos, r3_2_addr) = pad_pos(2, "2");
+    // ratsnest::tests::fixture maps terminal 1 to pad 2 and terminal 2 to pad 1.
+    let (r1_1_pos, r1_1_addr) = pad_pos(0, "2");
+    let (r2_1_pos, _) = pad_pos(1, "2");
+    let (r2_2_pos, r2_2_addr) = pad_pos(1, "1");
+    let (r3_2_pos, r3_2_addr) = pad_pos(2, "1");
     let y_join = r1_1_pos.y_nm.max(r2_1_pos.y_nm) + 2_000_000;
     route(&mut s, front, &[r1_1_pos, Point { x_nm: r1_1_pos.x_nm, y_nm: y_join }, Point { x_nm: r2_1_pos.x_nm, y_nm: y_join }, r2_1_pos]).unwrap();
     route(&mut s, front, &[r2_2_pos, Point { x_nm: r2_2_pos.x_nm, y_nm: r2_2_pos.y_nm - 2_000_000 }]).unwrap();
@@ -1536,9 +1547,7 @@ fn worker_upload_bounds_compound_pad_stack_overrides() {
         let heavy_compound = PadShape::Compound {
             geometry: Arc::new(CompoundPad {
                 anchor: Anchor::Rectangle,
-                primitives: (0..4)
-                    .map(|k| Primitive::Polygon { points: ring(200_000 + k * 20_000, 16), stroke_nm: 0, filled: true })
-                    .collect(),
+                primitives: (0..4).map(|k| Primitive::Polygon { points: ring(200_000 + k * 20_000, 16), stroke_nm: 0, filled: true }).collect(),
             }),
             offset_nm: 0,
             paste_anchor_height_nm: None,
@@ -1550,8 +1559,10 @@ fn worker_upload_bounds_compound_pad_stack_overrides() {
         def.pads[0].pad_stack = Some(Box::new(PadStack {
             copper: vec![
                 CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land: land.clone() } },
-                CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Shape { land } },
+                CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Shape { land: land.clone() } },
             ],
+            mounting_mask: Some(LayerFeature::Shape { land: land.clone() }),
+            opposite_mask: Some(LayerFeature::Shape { land }),
             ..PadStack::default()
         }));
     }
@@ -1586,9 +1597,9 @@ fn worker_upload_bounds_compound_pad_stack_overrides() {
                 continue;
             }
             let record: Value = serde_json::from_str(&line).unwrap();
-            if let Some(chunk) = record.get("FootprintDefPadStack") {
+            if let Some(copper) = record.get("FootprintDefPadStack").and_then(|chunk| chunk.get("Copper")) {
                 pad_stack_records += 1;
-                assert!(chunk.get("Copper").is_some_and(Value::is_object), "pad-stack copper override must emit one item per record");
+                assert!(copper.is_object(), "pad-stack copper override must emit one item per record");
             }
             step_records += 1;
             step_actual += wire_record_actual_members(&record);
@@ -1604,7 +1615,7 @@ fn worker_upload_bounds_compound_pad_stack_overrides() {
     }
     assert!(carry.is_empty());
     assert_eq!(pad_stack_records, 2);
-    assert_eq!(heavy_steps, 2);
+    assert_eq!(heavy_steps, 4);
     let text: std::collections::BTreeMap<_, _> = docs.into_iter().map(|(path, bytes)| (path, String::from_utf8(bytes).unwrap())).collect();
     let raw = worker::execute(&header, &serde_json::to_string(&text).unwrap()).unwrap();
     let actual = job.worker_response(&raw).unwrap().unwrap();
