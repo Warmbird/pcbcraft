@@ -3,8 +3,11 @@
 **Analyze → Reports → Statistics** in PCB Layout lists the numbers a
 fabrication quote asks for: board size and area, layer count, thickness, holes
 by size, parts per side, pad, via and test point counts, and the smallest
-features the board uses. Click a smallest feature to close the window and frame
-it on the board. **Export file** saves the report as CSV or JSON.
+features the board uses. It also shows assembly density, via spans and the
+connections that still need routing. Click a smallest feature to close the
+window and frame it on the board. Click an **Unrouted** row marked **View list**
+to see the nets and terminal pairs, then **Back to figures** to return.
+**Export file** saves the whole report as CSV or JSON.
 
 The report states facts and checks nothing against a limit. Use
 [design checks](../pcb-layout-workflow.md) and fabrication profiles for that.
@@ -20,13 +23,15 @@ its revision or Undo. It works headless and in the live editor.
 | `format` | Optional `csv` or `json`. The reply then also holds `file` with the `name`, `encoding` and `contents` the window would save. |
 
 Lengths are in nanometres and areas in square nanometres. The CSV file uses
-millimetres and square millimetres.
+millimetres and square millimetres. Assembly density is a percentage in both.
 
 `size`, `area_nm2`, `holes` and each entry of `smallest` are an object with
 `value`. When the figure cannot be derived, `value` is `null` and `unavailable`
 gives the reason, and the other figures are still reported. A `null` without a
-reason means the board has nothing of that kind. On a board with teardrops, only
-the clearance is unavailable. Before board setup, drilled pads have no copper
+reason means the board has nothing of that kind. The same `value` and
+`unavailable` convention applies to part areas, percentages, via spans,
+unrouted groups and their track widths. Teardrops can prevent both clearance
+and unrouted checks. Before board setup, drilled pads have no copper
 layers, so the annular ring is unavailable with that reason.
 
 ## How the figures are derived
@@ -43,6 +48,47 @@ layers, so the annular ring is unavailable with that reason.
 | `smallest.drill` | Smallest finished hole diameter or slot width, plated or not. |
 | `smallest.annular_ring` | Least copper around a plated hole on any layer that keeps a land. Negative where the hole breaks out of its land. |
 | `smallest.clearance` | Smallest gap that clearance applies to between tracks, arcs, vias and pads on one layer. Copper of one net or one connected island and allowed net ties are skipped, so different-net copper that already touches within an island is not reported here; design checks report the short. Zone copper is left out. |
+
+## Assembly density
+
+`front_density` (top) and `back_density` (bottom) count placed footprints
+(`parts`), including placements without pads. `part_area_nm2` adds each part's
+courtyard area, using its fabrication body outline only when it has no
+courtyard. Closed outlines of one part are combined before measuring, ignoring
+stroke width and height. Overlap **between** parts still counts toward both,
+so `board_percent` (100 times the sum divided by board material area) can exceed
+100%. A missing or unmeasurable outline names the placement and leaves that
+side's area and percentage unavailable, not a partial sum. Without a usable
+board outline only the percentage needs the board area.
+
+The `test_points` on each side count marked pads and vias by **test face**, not
+placement side. A point marked for both processes on a face counts once there;
+a point marked on both faces counts once on each, but once in `counts.test_points`.
+
+## Vias by span
+
+`vias_by_span.value` groups placed vias by their physical first and last copper
+layers, numbered from L1 on the front. Each row includes `first`, `last`, the
+layer IDs `first_layer` and `last_layer`, `kind` (through, blind or buried) and
+`count`. The span comes from the placed via, not a named type's defaults.
+
+## Unrouted connections
+
+`unrouted_by_class.value` lists the same accepted ratsnest edges that design
+checks report as unconnected, not one entry per incomplete net. A row gives
+the net class ID and name, the effective preferred routing width in
+`track_width_nm`, a `count` and the `connections`. Each connection gives the
+accepted net index and name, both component/terminal addresses and their
+footprint/pad addresses. CSV lists the net and terminal pairs in **Objects**.
+
+A net in several classes appears under each, using the width resolved across
+all its classes. Do not sum those classes for a board total. Conflicting
+preferences leave the width unavailable but keep the connections visible.
+Unclassified nets use the board width. With no opens the list is `[]` and the
+table shows zero. Missing accepted connectivity on a populated board gives a
+reason instead of zero.
+
+## Smallest features
 
 Each smallest feature has its `value_nm`, the board point `at` and the `items`
 that make it: track, arc or via IDs, `footprint-N:PAD` for a pad, or

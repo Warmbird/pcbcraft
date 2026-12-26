@@ -10,7 +10,7 @@ use crate::board::{
     user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose},
 };
 use crate::library_graphics::Graphic;
-use pcbcraft_geometry::Regions;
+use pcbcraft_geometry::planar::Regions;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use uuid::Uuid;

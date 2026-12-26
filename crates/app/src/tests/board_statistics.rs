@@ -76,6 +76,29 @@ fn statistics_window_exports_and_jumps_to_a_feature() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// A group opens the accepted logical terminal pair rather than the swapped pad numbers.
+#[test]
+fn unrouted_row_lists_the_same_endpoints_as_the_command() {
+    let mut h = super::board_ratsnest::board(true);
+    let report = h.state_mut().session.execute(STATISTICS, &json!({})).unwrap();
+    let edge = &report["statistics"]["unrouted_by_class"]["value"][0]["connections"][0];
+    let terminals = edge["terminals"].as_array().unwrap();
+    assert_eq!(terminals.len(), 2);
+    click_tab(&mut h, "Analyze");
+    click(&mut h, crate::board_statistics::DESCRIPTION);
+    scroll_to(&mut h, "Front parts: 2");
+    scroll_to(&mut h, "Unrouted: Unclassified");
+    h.get_by_label_contains("Unrouted: Unclassified").click();
+    h.run();
+    for end in terminals {
+        let label = format!("component-{}:{}", end["component"], end["terminal"].as_str().unwrap());
+        assert!(h.query_by_label_contains(&label).is_some(), "{label}");
+    }
+    click(&mut h, "Back to figures");
+    click(&mut h, "Close");
+    assert!(matches!(h.state().dialog, Dialog::None));
+}
+
 /// A row without a position keeps the window open, and Close leaves the view alone.
 #[test]
 fn a_count_row_does_nothing() {

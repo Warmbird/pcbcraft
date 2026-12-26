@@ -153,6 +153,24 @@ fn multiple_widths_and_conflicts_keep_their_connections() {
 }
 
 #[test]
+fn routing_the_last_edge_leaves_an_empty_section() {
+    let mut s = crate::board::ratsnest::tests::fixture();
+    edit(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    edit(&mut s, crate::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let front = copper_layers(&s)[0];
+    let lines = view(&s).ratsnest().unwrap().lines;
+    assert_eq!(lines.len(), 2);
+    for (edge, y_nm) in lines.into_iter().zip([0, 4 * MM]) {
+        let (a, b) = (edge.from.position, edge.to.position);
+        let points = [a, Point { y_nm, ..a }, Point { y_nm, ..b }, b];
+        crate::board::track::tests::route(&mut s, front, &points).unwrap();
+    }
+    assert!(view(&s).ratsnest().unwrap().lines.is_empty());
+    assert_eq!(report(&mut s)["unrouted_by_class"], json!({"value":[]}));
+    assert!(s.statistics_file(view(&s).target, "csv").unwrap().1.contains("Unrouted,Unrouted connections,0,"));
+}
+
+#[test]
 fn buried_span_and_empty_section_survive_export() {
     let mut s = bare();
     let stack = copper_stack(s.project().unwrap());
