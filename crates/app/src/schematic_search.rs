@@ -269,9 +269,9 @@ impl PcbApp {
                 }
             }
             ui.horizontal(|ui| {
-                properties::choice(ui, "Mode", "schematic_search_mode", &mut mode_key, &mode_options);
+                properties::named_choice(ui, "Mode", "schematic_search_mode", &mut mode_key, &mode_options, "dialog:schematic_search:mode");
                 if search.mode != Mode::Query {
-                    ui.checkbox(&mut search.case_sensitive, "Match case");
+                    controls::named_checkbox(ui, &mut search.case_sensitive, "Match case", "dialog:schematic_search:case_sensitive");
                 }
             });
             if let Some(error) = search.error() {

@@ -483,6 +483,44 @@ fn unified_search_covers_hidden_fields_nets_ports_notes_and_structured_queries()
     assert_eq!(h.state().session.revision(), revision);
 }
 
+/// Live clients can discover and change the same search mode and case controls as a user.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_search_options_filter_the_displayed_hits() {
+    use super::assembly_export::{command, live_click};
+
+    let (mut app, _, _) = twelve_10k_across_three_sheets();
+    app.home = false;
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    h.state_mut().open_schematic_search();
+    h.run();
+    h.event(egui::Event::Text("10K".into()));
+    h.run();
+    let mode = "dialog:schematic_search:mode";
+    let case = "dialog:schematic_search:case_sensitive";
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"dialog:schematic_search:"})).unwrap();
+    for name in [mode, case, "dialog:schematic_search:hit:0"] {
+        assert!(handles["handles"].as_array().unwrap().iter().any(|item| item["name"] == name && item["enabled"] == true), "{handles}");
+    }
+    live_click(&mut h, mode);
+    let options = command(&mut h, "ui.handles", json!({"window":0,"prefix":"dialog:schematic_search:mode:"})).unwrap();
+    for key in ["auto", "text", "query"] {
+        assert!(options["handles"].as_array().unwrap().iter().any(|item| item["name"] == format!("{mode}:{key}")), "{options}");
+    }
+    live_click(&mut h, "dialog:schematic_search:mode:text");
+    for expected in [0, 12] {
+        live_click(&mut h, case);
+        let Dialog::SchematicSearch(search) = &h.state().dialog else { panic!("Find closed early") };
+        let report = search.report().unwrap();
+        assert_eq!(report.mode, Mode::Text);
+        assert_eq!(report.total_hits, expected);
+    }
+}
+
 /// Ctrl+F belongs to the window that owns it: with Preferences open over a project, it focuses
 /// the Preferences search and leaves the window (and its draft) open instead of replacing it with
 /// Find. Pressing it again while Find is open keeps the query and its results and returns
