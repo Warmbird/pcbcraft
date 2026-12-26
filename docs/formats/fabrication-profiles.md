@@ -138,9 +138,11 @@ that dimension alone. Preferences and maximums are not rewritten. A stricter des
 limit wins; an equal minimum keeps its existing source. No board rules or geometry are edited.
 
 The design-check panel and `pcb.check_design` share the same report. `profile_differences` lists
-one line per looser board default, independent of request overrides. For example, board clearance
+one line per looser board default among the eleven fields above, independent of request overrides.
+An unset hole-to-hole spacing has no saved value to compare, but the pinned minimum still applies.
+For example, board clearance
 0.100 mm against a 0.150 mm profile gives one comparison and checks copper at 0.150 mm.
 The comparison is advisory, not an extra geometry violation. `sources.clearance_nm` identifies
-the profile UUID and revision when it raises clearance, and findings at that limit include the
+the profile UUID and revision when it raises clearance, and copper-pair findings at that limit include the
 same identity. A stricter local or class clearance is not attributed to the profile. With no
 differences the list is omitted; unpinning restores the ordinary board checks.
