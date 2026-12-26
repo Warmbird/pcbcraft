@@ -424,6 +424,10 @@ fn routing_layers_schematic_only_logical_intent_survives_save_board_update_mappi
     edit(&mut s, layers::SET, json!({"project":project,"kind":"net_class","owner":class_id,"logical_layers":["outer"]})).unwrap();
 
     let schematic_query = json!({"project":project,"net":net});
+    // Via intent is independent of whether the logical layers have been mapped.
+    edit(&mut s, layers::SET_VIAS, json!({"project":project,"kind":"net","owner":net,"vias":["through","blind"]})).unwrap();
+    edit(&mut s, layers::SET_VIAS, json!({"project":project,"kind":"net_class","owner":class_id,"vias":["through"]})).unwrap();
+    let schematic_vias = s.execute(layers::INSPECT_VIAS, &schematic_query).unwrap();
     let before_board = s.execute(layers::INSPECT, &schematic_query).unwrap();
     assert!(before_board["board"].is_null());
     assert_eq!(before_board["evaluation"], "not_evaluated");
@@ -470,6 +474,10 @@ fn routing_layers_schematic_only_logical_intent_survives_save_board_update_mappi
     let board = board_id(&s);
     let copper = crate::board::track::tests::copper_layers(&s);
     let board_query = json!({"project":project,"board":board,"net":net});
+    let board_vias = s.execute(layers::INSPECT_VIAS, &board_query).unwrap();
+    assert_eq!(board_vias["sources"], schematic_vias["sources"]);
+    assert_eq!(board_vias["allowed_vias"], json!(["through"]));
+    assert_eq!(board_vias["evaluation"], "not_evaluated");
     let after_update = s.execute(layers::INSPECT, &board_query).unwrap();
     assert_eq!(after_update["board"], json!(board));
     assert_eq!(after_update["evaluation"], "not_evaluated");
