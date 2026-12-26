@@ -2138,7 +2138,7 @@ fn no_connect_show_focuses_the_detached_source_window() {
     h.state_mut().bind_editor_host(HostId(1));
     h.state_mut().run_erc(&ctx);
     h.state_mut().bind_editor_host(HostId::ROOT);
-    h.run_steps(8);
+    super::no_connect::finish_erc(&mut h);
     focus(&mut h, &peer, false);
     let before = h.state().session.snapshot().unwrap();
     h.get_by_label("Show R1 pin 1").click();
@@ -2171,7 +2171,7 @@ fn erc_dialog_uses_another_open_schematic_after_source_closes() {
         app.bind_editor_host(HostId::ROOT);
         (root, remaining, source)
     };
-    h.run_steps(8);
+    super::no_connect::finish_erc(&mut h);
     peer.borrow_mut().close = true;
     h.run_steps(3);
     let app = h.state();
@@ -2209,7 +2209,7 @@ fn erc_dialog_refuses_pcb_only_input_after_closing_its_source() {
         app.run_erc(&ctx);
         app.bind_editor_host(HostId::ROOT);
     }
-    h.run_steps(8);
+    super::no_connect::finish_erc(&mut h);
     let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
     let source = inspection.source.view();
     assert_eq!(h.state().views.owner(source), Some(HostId(1)));
@@ -3002,6 +3002,29 @@ fn chamfer_dialog_renders_in_detached_board_window() {
     assert_eq!(h.state().dialog_host(), HostId(1));
     assert!(h.query_by_label("Chamfer Outline Corners").is_none(), "dialog must not render in main libraries host");
     child_rect(&peer, "Chamfer Outline Corners");
+}
+
+#[test]
+fn outline_preview_closes_only_with_its_owner() {
+    for close_owner in [false, true] {
+        let (mut h, _peer) = multi_window();
+        click(&mut h, "Choose workspace");
+        click(&mut h, "Open PCB Layout in new window");
+        h.run_steps(4);
+        let view = h.state().views.hosts[&HostId(1)].focused;
+        let revision = h.state().session.revision();
+        h.state_mut().dialog = Dialog::OutlinePreview { view, params: json!({}), loops: 1, replaced: 1 };
+        let host = if close_owner { HostId(1) } else { h.state().views.main };
+        let ctx = h.ctx.clone();
+        h.state_mut().close_editor_host(host, &ctx);
+        if close_owner {
+            assert!(matches!(h.state().dialog, Dialog::None));
+        } else {
+            assert!(matches!(h.state().dialog, Dialog::OutlinePreview { .. }));
+            assert_eq!(h.state().dialog_host(), HostId(1));
+        }
+        assert_eq!(h.state().session.revision(), revision);
+    }
 }
 
 /// Statistics opened from a detached board window draw there, and a click on a smallest feature

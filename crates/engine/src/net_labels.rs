@@ -403,36 +403,63 @@ impl Project {
     /// names and hierarchy joined across sheets. The net registry is not an input, so the result
     /// stays valid when only the registry changes.
     pub(crate) fn build_net_topology(&self, source_page: Option<(usize, usize)>) -> Connectivity {
-        self.topology_with_contacts(source_page, |_, _| true)
+        self.build_topology(source_page, None)
     }
 
-    /// Filter geometric marker contacts for paste trials without changing explicit links.
+    /// Placement trials must filter individual contacts, even at coincident markers.
     pub(crate) fn topology_with_contacts(
         &self,
         source_page: Option<(usize, usize)>,
-        include: impl FnMut(WireEndpoint, WireEndpoint) -> bool,
+        mut include: impl FnMut(WireEndpoint, WireEndpoint) -> bool,
     ) -> Connectivity {
-        crate::erc::finish(self.build_graph_batched(source_page, true, include, &mut crate::erc::Batch::default()))
+        self.build_topology(source_page, Some(&mut include))
+    }
+
+    fn build_topology(
+        &self,
+        source_page: Option<(usize, usize)>,
+        mut filter: Option<&mut dyn FnMut(WireEndpoint, WireEndpoint) -> bool>,
+    ) -> Connectivity {
+        let (symbols, wires) = crate::phase_timing::timed("inputs", || {
+            let symbols: Vec<_> = self.all_symbols().cloned().collect();
+            let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
+            (symbols, wires)
+        });
+        if !crate::phase_timing::timed("requires_project_graph", || self.requires_project_graph()) {
+            return crate::phase_timing::timed("build", || Connectivity::build(&symbols, &wires));
+        }
+        let mut links = Vec::new();
+        let mut names = BTreeMap::new();
+        let mut globals = BTreeMap::new();
+        for sheet in self.sheets() {
+            let Some(project) = self.for_sheet(sheet.target) else {
+                continue;
+            };
+            for block in project.sheet_symbols() {
+                links.extend(project.sheet_pins(block).map(|pin| [WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id)]));
+            }
+            project.collect_sheet_named_links(source_page, &mut links, &mut filter, |end, name, global| {
+                names.insert(end, (u8::from(!global), name.to_owned()));
+                if global { globals.insert(name.to_owned(), end) } else { None }
+            });
+        }
+        let mut graph = Connectivity::build_linked(&symbols, &wires, links);
+        graph.assign_names(&names);
+        graph
     }
 
     /// Build the electrical groups without display hashing for a cold ERC snapshot.
     pub(crate) async fn build_topology_batched(&self, source_page: Option<(usize, usize)>, batch: &mut crate::erc::Batch) -> Connectivity {
-        self.build_graph_batched(source_page, true, |_, _| true, batch).await
+        self.build_graph_batched(source_page, true, batch).await
     }
 
     /// Leave repeated logical pins separate to detect conflicting connections across units.
     pub(crate) async fn build_unaliased_named_graph_batched(&self, batch: &mut crate::erc::Batch) -> Connectivity {
-        self.build_graph_batched(None, false, |_, _| true, batch).await
+        self.build_graph_batched(None, false, batch).await
     }
 
     /// Build aliased or independent unit connections using the same sheet and route index.
-    async fn build_graph_batched(
-        &self,
-        source_page: Option<(usize, usize)>,
-        alias: bool,
-        mut include: impl FnMut(WireEndpoint, WireEndpoint) -> bool,
-        batch: &mut crate::erc::Batch,
-    ) -> Connectivity {
+    async fn build_graph_batched(&self, source_page: Option<(usize, usize)>, alias: bool, batch: &mut crate::erc::Batch) -> Connectivity {
         let mut symbols = Vec::new();
         for symbol in self.all_symbols() {
             batch.item().await;
@@ -463,6 +490,7 @@ impl Project {
                 contacts.entry((at.x_nm, at.y_nm)).or_default().push(end);
             }
             let routes = RouteIndex::build_batched(&project, batch).await;
+            let mut representatives = BTreeMap::new();
             let mut local = BTreeMap::new();
             for block in project.sheet_symbols() {
                 batch.item().await;
@@ -481,18 +509,35 @@ impl Project {
                 if global && let Some(previous) = globals.insert(name.to_string(), end) {
                     links.push([previous, end]);
                 }
-                // A child port contacts wires, but placing it over a bare pin or a
-                // different port does not create a new pin-to-pin connection.
-                if !matches!(end, WireEndpoint::Label(_))
-                    && let Some(ends) = contacts.get(&(at.x_nm, at.y_nm))
-                {
-                    links.extend(ends.iter().copied().filter(|other| *other != end && include(end, *other)).map(|other| [end, other]));
+                // Prefer an ordinary marker: it can join all contacts at this coordinate.
+                let representative = representatives.entry((at.x_nm, at.y_nm)).or_insert(end);
+                if matches!(*representative, WireEndpoint::Label(_)) {
+                    *representative = end;
                 }
-                routes.visit_contacts(at, |target| {
-                    if include(end, target) {
-                        links.push([end, target]);
+            }
+            for ((x_nm, y_nm), end) in representatives {
+                batch.item().await;
+                let before = links.len();
+                routes.visit_contacts(Point { x_nm, y_nm }, |target| links.push([end, target]));
+                let Some(ends) = contacts.get(&(x_nm, y_nm)) else {
+                    continue;
+                };
+                for &other in ends {
+                    batch.item().await;
+                    if other != end && port_contact(end, other) {
+                        links.push([end, other]);
                     }
-                });
+                }
+                // When only child ports are present, a route or component pin bridges them.
+                // Join them once through the representative, never through a bare sheet pin.
+                if matches!(end, WireEndpoint::Label(_)) && links.len() > before {
+                    for &other in ends {
+                        batch.item().await;
+                        if other != end && matches!(other, WireEndpoint::Label(_)) {
+                            links.push([end, other]);
+                        }
+                    }
+                }
             }
         }
         let mut graph = if alias {
@@ -503,7 +548,124 @@ impl Project {
         graph.assign_names_batched(&names, batch).await;
         graph
     }
+
+    /// Electrical membership on this sheet alone, before cross-sheet hierarchy, global names
+    /// and logical pin aliases on other sheets can join otherwise separate local groups.
+    pub(crate) fn sheet_local_named_connectivity(&self) -> Connectivity {
+        let mut links = Vec::new();
+        self.collect_sheet_named_links(None, &mut links, &mut None, |_, _, _| None);
+        Connectivity::build_linked(self.symbols(), self.wires(), links)
+    }
+
+    /// Collect name joins and marker contacts. The whole-project builder may return an extra
+    /// edge via the naming callback (the previous global marker); local builds omit that edge.
+    fn collect_sheet_named_links(
+        &self,
+        source_page: Option<(usize, usize)>,
+        links: &mut Vec<[WireEndpoint; 2]>,
+        filter: &mut Option<&mut dyn FnMut(WireEndpoint, WireEndpoint) -> bool>,
+        mut named: impl FnMut(WireEndpoint, &str, bool) -> Option<WireEndpoint>,
+    ) {
+        let mut contacts: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
+        for (end, at) in self.named_contact_endpoints() {
+            contacts.entry((at.x_nm, at.y_nm)).or_default().push(end);
+        }
+        // A filtered placement trial cannot collapse coincident markers: they may lie on
+        // opposite sides of the paste boundary. Only that trial needs the full per-marker scan.
+        let routes = filter.as_ref().map(|_| self.wires().iter().map(|wire| (wire.endpoints()[0], self.wire_path(wire))).collect::<Vec<_>>());
+        // One representative marker per coordinate is enough: coincident markers join it below.
+        let mut by_xy = BTreeMap::new();
+        let mut by_yx = BTreeMap::new();
+        let mut contacts_joined = BTreeSet::new();
+        let mut unjoined: BTreeMap<WireEndpoint, Vec<WireEndpoint>> = BTreeMap::new();
+        let mut local = BTreeMap::new();
+        // Bus labels make no contact of their own: their members take the nets of the
+        // ordinary same-sheet anchors named here.
+        for (end, name, at, global) in self.wire_markers() {
+            let name = self.resolved_net_name_on_page(name, source_page);
+            links.push([end, end]);
+            if let Some(previous) = named(end, name.as_ref(), global) {
+                links.push([previous, end]);
+            }
+            if let Some(previous) = local.insert(name, end) {
+                links.push([previous, end]);
+            }
+            let coord = (at.x_nm, at.y_nm);
+            if let (Some(include), Some(routes)) = (filter.as_mut(), &routes) {
+                if let Some(ends) = contacts.get(&coord) {
+                    let reached = ends.iter().copied().filter(|other| *other != end && port_contact(end, *other));
+                    links.extend(reached.filter(|other| include(end, *other)).map(|other| [end, other]));
+                }
+                for (target, path) in routes {
+                    if wire::path_contains_point(path, at) && include(end, *target) {
+                        links.push([end, *target]);
+                    }
+                }
+                continue;
+            }
+            let representative = *by_xy.entry(coord).or_insert_with(|| {
+                by_yx.insert((at.y_nm, at.x_nm), end);
+                end
+            });
+            // A child port connects the pins it sits on, as a text label does, but placing it
+            // on a different port or sheet pin does not join the two interfaces.
+            if !matches!(end, WireEndpoint::Label(_)) {
+                if contacts_joined.insert(coord) {
+                    unjoined.remove(&representative);
+                    if let Some(ends) = contacts.get(&coord) {
+                        links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
+                    }
+                }
+            } else {
+                if let Some(ends) = contacts.get(&coord) {
+                    links.extend(ends.iter().copied().filter(|other| port_contact(end, *other)).map(|other| [end, other]));
+                }
+                if representative != end && !contacts_joined.contains(&coord) {
+                    unjoined.entry(representative).or_default().push(end);
+                }
+            }
+        }
+        if by_xy.is_empty() {
+            return;
+        }
+        let mut join_route = |end, target| {
+            links.push([end, target]);
+            if let Some(others) = unjoined.remove(&end) {
+                links.extend(others.into_iter().map(|other| [end, other]));
+            }
+        };
+        for wire in self.wires() {
+            let route = self.wire_path(wire);
+            let target = wire.endpoints()[0];
+            if let Some(first) = route.first()
+                && let Some(&end) = by_xy.get(&(first.x_nm, first.y_nm))
+            {
+                join_route(end, target);
+            }
+            for segment in route.windows(2) {
+                let (a, b) = (segment[0], segment[1]);
+                let (index, line, lo, hi) = if a.x_nm == b.x_nm {
+                    (&by_xy, a.x_nm, a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm))
+                } else if a.y_nm == b.y_nm {
+                    (&by_yx, a.y_nm, a.x_nm.min(b.x_nm), a.x_nm.max(b.x_nm))
+                } else {
+                    continue;
+                };
+                for (_, &end) in index.range((line, lo)..=(line, hi)) {
+                    join_route(end, target);
+                }
+            }
+        }
+    }
 }
+
+/// Whether `marker` contacts `other`, an endpoint at its exact point. Text labels and power
+/// terminals contact every coincident endpoint; a hierarchical label only contacts pins, so a
+/// port placed on another port or sheet pin does not join the two interfaces.
+fn port_contact(marker: WireEndpoint, other: WireEndpoint) -> bool {
+    !matches!(marker, WireEndpoint::Label(_)) || matches!(other, WireEndpoint::Terminal(_))
+}
+
 impl Session {
     /// Validate an isolated candidate before publishing one undoable edit. Unknown/foreign
     /// IDs and stale revisions leave state intact; unchanged properties do not advance history.
