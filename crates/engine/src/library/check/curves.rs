@@ -423,7 +423,8 @@ impl CircularPath {
     /// nearest edge changes, which is not a cut. Between cuts the distance to each edge is
     /// monotone, so the larger of its two end values bounds the depth on the whole span. Spans
     /// are split until that bound cannot change the reported nanometres. A path outside the
-    /// core of a dilated land is deepest at a cut that `silk` has already measured.
+    /// core of a dilated land is deepest at a cut that `silk` has already measured. Adjacent
+    /// angles must still certify the clearance floor or the check returns a precision error.
     fn deepest_in_copper(self, pad: &MeasuredLand, half_stroke: f64, mut best: f64, work: &mut Budget) -> Result<f64, CheckError> {
         let (core, edges) = match pad {
             MeasuredLand::Analytic { all_edges, .. } => {
@@ -488,11 +489,10 @@ impl CircularPath {
                 spans.push((lo, hi));
             }
         }
-        // A rounded rectangle fits in a strip as wide as its shorter side. At a centerline
-        // crossing the two opposite edges can each overestimate the depth on adjacent angles,
-        // but no inscribed disk can exceed half the strip width, including the corner radius.
+        // A rounded rectangle is deepest at its center. Use the same core and radius
+        // arithmetic as the samples, even for dimensions beyond exact f64 integers.
         let depth_bound = match pad {
-            MeasuredLand::RoundedRect { width_nm, height_nm, .. } => -(*width_nm.min(height_nm) as f64 / 2.),
+            MeasuredLand::RoundedRect { center, .. } => signed_dist_point_to_pad((center.x_nm as f64, center.y_nm as f64), pad),
             _ => f64::NEG_INFINITY,
         };
         while let Some((lo, hi)) = spans.pop() {
@@ -509,6 +509,13 @@ impl CircularPath {
                 continue;
             }
             if !(mid > lo && mid < hi) {
+                if !matches!(pad, MeasuredLand::RoundedRect { .. }) {
+                    work.charge(edges.len())?;
+                    let reach = self.radius * (hi - lo);
+                    if -strip_half_width(&edges, p, reach) - radius - half_stroke >= (best - half_stroke).floor() {
+                        continue;
+                    }
+                }
                 return Err(CheckError::TooLarge { what: "Silkscreen arc precision (bits)".into(), limit: f64::MANTISSA_DIGITS as usize });
             }
             spans.extend([(lo, mid), (mid, hi)]);
@@ -675,6 +682,34 @@ impl CircularPath {
 /// Span below which `CircularPath::courtyard` tries an exact proof before splitting again.
 const HANDOFF_SPAN_RAD: f64 = 1e-9;
 
+/// Bound depth where adjacent angles straddle a centerline between horizontal or vertical
+/// edges. The arc length `reach` bounds displacement from `p` in either coordinate. Only use
+/// segments whose perpendicular projections cover that entire neighborhood and which bracket
+/// it on opposite sides. Distance to the nearer one cannot exceed half their separation, even
+/// with holes or other edges. Without such a pair the bound is infinite.
+fn strip_half_width(edges: &[LandBoundaryEdge], p: Pt, reach: f64) -> f64 {
+    let (mut left, mut right) = (f64::NEG_INFINITY, f64::INFINITY);
+    let (mut bottom, mut top) = (f64::NEG_INFINITY, f64::INFINITY);
+    for &edge in edges {
+        let LandBoundaryEdge::Line(a, b) = edge else { continue };
+        if a.0 == b.0 && p.1 - a.1.min(b.1) > reach && a.1.max(b.1) - p.1 > reach {
+            if p.0 - a.0 > reach {
+                left = left.max(a.0);
+            } else if a.0 - p.0 > reach {
+                right = right.min(a.0);
+            }
+        }
+        if a.1 == b.1 && p.0 - a.0.min(b.0) > reach && a.0.max(b.0) - p.0 > reach {
+            if p.1 - a.1 > reach {
+                bottom = bottom.max(a.1);
+            } else if a.1 - p.1 > reach {
+                top = top.min(a.1);
+            }
+        }
+    }
+    (right - left).min(top - bottom) / 2.
+}
+
 /// Upper bound on the distance to `edge` along a path between `ends`, on which the distance to
 /// the edge's line, circle and endpoints is monotone and `mid` lies.
 fn farthest_from_edge(edge: LandBoundaryEdge, ends: [Pt; 2], mid: Pt) -> f64 {
@@ -765,6 +800,18 @@ pub(super) fn exterior_margin(
         best = best.min(margin);
     }
     Ok(best)
+}
+
+#[test]
+fn strip_bound_requires_both_segments_to_cover_the_span() {
+    use LandBoundaryEdge::Line;
+    let vertical = [Line((-3., 5.), (-3., -5.)), Line((3., -5.), (3., 5.))];
+    assert_eq!(strip_half_width(&vertical, (0., 0.), 1.), 3.);
+    assert_eq!(strip_half_width(&vertical, (0., 4.5), 1.), f64::INFINITY);
+    assert_eq!(strip_half_width(&vertical, (4., 0.), 0.5), f64::INFINITY);
+    let horizontal = [Line((-5., -3.), (5., -3.)), Line((5., 3.), (0., 3.))];
+    assert_eq!(strip_half_width(&horizontal, (2., 0.), 1.), 3.);
+    assert_eq!(strip_half_width(&horizontal, (0., 0.), 1.), f64::INFINITY);
 }
 
 #[test]

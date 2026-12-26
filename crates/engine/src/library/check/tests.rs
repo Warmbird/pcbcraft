@@ -4233,23 +4233,42 @@ fn curved_silkscreen_reports_its_deepest_point_inside_a_pad() {
     );
     let center = Point { x_nm: 900_000, y_nm: 300_000 };
     let chamfered = PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 200_000, chamfered: [true; 4], offset_nm: 0 };
+    let trapezoid = PadShape::Trapezoid { delta_nm: [0, 200_000], offset_nm: 0 };
+    let rect = |width, height| land("1", 0, (width, height), PadShape::Rectangle, None);
+    let rounded = |width| RectPad { corner_radius_nm: 150_000, ..land("1", 0, (width, 600_000), PadShape::RoundedRectangle, None) };
+    let masked = |height_nm| {
+        use crate::board::padstack::PadStack;
+        let opening = OffsetLand {
+            offset: Point { x_nm: 0, y_nm: 0 },
+            geometry: LandGeometry { width_nm: 800_000, height_nm, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+        };
+        let stack = PadStack { mounting_mask: Some(LayerFeature::Shape { land: opening }), ..PadStack::default() };
+        RectPad { pad_stack: Some(Box::new(stack)), ..rect(1_000_000, 600_000) }
+    };
     let cases = [
-        (PadShape::Rectangle, 600_000, 0, -350_000),
-        (PadShape::RoundedRectangle, 600_000, 150_000, -350_000),
-        (PadShape::Oval, 600_000, 0, -350_000),
-        // An odd height is measured from the native polygon, half a nanometre deeper.
-        (PadShape::Rectangle, 600_001, 0, -350_001),
-        (chamfered, 600_001, 0, -350_001),
+        (rect(1_000_000, 600_000), 100_000, -350_000),
+        (rounded(1_000_000), 100_000, -350_000),
+        (land("1", 0, (1_000_000, 600_000), PadShape::Oval, None), 100_000, -350_000),
+        // Native polygons and analytic boundaries have the same centerline depth.
+        (rect(1_000_001, 600_000), 100_000, -350_000),
+        (rounded(1_000_001), 100_000, -350_000),
+        (land("1", 0, (1_000_000, 600_000), chamfered.clone(), None), 100_000, -350_000),
+        (land("1", 0, (1_000_000, 600_000), trapezoid, None), 100_000, -350_000),
+        (masked(800_000), 100_000, -350_000),
+        (masked(400_000), 100_000, -250_000),
+        // An odd height is half a nanometre deeper; an odd stroke restores an integer clearance.
+        (rect(1_000_000, 600_001), 100_000, -350_001),
+        (rect(1_000_000, 600_001), 100_001, -350_001),
+        (land("1", 0, (1_000_000, 600_001), chamfered, None), 100_000, -350_001),
     ];
-    for (shape, height_nm, corner_radius_nm, expected) in cases {
-        let pad = RectPad { corner_radius_nm, ..land("1", 0, (1_000_000, height_nm), shape, None) };
+    for (pad, stroke_nm, expected) in cases {
         item.objects.insert(1, Primitive::Pad { pad });
         for geometry in [
             Geometry::Circle { center, radius_nm: 1_000_000 },
             Geometry::Arc { center, radius_nm: 1_000_000, start_degrees: 90, sweep_degrees: 180 },
             Geometry::Arc { center, radius_nm: 1_000_000, start_degrees: 270, sweep_degrees: -180 },
         ] {
-            let graphic = Graphic { geometry, stroke_nm: 100_000, fill: Fill::None };
+            let graphic = Graphic { geometry, stroke_nm, fill: Fill::None };
             let artwork = Artwork { height_min_nm: None, height_max_nm: None, purpose: GraphicPurpose::Silkscreen, graphic };
             item.objects.insert(3, Primitive::Artwork { artwork });
             let report = check(&Capture::from_item(&item).unwrap());
