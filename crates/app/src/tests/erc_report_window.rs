@@ -325,6 +325,137 @@ fn unchecked_parts_with_duplicate_references_keep_their_own_highlight() {
     check(&h);
 }
 
+/// A pin and a wire end on a different sheet from the snapshot's default both have named nets.
+/// Showing the wire after waiving it must not depend on having a marker removal action.
+#[test]
+fn remote_pin_and_wire_rows_keep_their_net_names() {
+    use pcbcraft_engine::{DRAW_WIRE, net_labels, no_connect};
+
+    let mut app = plain_app(false);
+    app.run(CREATE_SHEET, &json!({"name":"Second","expected_revision":app.session.revision()}));
+    let sheet = app.session.project().unwrap().sheets().find(|s| s.name == "Second").unwrap().target;
+    app.run(PLACE_SYMBOL, &json!({"sheet":sheet.id(),"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let drawing = app.session.project().unwrap().for_sheet(sheet).unwrap();
+    let symbol = &drawing.symbols()[0];
+    let pins = symbol.terminals();
+    let target = drawing.no_connect_target(pins[1]).unwrap();
+    let points = symbol.pins();
+    app.run(
+        DRAW_WIRE,
+        &json!({
+            "sheet":sheet.id(),"from":pins[0].inspect(),"to":{"x_nm":-25_400_000,"y_nm":0},"bends":[],"expected_revision":app.session.revision()
+        }),
+    );
+    app.run(no_connect::SET, &json!({"target":target,"marked":true,"expected_revision":app.session.revision()}));
+    for (name, at) in [("SPARE", points[0]), ("NC_CONFLICT", points[1])] {
+        app.run(
+            net_labels::ADD,
+            &json!({
+                "sheet":sheet.id(),"name":name,"style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":app.session.revision()
+            }),
+        );
+        assert!(app.message.is_none(), "{:?}", app.message);
+    }
+    assert_ne!(app.session.snapshot().unwrap().sheet_target(), sheet);
+    let mut h = show(app);
+    click(&mut h, "Analyze");
+    click(&mut h, "Run electrical rules check");
+    settle_erc(&mut h);
+    let (summary, detail) = inspect(&mut h, "Show R1 pin 2", sheet);
+    assert!(summary.contains("Marked pin is connected"), "{summary}");
+    assert_eq!(detail, "Net NC_CONFLICT · Component R1 · Pin 2 · Sheet Second");
+    click(&mut h, "Run again");
+    settle_erc(&mut h);
+    assert_eq!(current_row(&h).1, detail);
+
+    let (report, _) = h.state().session.erc_report().unwrap();
+    let wire = &report.no_connect().unwrap().wire_findings[0];
+    assert_eq!(wire.rule, "dangling_wire");
+    for waived in [false, true] {
+        if waived {
+            let revision = h.state().session.revision();
+            h.state_mut().run(erc::waivers::WAIVE, &json!({"finding":{"key":wire.key},"reason":"Probe","expected_revision":revision}));
+            h.run();
+            click(&mut h, "Run again");
+            settle_erc(&mut h);
+        }
+        let button = reach(&mut h, "Show wire end");
+        same_frame_click(&mut h, button.center());
+        let (summary, detail) = current_row(&h);
+        assert_eq!(summary.starts_with("Waived"), waived, "{summary}");
+        assert_eq!(detail, "Net SPARE · Sheet Second");
+        assert!(h.state().views.active.schematic.selection.wires.contains(&wire.appearance.wire));
+    }
+}
+
+/// A shared no-connect pin conflicts with a passive pin without a second driver diagnostic
+/// covering up missing markers. Both unit appearances get the conflict label and selection ring.
+#[test]
+fn shared_pin_conflict_marks_both_units_but_counts_one_member() {
+    let mut app = plain_app(true);
+    let sheet = app.session.project().unwrap().sheet_target();
+    let mut symbol: Value = serde_json::from_str(include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json")).unwrap();
+    symbol["terminals"][2]["electrical_type"] = json!("no_connect");
+    app.run(
+        pcbcraft_engine::library::sources::LOAD,
+        &json!({"source":"units","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual.json":symbol.to_string(),
+        }}),
+    );
+    let definition = app.session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    app.place_catalog_symbol(&definition, json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let component = app.session.project().unwrap().symbols()[0].component_id();
+    app.run(
+        pcbcraft_engine::PLACE_UNIT,
+        &json!({"component":component,"unit":"b","x_nm":-12_700_000,"y_nm":0,"expected_revision":app.session.revision()}),
+    );
+    app.run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":12_700_000,"y_nm":-12_700_000,"expected_revision":app.session.revision()}));
+    let symbols = app.session.project().unwrap().symbols();
+    let shared = |index: usize| symbols[index].terminals().into_iter().find(|pin| pin.number() == "3").unwrap().inspect();
+    let (first, second, passive) = (shared(0), shared(1), symbols[2].terminals()[0].inspect());
+    for to in [second, passive] {
+        app.run(CONNECT_PINS, &json!({"from":first,"to":to,"expected_revision":app.session.revision()}));
+        assert!(app.message.is_none(), "{:?}", app.message);
+    }
+    let mut h = show(app);
+    settle_erc(&mut h);
+    let (report, _) = h.state().session.erc_report().unwrap();
+    let conflict = &report.pin_conflict().unwrap().findings[0];
+    assert_eq!(conflict.cell, "passive:no_connect");
+    let label = format!("ERC: U1 pin 3 · Connection types conflict · {}", conflict.net);
+    assert_eq!(h.query_all_by_label(&label).count(), 2);
+    click(&mut h, "Analyze");
+    click(&mut h, "Run electrical rules check");
+    settle_erc(&mut h);
+    let (summary, detail) = inspect(&mut h, "Show pin conflict 1", sheet);
+    assert!(summary.contains("2 endpoints"), "{summary}");
+    assert!(detail.contains("first of 3 places"), "{detail}");
+    assert_eq!(detail.matches("U1 pin 3").count(), 1);
+    let view = &h.state().views.active;
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let places: Vec<_> = conflict
+        .members
+        .iter()
+        .flat_map(|member| match &member.endpoint {
+            erc::pin_conflict::Endpoint::Pin { appearances, .. } => appearances,
+            other => panic!("unexpected interface {other:?}"),
+        })
+        .collect();
+    assert_eq!(view.schematic.selection.single_symbol(), Some(places[0].symbol.as_str()));
+    assert_eq!(places.len(), 3);
+    for place in places {
+        let center = view.camera.screen(place.at, canvas);
+        assert!(
+            h.output().shapes.iter().any(|shape| {
+                let egui::Shape::Circle(ring) = &shape.shape else { return false };
+                ring.stroke.width == 2.5 && ring.center.distance(center) < 1.
+            }),
+            "no ring at {place:?}"
+        );
+    }
+}
+
 /// Wiring two outputs together marks both on the canvas without a command or an open report,
 /// and Undo removes the marks.
 #[test]

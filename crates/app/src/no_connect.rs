@@ -15,7 +15,7 @@ use pcbcraft_engine::{
         waivers::{Finding, FindingId, REMOVE, Stale, StaleWaiver, Waived},
     },
     no_connect::{self, Appearance, Attachment, WireAppearance, WireTarget},
-    schematic::{PartInstance, Point, Shape, SymbolPlacement, Terminal},
+    schematic::{PartInstance, Point, Shape, SymbolPlacement, Terminal, WireEndpoint},
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -298,6 +298,8 @@ struct Subject {
     net: Option<String>,
     component: Option<String>,
     pin: Option<String>,
+    /// The endpoint still identifies a net when a waived row has no marker removal action.
+    wire_end: Option<WireEndpoint>,
     /// Several pins or interface ends, the first [`MAX_MEMBERS`] by name.
     members: Vec<String>,
     total_members: usize,
@@ -323,12 +325,18 @@ struct Row {
 impl Row {
     /// Name the row's net, component, pin and sheet in the snapshot the report describes.
     fn detail(&self, project: Option<&Project>) -> String {
-        let Subject { net, component, pin, members, total_members } = &self.subject;
+        let Subject { net, component, pin, wire_end, members, total_members } = &self.subject;
         let net = net.clone().or_else(|| {
-            let (project, pin) = (project?, pin.as_ref()?);
+            // The snapshot's displayed sheet can differ from the finding's sheet.
+            let project = project?;
+            if let Some(end) = wire_end {
+                let graph = project.borrowed_electrical_connectivity();
+                return graph.net_index_for_endpoint(*end).map(|index| graph.net_name(index));
+            }
+            let pin = pin.as_ref()?;
+            let graph = project.borrowed_electrical_connectivity();
             self.positions.iter().find_map(|at| {
                 let symbol = at.selection.symbols.iter().next()?;
-                let graph = project.connectivity();
                 let index = graph.net_index_for(Terminal::parse(&json!({"symbol":symbol,"terminal":pin}))?)?;
                 Some(graph.net_name(index))
             })
@@ -535,9 +543,10 @@ fn located(report: &erc::Report, project: &Project, mut mark: impl FnMut(egui::I
     }
     for finding in report.pin_conflict().into_iter().flat_map(|check| &check.findings) {
         for (index, member) in finding.members.iter().enumerate() {
-            let Some(at) = member_position(member) else { continue };
-            let id = egui::Id::unique(("erc_finding_conflict", &finding.key, index));
-            mark(id, at.sheet, at.at, &|| format!("ERC: {} · {} · {}", member_name(member), rule_label(finding.rule), finding.net));
+            for (sheet, at, symbol) in member_positions(member) {
+                let id = egui::Id::unique(("erc_finding_conflict", &finding.key, index, symbol));
+                mark(id, sheet, at, &|| format!("ERC: {} · {} · {}", member_name(member), rule_label(finding.rule), finding.net));
+            }
         }
     }
     for finding in report.bus().into_iter().flat_map(|check| &check.findings) {
@@ -560,14 +569,14 @@ fn located(report: &erc::Report, project: &Project, mut mark: impl FnMut(egui::I
     }
 }
 
-/// Where a pin conflict's endpoint is: a multi-unit pin's first place.
-fn member_position(member: &erc::pin_conflict::Member) -> Option<Navigation> {
-    match &member.endpoint {
-        Endpoint::Pin { appearances, .. } => appearances.first().map(Navigation::from),
-        Endpoint::SheetPin { sheet, at, .. } | Endpoint::HierarchicalLabel { sheet, at, .. } => {
-            Some(Navigation { sheet: *sheet, selection: Selection::default(), at: *at })
-        }
-    }
+/// Keep the report's order and only its retained places. A shared pin is one member but can
+/// appear on several units. Borrow the symbol so painting doesn't build selections each frame.
+fn member_positions(member: &erc::pin_conflict::Member) -> impl Iterator<Item = (pcbcraft_engine::SheetTarget, Point, Option<&str>)> {
+    let (pins, interface) = match &member.endpoint {
+        Endpoint::Pin { appearances, .. } => (appearances.as_slice(), None),
+        Endpoint::SheetPin { sheet, at, .. } | Endpoint::HierarchicalLabel { sheet, at, .. } => (&[][..], Some((*sheet, *at, None))),
+    };
+    pins.iter().map(|pin| (pin.sheet, pin.at, Some(pin.symbol.as_str()))).chain(interface)
 }
 
 /// How the report and the canvas name a pin conflict's endpoint.
@@ -820,7 +829,7 @@ impl<'a> Rows<'a> {
         Row {
             key: format!("marker:{target:?}"),
             section: Section::Markers,
-            subject: Subject::default(),
+            subject: Subject { wire_end: target.endpoint(), ..Default::default() },
             target: Some(Attachment::WireEnd(target.clone())),
             label: "wire end".into(),
             summary: format!("wire end · {}", issue.map_or("Intentionally unconnected", rule_label)),
@@ -902,7 +911,16 @@ impl<'a> Rows<'a> {
                 row(severity, label, summary, on_net(&finding.net_name, &finding.drivers, finding.total_drivers), positions, finding.rule)
             }
             Finding::PinConflict(finding) => {
-                let positions = finding.members.iter().filter_map(member_position).collect();
+                let positions = finding
+                    .members
+                    .iter()
+                    .flat_map(member_positions)
+                    .map(|(sheet, at, symbol)| Navigation {
+                        sheet,
+                        at,
+                        selection: symbol.map(|id| Selection::one_symbol(id.to_owned())).unwrap_or_default(),
+                    })
+                    .collect();
                 let reason = finding.reason.unwrap_or("Conflicting connection types");
                 let severity = finding.severity.as_str();
                 let summary = format!("{severity} · {} · {} · {} endpoints · {reason}", finding.cell, finding.net, finding.total_members);
