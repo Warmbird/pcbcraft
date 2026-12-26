@@ -13,7 +13,7 @@ use uuid::Uuid;
 /// Create a relationship with two explicitly ordered persistent members.
 pub const CREATE_PAIR: &str = "nets.create_pair";
 /// Replace a relationship's name and members, keeping its UUID; endpoint repair or
-/// `reviewed: true` with both members live clears `NeedsReview`. An omitted `inversion` keeps
+/// `reviewed: true` with both members live clears `NeedsReview`. An omitted `polarity_policy` keeps
 /// the pair's current choice.
 pub const UPDATE_PAIR: &str = "nets.update_pair";
 /// Remove just the relationship; neither member net is deleted.

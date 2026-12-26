@@ -503,12 +503,12 @@ cannot be published back to external `project-*` destinations. Any refusal leave
 the project unchanged.
 
 **Format compatibility:** Saving a project after applying a Project-only symbol
-variant writes `pcbcraft-symbol/13` for the pinned variant, so builds that stop
-at symbol format 12 refuse to open the saved project (including unaffected sheets
-and instances) rather than discarding provenance. There is no downgrade path for
-a saved format-13 project: if an older build must take over later, keep a
-pre-edit project copy before saving (restoring that copy will not include later
-edits) or open the project with a build that supports symbol format 13.
+variant writes `pcbcraft-symbol/13` for the pinned variant, or `pcbcraft-symbol/14`
+when it carries differential terminal metadata. Builds that do not support that
+symbol format refuse to open the saved project (including unaffected sheets
+and instances) rather than discarding provenance or terminal roles. If an older
+build must take over later, keep a pre-edit project copy before saving (restoring
+that copy will not include later edits).
 
 ## Adopt compatible revisions
 

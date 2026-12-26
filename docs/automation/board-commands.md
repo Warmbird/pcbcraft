@@ -422,7 +422,7 @@ The rules, in this order, are:
   `polarity_findings` when an active member reaches a pin whose explicit `role` is the
   opposite one (severity `warning` under `unspecified`, `error` under `required`,
   `information` under `inversion_allowed`) and `wrong_physical_partner` (always `error`)
-  when the pair's other member connects to a different terminal on the same part instead
+  when the pair's other member connects to a different fixed pair on the same part instead
   of the declared `partner_terminal_id`. Names and incomplete or invalid metadata never
   establish errors. Individual findings can be waived independently via
   `schematic.waive_erc_finding`. The two arrays share one limit of 256 detailed
@@ -498,8 +498,12 @@ leaves the document and history unchanged. Previews and identical updates do
 not consume the grant.
 When an applied create is answered with `inspect: false`, the reply carries
 `revision` and `pair`: the stored record in the same shape as
-`project.net_registry.pairs` (`id`, `name`, `positive`, `negative`, and `state`
-when review is needed).
+`project.net_registry.pairs`, including `effective_polarity_policy`. Both `nets.create_pair`
+and `nets.update_pair` accept `polarity_policy`: `unspecified` (warning), `required` (error)
+or `inversion_allowed` (information). Omit it to use Unspecified on create or keep the
+current choice on update. Set `unspecified` to reset it. The stored field is absent for
+Unspecified, including in the before/after preview; `project.inspect` always shows the
+effective choice.
 A stale revision returns `stale_revision`; a missing pair on update or removal
 returns `not_found`; exceeding the pair count, registry byte limit, or native
 per-file or project byte budget returns `cap_exceeded`. Each applied change has

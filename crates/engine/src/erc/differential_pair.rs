@@ -354,7 +354,7 @@ impl CheckState {
         project: &Project,
         pair: &crate::nets::Pair,
         member: &mut MemberScan,
-        other: Option<&mut MemberScan>,
+        mut other: Option<&mut MemberScan>,
         screen: &mut Screen,
     ) {
         let Some((component, terminal)) = member.terminals.first() else { return };
@@ -380,11 +380,19 @@ impl CheckState {
                 && pins.incoming.get(&pin.number).copied().unwrap_or(0) == 1
                 && let Some((_, Some(back_partner), Some(partner_role))) = pins.raw.get(partner_id)
                 && back_partner == &pin.number
-                && *partner_role != role
+                && *partner_role == role.opposite()
             {
                 pins.valid.insert(pin.number.clone(), (pins.validated, partner_id.clone(), role));
             }
             pins.validated += 1;
+            return;
+        }
+        // An unmarked or broken link cannot establish a physical mismatch. Discard at most
+        // one such candidate per step, once per component and side, before choosing a witness.
+        if let Some(candidates) = other.as_mut().and_then(|scan| scan.by_component.get_mut(&component))
+            && candidates.first().is_some_and(|id| !pins.valid.contains_key(id))
+        {
+            candidates.pop_first();
             return;
         }
         let valid_entry = pins.valid.get(terminal).cloned();
@@ -448,7 +456,7 @@ impl CheckState {
         if let Some(other_member) = other
             && let Some(other_pins) = other_member.by_component.get(&component)
             && !other_pins.contains(&partner_id)
-            && let Some(actual_partner) = other_pins.iter().next().cloned()
+            && let Some(actual_partner) = other_pins.first().cloned()
         {
             let key = format!("wrong_physical_partner/{}/{}/{part_id}/{}", pair.id, member.side.as_str(), pin.number);
             let partner_pin = pins.raw.get(&partner_id).map(|&(idx, _, _)| &def_pins[idx]);

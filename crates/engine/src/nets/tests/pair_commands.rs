@@ -74,6 +74,43 @@ fn pair_commands_round_trip_and_one_step_undo() {
     }
 }
 
+/// Preview the exact stored choice, preserve it on rename, and reset it without losing history.
+#[test]
+fn polarity_policy_preview_create_rename_and_reset() {
+    let (mut session, [p, n, _]) = pair_fixture(false);
+    let id = new_pair_id().unwrap();
+    let mut params = json!({
+        "pair": id, "name": "USB", "positive": p, "negative": n, "polarity_policy": "required",
+        "expected_revision": session.revision(), "dry_run": true
+    });
+    let initial = bytes(&session);
+    let preview = session.execute(CREATE_PAIR, &params).unwrap();
+    assert_eq!(preview["pair_change"]["after"]["polarity_policy"], "required");
+    assert_eq!(bytes(&session), initial);
+    params["dry_run"] = json!(false);
+    session.apply(CREATE_PAIR, &params).unwrap();
+    let created = bytes(&session);
+    apply(&mut session, "edit.undo", json!({}));
+    assert_eq!(bytes(&session), initial);
+    apply(&mut session, "edit.redo", json!({}));
+    assert_eq!(bytes(&session), created);
+    apply(&mut session, UPDATE_PAIR, json!({"pair": id, "name": "Data", "positive": p, "negative": n}));
+    let renamed = bytes(&session);
+    params["name"] = json!("Data");
+    params["expected_revision"] = json!(session.revision());
+    params["polarity_policy"] = json!("unspecified");
+    params["dry_run"] = json!(true);
+    let preview = session.execute(UPDATE_PAIR, &params).unwrap();
+    assert_eq!(preview["pair_change"]["before"]["polarity_policy"], "required");
+    assert!(preview["pair_change"]["after"].get("polarity_policy").is_none());
+    assert_eq!(bytes(&session), renamed);
+    params["dry_run"] = json!(false);
+    session.apply(UPDATE_PAIR, &params).unwrap();
+    assert_eq!(session.project().unwrap().differential_pairs()[0].polarity_policy, None);
+    apply(&mut session, "edit.undo", json!({}));
+    assert_eq!(bytes(&session), renamed);
+}
+
 /// A checked net or class voltage edit keeps pair previews and commits available immediately,
 /// without a save/reopen or full record/graph validation on either path.
 #[test]

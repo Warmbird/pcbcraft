@@ -1212,8 +1212,16 @@ fn usb_p_wired_to_d_minus_reports_one_polarity_error_and_swapping_back_clears_it
     assert_eq!(finding.appearances.len(), 1);
     assert_eq!(finding.appearances[0].at, d_minus);
     assert_eq!(finding.message, "Differential pair USB polarity swapped: positive net USB_P connects to negative pin 2 (D-) of U1.");
-    assert_eq!(ran["erc_report"]["rules"][7]["rule"], "differential_pair");
-    assert_eq!(ran["erc_report"]["rules"][7]["total_findings"], 1);
+    assert_eq!(ran["erc_report"]["rules"][8]["rule"], "differential_pair");
+    assert_eq!(ran["erc_report"]["rules"][8]["total_findings"], 1);
+
+    // The shared frame budget must count polarity details as well as missing members.
+    let mut shortened = run(s.project().unwrap(), revision);
+    let limit = serde_json::to_vec(&json!({"result": budget::current(&shortened)})).unwrap().len() - 1;
+    budget::fit(&mut shortened, limit);
+    let pairs = shortened.differential_pair().unwrap();
+    assert!(pairs.polarity_findings.is_empty() && pairs.truncated && shortened.rules[8].truncated);
+    assert_eq!((pairs.total_findings, pairs.total_errors), (1, 1));
 
     // Swap USB_P back to D+ through the shared label-edit command: polarity error disappears.
     s.apply(
@@ -1283,7 +1291,7 @@ fn polarity_policies_and_independent_erc_waivers() {
         dp.polarity_findings[0].message,
         "Differential pair USB polarity swapped: positive net USB_P connects to negative pin 2 (D-) of U1. The pair allows inversion."
     );
-    assert_eq!(ran["erc_report"]["rules"][7]["result"]["differential_pair_check"]["polarity_findings"][0]["severity"], "information");
+    assert_eq!(ran["erc_report"]["rules"][8]["result"]["differential_pair_check"]["polarity_findings"][0]["severity"], "information");
 
     // 4. Individual ERC waiver suppresses the finding independently of policy, and removing it restores it.
     set_policy(&mut s, "required");
@@ -1418,6 +1426,24 @@ fn wrong_physical_partner_is_error_under_all_policies_and_ignores_invalid_metada
         assert_eq!(dp.polarity_findings[0].target.actual_partner_terminal.as_deref(), Some("4"));
         assert_eq!(dp.polarity_findings[1].target.expected_partner_terminal.as_deref(), Some("3"));
         assert_eq!(dp.polarity_findings[1].target.actual_partner_terminal.as_deref(), Some("1"));
+    }
+
+    // Keep a valid positive terminal but move the negative net to an unmarked or broken
+    // terminal. Neither case establishes a different fixed pair, even with a valid first end.
+    for pin in [pins[4], pins[5], pins[9], pins[7]] {
+        let params = json!({
+            "id": neg_label, "name": "LINK_N", "style": "local",
+            "x_nm": pin.x_nm, "y_nm": pin.y_nm, "expected_revision": s.revision()
+        });
+        s.apply(crate::net_labels::SET, &params).unwrap();
+        for policy in ["unspecified", "required", "inversion_allowed"] {
+            let params = json!({
+                "pair": pair.id, "name": "LINK", "positive": pair.positive, "negative": pair.negative,
+                "polarity_policy": policy, "expected_revision": s.revision()
+            });
+            s.apply(crate::nets::UPDATE_PAIR, &params).unwrap();
+            assert_eq!(run(s.project().unwrap(), s.revision()).differential_pair().unwrap().total_findings, 0, "{policy}");
+        }
     }
 
     // 3. Move LINK_P to pin 6 (broken one-sided) and LINK_N to pin 10 (broken self-link) or pin 5 (absent metadata):
@@ -1595,6 +1621,26 @@ fn differential_polarity_round_trips_through_project_save_and_authoring() {
     let unmarked = library::parse_symbol(&native.to_string()).unwrap();
     assert_eq!(unmarked.pins()[0].role, None);
     assert_eq!(unmarked.pins()[0].partner_terminal_id, None);
+}
+
+/// A Project-only fork must carry both the pinned origin and the fixed-function terminal roles.
+#[test]
+fn project_only_symbol_keeps_differential_partners_after_reopen() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    place_usb_part(&mut s, true, 0, 0);
+    let component = s.project().unwrap().components().next().unwrap();
+    let mut item = authoring::Item::from_symbol(&component.definition).unwrap();
+    item.name = "Local USB Port".into();
+    let params = json!({"instances": [component.id()], "item": item, "expected_revision": s.revision()});
+    s.execute(library::sources::APPLY_LOCAL_SYMBOL, &params).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    let definition = &reopened.components().next().unwrap().definition;
+    assert_eq!(definition.format(), library::SYMBOL_FORMAT_V14);
+    assert_eq!(definition.provenance.as_ref().unwrap().origin.as_ref().unwrap().id, "usb-port");
+    assert_eq!(definition.pins()[0].partner_terminal_id.as_deref(), Some("2"));
+    assert_eq!(definition.pins()[1].role, Some(DifferentialPolarity::Negative));
 }
 
 /// Terminal differential metadata requires `pcbcraft-symbol/14` (versions 1-12 refuse it; 13 is Project-only),

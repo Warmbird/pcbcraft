@@ -736,7 +736,7 @@ enum ParamKind {
     Direction,
     /// A global label's drawn signal direction, or null for the plain tag.
     LabelShape,
-    /// A differential pair's polarity inversion choice, or null for none.
+    /// A differential pair's polarity policy; use `unspecified` to reset it.
     PairInversion,
     SheetExtent,
     /// An ISO paper size spelling, such as `a4`.

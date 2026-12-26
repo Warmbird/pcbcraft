@@ -1733,7 +1733,7 @@ fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_re
     assert!(h.state().session.erc_report().is_none(), "reopened session must never publish pre-reopen ERC");
 }
 
-/// The ERC dialog and live MCP report the same differential-pair polarity-swap error for USB_P
+/// The ERC dialog and live MCP report the same differential-pair polarity-swap warning for USB_P
 /// wired to D-, and the dialog's Show button navigates to the swapped part.
 #[test]
 fn erc_dialog_and_live_mcp_show_differential_pair_polarity_swap_and_navigate() {
@@ -1828,7 +1828,9 @@ fn erc_dialog_and_live_mcp_show_differential_pair_polarity_swap_and_navigate() {
     h.run();
     open_erc(&mut h);
     let revision = h.state().session.revision();
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Differential pairs"));
+    h.get_by_label(&format!(
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Differential pairs"
+    ));
     h.get_by_label("Differential pair USB · Warning");
     h.get_by_label("Differential pair USB polarity swapped: positive net USB_P connects to negative pin 2 (D-) of U1 (policy unspecified).");
 

@@ -131,6 +131,11 @@ with a changed member clears it when both members are then live, and so does
 **Mark reviewed** (enabled only when both members are live). **New pair**
 explains when fewer than two active unpaired nets are available.
 
+**Polarity policy** controls how ERC reports a member wired to the opposite
+fixed-function terminal. **Unspecified** (the default) warns, **Polarity required**
+reports an error, and **Inversion allowed** reports information without requiring
+a waiver. A connection across two known non-partner terminals remains an error.
+
 **Save pair** and **Remove pair** each apply one edit and close the form. Removal
 leaves both nets intact. Cancel discards the draft, and Undo restores the exact
 previous relationship. The [MCP commands](../automation/board-commands.md#differential-pairs) use the same

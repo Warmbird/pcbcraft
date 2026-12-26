@@ -307,37 +307,6 @@ pub fn diagnose_differential_terminals(pins: &[PinDefinition]) -> Vec<Differenti
     issues
 }
 
-/// Return only the authoritative, valid, reciprocal, opposite-role fixed-function differential
-/// terminals of a symbol, keyed by terminal ID. Invalid or incomplete terminals are omitted so
-/// checks never guess pairings or infer wiring errors from broken metadata.
-pub fn valid_differential_terminals(pins: &[PinDefinition]) -> std::collections::BTreeMap<String, (usize, String, DifferentialPolarity)> {
-    use std::collections::{BTreeMap, BTreeSet};
-    let by_id: BTreeMap<&str, (usize, &PinDefinition)> = pins.iter().enumerate().map(|(idx, pin)| (pin.number.as_str(), (idx, pin))).collect();
-    let mut incoming: BTreeMap<&str, usize> = BTreeMap::new();
-    for pin in pins {
-        if let Some(partner) = pin.partner_terminal_id.as_deref() {
-            *incoming.entry(partner).or_default() += 1;
-        }
-    }
-    let bad: BTreeSet<&str> = incoming.iter().filter(|&(_, &count)| count > 1).map(|(&id, _)| id).collect();
-    let mut valid = BTreeMap::new();
-    for (idx, pin) in pins.iter().enumerate() {
-        let (Some(partner_id), Some(role)) = (pin.partner_terminal_id.as_deref(), pin.role) else {
-            continue;
-        };
-        if partner_id == pin.number || bad.contains(pin.number.as_str()) || bad.contains(partner_id) {
-            continue;
-        }
-        let Some(&(_, partner)) = by_id.get(partner_id) else {
-            continue;
-        };
-        if partner.partner_terminal_id.as_deref() == Some(pin.number.as_str()) && partner.role == Some(role.opposite()) {
-            valid.insert(pin.number.clone(), (idx, partner_id.to_owned(), role));
-        }
-    }
-    valid
-}
-
 /// One pin of a symbol: its number, geometry, primary function and declared alternatives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinDefinition {
