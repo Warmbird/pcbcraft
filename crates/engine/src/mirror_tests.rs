@@ -297,6 +297,9 @@ fn reopened_project_removes_generated_named_contact_leg_after_mirror() {
     let sheet = std::str::from_utf8(&documents[&sheet_path]).unwrap();
     assert!(sheet.contains(crate::persistence::CURRENT_SHEET_FORMAT), "{sheet}");
     assert!(sheet.contains("\"generated_legs\": ["), "{sheet}");
+    let mut writer = crate::persistence::DocumentsEncoder::new(session.snapshot().unwrap());
+    let incremental = (0..256).find_map(|_| writer.step(1).unwrap()).expect("one-record polls finish the sheet");
+    assert_eq!(incremental, documents);
     assert_eq!(encode_documents(decode_documents(&documents).unwrap()).unwrap(), documents);
     assert!(encode(session.snapshot().unwrap()).unwrap_err().contains("generated named-contact legs"));
 
@@ -463,4 +466,60 @@ fn turning_or_mirroring_a_part_never_puts_a_label_on_another_pin() {
         let result = session.apply(ROTATE_SYMBOL, &json!({"symbol":led,"expected_revision":session.revision()}));
         assert!(matches!(&result, Err(CommandError::InvalidParams(message)) if message.contains("join two nets")), "wired {wired}: {result:?}");
     }
+}
+
+/// A hierarchical label on a pin connects it, and it stays put like a text label when its part
+/// mirrors or turns in place. With label A on pin 1 and B on pin 2 and no wires, a mirror would
+/// swap the pins' nets, so Mirror Symbol, a group mirror of the part alone and a half turn by
+/// two quarter turns are refused with the label named, leaving revision, snapshot and history.
+#[test]
+fn turning_or_mirroring_a_part_never_puts_a_hierarchical_label_on_another_pin() {
+    /// A resistor at the origin with hierarchical label A on its pin 1 and B on its pin 2.
+    fn labelled() -> (Session, String) {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name": "Ports on pins"})).unwrap();
+        let symbol = resistor(&mut session);
+        let pins = session.project().unwrap().symbols()[0].pins();
+        for (name, at) in [("A", pins[0]), ("B", pins[1])] {
+            apply(&mut session, crate::hierarchy::ADD_LABEL, json!({"name":name,"direction":"input","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        }
+        let project = session.project().unwrap();
+        let graph = project.electrical_connectivity();
+        let nets: Vec<_> =
+            project.hierarchical_labels().iter().map(|label| graph.net_index_for_endpoint(schematic::WireEndpoint::Label(label.id))).collect();
+        let pins: Vec<_> = project.symbols()[0].terminals().into_iter().map(|pin| graph.net_index_for(pin)).collect();
+        assert!(nets.iter().all(Option::is_some));
+        assert_eq!(nets, pins, "each label connects the pin it sits on");
+        (session, symbol)
+    }
+    for command in [MIRROR_SYMBOL, MIRROR_ITEMS] {
+        let (mut session, symbol) = labelled();
+        let before = session.snapshot().unwrap();
+        let revision = session.revision();
+        let history = (session.undo.len(), session.redo.len());
+        let target = if command == MIRROR_SYMBOL { json!({"symbol":symbol}) } else { json!({"items":{"symbols":[symbol],"wires":[]}}) };
+        let mut params = json!({"axis":"horizontal","expected_revision":revision});
+        params.as_object_mut().unwrap().extend(target.as_object().unwrap().clone());
+        let result = session.apply(command, &params);
+        assert!(
+            matches!(&result, Err(CommandError::InvalidParams(message)) if message.contains("Hierarchical label") && message.contains("join two nets")),
+            "{command}: {result:?}"
+        );
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), history);
+    }
+    let (mut session, symbol) = labelled();
+    apply(&mut session, ROTATE_SYMBOL, json!({"symbol":symbol}));
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    let result = session.apply(ROTATE_SYMBOL, &json!({"symbol":symbol,"expected_revision":revision}));
+    assert!(
+        matches!(&result, Err(CommandError::InvalidParams(message)) if message.contains("Hierarchical label") && message.contains("join two nets")),
+        "{result:?}"
+    );
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
 }

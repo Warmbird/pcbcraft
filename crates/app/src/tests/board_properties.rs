@@ -1,6 +1,6 @@
 //! #281 board Properties length fields: draft ownership across revisions, selections and views,
 //! typed edits against the canonical `_nm` commands, and exact values through real files.
-use super::board_tracks::{add_track, routable, tracks, vias};
+use super::board_tracks::{add_track, routable, routable_four_layer, tracks, vias};
 use super::*;
 use pcbcraft_chrome::units::Unit;
 use pcbcraft_engine::{persistence::encode_documents, schematic::Point};
@@ -26,6 +26,157 @@ fn first_footprint(h: &Harness<'_, PcbApp>) -> String {
 
 fn position(h: &Harness<'_, PcbApp>, id: &str) -> Point {
     h.state().session.project().unwrap().boards().next().unwrap().footprints().find(|f| f.id == id).unwrap().position
+}
+
+/// The radius is an actual mixed-unit field. Drafts cannot submit after cancellation or a peer edit.
+#[test]
+fn polar_radius_in_mm_accepts_mils_and_discards_stale_input() {
+    let mut h = routable();
+    h.state_mut().preferences.units = Unit::Mm;
+    let id = first_footprint(&h);
+    h.state_mut().views.active.board.selection.insert(id.clone());
+    h.run();
+    let original = position(&h, &id);
+    type_into(&mut h, "Polar radius", "-100mil");
+    type_into(&mut h, "Polar angle (°)", "30");
+    assert!(h.get_by_label("Apply polar").accesskit_node().is_disabled());
+    click(&mut h, "Cancel polar");
+    assert_eq!(position(&h, &id), original);
+    assert_eq!(h.get_by_label("Polar radius").value().as_deref().unwrap_or_default(), "");
+    type_into(&mut h, "Polar radius", "100mil");
+    h.state_mut().session.apply("project.rename", &json!({"name":"Peer revision"})).unwrap();
+    h.run();
+    assert_eq!(h.get_by_label("Polar radius").value().as_deref().unwrap_or_default(), "");
+    type_into(&mut h, "Polar radius", "100mil");
+    type_into(&mut h, "Polar angle (°)", "0");
+    click(&mut h, "Apply polar");
+    assert_eq!(position(&h, &id), Point { x_nm: 2_540_000, y_nm: 0 });
+}
+
+/// A mixed selection never grants authority to move the unlocked subset or a single locked part.
+#[test]
+fn polar_move_refuses_mixed_selection_and_locked_part() {
+    let mut h = routable();
+    let id = first_footprint(&h);
+    let track = add_track(&mut h, Point { x_nm: 2_540_000, y_nm: 2_540_000 }, Point { x_nm: 7_620_000, y_nm: 2_540_000 });
+    h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
+        footprints: [id].into(),
+        tracks: [track].into(),
+        ..Default::default()
+    });
+    h.run();
+    assert!(h.query_by_label("Polar radius").is_none());
+
+    let mut h = routable();
+    let path = h.state().session.project().unwrap().board_document_path().unwrap();
+    let mut documents = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let mut board: Value = serde_json::from_slice(&documents[&path]).unwrap();
+    board["format"] = json!("pcbcraft-board/34");
+    board["footprints"][0]["locked"] = json!(true);
+    documents.insert(path, serde_json::to_vec(&board).unwrap());
+    h.state_mut().session.open_snapshot(pcbcraft_engine::persistence::decode_documents(&documents).unwrap());
+    h.run();
+    let ids = h.state().session.project().unwrap().boards().next().unwrap().footprint_ids().collect();
+    h.state_mut().views.active.board.selection = ids;
+    h.run();
+    assert!(h.query_by_label("Polar radius").is_none());
+    let id = first_footprint(&h);
+    h.state_mut().views.active.board.selection = [id].into();
+    h.run();
+    type_into(&mut h, "Polar radius", "1 mm");
+    type_into(&mut h, "Polar angle (°)", "45");
+    assert!(h.get_by_label("Apply polar").accesskit_node().is_disabled());
+}
+
+/// A polar move translates a rotated back-side placement without changing its pose or other parts.
+#[test]
+fn polar_move_from_placement_origin_is_one_saved_edit() {
+    let mut h = routable();
+    let id = first_footprint(&h);
+    let session = &mut h.state_mut().session;
+    let board = session.project().unwrap().board_target().unwrap().board;
+    session
+        .apply(
+            pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+            &json!({
+                "board":board,"expected_revision":session.revision(),"footprint":id,"rotation":90,"side":"back","x_nm":0,"y_nm":0
+            }),
+        )
+        .unwrap();
+    session
+        .apply(
+            pcbcraft_engine::board::origin::SET_PLACEMENT_ORIGIN,
+            &json!({
+                "board":board,"expected_revision":session.revision(),"origin":{"kind":"point","x_nm":1_000_000,"y_nm":-2_000_000}
+            }),
+        )
+        .unwrap();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let revision = session.revision();
+    h.run();
+    h.state_mut().views.active.board.selection.insert(id.clone());
+    h.run();
+    type_into(&mut h, "Polar radius", "10 mm");
+    type_into(&mut h, "Polar angle (°)", "30");
+    click(&mut h, "Apply polar");
+    let session = &mut h.state_mut().session;
+    assert_eq!(session.revision(), revision + 1);
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = pcbcraft_engine::persistence::decode_documents(&saved).unwrap();
+    let part = reopened.boards().next().unwrap().footprint(&id).unwrap();
+    assert_eq!(part.position, Point { x_nm: 9_660_254, y_nm: 3_000_000 });
+    assert_eq!((part.rotation, part.bottom), (90, true));
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Properties text entry and window commands share selection and framing, never document edits.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn go_to_part_or_pin_is_read_only() {
+    use pcbcraft_engine::board::{
+        Pad,
+        correspondence::{PadTarget, Source},
+    };
+    let mut h = routable();
+    let view = h.state().views.active.id();
+    h.state_mut().browser.open = false;
+    h.state_mut().set_selection_filters(view, &json!({"pads":true})).unwrap();
+    h.run();
+    let project = h.state().session.snapshot().unwrap();
+    let before = encode_documents(project.clone()).unwrap();
+    let revision = h.state().session.revision();
+    let board = project.boards().next().unwrap();
+    let part = board.footprints().find(|part| part.reference == "R2").unwrap();
+    let pad = part.pads.iter().find(|pad| pad.number == "2").unwrap();
+    enter(&mut h, "Go to part or pin", "R2-999");
+    assert_eq!(h.state().message.as_deref(), Some("No matching part or pin on this board"));
+    h.get_by_label("Go to part or pin").click();
+    h.run();
+    clear_name(&mut h);
+    enter(&mut h, "Go to part or pin", "R2");
+    assert!(h.state().message.is_none());
+    assert_eq!(h.state().views.active.board.selection, [part.id.clone()].into());
+    let centered = |center: Point, target: Point| {
+        assert!(center.x_nm.abs_diff(target.x_nm) < 100 && center.y_nm.abs_diff(target.y_nm) < 100, "{center:?} vs {target:?}");
+    };
+    centered(h.state().views.active.camera.center(), part.position);
+    let ctx = h.ctx.clone();
+    for query in [String::new(), format!("{:>81}", "R2")] {
+        let params = json!({"view":view.0,"query":query});
+        let error = h.state_mut().run_window_command(&ctx, "view.go_to_part_or_pin", &params).unwrap_err();
+        assert!(error.contains("must be 1 to 80 characters"), "{error}");
+    }
+    let params = json!({"view":view.0,"query":format!("{:>80}", "R2-2")});
+    h.state_mut().run_window_command(&ctx, "view.go_to_part_or_pin", &params).unwrap();
+    h.run();
+    let address = Pad::parse(&part.id, "2").unwrap().on_board(board.target.board);
+    assert_eq!(h.state().views.active.inspection, [Source::Pad(PadTarget { board: board.target, pad: address })]);
+    assert!(h.state().views.active.board.selection.is_empty());
+    centered(h.state().views.active.camera.center(), pad.center);
+    assert!(h.state_mut().go_to_part_or_pin(view, "R2-999").is_err());
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
 /// Review probe: an unfinished draft typed before a peer's edit is dropped, so Enter cannot turn
@@ -106,6 +257,33 @@ fn an_entered_width_normalizes_mixed_track_widths() {
     widen(&mut h);
     enter(&mut h, "Selected track width", &shown);
     assert_eq!(widths(&h), [250_000, 250_000]);
+}
+
+/// "Corner radius" rounds the corner between selected tracks in one undo step. It is there only
+/// while the selection has a sharp corner, so it never reads 0 beside a rounded one.
+#[test]
+fn corner_radius_shows_only_while_a_selected_corner_is_sharp() {
+    let mut h = routable();
+    h.state_mut().preferences.units = Unit::Mm;
+    let corner = Point { x_nm: 7_620_000, y_nm: 2_540_000 };
+    let a = add_track(&mut h, Point { x_nm: 2_540_000, y_nm: 2_540_000 }, corner);
+    let b = add_track(&mut h, corner, Point { x_nm: 7_620_000, y_nm: 7_620_000 });
+    let arcs = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().len();
+    h.state_mut().views.active.board.tracks.selected = std::collections::BTreeSet::from([a]);
+    h.run();
+    assert!(h.query_by_label("Round selected track corners").is_none());
+    h.state_mut().views.active.board.tracks.selected.insert(b);
+    h.run();
+    assert_eq!(h.get_by_label("Round selected track corners").value().as_deref(), Some("0 mm"));
+    let revision = h.state().session.revision();
+    enter(&mut h, "Round selected track corners", "1 mm");
+    assert_eq!((arcs(&h), h.state().session.revision()), (1, revision + 1));
+    assert_eq!(h.state().views.active.board.tracks.selected, std::collections::BTreeSet::from([a, b]));
+    assert!(h.query_by_label("Round selected track corners").is_none());
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(arcs(&h), 0);
+    assert_eq!(h.get_by_label("Round selected track corners").value().as_deref(), Some("0 mm"));
 }
 
 /// Split views of one board share a Properties panel host but not drafts: text typed while one
@@ -244,4 +422,200 @@ fn backspace_in_a_focused_field_keeps_the_board_selection() {
     assert_eq!(h.state().session.revision(), revision);
     assert!(h.state().session.project().unwrap().boards().next().unwrap().footprints().any(|f| f.id == id));
     assert!(h.state().views.active.board.selection.contains(&id));
+}
+
+/// A four-layer board with a named blind 1:2 type and one selected custom through via.
+fn selected_via_with_blind_type<'a>() -> (Harness<'a, PcbApp>, Vec<uuid::Uuid>, uuid::Uuid, uuid::Uuid) {
+    let mut h = routable_four_layer();
+    h.state_mut().preferences.units = Unit::Mm;
+    let ids: Vec<uuid::Uuid> = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().map(|c| c.layer).collect();
+    assert_eq!(ids.len(), 4);
+    let blind_id = uuid::Uuid::from_u128(0xE102);
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .execute(
+            pcbcraft_engine::SET_VIA_TYPES,
+            &json!({
+                "via_types": [{
+                    "id": blind_id,
+                    "name": "Blind 1:2",
+                    "kind": "blind",
+                    "start": ids[0],
+                    "end": ids[1],
+                    "diameter_nm": 500_000,
+                    "drill_nm": 200_000
+                }],
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_VIA,
+        &json!({"at":{"x_nm":0,"y_nm":-5_080_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":rev}),
+    );
+    let via_id = vias(&h)[0].id;
+    h.state_mut().views.active.board.tracks.selected = std::collections::BTreeSet::from([via_id]);
+    h.run();
+    (h, ids, blind_id, via_id)
+}
+
+/// Selecting a named via type in Properties previews before/after endpoints and sizes through
+/// `pcb.apply_via_type` (`dry_run: true`) without mutating the board, supports Cancel, discards
+/// stale previews on a peer edit, and commits at the captured revision in one Undo step.
+#[test]
+fn via_type_selector_previews_cancels_discards_stale_and_applies_in_one_undo() {
+    let (mut h, ids, blind_id, via_id) = selected_via_with_blind_type();
+    let before_docs = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    let open_and_pick = |h: &mut Harness<'_, PcbApp>| {
+        let requests_before = h.state().views.active.board.tracks.copper_requests();
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Via type").click();
+        h.run();
+        // Dropdown label includes span endpoints and sizes.
+        let option = h.get_by_label_contains("Blind 1:2");
+        let label = option.accesskit_node().label().or_else(|| option.accesskit_node().value()).unwrap_or_default().to_owned();
+        assert!(label.contains("0.5") && label.contains("0.2") && label.contains("mm"), "dropdown option must include sizes: {label}");
+        assert!(label.contains("–"), "dropdown option must include span endpoints: {label}");
+        option.click();
+        for _ in 0..8 {
+            h.run();
+            if h.state().views.active.board.tracks.via_type_preview.as_ref().is_some_and(|p| p.report.is_some()) {
+                break;
+            }
+        }
+        assert!(
+            h.state().views.active.board.tracks.copper_requests() > requests_before,
+            "via type preview must run through budgeted copper preparation, not synchronously"
+        );
+        assert!(
+            h.state().views.active.board.tracks.via_type_preview.as_ref().and_then(|p| p.report.as_ref()).is_some_and(Result::is_ok),
+            "via type preview must populate report asynchronously"
+        );
+    };
+
+    // 0. While budgeted preparation is in flight, preview shows Preparing state and Cancel aborts the job.
+    let rev_before = h.state().session.revision();
+    h.state_mut().views.active.board.tracks.pause_publication(true);
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Via type").click();
+    h.run();
+    h.get_by_label_contains("Blind 1:2").click();
+    h.run();
+    h.run();
+    assert!(
+        h.state().views.active.board.tracks.via_type_preview.as_ref().is_some_and(|p| p.report.is_none()),
+        "paused preview worker must keep preview in loading state"
+    );
+    assert!(h.state().views.active.board.tracks.via_type_preview_active());
+    click(&mut h, "Cancel via type");
+    h.run();
+    assert!(h.state().views.active.board.tracks.via_type_preview.is_none());
+    assert!(!h.state().views.active.board.tracks.via_type_preview_active());
+    h.state_mut().views.active.board.tracks.pause_publication(false);
+
+    // 1. Selecting a type previews without mutating the board, and Cancel discards it cleanly.
+    open_and_pick(&mut h);
+    assert_eq!(h.state().session.revision(), rev_before, "selecting a type must preview, not mutate");
+    assert!(h.state().views.active.board.tracks.via_type_preview.is_some());
+    assert!(h.query_by_label("Apply via type").is_some());
+    assert!(h.query_by_label("Cancel via type").is_some());
+    click(&mut h, "Cancel via type");
+    h.run();
+    assert!(h.state().views.active.board.tracks.via_type_preview.is_none());
+    assert_eq!(h.state().session.revision(), rev_before);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_docs);
+
+    // 2. A peer edit bumps revision and automatically discards the stale preview.
+    open_and_pick(&mut h);
+    assert!(h.state().views.active.board.tracks.via_type_preview.is_some());
+    h.state_mut().session.apply("project.rename", &json!({"name":"Peer edit"})).unwrap();
+    h.run();
+    assert!(h.state().views.active.board.tracks.via_type_preview.is_none(), "peer edit must discard stale preview");
+    assert!(h.query_by_label("Apply via type").is_none());
+    let via_after_peer = vias(&h)[0].clone();
+    assert_eq!((via_after_peer.via_type_id, via_after_peer.diameter_nm, via_after_peer.drill_nm), (None, 600_000, 300_000));
+
+    // 3. Re-previewing and confirming Apply commits atomically in one Undo step.
+    let rev_apply = h.state().session.revision();
+    let docs_before_apply = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    open_and_pick(&mut h);
+    assert_eq!(h.state().session.revision(), rev_apply);
+    click(&mut h, "Apply via type");
+    for _ in 0..8 {
+        h.run();
+        if h.state().session.revision() > rev_apply {
+            break;
+        }
+    }
+    assert_eq!(h.state().session.revision(), rev_apply + 1);
+    assert!(h.state().views.active.board.tracks.via_type_preview.is_none());
+    let applied = vias(&h).into_iter().find(|v| v.id == via_id).unwrap();
+    assert_eq!(applied.via_type_id, Some(blind_id));
+    assert_eq!((applied.diameter_nm, applied.drill_nm), (500_000, 200_000));
+    assert_eq!(applied.span.as_ref().map(|s| (s.start(), s.end())), Some((ids[0], ids[1])));
+
+    // One Undo restores the exact pre-apply board state.
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before_apply);
+}
+
+/// A loading via-type preview never outlives its worker job. A superseding copper edit that is
+/// refused or changes nothing, and an Escape that cancels the job, all leave the revision and
+/// selection alone, so neither of those can be relied on to clear "Preparing preview...".
+#[test]
+fn loading_via_type_preview_clears_when_its_job_is_superseded_or_canceled() {
+    let (mut h, _, _, via_id) = selected_via_with_blind_type();
+    let revision = h.state().session.revision();
+    let docs = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let start_loading = |h: &mut Harness<'_, PcbApp>| {
+        h.state_mut().views.active.board.tracks.pause_publication(true);
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Via type").click();
+        h.run();
+        h.get_by_label_contains("Blind 1:2").click();
+        h.run();
+        h.run();
+        let tracks = &h.state().views.active.board.tracks;
+        assert!(tracks.via_type_preview.as_ref().is_some_and(|p| p.report.is_none()));
+        assert!(tracks.via_type_preview_active());
+        assert!(h.query_by_label("Preparing preview...").is_some());
+    };
+    let assert_cleared = |h: &Harness<'_, PcbApp>, case: &str| {
+        let tracks = &h.state().views.active.board.tracks;
+        assert!(tracks.via_type_preview.is_none(), "{case}");
+        assert!(!tracks.via_type_preview_active(), "{case}");
+        assert_eq!(tracks.selected, std::collections::BTreeSet::from([via_id]), "{case}");
+        assert!(h.query_by_label("Preparing preview...").is_none(), "{case}");
+        assert_eq!(h.state().session.revision(), revision, "{case}");
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs, "{case}");
+    };
+
+    // The drill is wider than the pad in the first edit; the second repeats the current sizes.
+    for (case, diameter_nm, drill_nm, refused) in [("refused edit", 300_000, 600_000, true), ("no-op edit", 600_000, 300_000, false)] {
+        start_loading(&mut h);
+        h.state_mut().message = None;
+        h.state_mut().views.active.board.tracks.pause_publication(false);
+        let source = h.state().views.active.input(&h.state().session).unwrap();
+        h.state_mut().prepare_canvas_copper(crate::board_drawing::Command::new(
+            source,
+            pcbcraft_engine::SET_VIA_SIZE,
+            json!({"vias":[via_id],"via_diameter_nm":diameter_nm,"via_drill_nm":drill_nm,"expected_revision":revision}),
+        ));
+        for _ in 0..8 {
+            h.run();
+            if !h.state().views.active.board.tracks.committing() {
+                break;
+            }
+        }
+        assert!(!h.state().views.active.board.tracks.committing(), "{case}");
+        assert_eq!(h.state().message.is_some(), refused, "{case}: {:?}", h.state().message);
+        assert_cleared(&h, case);
+    }
+
+    // Escape cancels the job directly, without going through a superseding edit.
+    start_loading(&mut h);
+    assert!(h.state_mut().views.active.board.tracks.escape());
+    h.run();
+    assert_cleared(&h, "escape");
 }

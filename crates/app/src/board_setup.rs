@@ -7,6 +7,10 @@ use std::collections::BTreeSet;
 mod materials;
 pub(crate) mod profile_io;
 mod profiles;
+#[cfg(not(target_arch = "wasm32"))]
+mod reference;
+mod solder_mask;
+mod via_types;
 use pcbcraft_chrome::{properties, units};
 use pcbcraft_engine::board::{
     setup::{BoardSetup, CopperRole, LayerPurpose, Side, Stratum, groups::UserLayerGroup},
@@ -69,6 +73,8 @@ struct Candidate {
     tolerance: Vec<Length>,
     materials: Vec<Material>,
     plies: std::collections::BTreeMap<String, PlyFields>,
+    /// Front and back solder mask drafts, in that order.
+    masks: [solder_mask::Fields; 2],
 }
 impl Candidate {
     /// Seed fields in the current display unit without adopting any project changes.
@@ -108,7 +114,8 @@ impl Candidate {
             .collect();
         let roles = setup.stackup().strata.iter().map(|s| if let Stratum::Copper { role, .. } = s { *role } else { None }).collect();
         let groups = setup.stackup().layer_groups.clone();
-        Self { setup, names, thickness, material_labels, enabled, constructions, roles, groups, tolerance, materials, plies }
+        let masks = [Side::Front, Side::Back].map(|side| solder_mask::Fields::new(setup.solder_mask(side), unit));
+        Self { setup, names, thickness, material_labels, enabled, constructions, roles, groups, tolerance, materials, plies, masks }
     }
     /// Build and validate the complete candidate, preserving layer identities, pinned materials,
     /// construction, tolerances and fields not edited by this first graphical form.
@@ -126,6 +133,13 @@ impl Candidate {
         });
         value["materials"] = json!(self.materials);
         value["stackup"]["layer_groups"] = json!(self.groups);
+        for (fields, side) in self.masks.iter().zip(["front", "back"]) {
+            let stackup = value["stackup"].as_object_mut().ok_or("Invalid stackup draft")?;
+            match fields.value(side, unit)? {
+                Some(mask) => stackup.insert(format!("{side}_solder_mask"), json!(mask)),
+                None => stackup.remove(&format!("{side}_solder_mask")),
+            };
+        }
         for (i, length) in self.thickness.iter().enumerate() {
             let entry = value["stackup"]["strata"][i].as_object_mut().ok_or("Invalid stackup draft")?;
             match length.value(unit)? {
@@ -195,7 +209,11 @@ pub(super) struct Edit {
     rules: Option<Box<crate::board_rules::Edit>>,
     classes: Option<Box<crate::net_class_editor::Edit>>,
     silkscreen: [Length; 3],
+    text_readability: pcbcraft_engine::board::silkscreen::TextReadability,
     candidate: Candidate,
+    vias: via_types::Draft,
+    #[cfg(not(target_arch = "wasm32"))]
+    reference: reference::Draft,
     initializing: bool,
     page: Page,
     locked: BTreeSet<String>,
@@ -218,7 +236,16 @@ impl Edit {
     }
     /// A setup Apply cannot close over unsaved content on another rule page.
     fn pending_rule_pages(&self) -> bool {
-        self.rules.as_ref().is_some_and(|edit| edit.changed()) || self.classes.as_ref().is_some_and(|edit| edit.changed())
+        self.vias.dirty || self.rules.as_ref().is_some_and(|edit| edit.changed()) || self.classes.as_ref().is_some_and(|edit| edit.changed())
+    }
+}
+
+/// Human-readable names for the board-wide silkscreen reference readability rule.
+pub(super) fn readability_label(mode: pcbcraft_engine::board::silkscreen::TextReadability) -> &'static str {
+    match mode {
+        pcbcraft_engine::board::silkscreen::TextReadability::Off => "Off (follow part)",
+        pcbcraft_engine::board::silkscreen::TextReadability::BottomOrRight => "Bottom or right",
+        pcbcraft_engine::board::silkscreen::TextReadability::BottomOrLeft => "Bottom or left",
     }
 }
 
@@ -248,6 +275,8 @@ impl PcbApp {
             Dialog::BoardRules(edit) => Some(edit.source()),
             Dialog::Rules(edit) => Some(edit.source()),
             Dialog::BoardColor(edit) => Some(edit.source()),
+            Dialog::Pairs(edit) => Some(edit.source()),
+            Dialog::MatchingGroups(edit) => Some(edit.source()),
             _ => None,
         }
     }
@@ -289,9 +318,13 @@ impl PcbApp {
             original_copper: setup.stackup().strata.len().div_ceil(2) as u64,
             rules: None,
             classes: None,
+            vias: via_types::Draft::new(&setup),
             candidate: Candidate::new(setup, self.preferences.units),
+            #[cfg(not(target_arch = "wasm32"))]
+            reference: reference::Draft::new(board.map(|board| board.reference_intent().clone()).unwrap_or_default()),
             silkscreen: [silkscreen.text_height_nm, silkscreen.stroke_width_nm, silkscreen.pad_clearance_nm]
                 .map(|n| Length::new(Some(n), self.preferences.units)),
+            text_readability: silkscreen.text_readability,
             initializing,
             page: Page::Layers,
             locked: BTreeSet::new(),
@@ -308,8 +341,9 @@ impl PcbApp {
         }));
     }
 
-    /// Rebind retained drafts only after this setup host's own validated command. Never adopt
-    /// an external edit or a changed view/target/epoch; retained fields remain inspectable on error.
+    /// Rebind retained drafts only after this setup host's own validated command advances
+    /// the revision. A successful no-op keeps reviews intact. A changed view/target/epoch
+    /// is still refused, even for a no-op.
     fn refresh_setup_rule_context(&self, edit: &mut Edit) -> bool {
         let previous = edit.source;
         let mut source = previous;
@@ -318,14 +352,22 @@ impl PcbApp {
             edit.error = Some("The originating view changed. Close and reopen Board setup.".into());
             return false;
         }
+        if source.revision == previous.revision {
+            edit.error = None;
+            return true;
+        }
         let Some(project) = self.session.snapshot() else {
             return false;
         };
         edit.source = source;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(target) = project.board_target().and_then(|target| project.board_view(target)) {
+            edit.reference.context_changed(target);
+        }
         if let Some(rules) = &mut edit.rules
             && rules.source() == previous
         {
-            rules.context_after_owned_command(source);
+            rules.context_after_owned_command(source, edit.board.and_then(|target| project.board_view(target)));
         }
         // The class command handler refreshes its own saved draft. If that refresh failed,
         // retain its old source rather than blessing an unrefreshed create/update as current.
@@ -341,7 +383,8 @@ impl PcbApp {
 
     /// Host physical setup and shared rule pages in one window with independent drafts.
     /// Each Save/Apply uses its existing command and retains other pending pages; external
-    /// revisions expire the host. First-board setup publishes ownership and settings together;
+    /// revisions expire the host. An unchanged Apply that stays open retains the plane review.
+    /// First-board setup publishes ownership and settings together;
     /// Cancel discards its draft without an edit. Existing boards retain independent rule saves.
     /// Only this form's pending profile job blocks publication; abandoned jobs retain their slot.
     pub(super) fn board_setup_dialog(&mut self, ctx: &Context, mut edit: Box<Edit>) {
@@ -351,11 +394,14 @@ impl PcbApp {
         let valid = self.views.view(edit.source.view()).is_some_and(|v| v.accepts(edit.source, &self.session));
         if !valid {
             edit.error = Some("The project or view changed. Close Board setup and reopen it to edit the current board.".into());
+            #[cfg(not(target_arch = "wasm32"))]
+            edit.reference.invalidate_review();
         }
         self.poll_setup_profile(&mut edit, valid);
         let can_apply = valid
             && edit.profile_ticket.is_none()
             && match edit.page {
+                Page::ViaTypes => !edit.initializing && edit.vias.ready(edit.source.revision),
                 Page::BoardDefaults => {
                     edit.material_edit.is_none() && edit.rules.as_ref().is_some_and(|rules| rules.source() == edit.source && rules.can_apply())
                 }
@@ -367,7 +413,10 @@ impl PcbApp {
             };
         let profile_busy = self.board_profile_files.busy();
         let mut profile_action = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut reference_action = None;
         let apply_label = match edit.page {
+            Page::ViaTypes => "Apply via types",
             Page::BoardDefaults => "Apply board defaults",
             Page::NetClasses => edit.classes.as_ref().map_or("Save class", |classes| classes.primary()),
             _ if edit.material_edit.is_some() => "Save material to draft",
@@ -377,49 +426,100 @@ impl PcbApp {
         let mut class_actions = None;
         let error = edit.error.clone();
         let mut page = edit.page;
-        let action = pcbcraft_chrome::catalog::settings_form(ctx, "Board setup", apply_label, can_apply, |ui| {
-            form::pages(ui, &mut page, error.as_deref(), edit.board.is_some(), |ui, page| {
-                if edit.initializing && edit.populated && !matches!(page, Page::BoardDefaults | Page::NetClasses) {
-                    ui.label("Applying setup resolves existing surface-mount pads to front copper and through-hole pads across the stack. Placements and package assignments are retained.");
-                }
-                match page {
-                    Page::Layers => edit.layers(ui),
-                    Page::Stackup => edit.stackup(ui),
-                    Page::Materials => edit.materials(ui),
-                    Page::Silkscreen => edit.silkscreen(ui),
-                    Page::Profiles => profile_action = edit.profiles(ui, profile_busy),
-                    Page::BoardDefaults => {
-                        if edit.rules.is_none() && valid {
-                            edit.rules = self.session.snapshot().and_then(|project| {
-                                edit.board
-                                    .and_then(|target| project.board_view(target))
-                                    .map(|board| Box::new(crate::board_rules::Edit::capture(edit.source, board, edit.unit)))
-                            });
-                        }
-                        if let Some(rules) = &mut edit.rules {
-                            rules.show(ui, valid);
-                        }
+        let action = pcbcraft_chrome::catalog::settings_form(
+            ctx,
+            crate::dialog_target!("board_setup"),
+            "Board setup",
+            apply_label,
+            can_apply,
+            |ui| {
+                form::pages(ui, &mut page, error.as_deref(), edit.board.is_some(), |ui, page| {
+                    if edit.initializing && edit.populated && !matches!(page, Page::BoardDefaults | Page::NetClasses) {
+                        ui.label("Applying setup resolves existing surface-mount pads to front copper and through-hole pads across the stack. Placements and package assignments are retained.");
                     }
-                    Page::NetClasses => {
-                        if edit.classes.is_none() && valid && edit.board.is_some() {
-                            match self.capture_class_rules(edit.source, edit.unit) {
-                                Ok(classes) => edit.classes = Some(Box::new(classes)),
-                                Err(error) => edit.error = Some(error),
+                    match page {
+                        Page::Layers => edit.layers(ui),
+                        Page::Stackup => edit.stackup(ui),
+                        Page::ViaTypes => {
+                            if let Some(board) = edit.board.filter(|_| !edit.initializing && valid) {
+                                edit.vias.show(ui, &mut self.session, board, edit.source.revision);
+                            } else {
+                                ui.label("Apply board setup first, then reopen to define via types.");
                             }
                         }
-                        if let Some(classes) = &mut edit.classes {
-                            class_actions = Some(classes.show(ui, valid, None));
+                        Page::Materials => edit.materials(ui),
+                        Page::Silkscreen => edit.silkscreen(ui),
+                        #[cfg(not(target_arch = "wasm32"))]
+                        Page::ReferencePlanes => {
+                            let board = self.session.project().and_then(|project| edit.board.and_then(|target| project.board_view(target)));
+                            reference_action = edit.references(ui, board, valid);
+                        }
+                        Page::Profiles => profile_action = edit.profiles(ui, profile_busy),
+                        Page::BoardDefaults => {
+                            if edit.rules.is_none() && valid {
+                                edit.rules = self.session.snapshot().and_then(|project| {
+                                    edit.board
+                                        .and_then(|target| project.board_view(target))
+                                        .map(|board| Box::new(crate::board_rules::Edit::capture(edit.source, board, edit.unit)))
+                                });
+                            }
+                            if let Some(rules) = &mut edit.rules {
+                                rules.show(ui, valid);
+                            }
+                        }
+                        Page::NetClasses => {
+                            if edit.classes.is_none() && valid && edit.board.is_some() {
+                                match self.capture_class_rules(edit.source, edit.unit) {
+                                    Ok(classes) => edit.classes = Some(Box::new(classes)),
+                                    Err(error) => edit.error = Some(error),
+                                }
+                            }
+                            if let Some(classes) = &mut edit.classes {
+                                class_actions = Some(classes.show(ui, valid, None));
+                            }
                         }
                     }
-                }
-            });
-        });
+                });
+            },
+        );
         if action.close {
             return;
         }
         edit.page = page;
         if previous_page != page && valid {
             edit.error = None;
+        }
+        if page == Page::ViaTypes {
+            if action.primary
+                && can_apply
+                && page == previous_page
+                && edit.vias.ready(edit.source.revision)
+                && let Some(params) = edit.vias.apply_params()
+            {
+                self.run(pcbcraft_engine::SET_VIA_TYPES, &params);
+                if let Some(error) = self.message.take() {
+                    edit.error = Some(error);
+                } else if self.refresh_setup_rule_context(&mut edit)
+                    && let Some(setup) = self.session.project().and_then(|project| project.board_setup())
+                {
+                    edit.vias = via_types::Draft::new(setup);
+                    let mut draft = json!(edit.candidate.setup);
+                    if let Some(stackup) = draft.get_mut("stackup").and_then(serde_json::Value::as_object_mut) {
+                        if setup.stackup().via_types.is_empty() {
+                            stackup.remove("via_types");
+                        } else {
+                            stackup.insert("via_types".into(), json!(setup.stackup().via_types));
+                        }
+                    }
+                    match serde_json::from_value(draft) {
+                        Ok(updated) => edit.candidate.setup = updated,
+                        Err(_) => edit.error = Some("Via types saved. Reopen Board setup before changing the draft stack.".into()),
+                    }
+                    self.repaint_editors(ctx);
+                }
+            }
+            self.dialog = Dialog::BoardSetup(edit);
+            return;
         }
         if page == Page::NetClasses {
             if let (Some(classes), Some(actions)) = (&mut edit.classes, class_actions) {
@@ -462,6 +562,15 @@ impl PcbApp {
         if let Some(action) = profile_action {
             self.start_setup_profile(ctx, &mut edit, action);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(action) = reference_action
+            && valid
+            && edit.profile_ticket.is_none()
+        {
+            self.reference_action(ctx, &mut edit, action);
+            self.dialog = Dialog::BoardSetup(edit);
+            return;
+        }
         let apply = action.primary && page == previous_page;
         if apply && valid && edit.profile_ticket.is_none() {
             if edit.material_edit.is_some() {
@@ -482,7 +591,16 @@ impl PcbApp {
                 if command == pcbcraft_engine::SET_BOARD_SETUP && setup.stackup().layer_groups.is_empty() {
                     value["stackup"]["layer_groups"] = json!([]);
                 }
-                Ok(json!({"setup":value,"silkscreen":silkscreen}))
+                let params = json!({"setup":value,"silkscreen":silkscreen});
+                #[cfg(not(target_arch = "wasm32"))]
+                let params = if command == pcbcraft_engine::SET_BOARD_SETUP {
+                    let mut params = params;
+                    edit.reference.write_params(&edit.candidate, &mut params)?;
+                    params
+                } else {
+                    params
+                };
+                Ok(params)
             });
             match result {
                 Ok(mut params) => {
@@ -511,16 +629,23 @@ impl PcbApp {
                         if !edit.pending_rule_pages() {
                             return;
                         }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let changed = self.session.revision() != edit.source.revision;
                         if self.refresh_setup_rule_context(&mut edit) {
                             // Keep the containing host open over remaining unsaved rule content.
                             if let Some(board) = self.session.project().and_then(|project| edit.board.and_then(|target| project.board_view(target)))
                                 && let Some(setup) = board.setup()
                             {
                                 edit.candidate = Candidate::new(setup.clone(), edit.unit);
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if changed {
+                                    edit.reference = reference::Draft::new(board.reference_intent().clone());
+                                }
                                 edit.original_copper = setup.stackup().strata.len().div_ceil(2) as u64;
                                 edit.silkscreen =
                                     [board.silkscreen().text_height_nm, board.silkscreen().stroke_width_nm, board.silkscreen().pad_clearance_nm]
                                         .map(|value| Length::new(Some(value), edit.unit));
+                                edit.text_readability = board.silkscreen().text_readability;
                                 edit.initializing = false;
                                 edit.locked.clear();
                                 edit.target_thickness.clear();

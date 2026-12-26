@@ -1,7 +1,7 @@
 //! One fixed-geometry policy applies at the shared snapshot publication boundary.
 use super::*;
 
-/// Existing locked objects may change lock and test-point intent, but must retain all geometry and identity.
+/// Existing locked objects may change lock, test-point and via protection intent, but must retain all geometry and identity.
 /// New copied objects may be translated and remain locked; replacing the whole project is separate.
 pub(crate) fn protect_locked(before: &Project, after: &Project) -> Result<(), CommandError> {
     if std::sync::Arc::ptr_eq(&before.board, &after.board)
@@ -25,6 +25,10 @@ pub(crate) fn protect_locked(before: &Project, after: &Project) -> Result<(), Co
             let mut geometry = (*next).clone();
             geometry.locked = previous.locked;
             geometry.test_points = previous.test_points;
+            geometry.protection = previous.protection;
+            if next.via_type_id.is_none() {
+                geometry.via_type_id = previous.via_type_id;
+            }
             geometry == *previous
         }) {
             return Err(locked("Via", previous.id));
