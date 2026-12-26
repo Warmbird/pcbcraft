@@ -1789,9 +1789,13 @@ fn differential_partners_clear_on_duplicate_array_and_paste() {
     unmarked.execute(0, Action::Paste { primitives: vec![item.objects[&1].clone()], offset }).unwrap();
     assert_eq!(unmarked.snapshot().format(), original_format);
     assert_eq!(unmarked.snapshot().export_native().unwrap()["format"], library::SYMBOL_FORMAT_V5);
-    assert!(unmarked.snapshot().objects.values().all(|primitive| {
-        !matches!(primitive, Primitive::Pin { partner_terminal_id: Some(_), .. } | Primitive::Pin { role: Some(_), .. })
-    }));
+    assert!(
+        unmarked
+            .snapshot()
+            .objects
+            .values()
+            .all(|primitive| { !matches!(primitive, Primitive::Pin { partner_terminal_id: Some(_), .. } | Primitive::Pin { role: Some(_), .. }) })
+    );
 }
 
 /// A Project-only fork must carry both the pinned origin and the fixed-function terminal roles.
