@@ -1001,18 +1001,26 @@ fn default_assembly_export_checks_every_saved_recipe() {
     assert_eq!(findings[0]["reference_count"], 2);
     assert_eq!(findings[0]["offset"], json!({"x_nm":-10 * MM,"y_nm":0}));
 
-    save_recipe(&mut s, 0x6024, "D", layer, json!({"kind":"point","x_nm":0,"y_nm":MM}));
+    // A drill-only recipe still participates, even though it selects no Gerber layers.
+    let drill = json!({"board":view(&s).target.board,"name":"Holes","units":"mm","file_stem":"holes",
+        "gerber_layers":[],"drill":true,"origin":{"kind":"point","x_nm":0,"y_nm":MM}});
+    let params = json!({"recipe":Uuid::from_u128(0x6024),"expected_revision":s.revision(),"content":drill});
+    s.apply(crate::SET_OUTPUT_RECIPE, &params).unwrap();
     let check = assembly_check(&mut s, json!({}));
     let findings = check["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 2);
     assert!(findings.iter().all(|finding| finding["outputs"].as_array().unwrap()[..2].contains(&json!(placement))), "{check}");
+    assert_eq!(findings[1]["outputs"][2], "drill files of recipe \"Holes\" (not generated, from current settings)");
+    assert_eq!(findings[1]["offset"], json!({"x_nm":0,"y_nm":MM}));
 
     let missing = Uuid::from_u128(0x6fff);
     let broken = save_recipe(&mut s, 0x6025, "Broken", missing, json!({"kind":"board_zero"}));
     let reason = json!([{"name":recipe_files("Broken"),"reason":format!("The recipe's Gerber layer {missing} is unavailable.")}]);
     let own = assembly_check(&mut s, json!({"recipe":broken}));
     assert_eq!(own["findings"], json!([]));
-    for check in [own, assembly_check(&mut s, json!({}))] {
+    let combined = assembly_check(&mut s, json!({}));
+    assert_eq!(combined["findings"], check["findings"], "an unresolved recipe must not hide known shifts");
+    for check in [own, combined] {
         assert_eq!(check["status"], "unverified");
         assert_eq!(check["unverified"], json!([recipe_files("Broken")]));
         assert_eq!(check["unverified_reasons"], reason);
