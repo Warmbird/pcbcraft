@@ -315,7 +315,8 @@ fn unchecked_parts_with_duplicate_references_keep_their_own_highlight() {
         let center = view.camera.screen(second.at, canvas);
         assert!(canvas.contains(center) && !window(h).contains(center));
         assert!(h.output().shapes.iter().any(|shape| {
-            matches!(&shape.shape, egui::Shape::Circle(ring) if ring.stroke.width == 2.5 && ring.center.distance(center) < 1.)
+            let egui::Shape::Circle(ring) = &shape.shape else { return false };
+            ring.stroke.width == 2.5 && ring.center.distance(center) < 1.
         }));
     };
     check(&h);
