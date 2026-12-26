@@ -488,6 +488,13 @@ impl CircularPath {
                 spans.push((lo, hi));
             }
         }
+        // A rounded rectangle fits in a strip as wide as its shorter side. At a centerline
+        // crossing the two opposite edges can each overestimate the depth on adjacent angles,
+        // but no inscribed disk can exceed half the strip width, including the corner radius.
+        let depth_bound = match pad {
+            MeasuredLand::RoundedRect { width_nm, height_nm, .. } => -(*width_nm.min(height_nm) as f64 / 2.),
+            _ => f64::NEG_INFINITY,
+        };
         while let Some((lo, hi)) = spans.pop() {
             work.charge(edges.len().saturating_mul(8))?;
             let mid = (lo + hi) / 2.;
@@ -497,7 +504,7 @@ impl CircularPath {
             let lower = -edges.iter().map(|&edge| farthest_from_edge(edge, ends, p)).fold(f64::INFINITY, f64::min) - radius;
             // Compare in reported clearance units. Adding a large half stroke back to the
             // floor can round the threshold above `best` and keep settled spans splitting.
-            let settled = lower - half_stroke >= (best - half_stroke).floor();
+            let settled = lower.max(depth_bound) - half_stroke >= (best - half_stroke).floor();
             if settled {
                 continue;
             }
@@ -762,10 +769,11 @@ pub(super) fn exterior_margin(
 
 #[test]
 fn adjacent_silk_angles_require_a_clearance_floor_certificate() {
-    // The two adjacent angles put the path just to either side of the pad's centerline.
-    // Neither endpoint is as deep as the bound obtained from the two opposite edges.
+    // Adjacent angles straddle the diamond's symmetry axis at y = 175_000. At x = 0
+    // the distance to either upper edge is 125_000 * 4/5 = 100_000 nm. Each endpoint
+    // is closer to one edge, but the farther distances both exceed 100_000 nm.
     let path = CircularPath {
-        center: (1e-9, -10_000_000.),
+        center: (1e-9, -9_825_000.),
         radius: 10_000_000.,
         start: FRAC_PI_2,
         end: FRAC_PI_2.next_up(),
@@ -775,11 +783,11 @@ fn adjacent_silk_angles_require_a_clearance_floor_certificate() {
         lo_point: None,
         hi_point: None,
     };
-    let pad = MeasuredLand::RoundedRect { center: Point { x_nm: 0, y_nm: 0 }, width_nm: 400_000, height_nm: 600_000, rotation: 0, radius_nm: 0. };
+    let pad = MeasuredLand::Polygon { vertices: vec![(-400_000., 0.), (0., 300_000.), (400_000., 0.), (0., -300_000.)], radius_nm: 0. };
     let check = |half| path.silk(&pad, half, &mut Budget::work(MAX_WORK));
     assert_eq!(check(50_000.), Err(CheckError::TooLarge { what: "Silkscreen arc precision (bits)".into(), limit: f64::MANTISSA_DIGITS as usize }));
     // A half-nanometre shift puts the bound and both endpoints on the same floor.
-    assert_eq!((check(50_000.5).unwrap() - 50_000.5).floor(), -250_001.);
+    assert_eq!((check(50_000.5).unwrap() - 50_000.5).floor(), -150_001.);
 }
 
 #[test]
