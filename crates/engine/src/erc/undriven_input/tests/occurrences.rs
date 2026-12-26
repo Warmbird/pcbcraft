@@ -80,6 +80,47 @@ fn repeated_channel_reports_an_undriven_input_once_per_occurrence_with_its_path(
     assert_eq!(project.sheet_instances().sheet_occurrences.len(), 1);
 }
 
+/// A naming scheme changes the displayed net and part, not the identity of the affected use.
+#[test]
+fn renamed_channels_report_the_resolved_net_and_designator() {
+    use crate::instances::{ChannelLabel, ChannelNaming, DesignatorScheme};
+
+    let mut session = session_with_pin_library();
+    let root = session.project().unwrap().sheet_target();
+    labelled_input(&mut session, root, 0, "SIG", "local");
+    let (project, revision) = (session.project().unwrap(), session.revision());
+    let records = project.repeat_sheet(root, 2).unwrap();
+    let before = check_instances(project, &records, revision).unwrap();
+    let naming = ChannelNaming { designators: DesignatorScheme::Suffix, label: ChannelLabel::Alpha, separator: "_".into() };
+    let named = project.rename_channels(&records, Some(naming)).unwrap().records;
+    let after = check_instances(project, &named, revision).unwrap();
+    let copy = &after.findings[1];
+    assert_eq!(copy.key, before.findings[1].key);
+    assert_eq!(copy.net_name, "SIG_B");
+    assert_eq!(copy.net_names, ["SIG_B"]);
+    assert_eq!(copy.receivers[0].reference, "TP1_B");
+    assert_eq!(copy.receivers[0].appearances[0].occurrence, before.findings[1].receivers[0].appearances[0].occurrence);
+}
+
+/// Netlist export groups dangling stubs with bare terminals. Only the wired input qualifies.
+#[test]
+fn repeated_wired_stubs_still_count_but_bare_inputs_do_not() {
+    let mut session = session_with_pin_library();
+    let root = session.project().unwrap().sheet_target();
+    let wired = place_pin(&mut session, ElectricalType::Input, 0, 0);
+    place_pin(&mut session, ElectricalType::Input, 25_400_000, 0);
+    let stub = json!({"from": {"symbol": wired, "terminal": "1"}, "to": {"x_nm": 5_080_000, "y_nm": 0}, "bends": []});
+    apply(&mut session, DRAW_WIRE, stub);
+    let (project, revision) = (session.project().unwrap(), session.revision());
+    let records = project.repeat_sheet(root, 2).unwrap();
+    let report = check_instances(project, &records, revision).unwrap();
+    assert_eq!(report.total_findings, 2);
+    assert_eq!(report.findings[0].key, check(project, revision).findings[0].key);
+    assert_ne!(report.findings[0].key, report.findings[1].key);
+    let paths: BTreeSet<_> = report.findings.iter().map(|finding| finding.receivers[0].appearances[0].occurrence.clone()).collect();
+    assert_eq!(paths, records.sheet_occurrences.iter().map(|record| vec![record.id]).collect::<BTreeSet<_>>());
+}
+
 /// A global label joins every use into one net: one finding lists each use's receiver.
 #[test]
 fn shared_global_input_is_one_finding_listing_every_occurrence() {

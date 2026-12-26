@@ -165,8 +165,8 @@ fn circuit(names: &[String], pins: &BTreeMap<Order, LogicalPin<'_>>) -> Vec<Stri
 }
 
 /// Classify once per net, then materialize only the requested terminals. With an expansion,
-/// nets and component instances come from its resolved netlist; names, the wired-or-named
-/// scope and drawings still come from the definition net each resolved net was copied from.
+/// names and component instances come from its resolved netlist; the wired-or-named scope
+/// and drawings still come from the definition net each resolved net was copied from.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn findings<'a, C: Clone, F: Into<waivers::Finding>>(
     project: &'a Project,
@@ -245,6 +245,11 @@ pub(super) fn findings<'a, C: Clone, F: Into<waivers::Finding>>(
             })
             .collect()
     };
+    // Expanded nets keep their channel-specific names. Native nets and wire stubs (listed
+    // after the expanded nets) use the drawing's names instead.
+    let resolved = |position: usize| expansion.and_then(|model| model.netlist.nets.get(position));
+    let name = |position, graph| resolved(position).map_or_else(|| electrical.net_name(graph), |net| net.name.clone());
+    let names = |position, graph| resolved(position).map_or_else(|| electrical.net_names(graph), |net| net.names.as_slice());
     let (mut total_findings, mut total_errors) = (0, 0);
     let mut ranked: BTreeMap<(Order, String, usize), Candidate<'a, C>> = BTreeMap::new();
     let mut consider = |position: usize, graph: usize, id: Option<Uuid>, logical_pins: BTreeMap<Order, LogicalPin<'a>>| {
@@ -254,12 +259,12 @@ pub(super) fn findings<'a, C: Clone, F: Into<waivers::Finding>>(
             Some(id) => format!("{rule}/net/{id}"),
             None => format!("{rule}/{}/{}", first_pin.part_id(), first_pin.pin_number),
         };
-        let names = electrical.net_names(graph);
+        let names = names(position, graph);
         let waived = || -> waivers::Finding {
             let (total, selected) = select(&logical_pins, |pin| include(&class, pin));
             let locations = locate(selected.iter().map(|(order, pin)| (pin.part.ordinal, order.1)).collect());
             let pins = describe(selected, &locations);
-            build(class.clone(), Net { key: key.clone(), id, name: electrical.net_name(graph), names: names.to_vec(), pins, total }).into()
+            build(class.clone(), Net { key: key.clone(), id, name: name(position, graph), names: names.to_vec(), pins, total }).into()
         };
         if screen.covers(&key, None, || circuit(names, &logical_pins), waived) {
             return;
@@ -303,7 +308,7 @@ pub(super) fn findings<'a, C: Clone, F: Into<waivers::Finding>>(
             }
         }
         Some(expansion) => {
-            // The definition net of each drawn terminal, for names and the wired-or-named scope.
+            // The definition net of each drawn terminal, for the wired-or-named scope.
             let mut definition_nets = BTreeMap::new();
             for (index, terminals) in electrical.nets.iter().enumerate() {
                 for terminal in terminals {
@@ -312,10 +317,14 @@ pub(super) fn findings<'a, C: Clone, F: Into<waivers::Finding>>(
                     }
                 }
             }
-            for (position, net) in expansion.netlist.nets.iter().enumerate() {
+            // Export places lone, unnamed wire stubs in `unconnected`. ERC still checks
+            // wired inputs on those stubs; genuinely bare pins have no qualifying graph net.
+            let nets = expansion.netlist.nets.iter().map(|net| (net.id, net.terminals.as_slice()));
+            let stubs = expansion.netlist.unconnected.iter().map(|pin| (None, std::slice::from_ref(pin)));
+            for (position, (id, terminals)) in nets.chain(stubs).enumerate() {
                 let mut graph = None;
                 let mut logical_pins = BTreeMap::new();
-                for terminal in &net.terminals {
+                for terminal in terminals {
                     let Some(instance) = terminal.part.strip_prefix("component-").and_then(|id| id.parse::<u64>().ok()) else { continue };
                     let repeat = expansion.repeats.get(&instance).copied();
                     let definition = repeat.map_or(instance, |repeat| repeat.part.definition);
@@ -332,7 +341,7 @@ pub(super) fn findings<'a, C: Clone, F: Into<waivers::Finding>>(
                 if skipped(graph) {
                     continue;
                 }
-                consider(position, graph, net.id, logical_pins);
+                consider(position, graph, id, logical_pins);
             }
         }
     }
@@ -340,9 +349,9 @@ pub(super) fn findings<'a, C: Clone, F: Into<waivers::Finding>>(
     // Drawings belong to the definition pin; a repeated use reuses them in its own occurrence.
     let locations = locate(ranked.values().flat_map(|c| c.selected.iter().map(|(order, pin)| (pin.part.ordinal, order.1))).collect());
     let mut findings = Vec::with_capacity(ranked.len());
-    for ((_, key, _), Candidate { class, total, selected, graph, id }) in ranked {
+    for ((_, key, position), Candidate { class, total, selected, graph, id }) in ranked {
         let pins = describe(selected, &locations);
-        let net = Net { key, id, name: electrical.net_name(graph), names: electrical.net_names(graph).to_vec(), pins, total };
+        let net = Net { key, id, name: name(position, graph), names: names(position, graph).to_vec(), pins, total };
         findings.push(build(class, net));
     }
     (findings, total_findings, total_errors)
