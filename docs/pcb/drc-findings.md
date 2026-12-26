@@ -18,8 +18,10 @@ checked snapshot. A net index is local to that snapshot, not a persistent net ID
 
 For a `rule_source` of `sources`, look up `design_check.sources[rule_id]`:
 `builtin`, `board` (with its `rule` UUID), or `request`. The corresponding values
-live in `rules`, `hole_spacing`, `copper_features` or `solder_mask`. A request can have the same
+live in `rules`, `hole_spacing` or `solder_mask`. A request can have the same
 value as the board. Use the source, not value equality, to distinguish those two.
+For `connection_width` and `copper_sliver`, read the minimum from
+`design_check.copper_features[rule_id]` and its source from `design_check.sources[rule_id]`.
 
 - `class_rules`: the effective limit differs from the baseline. For each copper
   address in `items` present in `class_rules.objects`, use its index into
