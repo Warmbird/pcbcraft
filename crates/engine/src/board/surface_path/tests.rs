@@ -82,6 +82,41 @@ fn concave_board_edge_forces_a_detour_around_its_corners() {
     assert!((measured.distance_nm - 3_000_000.0).abs() < 1e-6);
 }
 
+/// Splitting the walls at the crossing cannot turn an exterior interval into board material.
+#[test]
+fn narrow_notch_blocks_vertex_crossings_and_short_segments() {
+    let left = [track(2.0, 8.375, 5.0, 0.25)];
+    let right = [track(11.625, 18.0, 5.0, 0.25)];
+    for width in [50.0_f64, 150.0] {
+        let x = 10.0 * MM;
+        let y = 5.0 * MM;
+        let expected = 1_625_000_f64.hypot(y) + width + (1_625_000.0 - width).hypot(y) - 250_000.0;
+        for split in [false, true] {
+            let mut points = vec![(0.0, 0.0), (x, 0.0)];
+            if split {
+                points.push((x, y));
+            }
+            points.extend([(x, 2.0 * y), (x + width, 2.0 * y)]);
+            if split {
+                points.push((x + width, y));
+            }
+            points.extend([(x + width, 0.0), (2.0 * x, 0.0), (2.0 * x, 4.0 * y), (0.0, 4.0 * y)]);
+            let board = Surface::new(points).unwrap();
+            for (a, b) in [(x, x + width), (x + width, x)] {
+                assert!(!board.sees((a, y), (b, y), &mut budget()).unwrap());
+                assert!(board.sees((a, 2.0 * y), (b, 2.0 * y), &mut budget()).unwrap());
+                assert!(board.sees((a, 0.0), (a, 2.0 * y), &mut budget()).unwrap());
+            }
+            for (from, to) in [(&left, &right), (&right, &left)] {
+                let measured = measure(&board, from, to, &mut budget()).unwrap().unwrap();
+                assert_eq!(measured.route, Route::AroundBoardEdge);
+                assert!((measured.distance_nm - expected).abs() < 1e-6, "{measured:?} vs {expected}");
+                assert!(reported_nm(measured.distance_nm) > 10_000_000);
+            }
+        }
+    }
+}
+
 /// The path bends at several reflex corners when one corner cannot see the other group.
 #[test]
 fn detour_chains_several_reflex_corners() {
@@ -474,6 +509,77 @@ fn concave_board_edge_lengthens_the_measured_path() {
     assert!(distance > 4_000_000);
     assert!(report["findings"].as_array().unwrap().is_empty(), "the detour is longer than the requirement");
     assert_eq!(f.session.project().unwrap().measure_surface_paths(&json!({"limits":limits})).unwrap(), report);
+}
+
+#[test]
+fn split_and_unsplit_notch_walls_give_the_same_detour_without_a_finding() {
+    for split in [false, true] {
+        let mut f = fixture();
+        let layer = view(&f.session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let (x, y) = (f.x, f.y);
+        let mut points = vec![at(-10_000_000, -10_000_000), at(x, -10_000_000)];
+        if split {
+            points.push(at(x, y));
+        }
+        points.extend([at(x, y + 5_000_000), at(x + 150, y + 5_000_000)]);
+        if split {
+            points.push(at(x + 150, y));
+        }
+        points.extend([at(x + 150, -10_000_000), at(45_000_000, -10_000_000), at(45_000_000, 20_000_000), at(-10_000_000, 20_000_000)]);
+        apply(&mut f.session, ADD_DRAWING, json!({"layer":layer,"closed":true,"points":points}));
+        let expected = 1_625_000_f64.hypot(5_000_000.0) + 150.0 + 1_624_850_f64.hypot(5_000_000.0) - 250_000.0;
+        for (a, b) in [(f.mains, f.selv), (f.selv, f.mains)] {
+            let limits = json!([{"class_a":a,"class_b":b,"required_creepage_nm":4_000_000}]);
+            let report = measure_command(&mut f.session, json!({"class_a":a,"class_b":b,"limits":limits})).unwrap();
+            let face = &report["pairs"][0]["faces"][0];
+            assert_eq!(face["route"], "around_board_edge", "{report}");
+            assert_eq!(face["distance_nm"], reported_nm(expected), "{report}");
+            assert_eq!(report["findings"], json!([]));
+        }
+    }
+}
+
+#[test]
+fn presence_on_the_face_is_determined_after_clipping_to_board_pieces() {
+    let (mut session, mains, selv) = classified_pair([2, 6, 30, 34].map(|x| at(x * 1_000_000, 5_000_000)));
+    let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let limits = json!([{"class_a":mains,"class_b":selv,"required_creepage_nm":4_000_000}]);
+    for (x, state) in [(0, "no_copper"), (28_000_000, "no_surface_path")] {
+        let points = [at(x, 0), at(x + 10_000_000, 0), at(x + 10_000_000, 10_000_000), at(x, 10_000_000)];
+        apply(&mut session, ADD_DRAWING, json!({"layer":layer,"closed":true,"points":points}));
+        let report = measure_command(&mut session, json!({"limits":limits})).unwrap();
+        let face = &report["pairs"][0]["faces"][0];
+        assert!(face["copper_a"].as_u64().unwrap() > 0 && face["copper_b"].as_u64().unwrap() > 0);
+        assert_eq!(face["state"], state, "{report}");
+        assert!(face["distance_nm"].is_null() && face["route"].is_null());
+        assert_eq!(face["below_required_creepage"], false);
+        assert_eq!(report["findings"], json!([]));
+    }
+}
+
+#[test]
+fn surface_limits_accept_the_full_positive_clearance_floor_range() {
+    let mut f = fixture();
+    outline(&mut f, false);
+    let schema = limits_schema();
+    assert_eq!(schema["items"]["properties"]["required_creepage_nm"]["maximum"], i64::MAX);
+    for required in [1, 1_200_000_000, i64::MAX] {
+        let limits = json!([{"class_a":f.mains,"class_b":f.selv,"required_creepage_nm":required}]);
+        let report = measure_command(&mut f.session, json!({"limits":limits})).unwrap();
+        assert_eq!(report["pairs"][0]["required_creepage_nm"], required);
+        if required > 3_000_000 {
+            assert_eq!(report["findings"].as_array().unwrap().len(), 1);
+            assert_eq!(report["findings"][0]["required_creepage_nm"], required);
+            assert_eq!(report["findings"][0]["distance_nm"], 3_000_000);
+        } else {
+            assert_eq!(report["findings"], json!([]));
+        }
+    }
+    for invalid in [json!(-1), json!(0), json!(i64::MAX as u64 + 1)] {
+        let limits = json!([{"class_a":f.mains,"class_b":f.selv,"required_creepage_nm":invalid}]);
+        assert!(validate_limits(&limits).is_err());
+        assert!(f.session.project().unwrap().measure_surface_paths(&json!({"limits":limits})).is_err());
+    }
 }
 
 /// Requests name a declared pair and an outer layer, and need a closed outline.

@@ -4,8 +4,8 @@
 //! Copper of either group is represented by exact primitives: a core line segment or circular
 //! arc and its round expansion. Straight edges, circular arc tracks, and curved region/pour
 //! boundaries keep their exact line/arc geometry without chord approximation. A board-outline
-//! arc becomes a chord polyline whose sagitta is at most [`OUTLINE_TOLERANCE_NM`]. Points within
-//! that tolerance of the outline count as on the board.
+//! arc becomes a chord polyline whose sagitta is at most [`OUTLINE_TOLERANCE_NM`]. Visibility
+//! uses that polygon itself, not a band of extra material around its edges.
 //!
 //! In a simple polygon a shortest path bends only at reflex corners of the outline, so the
 //! distance is the smaller of a direct straight segment between the two groups and a
@@ -60,8 +60,8 @@ pub const COPPER_TOLERANCE_NM: f64 = 0.0;
 pub const STEP_BUDGET: u64 = 200_000_000;
 /// Most atom pairs the direct stage keeps and tests per pass; it holds at most twice this many.
 pub(crate) const DIRECT_BATCH: usize = 4096;
-/// Largest accepted required creepage distance, in nanometres (1 m).
-pub const MAX_REQUIRED_CREEPAGE_NM: i64 = 1_000_000_000;
+/// A derived limit can exceed a table row after reinforcement or the positive i64 clearance floor.
+pub const MAX_REQUIRED_CREEPAGE_NM: i64 = i64::MAX;
 
 /// How the measurement treats the board, stated in every report.
 pub const COVERAGE: &str = "Shortest path along one outer copper face inside the outer Board Outline. Cut-outs, slots and non-plated holes are not obstacles yet, so a measured distance can be shorter than the true surface path. Copper lines and circular arcs are measured directly from exact geometry; Board Outline arcs are approximated within the reported outline tolerance.";
@@ -225,7 +225,7 @@ pub(crate) fn limits_schema() -> Value {
 
 /// Shape check of the `limits` parameter; pair existence is checked against the project.
 pub(crate) fn validate_limits(value: &Value) -> Result<(), &'static str> {
-    let message = "must be a list of {class_a, class_b, required_creepage_nm} with distinct non-nil classes and 1..=1000000000 nm";
+    let message = "must be a list of {class_a, class_b, required_creepage_nm} with distinct non-nil classes and positive signed 64-bit nm values";
     let limits: Vec<Limit> = serde_json::from_value(value.clone()).map_err(|_| message)?;
     if limits.len() > crate::creepage::MAX_REQUIREMENTS {
         return Err(message);
@@ -233,7 +233,7 @@ pub(crate) fn validate_limits(value: &Value) -> Result<(), &'static str> {
     let mut seen = BTreeSet::new();
     for limit in &limits {
         let pair = canonical_pair(limit.class_a, limit.class_b).map_err(|_| message)?;
-        if !(1..=MAX_REQUIRED_CREEPAGE_NM).contains(&limit.required_creepage_nm) || !seen.insert(pair) {
+        if limit.required_creepage_nm <= 0 || !seen.insert(pair) {
             return Err(message);
         }
     }
@@ -297,14 +297,14 @@ fn nearest_on_segment(p: Xy, a: Xy, b: Xy) -> Xy {
     (a.0 + t * d.0, a.1 + t * d.1)
 }
 
+/// Recover the rounded product's residual for shallow crossings without quantising clipped points.
+fn determinant(a: Xy, b: Xy) -> f64 {
+    let product = a.1 * b.0;
+    a.0.mul_add(b.1, -product) - a.1.mul_add(b.0, -product)
+}
+
 /// Closest pair of points of the closed segments `p1q1` and `p2q2`, and their distance.
 fn closest_points(p1: Xy, q1: Xy, p2: Xy, q2: Xy) -> (f64, Xy, Xy) {
-    // Test for a crossing directly. Recover the rounded product's residual when the two
-    // products almost cancel, without quantising fractional points from clipped regions.
-    let determinant = |a: Xy, b: Xy| {
-        let product = a.1 * b.0;
-        a.0.mul_add(b.1, -product) - a.1.mul_add(b.0, -product)
-    };
     let (d1, d2) = (sub(q1, p1), sub(q2, p2));
     let det = determinant(d1, d2);
     if det != 0.0 {
@@ -486,8 +486,8 @@ pub(crate) struct Surface {
     reflex: Vec<usize>,
 }
 
-/// Tolerance for treating a point as on the outline.
-const ON_OUTLINE_NM: f64 = OUTLINE_TOLERANCE_NM + 2.0;
+/// Conservative margin for sending nearby copper to the clipping kernel, not a visibility allowance.
+const CLIP_MARGIN_NM: f64 = OUTLINE_TOLERANCE_NM + 2.0;
 
 impl Surface {
     /// Close a polyline, dropping repeated points; `None` for fewer than three corners.
@@ -532,9 +532,9 @@ impl Surface {
     }
 
     /// Whether the closed copper primitive `atom` lies strictly inside `self` with at least
-    /// [`ON_OUTLINE_NM`] clearance from every outline edge.
+    /// [`CLIP_MARGIN_NM`] clearance from every outline edge.
     fn encloses_atom(&self, atom: Atom, budget: &mut Budget) -> Result<bool, CommandError> {
-        let margin = atom.radius + ON_OUTLINE_NM;
+        let margin = atom.radius + CLIP_MARGIN_NM;
         let [left, top, right, bottom] = self.bounds;
         let (min_x, min_y, max_x, max_y) = match atom.shape {
             AtomShape::Segment { a, b } => (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)),
@@ -563,60 +563,48 @@ impl Surface {
         Ok(inside)
     }
 
-    /// Whether `p` lies inside the contour or within [`ON_OUTLINE_NM`] of it.
+    /// The flattened contour includes its boundary, allowing only numerical roundoff.
     fn contains(&self, p: Xy, budget: &mut Budget) -> Result<bool, CommandError> {
-        let [left, top, right, bottom] = self.bounds;
-        if p.0 < left - ON_OUTLINE_NM || p.0 > right + ON_OUTLINE_NM || p.1 < top - ON_OUTLINE_NM || p.1 > bottom + ON_OUTLINE_NM {
+        if !bounds_overlap(self.bounds, [p.0, p.1, p.0, p.1], BOUNDARY_EPSILON_NM) {
             return Ok(false);
         }
         budget.spend(self.points.len() as u64)?;
-        let mut inside = false;
-        for (a, b) in self.edges() {
-            if point_segment_distance(p, a, b) <= ON_OUTLINE_NM {
-                return Ok(true);
-            }
-            if (a.1 > p.1) != (b.1 > p.1) && p.0 < a.0 + (p.1 - a.1) * (b.0 - a.0) / (b.1 - a.1) {
-                inside = !inside;
-            }
-        }
-        Ok(inside)
+        Ok(ring_contains(&self.points, p, true))
     }
 
     /// Whether the straight segment `pq` stays on the surface (inside or along the outline).
     fn sees(&self, p: Xy, q: Xy, budget: &mut Budget) -> Result<bool, CommandError> {
         let d = sub(q, p);
         let length = norm(d);
-        if length <= ON_OUTLINE_NM {
+        if length == 0.0 {
             return self.contains(p, budget);
         }
         budget.spend(self.points.len() as u64)?;
         let mut stops = vec![0.0, 1.0];
         for (a, b) in self.edges() {
-            let edge = sub(b, a);
-            let edge_length = norm(edge);
-            let (side_a, side_b) = (cross(d, sub(a, p)) / length, cross(d, sub(b, p)) / length);
-            if edge_length > 0.0 {
-                let (side_p, side_q) = (cross(edge, sub(p, a)) / edge_length, cross(edge, sub(q, a)) / edge_length);
-                let apart = |x: f64, y: f64| (x > ON_OUTLINE_NM && y < -ON_OUTLINE_NM) || (x < -ON_OUTLINE_NM && y > ON_OUTLINE_NM);
-                if apart(side_a, side_b) && apart(side_p, side_q) {
-                    return Ok(false);
-                }
+            // Every vertex occurs as `a` once. Include vertex crossings and both ends of
+            // collinear runs, as well as crossings in the interior of a boundary edge.
+            let offset = sub(a, p);
+            let side_a = determinant(d, offset);
+            let side_b = determinant(d, sub(b, p));
+            if side_a.abs() <= BOUNDARY_EPSILON_NM * length {
+                stops.push((dot(offset, d) / dot(d, d)).clamp(0.0, 1.0));
             }
-            for corner in [a, b] {
-                if point_segment_distance(corner, p, q) <= ON_OUTLINE_NM {
-                    stops.push((dot(sub(corner, p), d) / (length * length)).clamp(0.0, 1.0));
+            if (side_a > 0.0 && side_b < 0.0) || (side_a < 0.0 && side_b > 0.0) {
+                let edge = sub(b, a);
+                let t = determinant(offset, edge) / determinant(d, edge);
+                if (0.0..1.0).contains(&t) {
+                    stops.push(t);
                 }
             }
         }
         budget.spend_sort(stops.len())?;
         stops.sort_by(f64::total_cmp);
         stops.dedup();
+        // Membership is constant on each open interval, even across a very narrow notch.
         for pair in stops.windows(2) {
-            if (pair[1] - pair[0]) * length <= f64::EPSILON * length.max(1.0) {
-                continue;
-            }
-            let t = (pair[0] + pair[1]) / 2.0;
-            if !self.contains((p.0 + d.0 * t, p.1 + d.1 * t), budget)? {
+            let t = pair[0].midpoint(pair[1]);
+            if !self.contains((d.0.mul_add(t, p.0), d.1.mul_add(t, p.1)), budget)? {
                 return Ok(false);
             }
         }
@@ -944,7 +932,7 @@ pub(crate) fn clip_to_surface(
         let Some(bounds) = item.bounds() else {
             continue;
         };
-        if !bounds_overlap(bounds, surface.bounds, ON_OUTLINE_NM) {
+        if !bounds_overlap(bounds, surface.bounds, CLIP_MARGIN_NM) {
             continue;
         }
         let mut raw_atoms = Vec::new();
@@ -1365,10 +1353,13 @@ impl BoardView<'_> {
                 let group_a = copper.pieces.get(&pair.class_a).unwrap_or(&empty);
                 let group_b = copper.pieces.get(&pair.class_b).unwrap_or(&empty);
                 let mut best: Option<Measured> = None;
+                let (mut present_a, mut present_b) = (false, false);
                 if !group_a.is_empty() && !group_b.is_empty() {
                     for (surface, surface_region) in surfaces.iter().zip(&mut surface_regions) {
                         let on_a = clip_to_surface(surface, surface_region, group_a, &mut budget)?;
                         let on_b = clip_to_surface(surface, surface_region, group_b, &mut budget)?;
+                        present_a |= !on_a.atoms.is_empty();
+                        present_b |= !on_b.atoms.is_empty();
                         if let Some(found) = measure_clipped(surface, &on_a, &on_b, &mut budget)?
                             && best.is_none_or(|best| found.distance_nm < best.distance_nm)
                         {
@@ -1377,10 +1368,10 @@ impl BoardView<'_> {
                     }
                 }
                 let distance_nm = best.map(|best| reported_nm(best.distance_nm));
-                let state = match (group_a.is_empty() || group_b.is_empty(), distance_nm) {
-                    (true, _) => "no_copper",
-                    (false, None) => "no_surface_path",
-                    (false, Some(_)) => "measured",
+                let state = match distance_nm {
+                    Some(_) => "measured",
+                    None if present_a && present_b => "no_surface_path",
+                    None => "no_copper",
                 };
                 let finding = match (distance_nm, pair.required_nm) {
                     (Some(distance), Some(required)) if distance < required => {
@@ -1471,7 +1462,7 @@ impl Project {
         let mut limits = BTreeMap::new();
         for limit in &request.limits {
             let pair = declared(limit.class_a, limit.class_b)?;
-            if !(1..=MAX_REQUIRED_CREEPAGE_NM).contains(&limit.required_creepage_nm) {
+            if limit.required_creepage_nm <= 0 {
                 return Err(CommandError::InvalidParams(format!("`required_creepage_nm` must lie between 1 and {MAX_REQUIRED_CREEPAGE_NM} nm.")));
             }
             if limits.insert(pair, limit.required_creepage_nm).is_some() {

@@ -53,17 +53,23 @@ below-limit findings.
   neither; neither measures every declared pair), an optional outer copper
   `layer` (omitted measures front and back), and optional `limits`: a list of
   `{class_a, class_b, required_creepage_nm}` for declared pairs, such as the
-  pair's derived creepage distance (the caller supplies it; the derivation is
-  not exposed as a command yet, and nothing is saved). Copper is the class's
+  pair's derived creepage distance after reinforcement and the clearance floor.
+  Supply a positive signed 64-bit integer in nanometres, or enter the distance
+  in **Required creepage** (use an explicit decimal `mm` value for lengths
+  over 1 km). The derivation is not exposed as a command yet, and nothing is
+  saved by measuring. Copper is the class's
   pads, tracks, arcs, vias and current pour islands on that face; copper lines
   and circular arcs are measured directly from exact geometry
   (`copper_tolerance_nm: 0`), while Board Outline arcs are approximated within
   `outline_tolerance_nm` (100 nm, including rounding). If an outline arc needs
   more than 4,096 chords to meet that tolerance, the measurement is refused.
+  That approximation does not extend the surface beyond the resulting polygon.
   The path runs straight when it stays on the board and otherwise bends around
-  concave corners of the closed Board Outline. Each pair
-  reports per face a `state` (`measured`, `no_copper`, or `no_surface_path`
-  when the copper sits on separate board pieces), `distance_nm` (whole
+  concave corners of the closed Board Outline. Each pair reports a `state` per
+  face: `measured`, `no_copper` if either class has no copper on the board after
+  clipping, or `no_surface_path` if both have copper but no connecting path
+  (for example on separate board pieces). `copper_a` and `copper_b` count
+  source items before clipping. A measurement reports `distance_nm` (whole
   nanometres, rounded down after absorbing sub-picometre floating-point noise
   at integer boundaries) and `route` (`direct` or `around_board_edge`). A face
   whose distance is below the pair's supplied limit adds one `findings` entry,

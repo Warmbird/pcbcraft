@@ -1199,7 +1199,7 @@ fn insulation_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_a: &mut
             automation::publish(ui, &field, format!("{pair_scope}:required_creepage"));
         });
         ui.label(shell::dim(
-            "Optional, for example the pair's derived creepage distance. It is not saved; each face below it is listed as a finding.",
+            "Optional: enter the derived distance including reinforcement and the clearance floor. It is not saved; each face below it is listed as a finding.",
         ));
         let measure = ui.add_enabled_ui(declared_saved, |ui| controls::button(ui, "Measure surface paths")).inner;
         automation::publish(ui, &measure, format!("{pair_scope}:measure_surface_paths"));
@@ -1253,9 +1253,22 @@ fn surface_path_params(class_a: Uuid, class_b: Uuid, required: &str, unit: units
     if required.trim().is_empty() {
         return Ok(params);
     }
-    let nm = units::parse_length(required, unit).map_err(|error| format!("Required creepage: {error}"))?;
-    if !(1..=MAX_REQUIRED_CREEPAGE_NM).contains(&nm) {
-        return Err(format!("Required creepage: enter a length above 0 and up to {}.", millimetres(MAX_REQUIRED_CREEPAGE_NM)));
+    // The standard length editor caps board dimensions at 1 km. A derived requirement is
+    // not a board coordinate: accept exact mm literals up to the parent's full i64 nm range.
+    let nm = match units::parse_length(required, unit) {
+        Ok(nm) => nm,
+        Err(units::LengthError::OutOfRange) => {
+            let text = required.trim().to_ascii_lowercase();
+            text.strip_suffix("mm")
+                .or_else(|| (unit == units::Unit::Mm).then_some(text.as_str()))
+                .and_then(|mm| units::parse_fixed_u64(mm, 6))
+                .and_then(|nm| i64::try_from(nm).ok())
+                .ok_or_else(|| format!("Required creepage: enter a positive length in mm up to {}.", millimetres(MAX_REQUIRED_CREEPAGE_NM)))?
+        }
+        Err(error) => return Err(format!("Required creepage: {error}")),
+    };
+    if nm <= 0 {
+        return Err("Required creepage: enter a length above 0.".into());
     }
     params["limits"] = json!([{"class_a": class_a, "class_b": class_b, "required_creepage_nm": nm}]);
     Ok(params)
@@ -1268,8 +1281,8 @@ fn surface_path_text(face: &Value) -> String {
             let route = if face["route"] == "around_board_edge" { "around the board edge" } else { "direct" };
             format!("{} · {route}", millimetres(distance))
         }
-        (Some("no_surface_path"), _) => "No surface path: the copper is on separate board pieces".to_owned(),
-        _ => "No copper of one or both classes on this face".to_owned(),
+        (Some("no_surface_path"), _) => "No connecting surface path between the groups on this face".to_owned(),
+        _ => "One or both classes have no copper inside the board outline on this face".to_owned(),
     }
 }
 

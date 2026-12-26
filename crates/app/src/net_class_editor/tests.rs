@@ -874,6 +874,43 @@ fn insulation_requirements_page_authors_inspects_and_round_trips() {
     assert_eq!(h.state().session.project().unwrap().inspect_insulation_requirement(l1, l2).unwrap(), full);
 }
 
+/// A legal row can produce a result larger than the maximum raw table entry.
+fn reinforced_creepage_nm() -> i64 {
+    use pcbcraft_engine::board::{
+        insulation_creepage::{CreepageInput, derive},
+        spacing_tables::{FORMAT, LoadedSpacingTableSet, PollutionDegree, SurfaceKind},
+    };
+    let table = json!({
+        "format": FORMAT,
+        "metadata": {"id":"fiction", "standard":"SYNTHETIC", "edition":"demo", "table_version":1, "synthetic":true,
+            "max_frequency_hz":937, "source":{"document":"Invented reinforcement fixture"}},
+        "creepage":[{"rms_v":147,"pollution_degree":"PD2","surface":"printed_wiring","creepage_nm":600_000_000,
+            "provenance":{"clause":"demo","row_ref":"a"}}]
+    });
+    let dataset = LoadedSpacingTableSet::load_str(&table.to_string()).unwrap();
+    let input = CreepageInput {
+        working_rms_mv: 147_000,
+        frequency_hz: 50,
+        pollution_degree: PollutionDegree::Two,
+        surface: SurfaceKind::PrintedWiring,
+        material_group: None,
+        insulation: InsulationType::Reinforced,
+        reinforcement_ppm: Some(2_000_000),
+        required_clearance_nm: 1_000_000,
+    };
+    derive(Some(&dataset), input).unwrap().required_creepage_nm
+}
+
+#[test]
+fn required_creepage_accepts_exact_mm_beyond_board_length_limits() {
+    let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    for nm in [4_294_967_295_000, i64::MAX] {
+        let params = surface_path_params(a, b, &millimetres(nm), units::Unit::Mil).unwrap();
+        assert_eq!(params["limits"][0]["required_creepage_nm"], nm);
+    }
+    assert!(surface_path_params(a, b, "9223372036854.775808 mm", units::Unit::Mm).is_err());
+}
+
 /// The Insulation page measures a saved pair's single-face surface paths on demand through the
 /// project measurement MCP uses: each face row matches the MCP report, and nothing is edited.
 #[test]
@@ -917,7 +954,7 @@ fn insulation_page_measures_surface_paths_like_mcp() {
     let app = h.state_mut();
     app.run(
         creepage::SET_REQUIREMENT,
-        &json!({"class_a":mains,"class_b":selv,"requirement":{"insulation":"basic"},"expected_revision":app.session.revision()}),
+        &json!({"class_a":mains,"class_b":selv,"requirement":{"insulation":"reinforced","pollution_degree":2},"expected_revision":app.session.revision()}),
     );
     let project = app.session.project().unwrap();
     let target = project.board_target().unwrap();
@@ -956,11 +993,13 @@ fn insulation_page_measures_surface_paths_like_mcp() {
     assert_eq!(shown, report, "the desktop and MCP read the same measurement");
     assert!(report["findings"].as_array().unwrap().is_empty(), "no required creepage, no finding");
 
-    // A typed required creepage is the pair's `limits` entry: the page shows MCP's findings.
-    replace(&mut h, "Required creepage", "999 mm");
+    // Both clients take the reinforced result, not the smaller raw table row.
+    let required = reinforced_creepage_nm();
+    assert_eq!(required, 1_200_000_000);
+    replace(&mut h, "Required creepage", &millimetres(required));
     click(&mut h, "Measure surface paths");
     assert_eq!(h.state().session.revision(), revision, "measuring edits nothing");
-    let limits = json!([{"class_a": selv, "class_b": mains, "required_creepage_nm": 999_000_000}]);
+    let limits = json!([{"class_a": selv, "class_b": mains, "required_creepage_nm": required}]);
     let params =
         json!({"command": creepage::MEASURE_SURFACE_PATHS, "inspect": false, "params": {"class_a": selv, "class_b": mains, "limits": limits}});
     let limited = headless.call("engine.execute", params).unwrap()["surface_paths"].clone();
@@ -970,10 +1009,11 @@ fn insulation_page_measures_surface_paths_like_mcp() {
     assert_eq!(findings[0]["distance_nm"], faces[0]["distance_nm"]);
     for finding in findings {
         let message = finding["message"].as_str().unwrap();
-        assert!(message.ends_with("of 999 mm required creepage"), "{message}");
+        assert_eq!(finding["required_creepage_nm"], required);
+        assert!(message.ends_with("of 1200 mm required creepage"), "{message}");
         assert!(status_shown(&h, &format!("Surface path finding: {message}")), "{message}");
     }
-    assert!(status_shown(&h, "Surface paths measured against required creepage 999 mm"));
+    assert!(status_shown(&h, "Surface paths measured against required creepage 1200 mm"));
     let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
     let shown = edit.insulation.as_ref().unwrap().surface_paths.clone().unwrap().unwrap();
     assert_eq!(shown, limited, "the desktop and MCP give the same finding");
