@@ -80,9 +80,9 @@ impl Default for Page {
 }
 
 /// An opaque position in the canonical finding order: the key of the last finding a page
-/// listed. Serialized as unpadded URL-safe base64 of the key's JSON, so clients pass it back
-/// unchanged; a cursor stays meaningful as a position even when the findings changed, and
-/// [`Report::stale`] tells the caller whether they did.
+/// listed. Pass the versioned, unpadded URL-safe base64 string back unchanged. Engines
+/// using the earlier bare key cannot interpret per-kind ordinals or abbreviated item keys;
+/// incompatible cursors are rejected in both directions. Restart without `after` in that case.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cursor(Key);
 
@@ -101,14 +101,25 @@ impl Cursor {
         matches!(kind, Kind::SolderMaskBridge | Kind::JumperNets)
     }
 
+    /// Whether an oversized ordinary key needs a first pass to recover its full item list.
     fn compact(&self) -> bool {
         matches!(self.0.3.as_slice(), [tag] if tag.starts_with("@finding:"))
     }
 
+    /// Measure the same versioned payload that goes on the wire, including its envelope.
+    fn payload(key: &Key) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(&(Self::VERSION, key))
+    }
+
+    /// Version 2 uses per-kind ordinals and supports replay of oversized ordinary keys.
+    const VERSION: u8 = 2;
+
+    /// Keep component tags for bridge/jumper findings and abbreviate other keys only when
+    /// the complete base64 cursor would exceed the wire limit.
     fn boundary(key: &Key, violation: &Violation) -> Self {
         let items = if Self::is_compact_kind(key.0) {
             Self::compact_tag(violation)
-        } else if serde_json::to_vec(key).is_ok_and(|bytes| bytes.len() > MAX_CURSOR_LEN / 4 * 3) {
+        } else if Self::payload(key).is_ok_and(|bytes| bytes.len() > MAX_CURSOR_LEN / 4 * 3) {
             vec![format!("@finding:{}", Self::compact_tag(violation)[0])]
         } else {
             key.3.clone()
@@ -117,21 +128,22 @@ impl Cursor {
     }
 
     /// Read a cursor as [`Self`] serializes it; text longer than [`MAX_CURSOR_LEN`], invalid
-    /// base64, or a payload that is not a canonical key is `None`.
+    /// base64, a bare legacy key, unknown versions and malformed keys return `None`.
     pub fn parse(text: &str) -> Option<Self> {
         use base64::Engine as _;
         if text.is_empty() || text.len() > MAX_CURSOR_LEN {
             return None;
         }
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text).ok()?;
-        serde_json::from_slice(&bytes).ok().map(Self)
+        let (version, key): (u8, Key) = serde_json::from_slice(&bytes).ok()?;
+        (version == Self::VERSION).then_some(Self(key))
     }
 }
 
 impl Serialize for Cursor {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use base64::Engine as _;
-        let json = serde_json::to_vec(&self.0).map_err(serde::ser::Error::custom)?;
+        let json = Self::payload(&self.0).map_err(serde::ser::Error::custom)?;
         serializer.serialize_str(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json))
     }
 }
@@ -211,7 +223,7 @@ impl Page {
                 value
                     .as_str()
                     .and_then(Cursor::parse)
-                    .ok_or_else(|| CommandError::InvalidParams("after must be the next cursor of an earlier report".into()))
+                    .ok_or_else(|| CommandError::InvalidParams("invalid or incompatible after cursor; restart without after".into()))
             })
             .transpose()?;
         if after.is_some() && params.get("offset").is_some() {
@@ -382,6 +394,7 @@ impl Kind {
     ];
 }
 
+/// All selectable kinds in canonical order, including kinds absent from the current page.
 pub const FINDING_KINDS: &[Kind] = &Kind::ALL;
 
 /// Review severity does not change the board verdict: an incomplete check is not a pass.
@@ -393,6 +406,7 @@ pub enum Severity {
 }
 
 impl Kind {
+    /// Incomplete checks are warnings; other findings are errors. Both prevent a pass.
     pub fn severity(self) -> Severity {
         if self.is_incomplete() { Severity::Warning } else { Severity::Error }
     }
@@ -412,15 +426,21 @@ impl Filter {
         !self.severities.is_empty() || !self.kinds.is_empty() || !self.nets.is_empty()
     }
 
-    fn from_params(params: &Value) -> Result<Self, CommandError> {
+    /// Omitted criteria select the legacy report. Supplying even one empty array opts into
+    /// the review fields without restricting that dimension. Reject malformed lists up front.
+    fn from_params(params: &Value) -> Result<Option<Self>, CommandError> {
+        if ["kinds", "nets", "severities"].iter().all(|name| params.get(*name).is_none()) {
+            return Ok(None);
+        }
         let kinds = params.get("kinds").map(parse_kinds).transpose().map_err(|e| CommandError::InvalidParams(e.into()))?.unwrap_or_default();
         let nets = params.get("nets").map(parse_nets).transpose().map_err(|e| CommandError::InvalidParams(e.into()))?.unwrap_or_default();
         let severities =
             params.get("severities").map(parse_severities).transpose().map_err(|e| CommandError::InvalidParams(e.into()))?.unwrap_or_default();
-        Ok(Self { severities, kinds, nets })
+        Ok(Some(Self { severities, kinds, nets }))
     }
 }
 
+/// Deduplicate severity names; reject anything but an array of `error` or `warning`.
 pub(crate) fn parse_severities(value: &Value) -> Result<BTreeSet<Severity>, &'static str> {
     let error = "severities must be an array of error or warning";
     value
@@ -435,6 +455,7 @@ pub(crate) fn parse_severities(value: &Value) -> Result<BTreeSet<Severity>, &'st
         .collect()
 }
 
+/// Accept only arrays of known finding kind strings, returning distinct kinds.
 pub(crate) fn parse_kinds(value: &Value) -> Result<BTreeSet<Kind>, &'static str> {
     let error = "kinds must be an array of finding kinds";
     value
@@ -450,6 +471,7 @@ pub(crate) fn parse_kinds(value: &Value) -> Result<BTreeSet<Kind>, &'static str>
         .collect()
 }
 
+/// Deduplicate exact names without trimming. Reject non-arrays, non-strings, blanks and controls.
 pub(crate) fn parse_nets(value: &Value) -> Result<BTreeSet<String>, &'static str> {
     let error = "nets must be an array of nonblank names without controls";
     value
@@ -532,13 +554,32 @@ pub struct Overall {
     pub passed: bool,
 }
 
+/// Review information is always available to the card. On the wire the two fields travel
+/// together, and only when the caller used the filter API (including explicit empty lists).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Review {
+    /// Criteria applied before counting, fingerprinting and paging.
+    pub filter: Filter,
+    /// The unfiltered, post-waiver outcome, even on an empty page.
+    pub overall: Overall,
+    #[serde(skip)]
+    legacy: bool,
+}
+
+impl Review {
+    /// Preserve the strict v1 shape for requests that predate the filter API.
+    fn legacy(&self) -> bool {
+        self.legacy
+    }
+}
+
 /// The result of one check. `violations` lists one page of the canonical finding order;
 /// `counts` and `total` cover every matching finding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
-    /// Criteria applied before counting, fingerprinting and paging.
-    pub filter: Filter,
-    pub overall: Overall,
+    /// Filter and board-wide summary, flattened into the v2 report.
+    #[serde(flatten, skip_serializing_if = "Review::legacy")]
+    pub review: Review,
     #[serde(serialize_with = "super::rules::serialize_resolved")]
     pub rules: Rules,
     /// Drill-spacing minimums used by this check; omitted when neither is set.
@@ -628,7 +669,7 @@ fn tied(a: &Key, b: &Key) -> bool {
 #[derive(Default)]
 struct Findings {
     overall_counts: BTreeMap<Kind, usize>,
-    filter: Filter,
+    filter: Option<Filter>,
     net_items: BTreeSet<String>,
     row: usize,
     membership: usize,
@@ -655,7 +696,8 @@ impl Findings {
     /// processes one row or one additional membership of a multi-net copper item; ordered inserts
     /// avoid an all-items rehash in any batch. Dropping the owning job discards the partial index.
     fn prepare(&mut self, view: BoardView<'_>, geometry: &BoardGeometry, budget: usize) -> bool {
-        let names = &self.filter.nets;
+        let Some(filter) = &self.filter else { return true };
+        let names = &filter.nets;
         if names.is_empty() {
             return true;
         }
@@ -692,10 +734,12 @@ impl Findings {
         Self { page, stale_compact, ..Self::default() }
     }
 
+    /// During compact boundary lookup count matches but do not publish a partial page.
     fn resolving(&self) -> bool {
         self.page.after.as_ref().is_some_and(Cursor::compact)
     }
 
+    /// Take the recovered full key for a second pass. A missing boundary stays stale.
     fn replay(&mut self) -> Option<Page> {
         let after = self.resolved.take()?;
         Some(Page { after: Some(after), ..self.page.clone() })
@@ -727,17 +771,19 @@ impl Findings {
     fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
         let Some(violation) = self.waivers.take(violation) else { return };
         *self.overall_counts.entry(violation.kind).or_default() += 1;
-        if !self.filter.severities.is_empty() && !self.filter.severities.contains(&violation.kind.severity()) {
-            return;
-        }
-        if !self.filter.kinds.is_empty() && !self.filter.kinds.contains(&violation.kind) {
-            return;
-        }
-        if !self.filter.nets.is_empty()
-            && !violation.items.iter().any(|id| self.net_items.contains(id))
-            && !violation.nets.iter().any(|net| self.filter.nets.contains(&net.name))
-        {
-            return;
+        if let Some(filter) = &self.filter {
+            if !filter.severities.is_empty() && !filter.severities.contains(&violation.kind.severity()) {
+                return;
+            }
+            if !filter.kinds.is_empty() && !filter.kinds.contains(&violation.kind) {
+                return;
+            }
+            if !filter.nets.is_empty()
+                && !violation.items.iter().any(|id| self.net_items.contains(id))
+                && !violation.nets.iter().any(|net| filter.nets.contains(&net.name))
+            {
+                return;
+            }
         }
         let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), ordinal);
         self.fingerprint.add(&violation);
@@ -793,8 +839,11 @@ impl Findings {
             finding.identify(effective.values);
         }
         Report {
-            overall: Overall { counts: self.overall_counts, total, errors: total - warnings, warnings, passed: total == 0 },
-            filter: self.filter,
+            review: Review {
+                legacy: self.filter.is_none(),
+                filter: self.filter.unwrap_or_default(),
+                overall: Overall { counts: self.overall_counts, total, errors: total - warnings, warnings, passed: total == 0 },
+            },
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
             solder_mask: effective.solder_mask,
@@ -1254,7 +1303,7 @@ impl BoardView<'_> {
 
     /// Report an unavailable check without publishing partial findings; its single finding is
     /// listed only when `page` covers canonical position 0.
-    fn unsupported_geometry(self, effective: &super::rules::Effective, page: Page, filter: Filter, message: String) -> Report {
+    fn unsupported_geometry(self, effective: &super::rules::Effective, page: Page, filter: Option<Filter>, message: String) -> Report {
         let mut found = Findings { filter, ..Findings::with_waivers(page, self) };
         found.push(Violation {
             origin: Origin::Standard,
@@ -1282,10 +1331,13 @@ impl BoardView<'_> {
 
     /// Return the actual edge and missing-terminal counts from the same ratsnest used by DRC.
     pub(super) fn check_design_with_connectivity(self, effective: super::rules::Effective, page: Page) -> (Report, Option<ConnectivityCounts>) {
-        self.check_filtered(effective, page, Filter::default())
+        self.check_filtered(effective, page, None)
     }
 
-    fn check_filtered(self, effective: super::rules::Effective, page: Page, filter: Filter) -> (Report, Option<ConnectivityCounts>) {
+    /// Apply optional review criteria before paging without changing the board outcome or
+    /// ratsnest counts. Replay a recovered oversized boundary once; unsupported geometry
+    /// yields an incomplete report and no connectivity counts.
+    fn check_filtered(self, effective: super::rules::Effective, page: Page, filter: Option<Filter>) -> (Report, Option<ConnectivityCounts>) {
         let rules = effective.values;
         let mut found = Findings { filter, ..Findings::with_waivers(page.clone(), self) };
         let geometry = match self
@@ -2898,8 +2950,12 @@ impl BoardView<'_> {
 }
 
 impl Session {
-    /// Validate the board address, rules and optional `offset`/`limit` page, then report every
-    /// finding's count and the requested page of the canonical order without editing anything.
+    /// Validate board, rules, page and optional `severities`, `kinds` and exact `nets` arrays
+    /// without editing the design. Alternatives within each nonempty list are ORed; active
+    /// lists must all match. `counts` and `total` cover matches before `offset`/`after` and
+    /// `limit`. Supplying any list returns `filter` and the board-wide outcome in `overall`:
+    /// `overall.total` may be nonzero even with zero matches. Omitting all lists preserves
+    /// the v1 report, where `counts` and `total` already cover the entire board.
     pub fn check_design(&self, params: &Value) -> Result<Value, CommandError> {
         let (view, effective, page, filter) = self.design_check_inputs(params)?;
         Ok(json!(view.check_filtered(effective, page, filter).0))
@@ -2913,7 +2969,7 @@ impl Session {
 
     /// The board view, rule overrides and listed page a design check reads, with the check's
     /// errors. The page fields are not rule overrides and are removed before rules resolve.
-    fn design_check_inputs(&self, params: &Value) -> Result<(BoardView<'_>, super::rules::Effective, Page, Filter), CommandError> {
+    fn design_check_inputs(&self, params: &Value) -> Result<(BoardView<'_>, super::rules::Effective, Page, Option<Filter>), CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;

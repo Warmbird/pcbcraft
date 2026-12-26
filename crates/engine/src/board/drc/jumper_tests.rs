@@ -898,7 +898,7 @@ fn jumper_cursor_resumes_equal_anchor_order_and_marks_stale_on_shift() {
     };
 
     let mut base = build(1);
-    let full = base.execute(CHECK_DESIGN, &json!({})).unwrap()["design_check"].clone();
+    let full = base.execute(CHECK_DESIGN, &json!({"kinds":[]})).unwrap()["design_check"].clone();
     let violations = full["violations"].as_array().unwrap();
     let first_jumper_idx = violations.iter().position(|v| v["kind"] == "jumper_nets").unwrap();
     let pair = &violations[first_jumper_idx..];

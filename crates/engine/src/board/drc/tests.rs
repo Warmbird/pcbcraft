@@ -237,7 +237,7 @@ fn filtered_clearance_pages_match_across_reruns() {
         params["fingerprint"] = first["fingerprint"].clone();
         params["after"] = first["next"].clone();
         let last = run(params.clone());
-        assert_eq!(last["overall"], whole["overall"]);
+        assert_eq!(last["overall"], all["overall"]);
         assert_eq!(last["total"], 2);
         assert_eq!(last["stale"], false);
         assert_eq!(last["offset"], 1);
@@ -253,6 +253,43 @@ fn filtered_clearance_pages_match_across_reruns() {
     assert_eq!(run(json!({"kinds":["clearance","short"],"nets":["missing","N1"]}))["violations"], all["violations"]);
 }
 
+/// A version mismatch must require a restart, even with no fingerprint. The bare v1
+/// parser must reject new cursors too, rather than treating a digest as an item name.
+#[test]
+fn design_check_cursor_versions_refuse_cross_engine_continuations() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let mut s = routed_fixture();
+    let mut key = (Kind::Unconnected, 0, 0, vec![String::new()], 7);
+    let capacity = MAX_CURSOR_LEN / 4 * 3 - Cursor::payload(&key).unwrap().len();
+    for size in [1, capacity, capacity + 1] {
+        key.3[0] = "x".repeat(size);
+        let row = Violation {
+            origin: Origin::Standard,
+            kind: key.0,
+            message: String::new(),
+            at: Point { x_nm: 0, y_nm: 0 },
+            items: key.3.clone(),
+            clearance: None,
+            nets: vec![],
+            measure: None,
+        };
+        let cursor = Cursor::boundary(&key, &row);
+        assert_eq!(cursor.compact(), size > capacity);
+        let encoded = json!(cursor);
+        let text = encoded.as_str().unwrap();
+        assert!(text.len() <= MAX_CURSOR_LEN);
+        assert_eq!(Cursor::parse(text), Some(cursor));
+        let bytes = URL_SAFE_NO_PAD.decode(text).unwrap();
+        assert!(serde_json::from_slice::<Key>(&bytes).is_err(), "legacy parser accepted a v2 boundary");
+    }
+    key.3[0] = "footprint-1:1".to_owned();
+    for bytes in [serde_json::to_vec(&key).unwrap(), serde_json::to_vec(&(3, &key)).unwrap()] {
+        let params = json!({"after":URL_SAFE_NO_PAD.encode(bytes)});
+        assert!(matches!(s.execute(CHECK_DESIGN, &params), Err(CommandError::InvalidParams(_))));
+        assert!(matches!(s.design_check_job(&params), Err(CommandError::InvalidParams(_))));
+    }
+}
+
 /// Identical coordinates and a long common item prefix must not conflate
 /// two islands, nor two rows distinguished only by discovery order.
 #[test]
@@ -261,7 +298,7 @@ fn compact_unconnected_boundaries_restore_item_and_ordinal_ties() {
     let board = view(&s);
     let stream = |page| {
         let mut found = Findings::new(page);
-        found.filter.kinds.insert(Kind::Unconnected);
+        found.filter.get_or_insert_default().kinds.insert(Kind::Unconnected);
         for (ordinal, suffix) in ["b", "a", "a", "c"].into_iter().enumerate() {
             let mut items: Vec<_> = (0..400).map(|i| Uuid::from_u128(i).to_string()).collect();
             items.push(suffix.into());

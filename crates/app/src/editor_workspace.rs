@@ -2483,7 +2483,8 @@ impl PcbApp {
                         // clear strip on screen while a resize moves the canvas projection origin.
                         let relative = uncovered.translate(-canvas.center().to_vec2());
                         let changed = drc.uncovered.replace(relative).is_some_and(|old| old != relative);
-                        let pending = view.camera.has_pending_frame();
+                        // A queued Fit or center takes precedence over automatic DRC framing.
+                        let pending = view.camera.navigation_pending();
                         let settled = view.camera.set_uncovered(canvas, uncovered);
                         // Reframe only when layout changes; ordinary pan and zoom stay under user control.
                         if changed

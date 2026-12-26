@@ -139,7 +139,10 @@ outline); other findings are `error`. Neither category counts as a pass. An empt
 omitted list allows all values. A finding must match each list, but any one value
 within a list suffices. Net names match exactly, including case and sheet qualifiers,
 against a finding's named nets, involved copper memberships or active zone net.
-The reply's `filter` gives all three lists without duplicates. `overall` gives the board's
+Omit all three lists to keep the [v1 report](../schemas/drc-report-v1.schema.json),
+where `counts` and `total` cover the board. Supplying any list, even `"nets":[]`,
+selects the [v2 report](../schemas/drc-report-v2.schema.json) for both blocking and
+job results. Its `filter` gives all three lists without duplicates. `overall` gives the board's
 unfiltered `counts`, `total`, `errors`, `warnings` and `passed` (true only at zero
 overall findings). Zero matches does not mean the board is clean. Keep the same filters when paging; start again without a cursor
 when changing them. `counts`, `total` and `fingerprint` cover all matching findings,
@@ -162,7 +165,9 @@ compact cursor. A large list can require an extra checker pass to recover the ex
 ordering key. If the compact position no longer identifies the same finding, the
 report returns `stale: true` even without a requested fingerprint. Discard a stale page and read again from the first page. A `fingerprint`
 that is not 32 lowercase hex digits, or an `after` that is not an earlier report's
-`next`, is refused as `invalid_params`. A page at or past `total` is empty. A
+`next`, is refused as `invalid_params`. Cursor encodings are versioned independently
+of the report: after an engine upgrade or rollback restart without `after` or
+`fingerprint`, even when reading v1 reports. A page at or past `total` is empty. A
 non-integer, negative or out-of-range `offset` or `limit` is
 refused as `invalid_params`. For pads, tracks, vias and holes, a `clearance` finding's `at` is the
 middle of the gap between the nearest copper of its two objects, an `outside_board`

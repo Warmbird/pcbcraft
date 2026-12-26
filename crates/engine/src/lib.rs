@@ -2268,7 +2268,7 @@ impl ParamKind {
             Self::FindingFingerprint if value.as_str().and_then(board::drc::Fingerprint::parse).is_some() => Ok(()),
             Self::FindingFingerprint => Err("must be the 32 lowercase hex digits of an earlier report's fingerprint"),
             Self::FindingCursor if value.as_str().and_then(board::drc::Cursor::parse).is_some() => Ok(()),
-            Self::FindingCursor => Err("must be the next cursor of an earlier report"),
+            Self::FindingCursor => Err("must be a compatible next cursor; restart without after"),
             Self::BoardSide if matches!(value.as_str(), Some("front" | "back")) => Ok(()),
             Self::BoardSide => Err("must be front or back"),
             Self::ViaMoves => {

@@ -85,7 +85,9 @@ pub const BOARD_POUR_COPPER: &str = "board.pour_copper";
 pub const BOARD_REMOVE_POURS: &str = "board.remove_pours";
 pub const BOARD_FRONT_LAYER: &str = "board.front_layer";
 pub const BOARD_BACK_LAYER: &str = "board.back_layer";
+/// Board action to select and frame the next matching DRC finding, wrapping at the end.
 pub const BOARD_NEXT_FINDING: &str = "board.next_finding";
+/// Board action to step backward through matching DRC findings, wrapping at the start.
 pub const BOARD_PREVIOUS_FINDING: &str = "board.previous_finding";
 pub const BOARD_NEXT_LAYER: &str = "board.next_layer";
 pub const BOARD_PREV_LAYER: &str = "board.prev_layer";

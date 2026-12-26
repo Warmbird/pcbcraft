@@ -286,13 +286,8 @@ impl CheckJob {
                 match arcs {
                     Ok(arcs) => self.arcs = arcs,
                     Err(message) => {
-                        let report = view.unsupported_geometry(
-                            &self.source.effective,
-                            self.found.page.clone(),
-                            std::mem::take(&mut self.found.filter),
-                            message,
-                        );
-                        self.completed_violations = (!report.filter.active()).then_some(report.total);
+                        let report = view.unsupported_geometry(&self.source.effective, self.found.page.clone(), self.found.filter.take(), message);
+                        self.completed_violations = (!report.review.filter.active()).then_some(report.total);
                         self.report = Some(report);
                         self.phase = 15;
                         return true;
@@ -522,14 +517,14 @@ impl CheckJob {
                     // Reuse the exact captured material and diagnostics. The second pass
                     // remains cancellable and consumes the same step budgets as the first.
                     let mut found = Findings::with_waivers(page, view);
-                    found.filter = std::mem::take(&mut self.found.filter);
+                    found.filter = self.found.filter.take();
                     let mut replay = Self::start(self.source.clone(), found, None, self.zone_fill.take());
                     replay.zone_problems = self.zone_problems.take();
                     *self = replay;
                     return false;
                 }
                 let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
-                self.completed_violations = (!report.filter.active()).then_some(report.total);
+                self.completed_violations = (!report.review.filter.active()).then_some(report.total);
                 self.report = Some(report);
             }
             _ => {}
@@ -564,11 +559,9 @@ mod tests {
         let bytes = encode_documents(before.clone()).unwrap();
         let revision = session.revision();
         // Field names, order and option omission of the native typed envelope,
-        // including the filter and page fields but no relation advisory.
+        // including page fields but no relation advisory or opt-in review fields.
         #[derive(Serialize)]
         struct NativeEnvelope<'a> {
-            filter: Filter,
-            overall: &'a Overall,
             #[serde(serialize_with = "crate::board::rules::serialize_resolved")]
             rules: Rules,
             sources: &'a BTreeMap<String, crate::board::rules::Source>,
@@ -600,8 +593,6 @@ mod tests {
                 }
                 let report = job.take_report().unwrap();
                 let native = NativeEnvelope {
-                    filter: Filter::default(),
-                    overall: &report.overall,
                     rules: report.rules,
                     sources: &report.sources,
                     class_rules: report.class_rules.as_ref(),

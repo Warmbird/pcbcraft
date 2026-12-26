@@ -4426,6 +4426,7 @@ fn design_check_report_survives_suppressed_project_inspection() {
 }
 
 /// Filters survive lean MCP responses, and malformed arrays fail before checking.
+/// Native jobs return the same v1 or v2 report as a blocking check.
 #[test]
 fn design_check_filters_are_available_through_mcp() {
     let mut server = server();
@@ -4439,7 +4440,24 @@ fn design_check_filters_are_available_through_mcp() {
     // An empty board has neither copper nor a drawn outline to check.
     let unfiltered = body(&run(&mut server, json!({})));
     assert_eq!(unfiltered["design_check"]["total"], 0);
-    assert_eq!(response["design_check"]["overall"], unfiltered["design_check"]["overall"]);
+    assert!(unfiltered["design_check"].get("filter").is_none());
+    assert!(unfiltered["design_check"].get("overall").is_none());
+    let unrestricted = body(&run(&mut server, json!({"nets":[]})));
+    assert_eq!(response["design_check"]["overall"], unrestricted["design_check"]["overall"]);
+    #[cfg(not(target_arch = "wasm32"))]
+    for (params, expected) in [(json!({}), &unfiltered), (json!({"nets":[]}), &unrestricted), (filter, &response)] {
+        let tool = crate::design_check::METHOD;
+        let start = body(&call(&mut server, tool, json!({"action":"start","params":params})));
+        let mut done = Value::Null;
+        for _ in 0..32 {
+            done = body(&call(&mut server, tool, json!({"action":"poll","job":start["job"]})));
+            if done["state"] == "completed" {
+                break;
+            }
+        }
+        assert_eq!(done["state"], "completed");
+        assert_eq!(done["design_check"], expected["design_check"]);
+    }
     assert_eq!(response["design_check"]["overall"]["passed"], true);
     for params in [
         json!({"severities":["unknown"]}),

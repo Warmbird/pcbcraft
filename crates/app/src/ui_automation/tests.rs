@@ -1713,7 +1713,8 @@ fn finish_card_check(h: &mut Harness<'_, PcbApp>) {
 /// with that offset, with the engine's total. Row targets use the global finding position, so
 /// `finding:1000` on the second page focuses that finding. Enter on a focused page button pages
 /// like a click. An edit removes every paging and row target and a direct page request is
-/// refused, and nothing ever edits the project.
+/// refused, and nothing ever edits the project. Collapse preserves the scrolled selection;
+/// after filtering out warnings, Shift+F3 and F3 wrap across the remaining pages.
 #[test]
 fn named_drc_pages_list_every_finding_with_global_row_targets() {
     use pcbcraft_engine::{board::drc::MAX_LISTED, schematic::Point};

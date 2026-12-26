@@ -356,14 +356,17 @@ fn step_index(focus: Option<usize>, offset: usize, listed: usize, total: usize, 
 }
 
 impl Drc {
+    /// Reserved bottom height only for an open, responsively bottom-docked panel.
     pub(super) fn lower_strip(&self, area: Rect) -> Option<f32> {
         self.panel.lower_strip(area, 344., self.collapsed).filter(|_| self.open)
     }
 
+    /// An exact name must be nonblank and contain no control characters.
     fn valid_net(&self) -> bool {
         !self.net.trim().is_empty() && !self.net.chars().any(char::is_control)
     }
 
+    /// Include valid uncommitted net text without changing the saved draft or trimming names.
     fn criteria(&self) -> Filter {
         let mut filter = self.draft.clone();
         if self.valid_net() {
@@ -386,6 +389,8 @@ impl Drc {
         apply
     }
 
+    /// Edit draft severity and kind choices, showing kinds present on the board first.
+    /// An empty selection means all; the displayed result changes only on application.
     fn filters(&mut self, ui: &mut Ui) {
         let severities = &mut self.draft.severities;
         ui.horizontal_wrapped(|ui| {
@@ -414,7 +419,7 @@ impl Drc {
             // available so a filtered or empty report cannot hide a choice.
             for present in [true, false] {
                 for &kind in FINDING_KINDS {
-                    if self.result.as_ref().is_some_and(|ran| ran.report.overall.counts.contains_key(&kind)) != present {
+                    if self.result.as_ref().is_some_and(|ran| ran.report.review.overall.counts.contains_key(&kind)) != present {
                         continue;
                     }
                     if ui.selectable_label(kinds.contains(&kind), label(kind)).clicked() && !kinds.remove(&kind) {
@@ -425,6 +430,8 @@ impl Drc {
         });
     }
 
+    /// Edit the exact-name list, flag invalid text and request a new check on Apply or Clear.
+    /// Clear resets all three dimensions, including any pending net text.
     fn net_controls(&mut self, ui: &mut Ui) -> bool {
         let mut apply = ui
             .horizontal(|ui| {
@@ -446,7 +453,7 @@ impl Drc {
                 self.draft.nets.insert(std::mem::take(&mut self.net));
             }
             self.draft.nets.retain(|name| !ui.button(format!("{name} ×")).clicked());
-            if !apply && self.result.as_ref().is_some_and(|ran| ran.report.filter != self.criteria()) {
+            if !apply && self.result.as_ref().is_some_and(|ran| ran.report.review.filter != self.criteria()) {
                 apply = pcbcraft_chrome::controls::button(ui, "Apply filters").clicked();
                 ui.label(shell::dim("Filters not yet applied"));
             }
@@ -500,7 +507,7 @@ impl Drc {
             self.restoring = false;
             return Err(OUT_OF_DATE.into());
         };
-        let result = self.request(session, target, trail, ran.report.filter.clone());
+        let result = self.request(session, target, trail, ran.report.review.filter.clone());
         if result.is_err() {
             self.destination = None;
             self.restoring = false;
@@ -644,7 +651,7 @@ impl Drc {
             Some(Bookmark {
                 board: ran.source.target(),
                 opening: self.opening,
-                filter: ran.report.filter.clone(),
+                filter: ran.report.review.filter.clone(),
                 identity,
                 preference,
                 tie: ran.report.tie_index(local)?,
@@ -757,7 +764,7 @@ impl Drc {
     /// Format the current report's verdict, incomplete indicator, filtered match count and overall
     /// totals consistently for both the card toolbar and closed-card status-bar summaries.
     fn report_summary(report: &Report) -> String {
-        let overall = &report.overall;
+        let overall = &report.review.overall;
         let status = if overall.passed { "Clean" } else { "Not passed" };
         let incomplete = if overall.warnings > 0 { " · incomplete" } else { "" };
         format!(
@@ -769,7 +776,7 @@ impl Drc {
     /// Width-aware summary candidates for the collapsed DRC card strip, ordered from most detailed
     /// to most compact so the card picks the richest single-line fit and wraps without elision.
     fn report_summary_candidates(prefix: Option<&str>, report: &Report) -> Vec<String> {
-        let overall = &report.overall;
+        let overall = &report.review.overall;
         let status = if overall.passed { "Clean" } else { "Not passed" };
         let incomplete = if overall.warnings > 0 { " · incomplete" } else { "" };
         let head = match prefix {
@@ -839,15 +846,15 @@ impl Drc {
                     0 => String::new(),
                     count => format!(", {count} waived"),
                 };
-                let status = match ran.report.overall.total {
+                let status = match ran.report.review.overall.total {
                     0 => format!("DRC clean{waived}"),
                     1 => format!("DRC 1 issue{waived}"),
                     total => format!("DRC {total} issues{waived}"),
                 };
                 if card_closed {
                     format!("{status} · {}", Self::report_summary(&ran.report))
-                } else if ran.report.filter.active() {
-                    let overall = &ran.report.overall;
+                } else if ran.report.review.filter.active() {
+                    let overall = &ran.report.review.overall;
                     format!("{status} · {} errors · {} warnings · {} matches", overall.errors, overall.warnings, ran.report.total)
                 } else {
                     status
@@ -881,6 +888,7 @@ impl Drc {
         Some(&ran.report.violations.get(index.checked_sub(ran.report.offset)?)?.items)
     }
 
+    /// Global match index when the card is open and a finding has focus, even if collapsed.
     pub(super) fn focused(&self) -> Option<usize> {
         self.open.then_some(self.focus).flatten()
     }
@@ -966,7 +974,8 @@ impl Drc {
                     return;
                 };
                 let report = &ran.report;
-                let count = report.filter.kinds.len() + report.filter.nets.len() + report.filter.severities.len();
+                let filter = &report.review.filter;
+                let count = filter.kinds.len() + filter.nets.len() + filter.severities.len();
                 let header = if count == 0 { "Finding filters".to_owned() } else { format!("Finding filters ({count})") };
                 // Keep the first row reachable even when a split pane only has room for
                 // the summary and navigation. The card itself scrolls to the controls.
@@ -1002,7 +1011,7 @@ impl Drc {
                         |ui| {
                             ui.label(shell::dim(format!("Revision {}", ran.source.revision())));
                             let summary: Vec<_> =
-                                report.overall.counts.iter().map(|(kind, count)| format!("{count} {}", label(*kind).to_lowercase())).collect();
+                                report.review.overall.counts.iter().map(|(kind, count)| format!("{count} {}", label(*kind).to_lowercase())).collect();
                             if !summary.is_empty() {
                                 ui.label(format!("Overall: {}", summary.join(", ")));
                             }
@@ -1058,10 +1067,10 @@ impl Drc {
                         let previous = pcbcraft_chrome::controls::button(ui, "Previous").on_hover_text("Previous finding");
                         let position = self.focus.map_or(0, |index| index + 1);
                         if report.total == 0 {
-                            ui.label(format!("0 matching of {} total", report.overall.total));
+                            ui.label(format!("0 matching of {} total", report.review.overall.total));
                         } else {
                             ui.label(format!("{position} of {}", report.total));
-                            ui.label(format!("matches · {} total", report.overall.total));
+                            ui.label(format!("matches · {} total", report.review.overall.total));
                         }
                         let next = pcbcraft_chrome::controls::button(ui, "Next").on_hover_text("Next finding");
                         if !enabled || !matches!(action, Action::None) {
@@ -2399,12 +2408,12 @@ mod tests {
         poll_done(&mut drc, &session);
         let ran = drc.result.as_mut().expect("expected current zero-match report");
         assert_eq!(ran.report.total, 0);
-        assert!(!ran.report.overall.passed);
-        assert!(ran.report.overall.total >= 1);
+        assert!(!ran.report.review.overall.passed);
+        assert!(ran.report.review.overall.total >= 1);
         // Exercise the incomplete indicator explicitly when warnings are present.
-        if ran.report.overall.warnings == 0 {
-            ran.report.overall.warnings = 1;
-            ran.report.overall.total += 1;
+        if ran.report.review.overall.warnings == 0 {
+            ran.report.review.overall.warnings = 1;
+            ran.report.review.overall.total += 1;
         }
         let expected_summary = Drc::report_summary(&ran.report);
         assert!(expected_summary.starts_with("Not passed · incomplete · 0 matches · "));

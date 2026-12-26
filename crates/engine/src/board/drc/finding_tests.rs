@@ -420,13 +420,57 @@ fn schema() -> &'static Value {
     static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     SCHEMA.get_or_init(|| {
         let schema = serde_json::from_str(include_str!("../../../../../docs/schemas/drc-report-v1.schema.json")).unwrap();
-        draft2020_12::check_schema(&schema);
+        draft2020_12::check_schema(&schema, "https://pcbcraft.dev/schemas/drc-report-v1.schema.json");
         schema
     })
 }
 
+/// The review contract is independently addressable; saved reports still use v1.
+fn review_schema() -> &'static Value {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let schema = serde_json::from_str(include_str!("../../../../../docs/schemas/drc-report-v2.schema.json")).unwrap();
+        draft2020_12::check_schema(&schema, "https://pcbcraft.dev/schemas/drc-report-v2.schema.json");
+        schema
+    })
+}
+
+/// Check the whole envelope using the contract selected by the presence of review fields.
 pub(super) fn validate_report(report: &Value) {
-    draft2020_12::validate(schema(), &json!({"revision":0,"design_check":report})).unwrap();
+    let contract = if report.get("filter").is_some() { review_schema() } else { schema() };
+    draft2020_12::validate(contract, &json!({"revision":0,"design_check":report})).unwrap();
+}
+
+/// Without filter parameters both publishers keep the strict original shape. An explicit
+/// empty list requests the new summary without changing which findings are returned.
+#[test]
+fn design_check_report_versions_agree_in_command_and_job() {
+    let mut session = routed_fixture();
+    let legacy = session.execute(CHECK_DESIGN, &json!({})).unwrap();
+    draft2020_12::validate(schema(), &legacy).unwrap();
+    assert!(draft2020_12::validate(review_schema(), &legacy).is_err());
+    for params in [json!({}), json!({"severities":[]}), json!({"kinds":[]}), json!({"nets":[]}), json!({"nets":["missing"]})] {
+        let response = session.execute(CHECK_DESIGN, &params).unwrap();
+        let mut job = session.design_check_job(&params).unwrap();
+        assert!((0..10_000).any(|_| job.step(16)));
+        let report = job.take_report().unwrap();
+        assert_eq!(json!(report), response["design_check"]);
+        if params == json!({}) {
+            assert_eq!(response, legacy);
+            continue;
+        }
+        draft2020_12::validate(review_schema(), &response).unwrap();
+        assert!(draft2020_12::validate(schema(), &response).is_err());
+        assert_eq!(response["design_check"]["overall"]["counts"], legacy["design_check"]["counts"]);
+        assert_eq!(response["design_check"]["overall"]["total"], legacy["design_check"]["total"]);
+        if !report.review.filter.active() {
+            let mut original = response.clone();
+            let fields = original["design_check"].as_object_mut().unwrap();
+            assert_eq!(fields.remove("filter"), Some(json!({"severities":[],"kinds":[],"nets":[]})));
+            fields.remove("overall");
+            assert_eq!(original, legacy);
+        }
+    }
 }
 
 #[test]
@@ -622,17 +666,17 @@ fn pages_preserve_totals_and_fingerprint_with_rule_metadata() {
     }
 }
 
-/// Fail-closed Draft 2020-12 subset evaluator for the checked-in `drc-report-v1.schema.json`.
+/// Fail-closed Draft 2020-12 subset evaluator for the checked-in DRC report schemas.
 /// Any unrecognized keyword panics rather than silently passing.
 mod draft2020_12 {
     use serde_json::Value;
     use uuid::Uuid;
 
     /// Verify schema meta-headers, keyword names, and `$ref` targets before validating instances.
-    pub fn check_schema(root: &Value) {
+    pub fn check_schema(root: &Value, id: &str) {
         let obj = root.as_object().expect("schema root must be an object");
         assert_eq!(obj.get("$schema").and_then(Value::as_str), Some("https://json-schema.org/draft/2020-12/schema"));
-        assert_eq!(obj.get("$id").and_then(Value::as_str), Some("https://pcbcraft.dev/schemas/drc-report-v1.schema.json"));
+        assert_eq!(obj.get("$id").and_then(Value::as_str), Some(id));
         check_node(root, root);
     }
 

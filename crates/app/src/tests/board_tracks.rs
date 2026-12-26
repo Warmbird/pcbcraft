@@ -238,6 +238,7 @@ fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str], l
     routable_named(definition, pitch_nm, terminals, layers, None)
 }
 
+/// Build a connected two-resistor board, optionally giving its routed net an exact label.
 fn routable_named<'a>(definition: &str, pitch_nm: i64, terminals: &[&str], layers: usize, name: Option<&str>) -> Harness<'a, PcbApp> {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
@@ -3705,7 +3706,7 @@ fn drc_blank_net_does_not_block_recovery_after_edit_and_close() {
     click(&mut h, "Close");
     h.state_mut().run_drc();
     finish_drc(&mut h);
-    assert!(!h.state().views.active.board.drc.report().unwrap().filter.active());
+    assert!(!h.state().views.active.board.drc.report().unwrap().review.filter.active());
     assert!(h.query_by_label_contains("Enter a nonblank net").is_none());
 }
 
@@ -3856,9 +3857,9 @@ fn drc_collapsed_zero_match_cancel_and_edit_keep_truthful_status() {
 
     let report = h.state().views.active.board.drc.report().expect("expected zero-match report");
     assert_eq!(report.total, 0);
-    assert!(!report.overall.passed);
-    assert!(report.overall.warnings > 0);
-    let total = report.overall.total;
+    assert!(!report.review.overall.passed);
+    assert!(report.review.overall.warnings > 0);
+    let total = report.review.overall.total;
     let count_marker = format!("0/{total}");
     let full_marker = format!("0 matches · {total} total");
 
@@ -3926,9 +3927,9 @@ fn drc_collapsed_narrow_zero_match_stays_painted_with_paste_prompt_and_app_error
 
     let report = h.state().views.active.board.drc.report().expect("expected zero-match report");
     assert_eq!(report.total, 0);
-    assert!(!report.overall.passed);
-    assert!(report.overall.warnings > 0);
-    let total = report.overall.total;
+    assert!(!report.review.overall.passed);
+    assert!(report.review.overall.warnings > 0);
+    let total = report.review.overall.total;
     let full_marker = format!("0 matches · {total} total");
     let compact_marker = format!("0/{total}");
 
@@ -4073,6 +4074,7 @@ fn shorted_routable<'a>() -> Harness<'a, PcbApp> {
     shorted_with_branch(false)
 }
 
+/// Short two nets, optionally adding a 400-segment branch to exercise compact paging.
 fn shorted_with_branch<'a>(large: bool) -> Harness<'a, PcbApp> {
     let mut h = routable();
     let line = airwires(&h)[0].clone();
@@ -4902,7 +4904,8 @@ fn drc_hidden_layer_cue_refreshes_on_layer_visibility_toggle() {
 }
 
 /// Widening or shrinking the pane moves the projection origin even if the same strip of
-/// screen remains clear to the left of a stationary floating DRC card.
+/// screen remains clear to the left of a stationary floating DRC card. A simultaneous
+/// explicit Fit must instead give the same view as Fit on the settled layout.
 #[test]
 fn drc_settled_focus_stays_visible_beside_a_stationary_float_on_resize() {
     use pcbcraft_chrome::workspace::{catalog::uncovered, panels::Position};
@@ -4943,6 +4946,15 @@ fn drc_settled_focus_stays_visible_beside_a_stationary_float_on_resize() {
             assert!(strip.contains(view.camera.screen(point, resized)), "{point:?} outside {strip:?} at width {width}");
         }
     }
+
+    h.set_size(egui::vec2(1320., 800.));
+    h.state_mut().views.active.camera.request_fit();
+    h.run();
+    let first_fit = h.state().views.active.camera.saved_state();
+    assert!(h.state().views.active.board.drc.focused().is_some());
+    h.state_mut().views.active.camera.request_fit();
+    h.run();
+    assert_eq!(first_fit, h.state().views.active.camera.saved_state(), "the resize must not swallow Fit");
 }
 
 /// Clicking a finding while floating panels leave no uncovered canvas queues a deferred frame
