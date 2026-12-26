@@ -138,6 +138,35 @@ fn locked_covers_tracks_and_vias_and_guards_their_sizes() {
 }
 
 #[test]
+fn locks_preserve_active_teardrops_and_undo_together() {
+    use crate::board::teardrop::{Record, tests::regeneration::checked_site};
+
+    let (mut s, intent) = checked_site();
+    let ids = [intent.track, intent.via];
+    let original = intent.derive(view(&s)).unwrap();
+    let before = s.snapshot().unwrap();
+    let stale = args(&s, &ids, "locked", true);
+    refused(&mut s, &[intent.track, Uuid::from_u128(7)], "locked", true);
+    refused(&mut s, &ids, "locked", 100_000);
+    let undo = s.undo.len();
+    assert_eq!(set(&mut s, &ids, "locked", true).as_array().unwrap().len(), 2);
+    assert_eq!(s.undo.len(), undo + 1);
+    assert!(view(&s).tracks()[0].locked && view(&s).vias()[0].locked);
+    assert_eq!(view(&s).teardrops(), &[Record::from(intent)]);
+    assert_eq!(intent.derive(view(&s)), Ok(original));
+    refused_with(&mut s, stale);
+    let revision = s.revision();
+    let same = s.execute(SET_PROPERTY, &args(&s, &ids, "locked", true)).unwrap();
+    assert_eq!(same["set_property"]["changes"], json!([]));
+    assert_eq!((s.revision(), s.undo.len()), (revision, undo + 1));
+    s.execute("edit.undo", &json!({})).unwrap();
+    crate::assert_same_content(&before, &s.snapshot().unwrap());
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(set(&mut s, &ids, "locked", false).as_array().unwrap().len(), 2);
+    crate::assert_same_content(&before, &s.snapshot().unwrap());
+}
+
+#[test]
 fn an_unfit_id_value_or_revision_changes_nothing() {
     let (mut s, tracks, vias) = fixture();
     let unknown = Uuid::from_u128(7);

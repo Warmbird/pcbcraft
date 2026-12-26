@@ -597,8 +597,10 @@ The edit is refused whole, with nothing changed, if an ID is unknown or repeated
 object does not have the property, a via's drill would not be smaller than its diameter,
 resized copper would join two different nets, or a resized object is locked. With
 `dry_run` true the same checks run and nothing changes. Circular arc tracks are not
-accepted. An open editor prepares the edit off the editor thread, and headless
-[ordered batches](#ordered-batches) accept it as a step.
+accepted. On boards with active teardrops, the browser can change `locked` without
+regenerating copper, but cannot change widths, diameters or drills. An open editor
+prepares the edit off the editor thread, and headless [ordered batches](#ordered-batches)
+accept it as a step.
 
 ### Blind and buried vias
 

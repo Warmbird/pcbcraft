@@ -10,6 +10,11 @@ pub const SET_PROPERTY: &str = "pcb.set_property";
 /// The properties `pcb.set_property` accepts, as named by board inspection.
 pub(crate) const NAMES: [&str; 4] = ["width_nm", "diameter_nm", "drill_nm", "locked"];
 
+/// Only a lock edit can keep active teardrops without regenerating copper.
+pub(super) fn is_lock_edit(command: &str, params: &Value) -> bool {
+    command == SET_PROPERTY && params["property"] == "locked"
+}
+
 /// Schema of `value`: nanometers for a size, a boolean for `locked`. Which one a property takes,
 /// and the tighter via limits, are checked when the property is known.
 pub(crate) fn value_schema() -> Value {
