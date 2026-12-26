@@ -935,7 +935,8 @@ fn net_rules_ui_inspects_via_policies_and_reuses_cached_report() {
     assert_eq!(mcp_project["conflict"], false);
     assert_eq!(mcp_project["requires_review"], false);
     assert_eq!(mcp_project["evaluation"], "not_evaluated");
-    assert!(h.query_by_label("Saved via targets · not evaluated").is_some());
+    // The shared form section renders its heading in uppercase.
+    assert!(h.query_by_label("SAVED VIA TARGETS · NOT EVALUATED").is_some());
     assert!(h.query_by_label("Net and classes (before regions): through").is_some());
     assert!(h.query_by_label(&format!("Project net {net_id}: through, blind")).is_some());
     assert!(h.query_by_label(&format!("Project net_class {class_id}: through")).is_some());
