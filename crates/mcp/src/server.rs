@@ -16,7 +16,9 @@ use std::{
 use craft_control::read_frame_timed;
 use craft_control::{Frame, read_frame, write_frame};
 
-use crate::backend::{Backend, CallContext, ProgressCallback};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::backend::ProgressCallback;
+use crate::backend::{Backend, CallContext};
 use pcbcraft_engine::{ADD_DRAWING, SET_DRAWING, board::drawing::DrawingArc, error_codes::ErrorCode};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -64,7 +66,7 @@ the view, and leave unrelated panes alone.";
 #[cfg(not(target_arch = "wasm32"))]
 mod cancellation;
 
-type CancelFlag = std::sync::Arc<std::sync::atomic::AtomicBool>;
+type CancelFlag = Arc<AtomicBool>;
 
 pub struct Server {
     batch_flags: Option<Vec<(Value, CancelFlag)>>,
@@ -553,7 +555,8 @@ impl Server {
                 outcome = write_shared(encoded.as_bytes());
                 details.stdio_write_ns = details.stdio_write_ns.saturating_add(elapsed_ns(write_start));
                 let total_ns = elapsed_ns(started.instant);
-                sink.record(&CallRecord::new(method, tool, command, session, ok, started, total_ns, details, payload_bytes, encoded.len()));
+                let record = CallRecord::new(method, tool, command, session, ok, started, total_ns, details, payload_bytes, encoded.len());
+                sink.record(&record.with_steps(self.backend.take_step_timings()));
             }
         } else if let Some(reply) = self.handle_message_with_context(msg, raw_error.as_deref(), context) {
             outcome = write_shared(reply.to_string().as_bytes());
