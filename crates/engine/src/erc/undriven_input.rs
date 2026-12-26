@@ -95,7 +95,7 @@ fn evaluate(project: &Project, expansion: Option<&Expansion<'_>>, revision: u64,
         super::net_pins::NetScope::WiredOrNamed,
         screen,
         |pins| (!pins.values().any(|pin| is_driver(pin.electrical_type))).then_some(((), false)),
-        |(), kind| is_receiver(kind),
+        |(), pin| is_receiver(pin.electrical_type),
         |(), net| Finding {
             key: net.key,
             rule: RULE_ID,
