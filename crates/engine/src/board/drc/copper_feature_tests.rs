@@ -402,6 +402,46 @@ fn isolated_copper_strip_flags_copper_sliver() {
     assert!(findings(&check(&s, json!({"min_copper_sliver_nm":80_000})), "copper_sliver").is_empty());
 }
 
+/// An isolated track outside zone fill is a strip of finished copper, not a neck.
+#[test]
+fn isolated_track_sliver_matches_command_and_budget_one_job() {
+    let (mut s, _) = board_with_net();
+    let top = copper_layers(&s)[0];
+    set_rules(&mut s, json!(Values { min_track_width_nm: 80_000, ..Values::default() }), None).unwrap();
+    s.apply(
+        ADD_TRACKS,
+        &json!({
+            "layer":top,
+            "width_nm":80_000,
+            "points":[{"x_nm":6 * MM,"y_nm":10 * MM},{"x_nm":12 * MM,"y_nm":10 * MM}],
+            "expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let revision = s.revision();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    for (limit, expected) in [(100_000, 1), (80_000, 0)] {
+        let params = json!({"board":board,"min_connection_width_nm":150_000,"min_copper_sliver_nm":limit});
+        let response = s.execute(CHECK_DESIGN, &params).unwrap();
+        let report = &response["design_check"];
+        assert!(findings(report, "connection_width").is_empty(), "{report:#}");
+        let strips = findings(report, "copper_sliver");
+        assert_eq!(strips.len(), expected, "{report:#}");
+        if let Some(strip) = strips.first() {
+            assert_eq!(strip["at"], json!({"x_nm":9 * MM,"y_nm":10 * MM}));
+            assert_eq!(strip["measure"], json!({"value":80_000,"limit":limit}));
+            assert_eq!(strip["rule_id"], "min_copper_sliver_nm");
+            assert_eq!(strip["rule_source"], "sources");
+        }
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(&serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    }
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
 /// At equality the only fitting disk touches all four sides. The center of a slightly
 /// eroded trapezoid's bounds is not the center of that disk.
 #[test]

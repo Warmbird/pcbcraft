@@ -2356,16 +2356,33 @@ async fn probe_medial_candidate(ctx: &MedialProbeCtx<'_>, pt: [f64; 2], r_solved
     Some(false)
 }
 
-/// Resumable exact medial-axis maximum check over all 0/1/2/3-site boundary configurations
-/// of `core` (lines, circular arcs, and vertices across outer and hole loops).
-/// Returns `Some(true)` if a disk of radius `required` fits inside `island`, `Some(false)`
-/// if no medial-axis maximum of `core` reaches `required`.
+/// Search the eroded core for a disk witness. Release neighbor rows and refinement
+/// keys cooperatively even if a probe succeeds or the kernel returns an error.
 async fn medial_axis_witness(island: &Regions, core: &Regions, required: f64, delta: f64, max_core_r: f64) -> Option<bool> {
     yield_unit().await;
     let core_bounds = core.bounds_nm()?;
     let ctx = MedialProbeCtx { island, required, min_r: (delta - 1.0).max(0.0), max_r: max_core_r + 1.0, bounds: core_bounds };
-    let mut refined: BTreeSet<(i64, i64)> = BTreeSet::new();
+    let mut refined = BTreeSet::new();
+    let mut higher_neighbors = Vec::new();
+    let result = probe_core(&ctx, core, &mut refined, &mut higher_neighbors).await;
+    while !higher_neighbors.is_empty() {
+        yield_unit().await;
+        higher_neighbors.pop();
+    }
+    while !refined.is_empty() {
+        yield_unit().await;
+        refined.pop_first();
+    }
+    result
+}
 
+async fn probe_core(
+    ctx: &MedialProbeCtx<'_>,
+    core: &Regions,
+    refined: &mut BTreeSet<(i64, i64)>,
+    higher_neighbors: &mut Vec<Vec<usize>>,
+) -> Option<bool> {
+    let (island, required) = (ctx.island, ctx.required);
     // 0-site check: interior point of each connected core component.
     yield_unit().await;
     for part in core.islands() {
@@ -2376,7 +2393,7 @@ async fn medial_axis_witness(island: &Regions, core: &Regions, required: f64, de
             if r_island >= required {
                 return Some(true);
             }
-            if r_island >= required - 2.0 && mark_near_limit(&mut refined, pt) && refine_inscribed_center(island, pt, r_island, required).await? {
+            if r_island >= required - 2.0 && mark_near_limit(refined, pt) && refine_inscribed_center(island, pt, r_island, required).await? {
                 return Some(true);
             }
         }
@@ -2422,24 +2439,24 @@ async fn medial_axis_witness(island: &Regions, core: &Regions, required: f64, de
         yield_unit().await;
         if let MedialSiteKind::Circle { center, radius, .. } = site.kind
             && radius > 0.0
-            && probe_medial_candidate(&ctx, center, radius, &mut refined).await?
+            && probe_medial_candidate(ctx, center, radius, refined).await?
         {
             return Some(true);
         }
     }
 
-    // Resumable sweep-and-prune on `min_x` to collect mutually-nearby site pairs within
-    // `neighbor_reach = 2 * max_core_r + 2 nm` (yielding before every heap and active check).
-    let neighbor_reach = 2.0 * max_core_r + 2.0;
+    // Two sites tangent to the same disk can be at most a diameter apart.
+    let neighbor_reach = 2.0 * ctx.max_r;
     let mut sweep: BinaryHeap<SweepEntry> = BinaryHeap::new();
     for (index, site) in sites.iter().enumerate() {
         yield_unit().await;
+        higher_neighbors.push(Vec::new());
         sweep.push(SweepEntry { min_x: site.bounds[0], index });
     }
     let mut active: Vec<usize> = Vec::new();
-    let mut higher_neighbors: Vec<Vec<usize>> = vec![Vec::new(); sites.len()];
-    while let Some(SweepEntry { min_x, index }) = sweep.pop() {
+    loop {
         yield_unit().await;
+        let Some(SweepEntry { min_x, index }) = sweep.pop() else { break };
         let mut pos = 0_usize;
         while pos < active.len() {
             yield_unit().await;
@@ -2459,22 +2476,25 @@ async fn medial_axis_witness(island: &Regions, core: &Regions, required: f64, de
 
     let mut cands: Vec<([f64; 2], f64)> = Vec::new();
 
-    // 2-site check: all nearby pairs `(i, j)` with `i < j`.
-    for (site_i, nbrs) in sites.iter().zip(&higher_neighbors) {
+    // Yield even for empty rows: sparse cores may have long runs of them.
+    for (site_i, nbrs) in sites.iter().zip(higher_neighbors.iter()) {
+        yield_unit().await;
         for &j in nbrs {
             yield_unit().await;
             medial_pair_candidates(site_i.kind, sites[j].kind, &mut cands);
             for &(pt, r_solved) in &cands {
-                if probe_medial_candidate(&ctx, pt, r_solved, &mut refined).await? {
+                if probe_medial_candidate(ctx, pt, r_solved, refined).await? {
                     return Some(true);
                 }
             }
         }
     }
 
-    // 3-site check: all mutually-nearby triples `(i, j, k)` with `i < j < k`.
-    for (site_i, nbrs) in sites.iter().zip(&higher_neighbors) {
+    // For each lowest index i, try unordered pairs of its higher neighbors.
+    for (site_i, nbrs) in sites.iter().zip(higher_neighbors.iter()) {
+        yield_unit().await;
         for (a, &j) in nbrs.iter().enumerate() {
+            yield_unit().await;
             for &k in &nbrs[(a + 1)..] {
                 yield_unit().await;
                 if !boxes_within(sites[j].bounds, sites[k].bounds, neighbor_reach) {
@@ -2482,7 +2502,7 @@ async fn medial_axis_witness(island: &Regions, core: &Regions, required: f64, de
                 }
                 medial_triple_candidates(site_i.kind, sites[j].kind, sites[k].kind, &mut cands);
                 for &(pt, r_solved) in &cands {
-                    if probe_medial_candidate(&ctx, pt, r_solved, &mut refined).await? {
+                    if probe_medial_candidate(ctx, pt, r_solved, refined).await? {
                         return Some(true);
                     }
                 }
@@ -2493,17 +2513,10 @@ async fn medial_axis_witness(island: &Regions, core: &Regions, required: f64, de
     Some(false)
 }
 
-/// Decisive eroded-core medial-axis check when [`isolated_below_limit`] reaches
-/// [`ISOLATED_SEARCH_CAP`] with unresolved cells remaining.
-///
-/// 1. An upper-bound inward erosion (`required + 10 nm`) either produces an immediate
-///    verified disk witness or proves that every point in the lower eroded core has
-///    clearance `< 22 nm` to the core boundary.
-/// 2. Lower-bound inward erosions (`required - 50 nm`, `required - 10 nm`) either vanish
-///    (proving thinness) or isolate the remaining core where every qualifying disk center
-///    must reside.
-/// 3. [`medial_axis_witness`] evaluates every 0/1/2/3-site medial-axis maximum over the
-///    core's line, arc, and vertex sites against `island.signed_point_margin_nm`.
+/// If the spatial split budget runs out, try a larger erosion for a quick disk
+/// witness. An empty upper erosion narrows the radius range for the search.
+/// Use the last successful smaller erosion (or the original island if both fail)
+/// to generate medial candidates; check their clearance against the original copper.
 async fn isolated_fallback_below_limit(island: &Regions, required: f64) -> Option<bool> {
     let r_hi = (required + CORE_EROSION_MARGIN_NM).ceil() as i64;
     let mut hi_empty = false;
