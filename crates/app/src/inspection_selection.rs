@@ -108,7 +108,7 @@ pub(super) fn pads_at(
     footprints.iter().zip(bounds).rev().filter(move |(_, bounds)| bounds.expand(2.).contains(pointer)).flat_map(move |(footprint, _)| {
         footprint.pads.iter().rev().filter_map(move |pad| {
             let hit = if pad.copper.is_some() {
-                crate::board_canvas::visible_pad_land(pad, colors).is_some_and(|(land, _)| land.contains_point(point))
+                crate::board_canvas::visible_pad_hit(pad, colors, point)
             } else {
                 crate::board_canvas::pad_visible(pad, board, hidden) && camera.screen(pad.center, rect).distance(pointer) <= 6.
             };

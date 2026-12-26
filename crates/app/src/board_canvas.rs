@@ -2028,7 +2028,7 @@ fn net_under(
         .iter()
         .rev()
         .flat_map(|footprint| footprint.pads.iter().rev())
-        .find(|pad| pad.net_membership.is_some() && visible_pad_land(pad, colors).is_some_and(|(land, _)| land.contains_point(at)))
+        .find(|pad| pad.net_membership.is_some() && visible_pad_hit(pad, colors, at))
         .and_then(|pad| pad.net_membership)
         .or_else(|| {
             crate::board_tracks::copper_choices(pointer, camera, rect, view, hidden, crate::board_tracks::Kinds::ALL, active)
@@ -2808,6 +2808,12 @@ pub(super) fn visible_pad_land(pad: &PadView, colors: &FootprintColors) -> Optio
         None => pad.default_copper_land(),
     }?;
     Some((land, color))
+}
+
+/// Electrical picks must not give the pad's identity to removed copper or a loose piece.
+pub(super) fn visible_pad_hit(pad: &PadView, colors: &FootprintColors, at: Point) -> bool {
+    visible_pad_land(pad, colors).is_some_and(|(land, _)| land.contains_point(at))
+        && (!pad.is_cut() || land_layer(pad, colors).is_some_and(|layer| pad.contact_covers(layer, at)))
 }
 
 /// Map physical pad geometry to the shared board painter without changing its dimensions.

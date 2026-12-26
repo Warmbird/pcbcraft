@@ -1094,7 +1094,13 @@ fn routes_meet_a_castellated_pad_clear_of_the_board_edge() {
     run(&mut h, BIND_CASTELLATIONS, json!({"board":board}));
     h.state_mut().views.active.camera.center_on(p(1_270_000, 3_000_000));
     h.run();
-    let width_nm = h.state().session.project().unwrap().boards().next().unwrap().effective_rules().values.preferred_track_width_nm;
+    let view = h.state().session.project().unwrap().boards().next().unwrap();
+    let width_nm = view.effective_rules().values.preferred_track_width_nm;
+    let colors = crate::board_appearance::FootprintColors::new(&Default::default(), view, None, &Default::default());
+    let placed = view.footprints().next().unwrap();
+    let pad = placed.pads.iter().find(|pad| pad.center == p(0, 0)).unwrap();
+    assert!(crate::board_canvas::visible_pad_hit(pad, &colors, p(0, 500_000)));
+    assert!(!crate::board_canvas::visible_pad_hit(pad, &colors, p(0, -500_000)));
 
     h.key_press(Key::X);
     h.run();
