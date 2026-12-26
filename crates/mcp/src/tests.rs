@@ -612,6 +612,7 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(ran["erc_report"]["rules"][7]["rule"], "capacitor_polarity");
     assert_eq!(ran["erc_report"]["rules"][8]["rule"], "reference_designators");
     assert_eq!(ran["erc_report"]["rules"][9]["rule"], "multi_unit_consistency");
+    assert_eq!(ran["erc_report"]["rules"][10]["rule"], "unit_placement");
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
     assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
 }
@@ -8174,6 +8175,11 @@ fn erc_unit_placement_rule_is_shared_with_mcp() {
     assert_eq!(finding["unit"], "b");
     assert_eq!(finding["pins"], json!(["5"]));
     assert_eq!(finding["parts"], json!([&part]));
+    let at = &finding["appearances"][0];
+    assert_eq!(at["part"], part);
+    assert_eq!(at["sheet"], json!(before.sheet_target()));
+    assert_eq!(at["symbol"], before.symbols()[0].id());
+    assert_eq!(at["at"], json!(before.symbols()[0].position));
     assert_eq!(call(&mut s, erc::REPORT), ran);
     assert_eq!(ran["erc_report"], serde_json::to_value(erc::run(s.project().unwrap(), revision)).unwrap());
     assert_eq!(s.revision(), revision);

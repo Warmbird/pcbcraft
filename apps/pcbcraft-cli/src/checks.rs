@@ -334,6 +334,11 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
         };
         add(finding.severity, finding.rule, &what, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
     }
+    for finding in report.unit_placement().into_iter().flat_map(|report| &report.findings) {
+        let name = if finding.reference.trim().is_empty() { "(empty)" } else { finding.reference.as_str() };
+        let what = format!("{name} unit {}", finding.unit);
+        add(finding.severity, finding.rule, &what, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
+    }
     let unlisted = report.total_findings.saturating_sub(found.len());
     found.sort_by_key(|(severity, _)| *severity != "error");
     let unchecked = ratings.map_or(0, |report| report.total_not_checked);

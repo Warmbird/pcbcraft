@@ -113,6 +113,7 @@ fn duplicate_unit_and_unplaced_input_unit_are_reported() {
 
     let reply = ran["erc_report"]["rules"].as_array().unwrap().iter().find(|rule| rule["rule"] == erc::UNIT_PLACEMENT.id).unwrap();
     let reply = &reply["result"]["unit_placement"]["findings"];
+    assert_eq!(reply, &json!(placement.findings), "both command findings preserve the report's part IDs and locations");
     assert_eq!(reply[0]["rule"], DUPLICATE_UNIT);
     assert_eq!(reply[1]["pins"], json!(["5"]));
     assert!(reply[0].get("pins").is_none(), "an empty pin list is omitted");

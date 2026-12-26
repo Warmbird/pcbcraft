@@ -323,12 +323,8 @@ fn export_runs_a_saved_recipe_with_poured_zones() {
     assert!(text(&taken.stderr).contains("export output already exists"), "{}", text(&taken.stderr));
 }
 
-/// Multi-unit consistency findings are listed in `pcbcraft-cli check` output with exit status 3
-/// and without a spurious "not listed in detail" line.
-#[test]
-fn multi_unit_consistency_finding_is_listed_and_exits_3() {
-    use pcbcraft_engine::{PLACE_UNIT, net_labels};
-    let dir = tempfile::tempdir().unwrap();
+/// A two-unit amplifier with only unit a placed.
+fn amplifier_with_one_unit() -> Session {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board": false})).unwrap();
     s.execute(
@@ -346,6 +342,27 @@ fn multi_unit_consistency_finding_is_listed_and_exits_3() {
         &json!({"library": "parts-demo", "definition": "dual-amplifier", "definition_revision": 1, "definition_digest": digest, "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()}),
     )
     .unwrap();
+    s
+}
+
+#[test]
+fn unplaced_unit_is_listed_at_the_placed_drawing() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = save(&amplifier_with_one_unit(), dir.path());
+    let output = run(dir.path(), &["check", "board.pc", "--erc"]);
+    let summary = text(&output.stdout);
+    assert!(summary.contains("  warning: unplaced unit · U1 unit b, sheet Main at "), "{summary}");
+    assert!(!summary.contains("not listed in detail"), "{summary}");
+    assert_eq!(fs::read(dir.path().join("board.pc")).unwrap(), saved);
+}
+
+/// Multi-unit consistency findings are listed in `pcbcraft-cli check` output with exit status 3
+/// and without a spurious "not listed in detail" line.
+#[test]
+fn multi_unit_consistency_finding_is_listed_and_exits_3() {
+    use pcbcraft_engine::{PLACE_UNIT, net_labels};
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = amplifier_with_one_unit();
     let part_id = s.project().unwrap().components().next().unwrap().id();
     s.apply(PLACE_UNIT, &json!({"component": part_id, "unit": "b", "x_nm": 50_800_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
     let (pin_a, pin_b) = {

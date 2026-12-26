@@ -41,6 +41,7 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(rules()[7].title, "Capacitor polarity");
     assert_eq!(rules()[8].title, "Duplicate and unannotated references");
     assert_eq!(rules()[9].title, "Multi-unit consistency");
+    assert_eq!(rules()[10].title, "Unit placement");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
@@ -64,7 +65,6 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[6].title, rules()[6].title);
     assert_eq!(report.rules[6].total_findings, 0);
     assert!(!report.rules[6].truncated);
-    assert_eq!(rules()[10].title, "Unit placement");
     assert_eq!(report.rules[7].title, rules()[7].title);
     assert_eq!(report.rules[7].total_findings, 0);
     assert!(!report.rules[7].truncated);
