@@ -34,7 +34,7 @@ FORMATS = {
     "pcbcraft-symbol/10": "urn:pcbcraft:schema:symbol:10",
     "pcbcraft-symbol/11": "urn:pcbcraft:schema:symbol:11",
     "pcbcraft-symbol/12": "urn:pcbcraft:schema:symbol:12",
-    "pcbcraft-symbol/13": "urn:pcbcraft:schema:symbol:13",
+    "pcbcraft-symbol/14": "urn:pcbcraft:schema:symbol:14",
     "pcbcraft-symbol/3": "urn:pcbcraft:schema:symbol:3",
     "pcbcraft-footprint/1": "urn:pcbcraft:schema:footprint:1",
     "pcbcraft-footprint/4": "urn:pcbcraft:schema:footprint:4",
@@ -59,6 +59,7 @@ FORMATS = {
     "pcbcraft-part/5": "urn:pcbcraft:schema:part:5",
     "pcbcraft-part/6": "urn:pcbcraft:schema:part:6",
     "pcbcraft-part/7": "urn:pcbcraft:schema:part:7",
+    "pcbcraft-part/8": "urn:pcbcraft:schema:part:8",
     "pcbcraft-manufacturer-part/1": "urn:pcbcraft:schema:manufacturer-part:1",
     "pcbcraft-model/1": "urn:pcbcraft:schema:model:1",
     "pcbcraft-lifecycle-assertion/1": "urn:pcbcraft:schema:lifecycle:1",
@@ -118,7 +119,8 @@ def check_symbol_polarity(checks):
         "units": [{"id": "main", "drawing": [], "pins": [{"terminal": "1", "at_nm": [0, 0]}, {"terminal": "2", "at_nm": [0, 1270000]}]}],
     }
     dispatcher = checks["urn:pcbcraft:schema:symbol"]
-    for revision in range(1, 14):
+    # Format 13 is a saved Project-only envelope, not a standalone symbol.
+    for revision in (*range(1, 13), 14):
         tag = f"pcbcraft-symbol/{revision}"
         symbol["format"] = tag
         if revision == 3:
@@ -134,7 +136,7 @@ def check_symbol_polarity(checks):
             for role in ("positive", "negative", "neutral", None):
                 t1["partner_terminal_id"] = "2"
                 t1["role"] = role
-                expected = revision == 13 and role in ("positive", "negative")
+                expected = revision == 14 and role in ("positive", "negative")
                 if validator.is_valid(symbol) != expected:
                     raise ValueError(f"{validator.schema['$id']} disagrees on {tag} role {role!r}")
             t1.pop("partner_terminal_id", None)

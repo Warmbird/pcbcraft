@@ -21,9 +21,12 @@ The machine-readable schemas describe canonical standalone library files:
 | `pcbcraft-symbol/10` | [Version 10](../schemas/symbol-v10.schema.json) | An optional `simulation` model and ordered terminal mapping |
 | `pcbcraft-symbol/11` | [Version 11](../schemas/symbol-v11.schema.json) | Diode and bipolar transistor models with SPICE parameters |
 | `pcbcraft-symbol/12` | [Version 12](../schemas/symbol-v12.schema.json) | At least one explicit pin or gate swap group; optional alternate functions |
-| `pcbcraft-symbol/13` | [Version 13](../schemas/symbol-v13.schema.json) | Optional fixed-function differential terminal metadata (`partner_terminal_id`, `role`); optional swap groups |
+| `pcbcraft-symbol/14` | [Version 14](../schemas/symbol-v14.schema.json) | Optional fixed-function differential terminal metadata (`partner_terminal_id`, `role`); optional swap groups |
 
-[The dispatcher](../schemas/symbol.schema.json) accepts these versions. All schemas
+[The standalone dispatcher](../schemas/symbol.schema.json) accepts these versions.
+A separate [version 13 schema](../schemas/symbol-v13.schema.json) describes saved
+Project-only variants carrying `provenance.origin`. It is not a publication
+format. All schemas
 use JSON Schema Draft 2020-12 and registered URNs; validation needs no network
 retrieval. Their common vocabulary is in
 [library-common-v1.schema.json](../schemas/library-common-v1.schema.json).
@@ -64,7 +67,7 @@ Version 1 refuses electrical behavior/default fields, and versions 1–2 refuse
 The [symbol guide](symbol-library.md) defines the existing geometry, pin
 appearance, defaults and power behavior. A unit can contain at most 441 pins on
 the 1.27 mm grid. Formats 1–3 have one unit and therefore accept at most 441
-terminals. Formats 4–12 allow up to 1,024 logical terminals across multiple units.
+terminals. Formats 4–14 allow up to 1,024 logical terminals across multiple units.
 
 In version 6, the wire end of each pin is an exact integer nanometer coordinate
 within ±100 mm of the symbol origin on each axis. A unit may have no pins,
@@ -123,6 +126,12 @@ the draft to `pcbcraft-library-item/12` and exports version 9, an explicit
 unchanged. A new revision that changes the record is a structural change for
 project symbol updates, like a change of library attribution.
 
+Saved Project-only version 13 retains the version 11 geometry, optional `source`
+record, optional `simulation` binding and optional version 12 `swap_groups`, and
+requires `provenance.origin`. An independent copy made for standalone
+publication uses its ordinary version without the Project-only provenance
+envelope.
+
 A placed part instance also owns `designator_locked`, independently of its
 symbol definition and unit drawings. All placed units share that flag; unit
 letters have no separate lock. Inspection includes false explicitly, and
@@ -130,6 +139,16 @@ letters have no separate lock. Inspection includes false explicitly, and
 [Project/51](../formats/native-project-storage.md#designator-locks) stores active locks
 without changing any library symbol schema. Manual reference edits remain
 available; automatic annotation itself is not implemented.
+
+## Differential polarity
+
+In format 14, a fixed-function terminal can name its `partner_terminal_id` and
+its `role` (`positive` or `negative`). Use the other terminal's logical `id`, not
+a display name or package pad number. The other end must point back and have
+the opposite role. Leave both fields out for unassigned or multifunction pins.
+A Project-only copy with these fields keeps format 14 and records its origin.
+The [pair policy](../formats/net-registry-storage.md#differential-pair-records)
+controls the severity of a reversal, not whether the terminals are partners.
 
 ## Alternate pin functions
 

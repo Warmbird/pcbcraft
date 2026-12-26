@@ -31,7 +31,17 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
     assert_eq!(
         ids,
-        ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "pin_conflict", "voltage_rating", "differential_pair"]
+        [
+            "no_connect",
+            "bus",
+            "hierarchy_pairing",
+            "undriven_input",
+            "multiply_driven",
+            "pin_conflict",
+            "voltage_rating",
+            "capacitor_polarity",
+            "differential_pair",
+        ]
     );
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
     assert_eq!(rules()[1].title, "Bus names and entries");
@@ -59,8 +69,10 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert!(!report.rules[5].truncated);
     assert_eq!(report.rules[6].title, "Voltage ratings");
     assert_eq!(report.rules[6].total_findings, 0);
-    assert_eq!(report.rules[7].title, "Differential pairs");
+    assert_eq!(report.rules[7].title, "Capacitor polarity");
     assert_eq!(report.rules[7].total_findings, 0);
+    assert_eq!(report.rules[8].title, "Differential pairs");
+    assert_eq!(report.rules[8].total_findings, 0);
     assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
@@ -546,8 +558,8 @@ fn usb_pair_with_only_usb_p_declared_reports_one_error() {
     assert_eq!(finding.member_state, MemberState::RetiredRemoved);
     assert_eq!(finding.message, "Missing negative net for differential pair USB (positive net USB_P).");
     assert_eq!(ran["erc_report"]["total_findings"], 1);
-    assert_eq!(ran["erc_report"]["rules"][7]["rule"], "differential_pair");
-    assert_eq!(ran["erc_report"]["rules"][7]["total_findings"], 1);
+    assert_eq!(ran["erc_report"]["rules"][8]["rule"], "differential_pair");
+    assert_eq!(ran["erc_report"]["rules"][8]["total_findings"], 1);
 
     // Restoring USB_N through Undo clears the finding on the next run.
     s.apply("edit.undo", &json!({})).unwrap();
@@ -567,7 +579,7 @@ fn frame_budget_trims_differential_pair_details_but_keeps_exact_errors() {
     let limit = serde_json::to_vec(&json!({"result": budget::current(&report)})).unwrap().len() - 1;
     budget::fit(&mut report, limit);
     let pairs = report.differential_pair().unwrap();
-    assert!(pairs.findings.is_empty() && pairs.truncated && report.rules[7].truncated);
+    assert!(pairs.findings.is_empty() && pairs.truncated && report.rules[8].truncated);
     assert_eq!((pairs.total_findings, report.total_findings, report.total_errors()), (1, 1, 1));
     assert!(serde_json::to_vec(&json!({"result": budget::current(&report)})).unwrap().len() <= limit);
 }
@@ -1012,7 +1024,7 @@ fn usb_library_documents(mark_polarity: bool) -> Documents {
         d_minus["role"] = json!("negative");
     }
     let symbol = json!({
-        "format": if mark_polarity { library::SYMBOL_FORMAT_V13 } else { library::SYMBOL_FORMAT },
+        "format": if mark_polarity { library::SYMBOL_FORMAT_V14 } else { library::SYMBOL_FORMAT },
         "id": "usb-port",
         "revision": 1,
         "name": "USB Port",
@@ -1313,7 +1325,7 @@ fn wrong_physical_partner_is_error_under_all_policies_and_ignores_invalid_metada
     // pins 3<->4 valid pair, pin 5 unmarked GPIO, pins 6->7 one-sided broken link,
     // pins 8<->9 same-role broken link, pin 10 self-link.
     let symbol = json!({
-        "format": library::SYMBOL_FORMAT_V13,
+        "format": library::SYMBOL_FORMAT_V14,
         "id": "serdes",
         "revision": 1,
         "name": "SerDes",
@@ -1543,7 +1555,7 @@ fn differential_polarity_round_trips_through_project_save_and_authoring() {
     place_usb_part(&mut s, true, 0, 0);
     let docs = encode_documents(s.snapshot().unwrap()).unwrap();
     let saved_symbol: Value = serde_json::from_slice(&docs["library/symbols/usb-parts/usb-port.r1.json"]).unwrap();
-    assert_eq!(saved_symbol["format"], library::SYMBOL_FORMAT_V13);
+    assert_eq!(saved_symbol["format"], library::SYMBOL_FORMAT_V14);
     let reopened = decode_documents(&docs).unwrap();
     let pins = reopened.symbols()[0].unit_definition().pins();
     assert_eq!(pins[0].partner_terminal_id.as_deref(), Some("2"));
@@ -1565,7 +1577,7 @@ fn differential_polarity_round_trips_through_project_save_and_authoring() {
     assert!(error.contains("require pcbcraft-library-item/21"), "{error}");
     let decoded = authoring::Item::decode(&encoded).unwrap();
     let mut native = decoded.export_native().unwrap();
-    assert_eq!(native["format"], library::SYMBOL_FORMAT_V13);
+    assert_eq!(native["format"], library::SYMBOL_FORMAT_V14);
     let parsed = library::parse_symbol(&native.to_string()).unwrap();
     assert_eq!(parsed.pins()[0].partner_terminal_id.as_deref(), Some("2"));
     assert_eq!(parsed.pins()[0].role, Some(DifferentialPolarity::Positive));
@@ -1585,7 +1597,7 @@ fn differential_polarity_round_trips_through_project_save_and_authoring() {
     assert_eq!(unmarked.pins()[0].partner_terminal_id, None);
 }
 
-/// Terminal differential metadata requires `pcbcraft-symbol/13` (versions 1-12 refuse it),
+/// Terminal differential metadata requires `pcbcraft-symbol/14` (versions 1-12 refuse it; 13 is Project-only),
 /// retains version-8 500 mm reach, and unmarked editor exports retain their legacy formats.
 #[test]
 fn differential_polarity_requires_new_symbol_format_without_upgrading_unmarked_exports() {
@@ -1594,9 +1606,11 @@ fn differential_polarity_requires_new_symbol_format_without_upgrading_unmarked_e
     for version in 1..=12 {
         source["format"] = json!(format!("pcbcraft-symbol/{version}"));
         let error = library::parse_symbol(&source.to_string()).unwrap_err();
-        assert!(error.contains("require pcbcraft-symbol/13"), "{error}");
+        assert!(error.contains("require pcbcraft-symbol/14"), "{error}");
     }
     source["format"] = json!(library::SYMBOL_FORMAT_V13);
+    assert!(library::parse_symbol(&source.to_string()).unwrap_err().contains("requires saved Project-only origin"));
+    source["format"] = json!(library::SYMBOL_FORMAT_V14);
     source["units"][0]["pins"].as_array_mut().unwrap().truncate(1);
     source["units"].as_array_mut().unwrap().push(json!({
         "id": "second", "drawing": [], "pins": [{"terminal": "2", "at_nm": [250_000_000, 2]}]
@@ -1608,7 +1622,7 @@ fn differential_polarity_requires_new_symbol_format_without_upgrading_unmarked_e
     s.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": source_docs})).unwrap();
     let definition = s.libraries().symbol("usb-parts", "usb-port", 1).unwrap();
     let native = authoring::Item::edit_symbol(&definition).unwrap().export_native().unwrap();
-    assert_eq!(native["format"], library::SYMBOL_FORMAT_V13);
+    assert_eq!(native["format"], library::SYMBOL_FORMAT_V14);
     assert_eq!(native["terminals"][1]["partner_terminal_id"], "1");
     assert_eq!(native["terminals"][1]["role"], "negative");
     assert_eq!(native["units"][1]["pins"][0]["at_nm"], json!([250_000_000, 2]));

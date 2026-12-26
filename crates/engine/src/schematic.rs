@@ -346,9 +346,9 @@ pub struct PinDefinition {
     pub offset: Point,
     pub name: Option<String>,
     pub electrical_type: ElectricalType,
-    /// Explicit fixed-function differential partner terminal ID (`pcbcraft-symbol/13`); never inferred from names.
+    /// Explicit fixed-function differential partner terminal ID (`pcbcraft-symbol/14`); never inferred from names.
     pub partner_terminal_id: Option<String>,
-    /// Explicit fixed-function differential role (`positive` or `negative`) for `pcbcraft-symbol/13` terminals; never inferred from names.
+    /// Explicit fixed-function differential role (`positive` or `negative`) for `pcbcraft-symbol/14` terminals; never inferred from names.
     pub role: Option<DifferentialPolarity>,
     /// Declared alternatives, shared across every appearance of this terminal.
     pub alternates: Vec<AlternatePinFunction>,
@@ -458,6 +458,7 @@ impl SymbolDefinition {
     /// Native schema retained when pinning or exporting an unchanged definition.
     pub fn format(&self) -> &'static str {
         match self.format_version {
+            14 => crate::library::SYMBOL_FORMAT_V14,
             13 => crate::library::SYMBOL_FORMAT_V13,
             crate::library::SWAP_GROUP_FORMAT_VERSION => crate::library::SWAP_GROUP_FORMAT,
             11 => crate::library::SYMBOL_FORMAT_V11,
@@ -507,6 +508,11 @@ impl SymbolDefinition {
     /// This qualifies only the symbol definition, not any particular placement or package mapping.
     pub fn gate_swap_pair(&self, from: &str, to: &str) -> Result<(&GateMember, &GateMember), String> {
         self.swap_groups.gate_pair(from, to)
+    }
+
+    /// Only this exact bundled symbol revision has a built-in capacitor terminal contract.
+    pub fn bundled_polarized_capacitor(&self) -> bool {
+        self.library == "basic-components" && self.id == "capacitor-polarized" && self.revision == 1
     }
 
     /// Return the definition revision pinned by a component.

@@ -2,7 +2,7 @@
 //!
 //! Pairs come strictly from `Project::net_registry.pairs` (stored positive and negative net
 //! identities), never from net-name suffixes. This rule reports declared pairs with a missing
-//! member net, explicit `pcbcraft-symbol/13` fixed-function pin-polarity mismatches against a
+//! member net, explicit `pcbcraft-symbol/14` fixed-function pin-polarity mismatches against a
 //! connected pair member net, and independent wrong fixed-function physical partner errors.
 //! Pin polarity and physical partners are never inferred from pin names or invalid metadata.
 
@@ -208,7 +208,7 @@ pub(super) struct CheckState {
     cursor: usize,
     resolver: PairMemberResolver,
     /// Per-`SymbolDefinition` (keyed by immutable `Arc` address) index of valid, reciprocal,
-    /// opposite-role `pcbcraft-symbol/13` fixed-function differential terminals.
+    /// opposite-role `pcbcraft-symbol/14` fixed-function differential terminals.
     pins_by_definition: BTreeMap<usize, MarkedPins>,
     active_pair: Option<PairScan>,
     appearances: appearances::Collector,
@@ -359,7 +359,7 @@ impl CheckState {
     ) {
         let Some((component, terminal)) = member.terminals.first() else { return };
         let component = *component;
-        let Some(part) = project.components.get(&component).filter(|part| part.definition.format() == crate::library::SYMBOL_FORMAT_V13) else {
+        let Some(part) = project.components.get(&component).filter(|part| part.definition.format() == crate::library::SYMBOL_FORMAT_V14) else {
             member.terminals.pop_first();
             return;
         };

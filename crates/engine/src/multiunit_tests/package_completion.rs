@@ -127,7 +127,7 @@ fn package_completion_matches_ranked_alternate_parts() {
 /// Build a symbol-format-12 quad with optional explicit differential polarity on named terminals.
 fn quad_with_polarities(polarities: &[(&str, &str, &str)]) -> Session {
     let mut symbol: Value = serde_json::from_str(SYMBOL).unwrap();
-    symbol["format"] = json!(library::SYMBOL_FORMAT_V13);
+    symbol["format"] = json!(library::SYMBOL_FORMAT_V14);
     symbol["name"] = json!("Illustrative quad amplifier");
     symbol["default_value"] = json!("Quad amplifier");
     let template = symbol["units"][0].clone();
