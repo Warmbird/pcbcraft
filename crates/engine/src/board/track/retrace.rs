@@ -1324,13 +1324,7 @@ async fn prepare(
         rows.push(row);
         targets.push(target_rule);
     }
-    let policy = Policy {
-        partial,
-        widen: spec.as_ref(),
-        whole: params["widen_scope"] == "whole_track",
-        snapshot,
-        target,
-    };
+    let policy = Policy { partial, widen: spec.as_ref(), whole: params["widen_scope"] == "whole_track", snapshot, target };
     let mut guard = ParallelGuard::new(source, query).await?;
     let mut gate = DesignGate::new(source, canceled, host, "Retracing was canceled.");
     let planned = plan(&mut overlay, &around, &mut rows, &targets, &policy, &mut guard, &mut gate).await?;

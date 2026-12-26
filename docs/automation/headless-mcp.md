@@ -361,18 +361,20 @@ allowed width is already blocked, `attachment` when the new width would lose a c
 `pad_limit` when a joined land is narrower than the minimum, and `minimum_width` when the
 preferred width is. With `largest_fit` it is listed in `narrowed` too.
 
-The result must also pass the full design check without a new finding. Tracks that would run
-beside another net for longer than a parallel run limit allows stop at the largest width that
-keeps the limit, with `parallel_run` and a track of the other net. All widened tracks of such a run
-give up the same growth. A track whose new width causes any other finding is limited alone, and the
+The result must also pass the full design check without a new finding. A parallel run limit
+reports `parallel_run` and a track of the other net. Exact retracing keeps the original width
+when the target would break the limit. With `largest_fit`, tracks that share a limiting run
+get the same growth allowance, up to their respective targets. A track whose new width causes any other finding is limited alone, and the
 others are planned again. With `largest_fit` a widened track takes the largest width without the
 finding; otherwise, and when narrowing causes it, the track keeps its original width. Explicit
 steps are undone one at a time. `stop` names the rule and what it is about: `zone_connectivity`
 when refilled zones would join or cut pads and vias (the zone), `thermal_spokes` when a pad would
 keep too few spokes (the pad), `solder_mask_bridge`, `hole_to_copper`, `zone_fill` or
-`design_rule`. Findings are compared one by one, so one that goes away does not make up for a new
-one elsewhere. The request is refused when the board's zones cannot be filled to begin with, or
-when a reviewed subset is unsafe on its own. Every selected
+`design_rule`. Findings are compared one by one: restoring a thermal spoke at one pad cannot
+pay for losing one at another, nor may a different track enter an already bridged opening.
+If a changed design report exceeds the 10,000 retained findings, retrace and gloss return
+`cap_exceeded` rather than relying on totals alone. The request is refused when the board's
+zones cannot be filled to begin with, or when a reviewed subset is unsafe on its own. Every selected
 track is planned against the same state (tracks that must narrow are narrowed first), so the
 result does not depend on selection or UUID order; when two selected tracks would both grow
 into the same gap, they share the available growth and report the limiting clearance.

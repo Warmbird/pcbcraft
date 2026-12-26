@@ -1628,12 +1628,10 @@ fn retrace_reports_a_thermal_finding_that_would_replace_another() {
     }
 }
 
-/// A track beside another net's pad, whose solder-mask opening reaches 0.15 mm beyond the pad:
-/// partial fits end where the copper would enter the opening, and exact ones keep the width.
-#[test]
-fn retrace_takes_the_largest_width_outside_a_foreign_mask_opening() {
+/// Two adjacent pads on different nets, with openings reaching 0.15 mm beyond the pad edges.
+fn mask_opening() -> (Session, Uuid, Point, Point, String) {
     let mut s = super::tests::routed_fixture();
-    let (b, front) = (view(&s).target.board, super::tests::copper_layers(&s)[0]);
+    let b = view(&s).target.board;
     let mut project = s.snapshot().unwrap();
     for definition in Arc::make_mut(&mut Arc::make_mut(&mut project).board).definitions.values_mut() {
         Arc::make_mut(definition).process = Some(Process { mask_margin_nm: Some(150_000), ..Process::default() });
@@ -1647,10 +1645,44 @@ fn retrace_takes_the_largest_width_outside_a_foreign_mask_opening() {
         pads.sort_by_key(|(at, _)| at.x_nm);
         (pads[0].0, pads[1].0, format!("{}:{}", footprint.id, pads[1].1))
     };
-    // From one pad down and past the other: 0.27 mm from its edge, so 0.12 mm from its opening.
-    let y = foreign.y_nm - 300_000 - 270_000;
-    let ids = add(&mut s, b, front, 200_000, &[(own.x_nm, own.y_nm), (own.x_nm, y), (foreign.x_nm + 1_500_000, y)]);
-    let near = ids.into_iter().find(|&id| track(&s, id).start.y_nm == track(&s, id).end.y_nm).unwrap();
+    (s, b, own, foreign, blocker)
+}
+
+/// From one pad past the other, above or below it. Return the horizontal leg.
+fn past_pad(s: &mut Session, own: Point, foreign: Point, offset: i64, width: i64) -> Uuid {
+    let y = foreign.y_nm + offset;
+    let board = view(s).target.board;
+    let layer = super::tests::copper_layers(s)[0];
+    let ids = add(s, board, layer, width, &[(own.x_nm, own.y_nm), (own.x_nm, y), (foreign.x_nm + 1_500_000, y)]);
+    ids.into_iter().find(|&id| track(s, id).start.y_nm == track(s, id).end.y_nm).unwrap()
+}
+
+/// A bridge would move from one side of the very same opening to the other. Neither the net
+/// pair, the pad nor the number of findings changes; the newly exposed track still matters.
+#[test]
+fn retrace_does_not_trade_exposed_tracks_at_one_mask_opening() {
+    let (mut s, b, own, foreign, blocker) = mask_opening();
+    let near = past_pad(&mut s, own, foreign, -570_000, 200_000);
+    let wide = past_pad(&mut s, own, foreign, 620_000, 400_000);
+    let bridges = |s: &mut Session| counts(s, b)["solder_mask_bridge"].as_u64().unwrap_or(0);
+    let before = bridges(&mut s);
+    assert!(before > 0);
+    let mut swapped = with_width(&with_width(&s, wide, 300_000), near, 300_000);
+    assert_eq!(bridges(&mut swapped), before);
+    let params = json!({"board":b,"tracks":[near,wide],"match_preferred":true});
+    let shown = preview(&mut s, &params);
+    assert_eq!(segment(&shown, near)["stop"], json!({"reason":"solder_mask_bridge","blocker":blocker}), "{shown}");
+    assert_eq!(apply(&mut s, &params, &shown["changes"]).unwrap(), shown);
+    assert_eq!([near, wide].map(|id| track(&s, id).width_nm), [200_000, 300_000]);
+    assert_eq!(bridges(&mut s), before - 1);
+}
+
+/// Partial fits end where the copper would enter the opening, and exact ones keep the width.
+#[test]
+fn retrace_takes_the_largest_width_outside_a_foreign_mask_opening() {
+    let (mut s, b, own, foreign, blocker) = mask_opening();
+    // 0.27 mm from the pad edge, so 0.12 mm from its opening.
+    let near = past_pad(&mut s, own, foreign, -570_000, 200_000);
     let bridges = |s: &mut Session| counts(s, b)["solder_mask_bridge"].as_u64().unwrap_or(0);
     let start = bridges(&mut s);
     assert_eq!(bridges(&mut with_width(&s, near, 300_000)), start + 1);

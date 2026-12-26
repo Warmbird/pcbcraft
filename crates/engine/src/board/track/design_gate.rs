@@ -81,7 +81,7 @@ impl<'a> DesignGate<'a> {
     ///
     /// # Errors
     /// `InvalidParams` when the zones of the starting board cannot be filled, so there is nothing
-    /// to compare with, and `Unavailable` when the job is canceled.
+    /// to compare with, `CapExceeded` for an unverifiable report and `Unavailable` on cancellation.
     pub(super) async fn new_findings(&mut self, next: &Arc<Project>) -> Result<Vec<NewFinding>, CommandError> {
         let (snapshot, target) = (&self.source.snapshot, self.source.target);
         let mut found = Vec::new();
@@ -109,6 +109,11 @@ impl<'a> DesignGate<'a> {
             None => self.report(snapshot.clone(), self.fill.clone()).await?,
         };
         let after = self.report(next.clone(), filled).await?;
+        // Equal totals cannot certify a changed, unlisted tail. An unchanged fingerprint covers
+        // the entire report, including findings outside the retained page.
+        if after.total > after.violations.len() && after.fingerprint != before.fingerprint {
+            return Err(CommandError::CapExceeded("Too many design findings to verify the changed board. Resolve existing findings first.".into()));
+        }
         if let Some(view) = snapshot.board_view(target) {
             Names { view, aliases: &self.aliases }.added(&before, &after, &mut found);
         }
@@ -225,12 +230,14 @@ impl Names<'_> {
             // One finding covers all of two nets on one layer or pair of layers.
             Kind::ParallelRun => {
                 let layers = finding.items.iter().filter_map(|item| self.layer(Uuid::parse_str(item).ok()?));
-                (nets().into_iter().chain(layers.map(|layer| layer.to_string())).collect(), BTreeSet::new())
+                (nets().into_iter().chain(layers.map(|layer| layer.to_string())).collect(), named())
             }
-            // The openings and pads tell one bridge or short from another on the same nets.
+            // A different opening or a newly exposed track is not the old bridge, even if the
+            // nets are the same. Gloss may have renamed a surviving leg of the same copper.
             Kind::SolderMaskBridge | Kind::Short => {
                 let fixed: BTreeSet<_> = finding.items.iter().filter(|item| !self.is_loose(item)).cloned().collect();
-                (if fixed.is_empty() { named() } else { fixed }, nets())
+                let members = nets().into_iter().chain(named()).collect();
+                (if fixed.is_empty() { named() } else { fixed }, members)
             }
             Kind::ZoneDisconnected => (finding.items.iter().take(1).cloned().collect(), finding.items.iter().skip(1).cloned().collect()),
             _ => (named(), BTreeSet::new()),
@@ -242,43 +249,25 @@ impl Names<'_> {
         Identity { key: format!("{:?} {rule} {layer} {names}", finding.kind), members, length_nm }
     }
 
-    /// Findings of `after` that continue none of `before`. A report lists a limited number of
-    /// findings; a kind it does not list completely counts as worse when its number rises.
+    /// Findings of `after` that continue none of `before`. Consume each match only once.
     fn added(&self, before: &Report, after: &Report, found: &mut Vec<NewFinding>) {
         let mut known = BTreeMap::<String, Vec<Identity>>::new();
         for finding in &before.violations {
             let identity = self.identity(finding);
             known.entry(identity.key.clone()).or_default().push(identity);
         }
-        let listed = |report: &Report, kind: Kind| {
-            report.violations.iter().filter(|finding| finding.kind == kind).count() == report.counts.get(&kind).copied().unwrap_or_default()
-        };
-        let mut partly: BTreeMap<Kind, Option<&Violation>> =
-            after.counts.keys().filter(|&&kind| !(listed(before, kind) && listed(after, kind))).map(|&kind| (kind, None)).collect();
         for finding in &after.violations {
             let identity = self.identity(finding);
             if let Some(old) = known.get_mut(&identity.key)
                 && let Some(at) = old.iter().position(|old| identity.continues(old))
             {
                 old.swap_remove(at);
-            } else if let Some(example) = partly.get_mut(&finding.kind) {
-                example.get_or_insert(finding);
             } else {
                 found.push(NewFinding {
                     key: identity.key,
                     kind: Some(finding.kind),
                     message: finding.message.clone(),
                     items: finding.items.clone(),
-                });
-            }
-        }
-        for (kind, example) in partly {
-            if after.counts.get(&kind) > before.counts.get(&kind) {
-                found.push(NewFinding {
-                    key: format!("{kind:?}"),
-                    kind: Some(kind),
-                    message: example.map_or_else(|| format!("more {kind:?} findings than before"), |finding| finding.message.clone()),
-                    items: example.map(|finding| finding.items.clone()).unwrap_or_default(),
                 });
             }
         }
