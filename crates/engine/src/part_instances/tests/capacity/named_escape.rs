@@ -163,6 +163,37 @@ fn named_escape_profiles_and_mapping_refuse_only_enforced_conflicts_or_invalid_r
 }
 
 #[test]
+fn named_escape_respects_drill_spacing_and_rejects_stale_or_cancelled_work() {
+    let (mut s, mut params, _) = fixture_on_six();
+    let rules = view(&s).effective_rules().values;
+    apply(&mut s, crate::board::rules::SET_RULES, json!({"board":params["board"],"rules":rules,"hole_spacing":{"hole_to_hole_nm":900000}}));
+    params["expected_revision"] = json!(s.revision());
+    params["dry_run"] = json!(true);
+    let reply = s.execute(ESCAPE_PADS, &params).unwrap();
+    let vias = &reply["escape"]["escaped"][0]["vias"];
+    let delta = |axis: &str| (vias[1]["at"][axis].as_i64().unwrap() - vias[0]["at"][axis].as_i64().unwrap()) as f64;
+    assert!(delta("x_nm").hypot(delta("y_nm")) >= 900_000. + 100_000. + 150_000.);
+    params["dry_run"] = json!(false);
+    for cancel in [true, false] {
+        let mut job = s.prepare_copper_edit(ESCAPE_PADS, &params).unwrap();
+        while job.progress().stage != "Planning signal escapes" || job.progress().completed == 0 {
+            assert!(!job.step(1));
+        }
+        if cancel {
+            job.cancellation().store(true, std::sync::atomic::Ordering::Release);
+            assert!(job.step(1));
+            assert!(job.take_result().unwrap().is_none());
+        } else {
+            apply(&mut s, SET_VIA_TYPES, json!({"via_types":[]}));
+            while !job.step(64) {}
+            let candidate = job.take_result().unwrap().unwrap();
+            assert!(s.commit_copper_edit_with_report(candidate).unwrap_err().to_string().contains("stale"));
+        }
+        assert!(view(&s).vias().is_empty() && view(&s).tracks().is_empty());
+    }
+}
+
+#[test]
 fn named_escape_checks_the_last_layer_and_discards_earlier_picks_on_refusal() {
     let (mut s, mut params, layers) = fixture_on_six();
     let fp = params["pads"][0]["footprint"].clone();

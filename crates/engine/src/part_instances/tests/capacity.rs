@@ -782,6 +782,9 @@ fn escape_pads_inner_and_outer_bga_rows_share_one_review_and_undo() {
     let mut params =
         json!({"board":target.board,"expected_revision":revision,"pads":pads,"dry_run":true,"via_diameter_nm":400000,"via_drill_nm":200000});
     let preview = session.execute(ESCAPE_PADS, &params).unwrap();
+    let mut explicit = params.clone();
+    explicit["pattern"] = json!("through");
+    assert_eq!(session.execute(ESCAPE_PADS, &explicit).unwrap(), preview);
     assert_eq!(preview["escape"]["refused"], json!([]), "{preview}");
     assert_eq!(session.revision(), revision);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
