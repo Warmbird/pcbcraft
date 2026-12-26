@@ -352,6 +352,72 @@ fn narrow_track_bridge_between_pads_flags_connection_width() {
     assert!(findings(&check(&s, json!({"min_connection_width_nm":100_000})), "connection_width").is_empty());
 }
 
+/// Put the two same-net first lands at exact coordinates, away from the other pads.
+fn contact_board(shape: crate::board::definition::PadShape, width: i64, height: i64, centers: [[i64; 2]; 2]) -> Session {
+    use std::sync::Arc;
+    let (mut s, _) = board_with_net();
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let key = board.footprints()[0].key().unwrap();
+    let def = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    let pad = &mut def.pads[0];
+    pad.center = Point { x_nm: 0, y_nm: 0 };
+    pad.shape = shape;
+    pad.corner_radius_nm = 0;
+    pad.width_nm = width;
+    pad.height_nm = height;
+    def.pads[1].center = Point { x_nm: -3 * MM, y_nm: 0 };
+    for (fp, [x, y]) in board.footprints_mut().iter_mut().zip(centers) {
+        fp.x_nm = x;
+        fp.y_nm = y;
+    }
+    s.open_snapshot(Arc::new(project));
+    s
+}
+
+#[test]
+fn direct_pad_contacts_use_the_combined_strip_width() {
+    let s = contact_board(crate::board::definition::PadShape::Rectangle, MM, 80_000, [[5_500_000, 5_040_000], [5_500_000, 5_100_000]]);
+    let mut pads: Vec<_> = view(&s).footprints().map(|fp| format!("{}:1", fp.id)).collect();
+    pads.sort();
+    for (limit, count) in [(100_000, 0), (140_000, 0), (150_000, 1)] {
+        let params = json!({"min_copper_sliver_nm":limit});
+        let report = check(&s, params.clone());
+        let strips = findings(&report, "copper_sliver");
+        assert_eq!(strips.len(), count, "{report:#}");
+        if let Some(strip) = strips.first() {
+            assert_eq!(strip["items"], json!(pads));
+            assert_eq!(strip["measure"]["value"], 140_000);
+        }
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    }
+}
+
+#[test]
+fn grazing_round_pad_and_track_have_a_neck_even_when_opening_removes_nothing() {
+    for (start, limit, count) in [(5_240_000, 150_000, 1), (5_240_000, 100_000, 0), (5_240_000, 100_001, 1), (5_270_000, 150_000, 0)] {
+        let mut s = contact_board(crate::board::definition::PadShape::Circle, 260_000, 260_000, [[5 * MM, 5 * MM], [15 * MM, 5 * MM]]);
+        let top = copper_layers(&s)[0];
+        let points = [Point { x_nm: start, y_nm: 5 * MM }, Point { x_nm: 7 * MM, y_nm: 5 * MM }];
+        s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":260_000,"points":points,"expected_revision":s.revision()})).unwrap();
+        let params = json!({"min_connection_width_nm":limit});
+        let report = check(&s, params.clone());
+        let necks = findings(&report, "connection_width");
+        assert_eq!(necks.len(), count, "start={start}, limit={limit}: {report:#}");
+        if let Some(neck) = necks.first() {
+            // The common chord is 2 * sqrt(130000² - 120000²), not the 20000 nm overlap.
+            assert_eq!(neck["at"], json!({"x_nm":5_120_000,"y_nm":5_000_000}));
+            assert_eq!(neck["measure"], json!({"value":100_000,"limit":limit,"layer":top}));
+            assert_eq!(neck["items"].as_array().unwrap().len(), 2);
+        }
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    }
+}
+
 /// A single copper ring pinched to 0.08 mm on one side around an internal cutout is still
 /// detected as one `connection_width` violation (even though the opened body stays one island).
 #[test]
@@ -433,7 +499,7 @@ fn isolated_track_sliver_matches_command_and_budget_one_job() {
         assert_eq!(strips.len(), expected, "{report:#}");
         if let Some(strip) = strips.first() {
             assert_eq!(strip["at"], json!({"x_nm":9 * MM,"y_nm":10 * MM}));
-            assert_eq!(strip["measure"], json!({"value":80_000,"limit":limit}));
+            assert_eq!(strip["measure"], json!({"value":80_000,"limit":limit,"layer":top}));
             assert_eq!(strip["rule_id"], "min_copper_sliver_nm");
             assert_eq!(strip["rule_source"], "sources");
             if limit == 80_001 {
@@ -1314,7 +1380,7 @@ fn curved_pad_to_limit_via_neck_reports_once() {
         let report = check(&s, params.clone());
         let found = findings(&report, "connection_width");
         assert_eq!(found.len(), 1, "stepped={stepped}: expected 1 finding: {report:#}");
-        assert_eq!(found[0]["measure"], json!({"value":100_000,"limit":150_000}), "{found:?}");
+        assert_eq!(found[0]["measure"], json!({"value":100_000,"limit":150_000,"layer":top}), "{found:?}");
         let mut job = s.design_check_job(&params).unwrap();
         while !job.step(1) {}
         assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
@@ -1345,7 +1411,7 @@ fn near_limit_rotated_isolated_strip_stays_bounded_and_exact() {
         let found = findings(&report, "copper_sliver");
         assert_eq!(found.len(), expected, "width_nm={width_nm}: {report:#}");
         if expected == 1 {
-            assert_eq!(found[0]["measure"], json!({"value":99_999,"limit":100_000}), "{found:?}");
+            assert_eq!(found[0]["measure"], json!({"value":99_999,"limit":100_000,"layer":top}), "{found:?}");
         }
         let mut job = s.design_check_job(&params).unwrap();
         let mut polls = 0_usize;
@@ -1385,12 +1451,51 @@ fn copper_feature_findings_carry_measure_and_can_be_waived() {
     let before = s.check_design(&params).unwrap();
     let found = findings(&before, "connection_width");
     assert_eq!(found.len(), 1, "{before:#}");
-    assert_eq!(found[0]["measure"], json!({"value":100_000,"limit":150_000}));
+    assert_eq!(found[0]["measure"], json!({"value":100_000,"limit":150_000,"layer":top}));
     s.apply(super::waivers::WAIVE_FINDING, &json!({"board":board,"finding":found[0],"reason":"Reviewed neck","expected_revision":s.revision()}))
         .unwrap();
     let after = s.check_design(&params).unwrap();
     assert!(findings(&after, "connection_width").is_empty(), "{after:#}");
     assert_eq!(after["waived"].as_array().map(Vec::len), Some(1), "{after:#}");
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(1) {}
+    assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), after);
+}
+
+#[test]
+fn waiving_the_second_layer_leaves_coincident_copper_findings_on_the_first() {
+    let mut s = report_board();
+    let mut layers = copper_layers(&s);
+    layers.sort();
+    let zones: Vec<_> = view(&s).zones().iter().map(|z| z.id).collect();
+    for zone in zones {
+        s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone,"layers":layers,"expected_revision":s.revision()})).unwrap();
+    }
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let board = view(&s).target.board;
+    let params = json!({"board":board,"min_connection_width_nm":100_000,"min_copper_sliver_nm":100_000});
+    let before = check(&s, params.clone());
+    for kind in ["connection_width", "copper_sliver"] {
+        let rows = findings(&before, kind);
+        assert_eq!(rows.len(), 2, "{before:#}");
+        assert_eq!(rows[0]["items"], rows[1]["items"]);
+        assert_eq!(rows[0]["at"], rows[1]["at"]);
+        assert_ne!(rows[0]["measure"]["layer"], rows[1]["measure"]["layer"]);
+        s.apply(
+            super::waivers::WAIVE_FINDING,
+            &json!({"board":board,"finding":rows[1],"reason":"Second layer only","expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let after = check(&s, params.clone());
+    super::finding_tests::validate_report(&after);
+    let waived = after["waived"].as_array().unwrap();
+    assert_eq!(waived.len(), 2, "{after:#}");
+    for kind in ["connection_width", "copper_sliver"] {
+        let rows = findings(&before, kind);
+        assert_eq!(findings(&after, kind), vec![rows[0]]);
+        assert!(waived.iter().any(|entry| &entry["finding"] == rows[1]));
+    }
     let mut job = s.design_check_job(&params).unwrap();
     while !job.step(1) {}
     assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), after);

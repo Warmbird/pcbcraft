@@ -51,6 +51,13 @@
       "required": ["value", "limit"],
       "title": "Minimum edge gap in nm; crossing fails independently"
     },
+    "copperWidth": {
+      "type": "object",
+      "properties": {"value": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 0}, "layer": {"type": "string", "format": "uuid"}},
+      "additionalProperties": false,
+      "required": ["value", "limit", "layer"],
+      "title": "Minimum copper feature width in nm on this layer"
+    },
     "spokes": {
       "type": "object",
       "properties": {"value": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 0}, "layer": {"type": "string", "format": "uuid"}},
@@ -468,7 +475,7 @@
             "kind": {"const": "connection_width"},
             "rule_id": {"const": "min_connection_width_nm"},
             "rule_source": {"const": "sources"},
-            "measure": {"$ref": "#/$defs/length"},
+            "measure": {"$ref": "#/$defs/copperWidth"},
             "rule_index": false
           },
           "required": ["measure"]
@@ -478,7 +485,7 @@
             "kind": {"const": "copper_sliver"},
             "rule_id": {"const": "min_copper_sliver_nm"},
             "rule_source": {"const": "sources"},
-            "measure": {"$ref": "#/$defs/length"},
+            "measure": {"$ref": "#/$defs/copperWidth"},
             "rule_index": false
           },
           "required": ["measure"]

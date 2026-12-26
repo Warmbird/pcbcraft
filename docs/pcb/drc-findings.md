@@ -55,7 +55,7 @@ Do not floor it or use the rounded pair to rerun the decision.
 | Rule ID | Requirement |
 | --- | --- |
 | `clearance_nm`, `hole_to_hole_nm`, `hole_to_copper_nm`, `pad_clearance_nm`, `min_mask_sliver_nm` | Minimum gap or strip width; the checker's contact and overlap predicates still apply. |
-| `min_connection_width_nm`, `min_copper_sliver_nm` | Minimum copper neck width or copper sliver width. |
+| `min_connection_width_nm`, `min_copper_sliver_nm` | Minimum copper neck width or copper sliver width. `measure.layer` identifies the copper layer by UUID; a waiver applies only on that layer. |
 | `edge_clearance_nm` | Minimum gap; `measure.crosses: true` also fails independently of the gap. Omitted means false. |
 | `min_track_width_nm`, `min_annular_ring_nm` | Minimum width (including hatch lines) or radial copper. |
 | `min_via_diameter_nm`, `min_via_drill_nm` | Lower bound: value must be at least the limit. |

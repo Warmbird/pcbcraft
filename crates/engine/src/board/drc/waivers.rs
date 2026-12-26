@@ -41,8 +41,8 @@ pub struct Measure {
     /// waiver stops applying when it changes, as when `limit` does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_limit: Option<i64>,
-    /// For `thermal_spokes`, the zone layer the spokes were counted on. A multi-layer zone
-    /// reports a pad once per layer, and a waiver accepts the finding on its own layer only.
+    /// Layer of a thermal spoke count, connection width or copper sliver. A waiver
+    /// accepts the finding only on this layer, even for coincident multi-layer copper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<Uuid>,
     /// For `edge_clearance`, whether the copper crosses the Board Outline. Both touching the
@@ -250,7 +250,7 @@ fn jumper_conflict(nets: &[ShortNet]) -> Option<[u8; 32]> {
 
 impl Waiver {
     /// Whether this waiver is about a finding of `kind` between `items` (sorted) on `layer`,
-    /// whatever it measures. Only `thermal_spokes` findings have a layer.
+    /// whatever it measures. Layerless findings match only layerless waivers.
     fn names(&self, kind: Kind, items: &[String], layer: Option<Uuid>) -> bool {
         self.kind == kind && self.items == items && self.measure.and_then(|measure| measure.layer) == layer
     }

@@ -490,6 +490,8 @@ impl CheckJob {
                     }
                 }
                 self.parallel_check = None;
+                // Finish ordinary pushes before copper starts sharing the page budget.
+                view.decoupling_violations().into_iter().for_each(|finding| self.found.push(finding));
             }
             14 => {
                 if self.copper_check.is_none()
@@ -511,7 +513,6 @@ impl CheckJob {
                 }
             }
             15 => {
-                view.decoupling_violations().into_iter().for_each(|finding| self.found.push(finding));
                 let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
                 self.completed_violations = Some(report.total);
                 self.report = Some(report);
@@ -536,6 +537,45 @@ mod tests {
         persistence::encode_documents,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn copper_features_and_decoupling_share_one_retained_page() {
+        let mut s = routed_fixture();
+        let top = crate::board::track::tests::copper_layers(&s)[0];
+        for x in [10_000_000, 20_000_000] {
+            let points = [x, x + 2_000_000].map(|x_nm| Point { x_nm, y_nm: -30_000_000 });
+            s.apply(crate::ADD_TRACKS, &json!({"layer":top,"width_nm":80_000,"points":points,"expected_revision":s.revision()})).unwrap();
+        }
+        let ids: Vec<_> = s.project().unwrap().symbols().iter().map(|symbol| format!("component-{}", symbol.component)).collect();
+        s.apply(
+            crate::decoupling::EDIT,
+            &json!({"default_max_distance_nm":1,"ties":[{"capacitor":ids[1],"part":ids[2],"pins":["2"]}],"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        let all = s.check_design(&json!({"min_copper_sliver_nm":100_000})).unwrap();
+        let rows = all["violations"].as_array().unwrap();
+        let first = rows.iter().position(|r| r["kind"] == "copper_sliver").unwrap();
+        assert_eq!(rows[first + 1]["kind"], "copper_sliver");
+        assert!(rows[first + 2..].iter().any(|r| r["kind"] == "decoupling_distance"));
+        let mut params = json!({"min_copper_sliver_nm":100_000,"offset":first,"limit":1});
+        for (offset, row) in rows.iter().enumerate().skip(first) {
+            let page = s.check_design(&params).unwrap();
+            assert_eq!(page["offset"], offset);
+            assert_eq!(&page["violations"][0], row);
+            assert_eq!(page["counts"], all["counts"]);
+            assert_eq!(page["total"], all["total"]);
+            assert_eq!(page["fingerprint"], all["fingerprint"]);
+            let mut job = s.design_check_job(&params).unwrap();
+            while job.progress().stage != "Finishing report" {
+                assert!(!job.step(1));
+            }
+            assert_eq!(job.found.counts[&Kind::DecouplingDistance], 1);
+            assert!(job.found.listed.len() + job.found.copper.len() <= job.found.page.retained());
+            assert!(job.step(1));
+            assert_eq!(json!(job.take_report().unwrap()), page);
+            params = json!({"min_copper_sliver_nm":100_000,"limit":1,"after":page["next"]});
+        }
+    }
 
     /// Every batch size agrees with the complete checker, including request-local provenance.
     /// Pending work and report consumption leave the source bytes and undo revision intact.

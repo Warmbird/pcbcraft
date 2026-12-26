@@ -8,7 +8,8 @@
 //! - A component removed by opening that bridges two or more contacts on the opened body (or
 //!   connects an otherwise-detached pad or via to that body) is a connection narrowing. Its
 //!   exact minimum width is the shortest distance between its opposite free copper walls, and
-//!   its marker sits at the midpoint of that narrowest throat.
+//!   its marker sits at the midpoint of that narrowest throat. Grazing joins can survive
+//!   opening intact; look for opposed contacts of separate eroded cores as well.
 //! - An isolated copper island with no part as wide as the sliver limit, or a single-contact
 //!   protruding copper wedge/finger extending further than the sliver limit beyond the opened
 //!   body, is a copper sliver. Normal rectangular (90°), chamfered (135°) and 45° corners
@@ -24,7 +25,7 @@ use crate::board::{
     fill::Fill,
     geometry::Contour,
     rules::CopperFeatures,
-    setup::LayerPurpose,
+    setup::{Layer, LayerPurpose},
     user_artwork::CopperOwner,
     view::BoardView,
     work::{Source, yield_unit},
@@ -79,7 +80,7 @@ enum PieceSource {
 struct Piece {
     source: PieceSource,
     bounds: [f64; 4],
-    /// Physical copper island ID for `Item` pieces (used to skip non-touching foreign nets).
+    /// Contact group including direct pad-to-pad joins, before the layer-local union.
     item_island: Option<usize>,
 }
 
@@ -97,6 +98,8 @@ struct DiffCandidate {
 }
 
 struct OpenedIsland {
+    core: Regions,
+    radius: f64,
     opened: Regions,
     opened_islands: Vec<Regions>,
     diff: Vec<DiffCandidate>,
@@ -222,6 +225,21 @@ async fn scan(
     (conn, sliver, max_limit): (Option<i64>, Option<i64>, i64),
     completed: &AtomicUsize,
 ) {
+    // Object::island is the pre-pad-pass routed root used by clearance and fill.
+    // Use the merged contact graph for artwork, keeping the original keys for
+    // additional objects (e.g. net-tie graphics) outside that graph.
+    let mut groups_by_item = Vec::with_capacity(geometry.items.len());
+    for item in &geometry.items {
+        yield_unit().await;
+        groups_by_item.push(item.island);
+    }
+    for (group, nodes) in geometry.members.iter().enumerate() {
+        yield_unit().await;
+        for &node in nodes {
+            yield_unit().await;
+            groups_by_item[node] = group;
+        }
+    }
     for layer in view.layers() {
         yield_unit().await;
         if pass.replay && pass.cursor_items.is_some() {
@@ -234,7 +252,7 @@ async fn scan(
         for (idx, item) in geometry.items.iter().enumerate() {
             yield_unit().await;
             if !item.mechanical && item.layers.contains(&layer.id) {
-                pieces.push(Piece { source: PieceSource::Item(idx), bounds: item.contour.bounds(), item_island: Some(item.island) });
+                pieces.push(Piece { source: PieceSource::Item(idx), bounds: item.contour.bounds(), item_island: Some(groups_by_item[idx]) });
             }
         }
         if let Some(fill) = fill {
@@ -295,7 +313,7 @@ async fn scan(
                     yield_unit().await;
                     for island in region.islands() {
                         yield_unit().await;
-                        inspect_island(&island, &members, conn, sliver, &layer.name, pass).await;
+                        inspect_island(&island, &members, conn, sliver, &layer, pass).await;
                         yield_unit().await;
                     }
                 }
@@ -370,14 +388,32 @@ fn dense_overlap_visits_at_most_one_pair_per_poll() {
 
 /// Use the same whole nanometres as `measure`. Both checks require a shortfall of
 /// more than half a nanometre, so rounding to that precision preserves the inequality.
-fn width_message(feature: &str, layer: &str, width: f64, limit: i64) -> String {
-    let measured = Measure::new(width, limit).value;
+fn width_finding(kind: Kind, layer: &Layer, width: f64, limit: i64, at: Point, items: Vec<String>) -> Violation {
+    let feature = if kind == Kind::ConnectionWidth { "connection" } else { "sliver" };
+    let measure = Measure { layer: Some(layer.id), ..Measure::new(width, limit) };
+    let measured = measure.value;
     let digits = if measured % 1000 == 0 && limit % 1000 == 0 { 3 } else { 6 };
     let mm = |nm: i64| format!("{:.*} mm", digits, nm as f64 / 1_000_000.0);
-    format!("Copper {feature} width {} on {layer} is below the {} rule", mm(measured), mm(limit))
+    Violation {
+        origin: Origin::Standard,
+        kind,
+        message: format!("Copper {feature} width {} on {} is below the {} rule", mm(measured), layer.name, mm(limit)),
+        at,
+        items,
+        clearance: None,
+        nets: Vec::new(),
+        measure: Some(measure),
+    }
 }
 
-async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option<i64>, sliver: Option<i64>, layer: &str, found: &mut CopperPass<'_>) {
+async fn inspect_island(
+    island: &Regions,
+    members: &[MemberRegion],
+    conn: Option<i64>,
+    sliver: Option<i64>,
+    layer: &Layer,
+    found: &mut CopperPass<'_>,
+) {
     let mut markers = Vec::new();
     let mut reported_regions = Vec::new();
     let mut conn_primary_empty = false;
@@ -417,7 +453,7 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                 }
                 if let Some((width, at)) = measure_neck(island, opened, &result.opened_islands, candidate, members, limit).await {
                     let pt = [at.x_nm as f64, at.y_nm as f64];
-                    if is_duplicate_neck(candidate, pt, &markers, &reported_regions).await {
+                    if is_duplicate_neck(Some(candidate), pt, &markers, &reported_regions).await {
                         if !is_large_diff {
                             reported_regions.push(candidate.clone());
                         }
@@ -432,21 +468,17 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                         reported_regions.push(candidate.clone());
                     }
                     let items = attribute_items(candidate, members).await;
-                    publish(
-                        found,
-                        Violation {
-                            origin: Origin::Standard,
-                            kind: Kind::ConnectionWidth,
-                            message: width_message("connection", layer, width, limit),
-                            at,
-                            items,
-                            clearance: None,
-                            nets: Vec::new(),
-                            measure: Some(Measure::new(width, limit)),
-                        },
-                    )
-                    .await;
+                    publish(found, width_finding(Kind::ConnectionWidth, layer, width, limit, at, items)).await;
                 }
+            }
+            for (width, mid) in grazing_necks(island, &result, limit).await {
+                yield_unit().await;
+                if is_duplicate_neck(None, mid, &markers, &reported_regions).await {
+                    continue;
+                }
+                markers.push(mid);
+                let items = items_at(mid, members).await;
+                publish(found, width_finding(Kind::ConnectionWidth, layer, width, limit, point_round(mid), items)).await;
             }
         }
         if !recover_contacts && sliver == Some(limit) {
@@ -459,20 +491,7 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                 }
                 if let Some((width, at)) = measure_sliver(island, target, (!isolated).then_some(opened), limit).await {
                     let items = attribute_items(target, members).await;
-                    publish(
-                        found,
-                        Violation {
-                            origin: Origin::Standard,
-                            kind: Kind::CopperSliver,
-                            message: width_message("sliver", layer, width, limit),
-                            at,
-                            items,
-                            clearance: None,
-                            nets: Vec::new(),
-                            measure: Some(Measure::new(width, limit)),
-                        },
-                    )
-                    .await;
+                    publish(found, width_finding(Kind::CopperSliver, layer, width, limit, at, items)).await;
                 }
             }
         }
@@ -510,26 +529,13 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                     let candidate = &d.component;
                     if let Some((width, at)) = measure_neck(island, opened, &result.opened_islands, candidate, members, limit).await {
                         let pt = [at.x_nm as f64, at.y_nm as f64];
-                        if is_duplicate_neck(candidate, pt, &markers, &reported_regions).await {
+                        if is_duplicate_neck(Some(candidate), pt, &markers, &reported_regions).await {
                             continue;
                         }
                         markers.push(pt);
                         reported_regions.push(candidate.clone());
                         let items = attribute_items(candidate, members).await;
-                        publish(
-                            found,
-                            Violation {
-                                origin: Origin::Standard,
-                                kind: Kind::ConnectionWidth,
-                                message: width_message("connection", layer, width, limit),
-                                at,
-                                items,
-                                clearance: None,
-                                nets: Vec::new(),
-                                measure: Some(Measure::new(width, limit)),
-                            },
-                        )
-                        .await;
+                        publish(found, width_finding(Kind::ConnectionWidth, layer, width, limit, at, items)).await;
                     }
                 }
                 while result.diff.pop().is_some() {
@@ -560,10 +566,90 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
     }
 }
 
-async fn is_duplicate_neck(candidate: &Regions, at: [f64; 2], markers: &[[f64; 2]], reported_regions: &[Regions]) -> bool {
+/// Two rounded bodies can each survive opening intact even though a disk of
+/// the rule diameter cannot pass between them. At a grazing join, both ends of
+/// the throat are vertices of the original boundary reached by the same two
+/// regrown cores. Test that reach as distance to the cores, without another
+/// Boolean or measuring the thickness of their overlap instead of the throat.
+async fn grazing_necks(island: &Regions, result: &OpenedIsland, limit: i64) -> Vec<(f64, [f64; 2])> {
+    let mut necks = Vec::new();
+    if result.core.region_count() < 2 {
+        return necks;
+    }
+    yield_unit().await;
+    let Ok(boundaries) = island.boundaries() else { return necks };
+    let mut cores = Vec::new();
+    for core in result.core.islands() {
+        yield_unit().await;
+        if let Some(bounds) = core.bounds_nm() {
+            cores.push((core, bounds));
+        }
+    }
+    let reach = result.radius + WIDTH_TOL_NM;
+    let mut contacts = BTreeMap::<(usize, usize), Vec<[f64; 2]>>::new();
+    for boundary in &boundaries {
+        yield_unit().await;
+        for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
+            yield_unit().await;
+            for edge in GeomEdge::from_boundary_loop(edges) {
+                yield_unit().await;
+                let vertex = edge.start();
+                let mut touching = Vec::new();
+                for (i, (core, bounds)) in cores.iter().enumerate() {
+                    yield_unit().await;
+                    if !point_in_bounds(vertex, *bounds, reach) || !core.signed_point_margin_nm(vertex).ok().flatten().is_some_and(|d| d <= reach) {
+                        continue;
+                    }
+                    for &j in &touching {
+                        yield_unit().await;
+                        contacts.entry((j, i)).or_default().push(vertex);
+                    }
+                    touching.push(i);
+                }
+            }
+        }
+    }
+    release_boundaries(boundaries).await;
+    while let Some(((left, right), vertices)) = contacts.pop_first() {
+        yield_unit().await;
+        for (i, &a) in vertices.iter().enumerate() {
+            yield_unit().await;
+            for &b in &vertices[i + 1..] {
+                yield_unit().await;
+                let width = dist(a, b);
+                if width <= WIDTH_TOL_NM || width + WIDTH_TOL_NM >= limit as f64 {
+                    continue;
+                }
+                let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+                // Reject chords through air, across corners, or between unrelated
+                // contacts of the same pair. The diameter disk must fit in copper
+                // and the midpoint must lie in both regrown bodies.
+                if !island.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| -m + WIDTH_TOL_NM >= width * 0.5) {
+                    continue;
+                }
+                yield_unit().await;
+                if !cores[left].0.signed_point_margin_nm(mid).ok().flatten().is_some_and(|d| d <= reach) {
+                    continue;
+                }
+                yield_unit().await;
+                if cores[right].0.signed_point_margin_nm(mid).ok().flatten().is_some_and(|d| d <= reach) {
+                    necks.push((width, mid));
+                }
+            }
+        }
+    }
+    while cores.pop().is_some() {
+        yield_unit().await;
+    }
+    necks
+}
+
+async fn is_duplicate_neck(candidate: Option<&Regions>, at: [f64; 2], markers: &[[f64; 2]], reported_regions: &[Regions]) -> bool {
     for &marker in markers {
         yield_unit().await;
-        if dist(marker, at) <= CONTACT_TOL_NM || candidate.signed_point_margin_nm(marker).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM) {
+        if dist(marker, at) <= CONTACT_TOL_NM
+            || candidate.and_then(|c| c.signed_point_margin_nm(marker).ok().flatten()).is_some_and(|m| m <= CONTACT_TOL_NM)
+        {
             return true;
         }
     }
@@ -581,7 +667,7 @@ struct StraightNeckContext<'a> {
     members: &'a [MemberRegion],
     limit: i64,
     min_width: f64,
-    layer: &'a str,
+    layer: &'a Layer,
     reported_regions: &'a [Regions],
 }
 
@@ -668,33 +754,9 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
         for &(c, d) in &lines[i + 1..] {
             yield_unit().await;
             let Some((width, mid)) = straight_throat(ctx, &boundaries, &shoulder_centers, (a, b), (c, d), markers).await else { continue };
-            let mut names = BTreeSet::new();
-            for member in ctx.members {
-                yield_unit().await;
-                if member.region.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| m <= ATTRIBUTION_GAP_NM) {
-                    names.insert(member.name.clone());
-                }
-            }
-            let mut items = Vec::new();
-            while let Some(name) = names.pop_first() {
-                yield_unit().await;
-                items.push(name);
-            }
+            let items = items_at(mid, ctx.members).await;
             markers.push(mid);
-            publish(
-                found,
-                Violation {
-                    origin: Origin::Standard,
-                    kind: Kind::ConnectionWidth,
-                    message: width_message("connection", ctx.layer, width, ctx.limit),
-                    at: point_round(mid),
-                    items,
-                    clearance: None,
-                    nets: Vec::new(),
-                    measure: Some(Measure::new(width, ctx.limit)),
-                },
-            )
-            .await;
+            publish(found, width_finding(Kind::ConnectionWidth, ctx.layer, width, ctx.limit, point_round(mid), items)).await;
         }
     }
     while shoulder_centers.pop().is_some() {
@@ -1417,19 +1479,20 @@ async fn open_and_diff(island: &Regions, radius: i64, retries: i64) -> Option<Op
         yield_unit().await;
         let Ok(core) = island.offset_line_arc(-r) else { continue };
         if core.is_empty() {
-            opened = Some(core);
+            opened = Some((core, r, Regions::default()));
             break;
         }
         yield_unit().await;
         let Ok(grown) = core.offset_line_arc(r) else { continue };
         yield_unit().await;
         let Ok(clipped) = grown.boolean(island, Operation::Intersection) else { continue };
-        opened = Some(clipped);
+        opened = Some((core, r, clipped));
         break;
     }
-    let opened = opened?;
+    let (core, radius, opened) = opened?;
+    let radius = radius as f64;
     if opened.is_empty() {
-        return Some(OpenedIsland { opened, opened_islands: Vec::new(), diff: Vec::new() });
+        return Some(OpenedIsland { core, radius, opened, opened_islands: Vec::new(), diff: Vec::new() });
     }
     yield_unit().await;
     let diff_region = island.boolean(&opened, Operation::Difference).ok()?;
@@ -1445,7 +1508,7 @@ async fn open_and_diff(island: &Regions, radius: i64, retries: i64) -> Option<Op
         diff.push(DiffCandidate { component });
         yield_unit().await;
     }
-    Some(OpenedIsland { opened, opened_islands, diff })
+    Some(OpenedIsland { core, radius, opened, opened_islands, diff })
 }
 
 /// Directed boundary segment in nanometres (line or circular arc).
@@ -3214,6 +3277,23 @@ fn segments_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> Opt
     } else {
         None
     }
+}
+
+/// Items covering a throat that has no removed region to attribute.
+async fn items_at(mid: [f64; 2], members: &[MemberRegion]) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for member in members {
+        yield_unit().await;
+        if member.region.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| m <= ATTRIBUTION_GAP_NM) {
+            names.insert(member.name.clone());
+        }
+    }
+    let mut items = Vec::new();
+    while let Some(name) = names.pop_first() {
+        yield_unit().await;
+        items.push(name);
+    }
+    items
 }
 
 /// Collect the deterministic sorted list of board object names whose copper meets `feature`.

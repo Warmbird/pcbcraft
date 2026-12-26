@@ -584,6 +584,7 @@ impl Findings {
     /// at or past the end lists nothing and has no next page. A page that names a fingerprint
     /// is marked stale when this check's fingerprint differs.
     fn finish(self, view: BoardView<'_>, effective: super::rules::Effective, class_rules: Option<super::class_rules::Context>) -> Report {
+        debug_assert!(self.listed.len() + self.copper.len() <= self.page.retained());
         let Page { offset, after, limit, fingerprint: requested } = self.page;
         let (offset, skip) = if after.is_some() { (self.before, 0) } else { (offset, offset) };
         let listed: Vec<_> = Self::merge_copper(self.listed, self.copper).skip(skip).take(limit).collect();
@@ -1143,8 +1144,9 @@ impl BoardView<'_> {
         let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
         while !parallel.step(self, &geometry, 4096, &mut found) {}
         // Match CheckJob discovery order: the cursor's last tie-breaker is the discovery index.
-        copper_features::check(self, effective.copper_features, &geometry, fill.as_deref(), &mut found);
         self.decoupling_violations().into_iter().for_each(|finding| found.push(finding));
+        // Publish copper last: its resumable collector evicts from both sorted tails.
+        copper_features::check(self, effective.copper_features, &geometry, fill.as_deref(), &mut found);
 
         (found.finish(self, effective, class_rules), connectivity)
     }
