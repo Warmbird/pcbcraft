@@ -7,6 +7,34 @@ fn init_fixture(git: &Fetch<'_>, command: &mut Command) -> Result<(), String> {
     Ok(())
 }
 
+fn commit_index(git: &Fetch<'_>, reference: &str) -> Result<(), String> {
+    let bytes = git.run(&["write-tree"], 128)?;
+    let tree = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?.trim();
+    let author = "Fixture <fixture@example.invalid> 1700000000 +0000";
+    let commit = format!("tree {tree}\nauthor {author}\ncommitter {author}\n\nRoot fixture\n");
+    fs::write(git.root.join("commit.txt"), commit).map_err(|e| e.to_string())?;
+    let bytes = git.run(&["hash-object", "-w", "-t", "commit", "commit.txt"], 128)?;
+    git.run(&["update-ref", reference, String::from_utf8_lossy(&bytes).trim()], 1024)?;
+    Ok(())
+}
+
+// Fault in the Git and manifest reader code before measuring the cost of the item documents.
+// Use a separate repository so even a preview that reads every blob cannot warm up on the large set.
+#[cfg(target_os = "linux")]
+fn preview_manifest_only() -> Result<(), String> {
+    let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let cancel = AtomicBool::new(false);
+    let git = Fetch { root: root.path(), cancel: &cancel, start: Instant::now() };
+    init_fixture(&git, &mut Command::new("git"))?;
+    let manifest = include_str!("../../../../../../examples/native-parts/library.json");
+    fs::write(root.path().join("library.json"), manifest).map_err(|e| e.to_string())?;
+    git.run(&["add", "-f", "library.json"], 1024)?;
+    commit_index(&git, "refs/heads/production")?;
+    let selection = Selection { origin: root.path().to_str().ok_or("path")?.into(), reference: String::new(), folder: String::new() };
+    assert_eq!(discover(&selection, &cancel)?.libraries.len(), 1);
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn peak_kib() -> Result<usize, String> {
     fs::read_to_string("/proc/self/status")
@@ -38,12 +66,7 @@ fn discovery_targets_root_after_manifest_count_or_byte_overflow() -> Result<(), 
             write(&format!("{folder}/library.json"), &unrelated)?;
         }
         git.run(&["add", "-f", "archive", "library.json", "symbols"], 1024)?;
-        let bytes = git.run(&["write-tree"], 128)?;
-        let tree = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?.trim();
-        let author = "Fixture <fixture@example.invalid> 1700000000 +0000";
-        write("commit.txt", &format!("tree {tree}\nauthor {author}\ncommitter {author}\n\nRoot fixture\n"))?;
-        let bytes = git.run(&["hash-object", "-w", "-t", "commit", "commit.txt"], 128)?;
-        git.run(&["update-ref", &selection.reference, String::from_utf8_lossy(&bytes).trim()], 1024)?;
+        commit_index(&git, &selection.reference)?;
         selection.folder.clear();
         assert!(discover(&selection, &cancel).unwrap_err().contains(expected));
         selection.folder = ".".into();
@@ -62,6 +85,7 @@ fn discovery_large_library_preview_peak_and_revision_choices() -> Result<(), Str
     #[cfg(target_os = "linux")]
     if let Some(origin) = std::env::var_os("PCBCRAFT_PREVIEW_PEAK_FIXTURE") {
         let selection = Selection { origin: origin.into_string().map_err(|_| "path")?, reference: String::new(), folder: String::new() };
+        preview_manifest_only()?;
         let before = peak_kib()?;
         let result = discover(&selection, &AtomicBool::new(false))?;
         let after = peak_kib()?;
