@@ -227,11 +227,8 @@ fn duplicated_circuit_joining_existing_nets_is_accepted_like_schematic_paste() {
     crate::assert_same_content(&before, &s.snapshot().unwrap());
 }
 
-/// Pasting a duplicated circuit that merges differential pair member nets on an accepted board
-/// reconciles once across preview and apply, keeping original member UUIDs, flagging review,
-/// retaining a valid records proof for follow-up pair edits, and round-tripping Undo/Redo.
-#[test]
-fn duplicated_circuit_joining_pair_nets_flags_review_in_preview_and_apply() {
+/// Put two persistent nets under the endpoints of the duplicated circuit's internal wire.
+fn merge_fixture() -> (Session, String, Uuid, Uuid) {
     let mut s = fixture();
     let text = BoardFragment::capture(s.project().unwrap(), &all(&s), false).unwrap().to_text().unwrap();
     s.apply(PASTE, &paste_params(&s, &text)).unwrap();
@@ -261,6 +258,15 @@ fn duplicated_circuit_joining_pair_nets_flags_review_in_preview_and_apply() {
             .id
     };
     let (net_a, net_b) = (record_for(s.project().unwrap(), label_ids[0]), record_for(s.project().unwrap(), label_ids[1]));
+    (s, text, net_a, net_b)
+}
+
+/// Pasting a duplicated circuit that merges differential pair member nets on an accepted board
+/// reconciles once per preview or apply, keeping original member UUIDs, flagging review,
+/// retaining a valid records proof for follow-up pair edits, and round-tripping Undo/Redo.
+#[test]
+fn duplicated_circuit_joining_pair_nets_flags_review_in_preview_and_apply() {
+    let (mut s, text, net_a, net_b) = merge_fixture();
     let pair_id = crate::nets::new_pair_id().unwrap();
     s.apply(crate::nets::CREATE_PAIR, &json!({"pair":pair_id,"name":"AB","positive":net_a,"negative":net_b,"expected_revision":s.revision()}))
         .unwrap();
@@ -331,36 +337,7 @@ fn duplicated_circuit_joining_pair_nets_flags_review_in_preview_and_apply() {
 /// vias on the retired net, across preview and apply, and Undo restores the earlier project.
 #[test]
 fn duplicated_circuit_joining_nets_retargets_unlocked_pasted_vias_and_keeps_locked() {
-    let mut s = fixture();
-    let probe = BoardFragment::capture(s.project().unwrap(), &all(&s), false).unwrap().to_text().unwrap();
-    s.apply(PASTE, &paste_params(&s, &probe)).unwrap();
-    let copies = &s.project().unwrap().symbols()[2..];
-    let (a, b) = (copies[0].pins()[1], copies[1].pins()[0]);
-    s.apply("edit.undo", &Value::Null).unwrap();
-
-    let mut label_ids = Vec::new();
-    for (name, at) in [("A", a), ("B", b)] {
-        s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}))
-            .unwrap();
-        let (label_id, object_id) = {
-            let label = s.project().unwrap().net_labels().last().unwrap();
-            (label.id, label.object_id())
-        };
-        label_ids.push(label_id);
-        s.apply(crate::nets::PROMOTE, &json!({"anchor":{"net_label":object_id},"expected_revision":s.revision()})).unwrap();
-    }
-    let record_for = |project: &Project, label: u64| {
-        project
-            .net_registry
-            .records
-            .iter()
-            .find(|r| {
-                matches!(r.state, crate::nets::State::Active {}) && r.primary.kind == crate::nets::AnchorKind::Label && r.primary.object == label
-            })
-            .unwrap()
-            .id
-    };
-    let (net_a, net_b) = (record_for(s.project().unwrap(), label_ids[0]), record_for(s.project().unwrap(), label_ids[1]));
+    let (mut s, _, net_a, net_b) = merge_fixture();
     let review = s.execute(crate::PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap();
     if let Some(token) = review["board_update_preview"]["plan_token"].as_str() {
         s.apply(crate::APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":s.revision()})).unwrap();
@@ -374,7 +351,8 @@ fn duplicated_circuit_joining_nets_retargets_unlocked_pasted_vias_and_keeps_lock
     s.apply(crate::ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":5_000_000},"target":target_a,"expected_revision":s.revision()})).unwrap();
     let unlocked_via = s.project().unwrap().board.vias.last().unwrap().id;
     s.apply(crate::ADD_VIA, &json!({"at":{"x_nm":5_000_000,"y_nm":5_000_000},"target":target_a,"expected_revision":s.revision()})).unwrap();
-    let locked_via = s.project().unwrap().board.vias.last().unwrap().id;
+    // Via storage is sorted by UUID, not insertion order.
+    let locked_via = s.project().unwrap().board.vias.iter().find(|via| via.id != unlocked_via).unwrap().id;
     s.apply(crate::SET_COPPER_LOCKED, &json!({"board":board,"vias":[locked_via],"locked":true,"expected_revision":s.revision()})).unwrap();
 
     let before = s.snapshot().unwrap();
@@ -397,12 +375,13 @@ fn duplicated_circuit_joining_nets_retargets_unlocked_pasted_vias_and_keeps_lock
         assert_eq!(merged, successor(net_b));
         assert!(![net_a, net_b].contains(&merged));
         assert_eq!(project.board.vias.len(), 4);
-        let pasted_unlocked = project.board.vias.iter().find(|v| !v.locked && v.id != unlocked_via).unwrap();
-        let pasted_locked = project.board.vias.iter().find(|v| v.locked && v.id != locked_via).unwrap();
-        assert_eq!(pasted_unlocked.net_assignment.unwrap().net, merged);
-        assert_eq!(project.inactive_net_detail(pasted_unlocked.net_assignment.unwrap().net), "active");
-        assert_eq!(pasted_locked.net_assignment.unwrap().net, net_a);
-        assert!(project.inactive_net_detail(pasted_locked.net_assignment.unwrap().net).starts_with("retired:"));
+        let mut pasted = project.board.vias.iter().filter(|v| ![unlocked_via, locked_via].contains(&v.id));
+        let unlocked = pasted.clone().find(|v| !v.locked).unwrap();
+        let locked = pasted.find(|v| v.locked).unwrap();
+        assert_eq!(unlocked.net_assignment.unwrap().net, merged);
+        assert_eq!(project.inactive_net_detail(merged), "active");
+        assert_eq!(locked.net_assignment.unwrap().net, net_a);
+        assert!(project.inactive_net_detail(net_a).starts_with("retired:"));
     };
 
     let preview = fragment.preview(&before, s.next_object_id().unwrap(), &options).unwrap();
@@ -418,6 +397,8 @@ fn duplicated_circuit_joining_nets_retargets_unlocked_pasted_vias_and_keeps_lock
 
     s.apply("edit.undo", &Value::Null).unwrap();
     crate::assert_same_content(&before, &s.snapshot().unwrap());
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after_docs);
 }
 
 /// Unknown targets/identities, stale revisions, reuse of placed objects and reference conflicts

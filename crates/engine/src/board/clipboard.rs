@@ -1089,7 +1089,9 @@ impl BoardFragment {
         if !self.arcs.is_empty() {
             Arc::make_mut(&mut next.board).arcs.sort_by_key(|a| a.id);
         }
-        if nets_reconciled {
+        // Reconciliation ran before the copies existed. Follow the same lineage for their
+        // assignments before checking copper, without reconciling the schematic twice.
+        if nets_reconciled && self.vias.iter().any(|via| !via.locked && via.net_assignment.is_some()) {
             next.follow_retired_nets(&destination.net_registry);
         }
         let mut tracks = next.board.tracks.clone();
