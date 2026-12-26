@@ -628,6 +628,11 @@ impl<'a> BoardView<'a> {
         if let Some(Ok(fill)) = self.filled_zones() {
             return Ok(fill.copper.clone());
         }
+        self.copper_without_zones()
+    }
+
+    /// Direct contacts only, without observing a fill slot that may have changed since capture.
+    pub(super) fn copper_without_zones(self) -> Result<Copper, String> {
         let lands = lands(self);
         lands.iter().try_for_each(Land::validate_material)?;
         let items = CopperItems { lands: &lands, tracks: self.tracks(), vias: self.vias(), arcs: self.arc_tracks() };

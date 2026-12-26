@@ -3,6 +3,7 @@ use super::{BoardView, Figure, Quantity, Row};
 use crate::board::{
     class_rules::NetRules,
     definition::{FootprintDefinition, GraphicPurpose},
+    fill::Fill,
     setup::via_types::{Kind, kind_for_indices},
     test_points::{Flags, Sides},
     track::copper_stack,
@@ -208,12 +209,12 @@ fn via_pairs(view: BoardView<'_>) -> Result<Vec<ViaPair>, String> {
 }
 
 /// Match DRC's empty-board exception, and never turn an unavailable ratsnest into zero opens.
-fn unrouted(view: BoardView<'_>) -> Result<Vec<Unrouted>, String> {
+fn unrouted(view: BoardView<'_>, fill: Option<&Fill>) -> Result<Vec<Unrouted>, String> {
     let project = view.project();
     if project.board.footprints().is_empty() {
         return Ok(Vec::new());
     }
-    let lines = view.ratsnest()?.lines;
+    let lines = view.ratsnest_for_check(fill)?.lines;
     if lines.is_empty() {
         return Ok(Vec::new());
     }
@@ -263,13 +264,13 @@ fn unrouted(view: BoardView<'_>) -> Result<Vec<Unrouted>, String> {
 }
 
 impl Layout {
-    pub(super) fn derive(view: BoardView<'_>, board: &Figure<f64>, connectivity: Result<(), String>) -> Self {
+    pub(super) fn derive(view: BoardView<'_>, board: &Figure<f64>, connectivity: Result<Option<&Fill>, String>) -> Self {
         let [front_density, back_density] = densities(view, board);
         Self {
             front_density,
             back_density,
             vias_by_span: Figure::from_result(via_pairs(view).map(Some)),
-            unrouted_by_class: Figure::from_result(connectivity.and_then(|()| unrouted(view)).map(Some)),
+            unrouted_by_class: Figure::from_result(connectivity.and_then(|fill| unrouted(view, fill)).map(Some)),
         }
     }
 

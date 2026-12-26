@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    board::{definition, drc::Kind, rules, track::copper_stack},
+    board::{definition, drc::Kind, fill, rules, track::copper_stack, zones},
     net_classes,
     nets::{Anchor, AnchorKind, ClassTarget},
     persistence::encode_documents,
@@ -113,7 +113,7 @@ fn both_sides_layer_pairs_and_power_open_match_the_design_check() {
     let target = board.target;
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let revision = s.revision();
-    let captured = Captured::derive(s.statistics_source(target).unwrap()).unwrap();
+    let captured = s.statistics_source(target).unwrap().derive().unwrap();
     assert_eq!(captured.statistics, report);
     for format in FORMATS {
         let file = captured.file(&s, format).unwrap();
@@ -136,6 +136,113 @@ fn both_sides_layer_pairs_and_power_open_match_the_design_check() {
     assert_eq!(view(&s).vias().iter().filter(|v| v.test_points.fabrication.is_some()).count(), 0);
     s.apply("edit.redo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// Compare actual pads, net and terminals, not just the number of findings. The solid-pour
+/// fixture has no class overlap, so each edge should consume exactly one DRC finding.
+fn check_pour_edges(s: &Session, stats: &Statistics) -> usize {
+    let board = view(s);
+    let check = board.check_design(board.effective_rules().values);
+    let mut opens: Vec<_> = check.violations.iter().filter(|v| v.kind == Kind::Unconnected).collect();
+    let count = opens.len();
+    for group in stats.layout.unrouted_by_class.value.as_ref().unwrap() {
+        assert_eq!(group.count, group.connections.len());
+        for connection in &group.connections {
+            let index = opens.iter().position(|v| v.items == connection.pads).unwrap();
+            let finding = opens.swap_remove(index);
+            let mut terminals = connection.terminals.clone();
+            terminals.sort();
+            assert_eq!(finding.nets[0].terminals, terminals);
+            assert_eq!(finding.nets[0].net, connection.net);
+        }
+    }
+    assert!(opens.is_empty());
+    count
+}
+
+#[test]
+fn cold_command_and_dialog_match_design_check_and_warm_files() {
+    for command_first in [true, false] {
+        let mut s = fill::tests::fixture(zones::Connection::Solid, 0);
+        let target = view(&s).target;
+        let revision = s.revision();
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let unfilled = view(&s).ratsnest().unwrap().lines.len();
+        let mut input = s.statistics_source(target).unwrap();
+        assert!(view(&s).filled_zones().is_none(), "capture must not calculate a pour");
+        let command = |s: &mut Session| s.execute(STATISTICS, &json!({"format":"json"})).unwrap();
+        let (first, captured) = if command_first {
+            (command(&mut s), input.derive().unwrap())
+        } else {
+            let captured = input.derive().unwrap();
+            (command(&mut s), captured)
+        };
+        let files = FORMATS.map(|format| captured.file(&s, format).unwrap());
+        assert!(view(&s).filled_zones().unwrap().is_ok());
+        assert!(check_pour_edges(&s, &captured.statistics) < unfilled);
+        let warm = s.statistics_source(target).unwrap().derive().unwrap();
+        assert_eq!(captured.statistics, warm.statistics);
+        assert_eq!(command(&mut s), first);
+        for (format, file) in FORMATS.into_iter().zip(files) {
+            assert_eq!(warm.file(&s, format).unwrap(), file);
+            assert_eq!(s.statistics_file(target, format).unwrap(), file);
+            let params = json!({"format":format});
+            let reply = s.execute(STATISTICS, &params).unwrap();
+            assert_eq!(reply["file"]["contents"], file.1);
+            assert_eq!(s.statistics_job(&params).unwrap().reply().unwrap(), reply);
+        }
+        assert_eq!(s.revision(), revision);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+        s.unfill_zones(&json!({})).unwrap();
+        assert!(captured.file(&s, "csv").is_err());
+    }
+}
+
+#[test]
+fn removed_and_failed_pours_do_not_connect_pads_or_restart_filling() {
+    for removed in [true, false] {
+        let s = fill::tests::fixture(zones::Connection::Solid, 0);
+        let target = view(&s).target;
+        let unfilled = view(&s).ratsnest().unwrap().lines.len();
+        if removed {
+            s.unfill_zones(&json!({})).unwrap();
+        } else {
+            let job = s.prepare_zone_fill(target, false).unwrap();
+            assert!(s.fail_zone_fill(job.source(), "Fill worker failed".into()));
+        }
+        let mut input = s.statistics_source(target).unwrap();
+        assert!(input.browser_request().is_none());
+        let report = input.derive().unwrap();
+        assert_eq!(report.statistics, s.board_statistics(target).unwrap());
+        assert_eq!(check_pour_edges(&s, &report.statistics), unfilled);
+        if removed {
+            assert!(!view(&s).zone_fill_enabled());
+            assert!(view(&s).filled_zones().is_none());
+        } else {
+            assert_eq!(view(&s).filled_zones().unwrap().unwrap_err(), "Fill worker failed");
+        }
+    }
+}
+
+#[test]
+fn browser_statistics_uses_the_isolated_pour_and_rejects_a_replaced_slot() {
+    let s = fill::tests::fixture(zones::Connection::Solid, 0);
+    let target = view(&s).target;
+    let unfilled = view(&s).ratsnest().unwrap().lines.len();
+    let mut input = s.statistics_source(target).unwrap();
+    let request = input.browser_request().unwrap().unwrap();
+    let response = fill::worker::execute(&request);
+    input.browser_response(&response).unwrap();
+    let report = input.derive().unwrap();
+    assert!(check_pour_edges(&s, &report.statistics) < unfilled);
+    assert_eq!(report.statistics, s.board_statistics(target).unwrap());
+    s.prepare_zone_fill(target, true).unwrap();
+    assert!(report.file(&s, "json").is_err());
+    let mut obsolete = s.statistics_source(target).unwrap();
+    obsolete.browser_request().unwrap().unwrap();
+    s.prepare_zone_fill(target, true).unwrap();
+    assert!(obsolete.browser_response(&response).is_err());
+    assert!(view(&s).filled_zones().is_none());
 }
 
 #[test]

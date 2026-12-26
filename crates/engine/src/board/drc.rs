@@ -1084,7 +1084,7 @@ impl BoardView<'_> {
             }
         }
 
-        let ratsnest = self.ratsnest();
+        let ratsnest = self.ratsnest_for_check(fill.as_deref());
         let connectivity = ratsnest.as_ref().ok().map(|result| ConnectivityCounts { airwires: result.lines.len(), missing: result.missing.len() });
         push_unrouted(self, ratsnest, &mut found);
 

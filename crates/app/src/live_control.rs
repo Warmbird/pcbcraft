@@ -17,7 +17,7 @@ use pcbcraft_engine::{
     board::{
         drc,
         matching_groups::{self, MatchingGroupEditJob, PreparedMatchingGroupEdit},
-        model_states, reference_check,
+        model_states, reference_check, statistics,
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
         work::{Progress, Source},
     },
@@ -449,6 +449,7 @@ enum CheckKind {
     Design,
     Reference,
     Models,
+    Statistics,
 }
 
 impl CheckKind {
@@ -461,6 +462,7 @@ impl CheckKind {
             pcbcraft_engine::CHECK_DESIGN => Some(Self::Design),
             reference_check::CHECK => Some(Self::Reference),
             model_states::INSPECT_MODEL_STATES => Some(Self::Models),
+            statistics::STATISTICS => Some(Self::Statistics),
             _ => None,
         }
     }
@@ -471,6 +473,7 @@ impl CheckKind {
             Self::Design => pcbcraft_engine::CHECK_DESIGN,
             Self::Reference => reference_check::CHECK,
             Self::Models => model_states::INSPECT_MODEL_STATES,
+            Self::Statistics => statistics::STATISTICS,
         }
     }
 
@@ -480,6 +483,7 @@ impl CheckKind {
             Self::Design => "Design check",
             Self::Reference => "Reference copper check",
             Self::Models => "Model state check",
+            Self::Statistics => "Board statistics",
         }
     }
 
@@ -492,6 +496,7 @@ impl CheckKind {
             }
             Self::Reference => session.reference_check_job(params).map(|job| RemoteCheckJob::Reference(Box::new(job))),
             Self::Models => session.model_states_job(params).map(|job| RemoteCheckJob::Models(Box::new(job))),
+            Self::Statistics => session.statistics_job(params).map(|input| RemoteCheckJob::Statistics(Box::new(input), None)),
         }
     }
 }
@@ -721,12 +726,14 @@ enum RemoteCheckJob {
     Design(Box<drc::CheckJob>),
     Reference(Box<reference_check::Job>),
     Models(Box<model_states::Job>),
+    Statistics(Box<statistics::Input>, Option<Result<Value, String>>),
 }
 
 enum RemoteCheckReport {
     Design(Box<drc::Report>),
     Reference(reference_check::Report),
     Models(model_states::Report),
+    Statistics(Value),
 }
 
 impl RemoteCheckReport {
@@ -736,6 +743,7 @@ impl RemoteCheckReport {
             Self::Design(report) => json!({"revision":source.revision(),"design_check":report.as_ref()}),
             Self::Reference(report) => report.reply(source),
             Self::Models(report) => report.reply(source),
+            Self::Statistics(reply) => reply,
         }
     }
 }
@@ -744,12 +752,13 @@ impl Work for RemoteCheckJob {
     type Output = RemoteCheckReport;
     type Source = Source;
 
-    /// Both job types make the shared snapshot authority available to the queue.
+    /// Make the shared snapshot authority available to the queue.
     fn source(&self) -> &Source {
         match self {
             Self::Design(job) => Work::source(job.as_ref()),
             Self::Reference(job) => Work::source(job.as_ref()),
             Self::Models(job) => Work::source(job.as_ref()),
+            Self::Statistics(input, _) => input.source(),
         }
     }
 
@@ -759,6 +768,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::progress(job.as_ref()),
             Self::Reference(job) => Work::progress(job.as_ref()),
             Self::Models(job) => Work::progress(job.as_ref()),
+            Self::Statistics(_, result) => Progress { stage: "Calculating board statistics", completed: usize::from(result.is_some()), total: 1 },
         }
     }
 
@@ -768,6 +778,10 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::step(job.as_mut(), budget),
             Self::Reference(job) => Work::step(job.as_mut(), budget),
             Self::Models(job) => Work::step(job.as_mut(), budget),
+            Self::Statistics(input, result) => {
+                *result = Some(input.reply().map_err(|error| error.to_string()));
+                true
+            }
         }
     }
 
@@ -777,6 +791,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::take_output(job.as_mut()).map(|report| report.map(|report| RemoteCheckReport::Design(Box::new(report)))),
             Self::Reference(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Reference)),
             Self::Models(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Models)),
+            Self::Statistics(_, result) => result.take().transpose().map(|reply| reply.map(RemoteCheckReport::Statistics)),
         }
     }
 
@@ -786,6 +801,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::cancellation(job.as_ref()),
             Self::Reference(job) => Work::cancellation(job.as_ref()),
             Self::Models(job) => Work::cancellation(job.as_ref()),
+            Self::Statistics(input, _) => input.cancellation(),
         }
     }
 }
@@ -2864,6 +2880,23 @@ impl PcbApp {
 #[cfg(test)]
 mod checker_tests {
     use super::*;
+    #[test]
+    fn board_statistics_defers_and_returns_the_headless_files() {
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({"create_board":true})).unwrap();
+        let before = app.session.snapshot().unwrap();
+        for params in [json!({}), json!({"format":"csv"}), json!({"format":"json"})] {
+            let expected = app.session.execute(statistics::STATISTICS, &params).unwrap();
+            let body = json!({"method":"engine.execute","params":{"command":statistics::STATISTICS,"params":params}});
+            let (reply, _disconnect) = app.begin_test_live_request(&ctx, body);
+            assert!(app.remote_check.queue.busy());
+            app.poll_remote_check(&ctx);
+            assert_eq!(reply.try_recv().unwrap()["result"], expected);
+        }
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+    }
+
     /// Deferred MCP reports preserve the existing response shape and never block a later edit.
     /// Revoked endpoints, deadlines and changed snapshots produce errors rather than stale passes.
     #[test]
