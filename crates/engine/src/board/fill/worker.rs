@@ -31,6 +31,7 @@ struct WireFill {
     pads: Vec<((String, String), usize)>,
     tracks: BTreeMap<Uuid, usize>,
     vias: BTreeMap<Uuid, usize>,
+    via_nets: BTreeMap<Uuid, Uuid>,
     #[serde(default)]
     arcs: BTreeMap<Uuid, usize>,
     members: Vec<Vec<usize>>,
@@ -180,6 +181,7 @@ impl FillJob {
 fn same_material(a: &Fill, b: &Fill) -> bool {
     a.board == b.board
         && a.copper == b.copper
+        && a.via_nets == b.via_nets
         && a.members == b.members
         && a.problems == b.problems
         && a.zones.len() == b.zones.len()
@@ -258,6 +260,7 @@ fn encode_fill(fill: &Fill) -> Result<WireFill, String> {
         pads: fill.copper.pads.iter().map(|(key, value)| (key.clone(), *value)).collect(),
         tracks: fill.copper.tracks.clone(),
         vias: fill.copper.vias.clone(),
+        via_nets: fill.via_nets.clone(),
         arcs: fill.copper.arcs.clone(),
         members: fill.members.clone(),
     })
@@ -321,6 +324,7 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
     }
     if wire.tracks.keys().copied().collect::<BTreeSet<_>>() != view.tracks().iter().map(|track| track.id).collect()
         || wire.vias.keys().copied().collect::<BTreeSet<_>>() != view.vias().iter().map(|via| via.id).collect()
+        || wire.via_nets.keys().any(|id| !wire.vias.contains_key(id))
         || wire.arcs.keys().copied().collect::<BTreeSet<_>>() != view.arc_tracks().iter().map(|arc| arc.id).collect()
     {
         return Err("Invalid fill worker copper addresses.".into());
@@ -338,5 +342,13 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
     }
     // v1 carries canonical copper membership and direct contacts, not the retained-island
     // partition. Do not infer groups from zone IDs, contact emptiness or wire order.
-    Ok(Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members, island_components: Vec::new() })
+    Ok(Fill {
+        board: wire.board,
+        zones,
+        problems: wire.problems,
+        copper,
+        via_nets: wire.via_nets,
+        members: wire.members,
+        island_components: Vec::new(),
+    })
 }

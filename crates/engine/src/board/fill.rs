@@ -155,6 +155,9 @@ pub struct Fill {
     pub zones: Vec<ZoneFill>,
     pub problems: Vec<Problem>,
     pub copper: Copper,
+    /// The unambiguous persistent via nets used for this pass's cuts and contacts, before
+    /// merging through zones. A restored ring can give an automatic via a net on another layer.
+    pub(super) via_nets: BTreeMap<Uuid, Uuid>,
     pub(crate) members: Vec<Vec<usize>>,
     island_components: Vec<Vec<IslandComponent>>,
 }
@@ -957,10 +960,28 @@ fn compute_pass(
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
     let root = |node: usize| geometry.items[node].island;
     let objects = obstacles(view, &geometry)?;
-    let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members, island_components: Vec::new() };
+    let mut fill = Fill {
+        board: view.target,
+        zones: Vec::new(),
+        problems: Vec::new(),
+        copper,
+        via_nets: BTreeMap::new(),
+        members,
+        island_components: Vec::new(),
+    };
     if view.zones().is_empty() {
         join_contacts(&geometry.members, root, &mut fill, canceled)?;
         return Ok(Arc::new(fill));
+    }
+    // A via may have several diameter groups. They share one identity and one island net;
+    // node indices, in contrast, can change when the next pass projects different pad lands.
+    for obstacle in &objects {
+        if obstacle.object.kind == ObjectKind::Via
+            && let Some(net) = obstacle.net
+        {
+            let id = Uuid::parse_str(&obstacle.object.name).map_err(|_| "Invalid via identity in fill geometry.")?;
+            fill.via_nets.insert(id, net);
+        }
     }
     use super::footprint_rule_area::Restriction;
     let areas = super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?;
@@ -1095,7 +1116,15 @@ pub(super) fn preview_copper(view: BoardView<'_>, ready: &Fill) -> Result<Copper
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
     // Direct pad contacts need no persistent zone-net lookup on a zero-zone fill.
     let membership = if ready.zones.is_empty() { BTreeMap::new() } else { persistent_memberships(view)? };
-    let mut fill = Fill { board: view.target, zones: ready.zones.clone(), problems: Vec::new(), copper, members, island_components: Vec::new() };
+    let mut fill = Fill {
+        board: view.target,
+        zones: ready.zones.clone(),
+        problems: Vec::new(),
+        copper,
+        via_nets: BTreeMap::new(),
+        members,
+        island_components: Vec::new(),
+    };
     for zone in &mut fill.zones {
         for island in &mut zone.islands {
             island.contacts.clear();

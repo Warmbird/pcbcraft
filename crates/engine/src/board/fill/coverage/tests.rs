@@ -51,6 +51,7 @@ fn fill(zones: Vec<ZoneFill>, vias: &[Uuid]) -> Fill {
         zones,
         problems: Vec::new(),
         copper: Default::default(),
+        via_nets: Default::default(),
         members: (0..vias.len()).map(|index| vec![index]).collect(),
         island_components: Vec::new(),
     };

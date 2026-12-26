@@ -217,9 +217,10 @@ impl ViaPadStack {
         matches!(self.unconnected_inner, Some(ViaUnconnectedInner::None | ViaUnconnectedInner::Circle { .. }))
     }
 
-    /// Check that every authored copper selector resolves on `order` and at least one copper
-    /// layer retains a land (a via cannot omit copper on every layer).
-    pub fn valid_for_order(&self, order: &[Uuid]) -> bool {
+    /// Check selectors against the full board, but count only authored lands within the span.
+    /// Re-resolve the ends here too: native loads and proposed stackups may not have cached the
+    /// intermediate layers yet. A dynamic policy may still remove the last unused inner ring.
+    pub(super) fn valid_for_span(&self, order: &[Uuid], via: &super::track::Via) -> bool {
         if order.len() < 2 {
             return false;
         }
@@ -230,6 +231,13 @@ impl ViaPadStack {
             };
             if entry.feature == ViaLayerFeature::Omitted {
                 omitted.insert(layer);
+            }
+        }
+        if let Some(span) = &via.span {
+            match super::via_span::ViaSpan::between(span.start(), span.end(), order) {
+                Ok(Some(span)) => return span.layers().iter().any(|layer| !omitted.contains(layer)),
+                Ok(None) => {}
+                Err(_) => return false,
             }
         }
         omitted.len() < order.len()
@@ -514,7 +522,7 @@ fn present_openings<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
 }
 
 impl PadStack {
-    /// Whether this pad stack authors an `unconnected_lands` policy (requiring format 27 / board 101).
+    /// Whether this pad stack authors an `unconnected_lands` policy (requiring format 27 / board 102).
     pub fn has_unconnected_inner(&self) -> bool {
         self.unconnected_inner.is_some()
     }
@@ -1027,7 +1035,7 @@ pub(crate) fn validate_board(board: &super::Board) -> Result<(), String> {
         };
         for via in &board.vias {
             if let Some(stack) = &via.pad_stack
-                && (!stack.valid_for_via(via.diameter_nm, via.drill_nm) || !stack.valid_for_order(order))
+                && (!stack.valid_for_via(via.diameter_nm, via.drill_nm) || !stack.valid_for_span(order, via))
             {
                 return Err(format!("Via {} needs a compatible copper stackup", via.id));
             }
@@ -1058,7 +1066,7 @@ pub(super) fn validate_topology_change(board: &super::Board, before: &BoardSetup
     }
     for via in &board.vias {
         if let Some(stack) = &via.pad_stack
-            && (stack.copper.iter().any(|entry| entry.layer.resolve(&old) != entry.layer.resolve(&new)) || !stack.valid_for_order(&new))
+            && (stack.copper.iter().any(|entry| entry.layer.resolve(&old) != entry.layer.resolve(&new)) || !stack.valid_for_span(&new, via))
         {
             return Err(format!("The stackup change would move or remove a copper land on via {}", via.id));
         }

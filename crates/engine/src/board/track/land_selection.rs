@@ -55,6 +55,21 @@ fn resolve_pour(before: BoardView<'_>, after: BoardView<'_>, same_board: bool, f
     Ok((before_fill, after_fill))
 }
 
+/// A replacement can also set `unconnected_lands`. Compare the resolved candidates just as
+/// for a policy-only edit, including when the replacement changes the static land overrides.
+pub(super) fn protect_replacement(project: &Project, next: &Project, selected: &BTreeSet<Uuid>, authority: &Arc<()>) -> Result<(), CommandError> {
+    let target = project.board_target().ok_or_else(|| CommandError::InvalidParams("Open a board first".into()))?;
+    let before = project.board_view(target).ok_or_else(|| CommandError::InvalidParams("Board unavailable".into()))?;
+    let after = next.board_view(target).ok_or_else(|| CommandError::InvalidParams("Board unavailable".into()))?;
+    let (before_fill, after_fill) = resolve_pour(before, after, false, authority)?;
+    let _before = before.pin_inner_lands_with_fill(before_fill.as_deref());
+    let _after = after.pin_inner_lands_with_fill(after_fill.as_deref());
+    if via_edit_loses_contact(before, after, selected) {
+        return Err(CommandError::InvalidParams("The edit would disconnect existing copper".into()));
+    }
+    Ok(())
+}
+
 pub(super) fn edit(project: &Project, params: &Value, selected: &BTreeSet<Uuid>, fill_authority: &Arc<()>) -> Result<(Project, Value), CommandError> {
     let invalid = |message: &str| CommandError::InvalidParams(message.into());
     let target = project.board_target().ok_or_else(|| invalid("Open a board first"))?;

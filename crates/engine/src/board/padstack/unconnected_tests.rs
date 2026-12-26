@@ -1,6 +1,6 @@
 //! Dynamic per-inner-layer land resolution for unconnected inner layers on vias and through-hole
 //! pads: Done test, custom shapes, opposite-net clearance/DRC, arcs, filled zones, storage format
-//! gating (board/101, clipboard/19, footprint/27), and command/validation boundaries.
+//! gating (board/102, clipboard/19, footprint/27), and command/validation boundaries.
 
 use super::*;
 use crate::{
@@ -626,9 +626,9 @@ fn inner_layer_arc_track_and_filled_zone_connect_dynamically() {
 }
 
 /// Through-hole pad `unconnected_inner` (`none` and custom `shape`) via `pcb.set_pad_properties`,
-/// plus footprint format 26 round-trip and strict gating.
+/// plus footprint format 27 round-trip and strict gating.
 #[test]
-fn through_hole_pad_unconnected_inner_and_footprint_format_26() {
+fn through_hole_pad_unconnected_inner_and_footprint_format_27() {
     let mut session = super::tests::route_edit_fixture();
     let [front, inner1, inner2, back] = four_copper(&session);
 
@@ -750,10 +750,10 @@ fn through_hole_pad_unconnected_inner_and_footprint_format_26() {
     assert!(def.validate().unwrap_err().contains("pcbcraft-footprint/27"));
 }
 
-/// Board format 101 and clipboard format 19 lazy activation, byte-for-byte round-trip, downgrade
+/// Board format 102 and clipboard format 19 lazy activation, byte-for-byte round-trip, downgrade
 /// refusal, empty-upgrade refusal, and format revert when cleared.
 #[test]
-fn board_format_101_and_clipboard_format_19_round_trip_and_strict_gating() {
+fn board_format_102_and_clipboard_format_19_round_trip_and_strict_gating() {
     let mut session = four_layer_fixture();
     let at = pt(20_000_000, 20_000_000);
     session
@@ -3180,20 +3180,24 @@ fn netless_annulus_only_endpoint_preserves_and_restores_land_for_both_edit_order
             )
             .unwrap();
         let rev = session.revision();
-        assert!(
-            session
-                .apply(
-                    SET_VIA_PAD_STACK,
-                    &json!({
-                        "vias": [via_uuid],
-                        "unconnected_lands": "remove",
-                        "expected_revision": rev,
-                    }),
-                )
-                .is_err(),
-            "removing a land that disconnects an existing mid-segment track must be refused"
-        );
-        assert_eq!(session.revision(), rev);
+        let bytes = save_board(&session).0;
+        let omitted = json!({"layer": {"side": "inner", "index": 2}, "feature": {"kind": "omitted"}});
+        for mut params in [
+            json!({"unconnected_lands": "remove"}),
+            json!({"pad_stack": {"unconnected_lands": "remove"}}),
+            json!({"pad_stack": {"copper": [omitted]}}),
+        ] {
+            params["vias"] = json!([via_uuid]);
+            params["expected_revision"] = json!(rev);
+            let err = session.apply(SET_VIA_PAD_STACK, &params).unwrap_err();
+            assert!(err.to_string().contains("disconnect existing copper"), "{params}: {err}");
+            assert_eq!(session.revision(), rev);
+            assert_eq!(save_board(&session).0, bytes);
+        }
+        session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(view(&session).tracks().is_empty());
+        session.apply("edit.redo", &Value::Null).unwrap();
+        assert_eq!(save_board(&session).0, bytes);
     }
 }
 
@@ -3522,17 +3526,11 @@ fn pinned_format_27_pad_round_trip_keep_remove_and_mixed_selection() {
     assert_eq!(pad1_after.copper_land_on(in2).unwrap().size_nm.0, 1_200_000);
 }
 
-/// F2 regression: zone-only via and plated pad preview/apply resolve before and candidate counts
-/// under one captured pour authority, report zero removals on the zone-connected layer and true
-/// removals elsewhere, match refilled inspection and Gerbers, respect explicit unfill, fail on
-/// stale or failed fill, and leave live fill and Undo history untouched on dry run.
-#[test]
-fn zone_only_via_and_pad_preview_apply_unfill_and_stale_or_failed_fill() {
+fn netted_plated_pad_fixture() -> (Session, String, Point, Value) {
     use crate::{ASSIGN_FOOTPRINT, CONNECT_PINS, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR};
 
     let mut s = super::tests::route_edit_fixture();
     outline(&mut s);
-    let [_, in1, in2, _] = four_copper(&s);
 
     // Connect pad 1 of the placed through-hole footprint to a second resistor so pad 1 has a net.
     s.apply(PLACE_RESISTOR, &json!({"x_nm": 20_000_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
@@ -3566,10 +3564,71 @@ fn zone_only_via_and_pad_preview_apply_unfill_and_stale_or_failed_fill() {
     .unwrap();
     s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision": s.revision()})).unwrap();
 
-    let fp_id = view(&s).footprints().next().unwrap().id;
-    let pad_center = view(&s).footprints().find(|f| f.id == fp_id).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().center;
-    let pad_addr = format!("{fp_id}:1");
-    let net_target = view(&s).net_class_target_for_copper(&pad_addr).unwrap().unwrap();
+    let placed = view(&s).footprints().min_by_key(|fp| fp.pads[0].center.x_nm).unwrap();
+    let pad_center = placed.pads.into_iter().find(|p| p.number == "1").unwrap().center;
+    let fp_id = placed.id;
+    let net_target = view(&s).net_class_target_for_copper(&format!("{fp_id}:1")).unwrap().unwrap();
+    (s, fp_id, pad_center, json!(net_target))
+}
+
+#[test]
+fn automatic_via_inherits_zone_net_through_restored_endpoint() {
+    let (mut s, _, pad, target) = netted_plated_pad_fixture();
+    let [_, in1, in2, _] = four_copper(&s);
+    let at = pt(pad.x_nm, 20_000_000);
+    s.apply(ADD_VIA, &json!({"at": at, "via_diameter_nm": 1_600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+    let via = view(&s).vias()[0].id;
+    let endpoint = pt(at.x_nm, at.y_nm - 650_000);
+    s.apply(ADD_TRACKS, &json!({"layer": in1, "points": [pad, endpoint], "width_nm": 200_000, "expected_revision": s.revision()})).unwrap();
+    let options = ZoneOptions { connection: crate::board::zones::Connection::Solid, ..Default::default() };
+    s.apply(
+        ADD_ZONE,
+        &json!({
+            "layer": in2, "target": target, "options": options,
+            "points": [pt(5_000_000, 17_000_000), pt(15_000_000, 17_000_000), pt(15_000_000, 23_000_000), pt(5_000_000, 23_000_000)],
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let mut params = json!({"vias": [via], "unconnected_lands": "remove", "dry_run": true, "expected_revision": s.revision()});
+    let preview = s.execute(SET_VIA_PAD_STACK, &params).unwrap();
+    assert_eq!(preview["land_changes"], json!([{"layer": in1, "removed": 0, "restored": 0}, {"layer": in2, "removed": 0, "restored": 0}]));
+    params["dry_run"] = json!(false);
+    assert_eq!(s.execute(SET_VIA_PAD_STACK, &params).unwrap()["land_changes"], preview["land_changes"]);
+    let check = |session: &Session| {
+        let board = view(session);
+        assert!(board.vias()[0].net_assignment.is_none());
+        let files = board.fabrication_outputs().unwrap();
+        let inspected = board.inspect_vias();
+        for (layer, marker) in [(in1, "Copper,L2,Inr"), (in2, "Copper,L3,Inr")] {
+            let entry = layer_entry(&inspected[0], layer);
+            assert_eq!(entry["state"], "land");
+            assert_eq!(entry["reason"], "connected");
+            assert!(files.iter().any(|file| file.contents.contains(marker) && file.contents.contains("ViaPad")));
+        }
+    };
+    s.execute(REFILL_ZONES, &json!({})).unwrap();
+    check(&s);
+    let saved = save_board(&s).0;
+    s.execute(UNFILL_ZONES, &json!({})).unwrap();
+    let inspected = view(&s).inspect_vias();
+    assert_eq!(layer_entry(&inspected[0], in1)["state"], "land");
+    assert_eq!(layer_entry(&inspected[0], in2)["state"], "none");
+    s.open_snapshot(decode_documents(&saved).unwrap());
+    check(&s);
+    let mut job = s.prepare_zone_fill(view(&s).target, true).unwrap();
+    let request = job.worker_request().unwrap();
+    let fill = job.accept_worker_response(&crate::board::fill::worker::execute(&request)).unwrap().unwrap();
+    assert_eq!(fill.via_nets[&via], fill.zones[0].net);
+    check(&s);
+}
+
+/// Zone-only via and plated pad preview/apply resolve before and candidate counts under one
+/// captured pour authority, respect explicit unfill and refuse stale or failed fills.
+#[test]
+fn zone_only_via_and_pad_preview_apply_unfill_and_stale_or_failed_fill() {
+    let (mut s, fp_id, pad_center, net_target) = netted_plated_pad_fixture();
+    let [_, in1, in2, _] = four_copper(&s);
 
     // Place a same-net through via (explicit net assignment, no track on any layer) near pad 1.
     let via_at = pt(pad_center.x_nm + 4_000_000, pad_center.y_nm);
@@ -3830,6 +3889,43 @@ fn copper_presentation_with_fill_pins_explicit_fill_for_dynamic_pad_override() {
     assert_eq!(explicit.net_memberships, refilled.net_memberships);
     assert_eq!(explicit.net_ids, refilled.net_ids);
     assert_eq!(explicit.pad_nets, refilled.pad_nets);
+}
+
+#[test]
+fn via_span_requires_an_authored_land_inside_its_ends() {
+    for blind in [true, false] {
+        let mut s = four_layer_fixture();
+        let [front, in1, in2, _] = four_copper(&s);
+        let span = if blind { json!({"start": front, "end": in1}) } else { json!({"start": in1, "end": in2}) };
+        let omit = |layer: Value| json!({"layer": layer, "feature": {"kind": "omitted"}});
+        let first = if blind { omit(json!({"side": "front"})) } else { omit(json!({"side": "inner", "index": 2})) };
+        let second = omit(json!({"side": "inner", "index": 1}));
+        let invalid = json!({"copper": [first, second], "unconnected_lands": "remove"});
+        let valid = json!({"copper": [first], "unconnected_lands": "remove"});
+        let mut add = json!({
+            "at": pt(20_000_000, 20_000_000), "via_diameter_nm": 600_000, "via_drill_nm": 300_000,
+            "span": span, "pad_stack": invalid, "expected_revision": s.revision(),
+        });
+        assert!(s.apply(ADD_VIA, &add).is_err());
+        add["pad_stack"] = valid;
+        s.apply(ADD_VIA, &add).unwrap();
+        let id = view(&s).vias()[0].id;
+        // The last authored land is on In1, but dynamic removal may leave just the barrel.
+        assert_eq!(layer_entry(&view(&s).inspect_vias()[0], in1)["state"], "none");
+        let (mut saved, path, mut board) = save_board(&s);
+        assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+        board["vias"][0]["pad_stack"] = invalid.clone();
+        saved.insert(path, serde_json::to_vec(&board).unwrap());
+        assert!(decode_documents(&saved).is_err());
+        let mut replacement = json!({"vias": [id], "pad_stack": invalid, "expected_revision": s.revision()});
+        assert!(s.apply(SET_VIA_PAD_STACK, &replacement).is_err());
+        s.apply(crate::SET_VIA_SPAN, &json!({"vias": [id], "span": null, "expected_revision": s.revision()})).unwrap();
+        replacement["expected_revision"] = json!(s.revision());
+        s.apply(SET_VIA_PAD_STACK, &replacement).unwrap();
+        let before = save_board(&s).0;
+        assert!(s.apply(crate::SET_VIA_SPAN, &json!({"vias": [id], "span": span, "expected_revision": s.revision()})).is_err());
+        assert_eq!(save_board(&s).0, before);
+    }
 }
 
 /// `inspect_vias` must report `hole.span` as `"through"`, `"blind"`, or `"buried"` matching `via.span`.

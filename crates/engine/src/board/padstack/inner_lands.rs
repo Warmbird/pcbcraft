@@ -957,15 +957,15 @@ impl Work {
 
     /// Resolve whole vias, in board order, until `budget` index visits are spent.
     fn resolve_vias(&mut self, view: BoardView<'_>, fill: Option<&fill::Fill>, budget: usize) {
-        let project = view.project();
         let vias = view.vias();
         let mut probe = Probe { search: std::mem::take(&mut self.probe.search), visits: 0 };
         while self.cursor < vias.len() && probe.visits < budget {
             let via = &vias[self.cursor];
             let node = self.islands.via_start + self.cursor;
-            let island = self.islands.node_island[node];
-            let explicit_persistent = via.net_assignment.filter(|a| project.via_net_state(*a) == "active").map(|a| a.net);
-            let persistent = self.islands.island_persistent[island].or(explicit_persistent);
+            // Match the pour's resolved copper graph, not the barrel-only baseline. A net
+            // learned through a restored track endpoint applies on every reached layer. An
+            // ambiguous or unknown pour net must not fall back to an assigned or nearby net.
+            let persistent = fill.and_then(|fill| fill.via_nets.get(&via.id).copied());
             let policy = via.pad_stack.as_deref().and_then(|s| s.unconnected_inner);
             let mut new_seeds = Vec::new();
             let layers = self

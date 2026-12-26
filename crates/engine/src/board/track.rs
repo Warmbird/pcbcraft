@@ -475,7 +475,7 @@ fn check_via_layers(any_vias: bool, copper: &BTreeSet<Uuid>) -> Result<(), Strin
 fn check_via(via: &Via, order: &[Uuid], ids: &mut BTreeSet<Uuid>) -> Result<(), String> {
     via.validate()?;
     if let Some(stack) = &via.pad_stack
-        && !stack.valid_for_order(order)
+        && !stack.valid_for_span(order, via)
     {
         return Err("via pad stack layers must match the board copper stackup and keep at least one copper land".into());
     }
@@ -1019,17 +1019,18 @@ pub(super) fn via_edit_loses_contact(before: BoardView<'_>, after: BoardView<'_>
     let order = before.copper_order();
     let before_vias = before.resolve_via_conductive_groups_if_dynamic();
     let after_vias = after.resolve_via_conductive_groups_if_dynamic();
-    let builder = |lands: &[Land], via_groups: Option<&[super::padstack::inner_lands::ViaConductiveGroups]>| {
+    let builder = |view: BoardView<'_>, lands: &[Land], via_groups: Option<&[super::padstack::inner_lands::ViaConductiveGroups]>| {
         IslandBuilder::try_with_arcs(CopperItems {
             lands,
-            tracks: before.tracks(),
-            vias: before.vias(),
-            arcs: before.arc_tracks(),
+            tracks: view.tracks(),
+            vias: view.vias(),
+            arcs: view.arc_tracks(),
             copper_order: &order,
             via_groups,
         })
     };
-    let (Ok(old_index), Ok(new_index)) = (builder(&old_lands, before_vias.as_deref()), builder(&new_lands, after_vias.as_deref())) else {
+    let (Ok(old_index), Ok(new_index)) = (builder(before, &old_lands, before_vias.as_deref()), builder(after, &new_lands, after_vias.as_deref()))
+    else {
         return true;
     };
     let old_via_start = old_lands.len() + before.tracks().len();
@@ -3069,6 +3070,9 @@ fn edit_candidate(
         size_from_zone_net(&mut next, via, address, params)?;
     }
     protect_locked(project, &next)?;
+    if command == SET_VIA_PAD_STACK {
+        land_selection::protect_replacement(project, &next, &added, fill_authority)?;
+    }
     Ok(CandidateEdit {
         candidate: Some(next),
         added,
