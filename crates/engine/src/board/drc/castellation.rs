@@ -177,18 +177,27 @@ impl BoardView<'_> {
         if nominal.as_ref().is_some_and(fits) {
             return Ok(nominal);
         }
-        // Take away all copper too near a straight edge; what is left holds every possible end. A
-        // bound pad has a straight closed outline, and `fits` still measures any open arc. The
-        // extra nanometre covers rounding the point to whole nanometres.
-        let reach_nm = half_nm + clearance_nm as f64 + 1.;
+        let reach_nm = half_nm + clearance_nm as f64;
+        let bound = pad.contact.as_ref().and_then(|contact| outline.edges.get(contact.edge));
         let open = |piece: &ContactPiece| {
+            // Equality is legal. A boolean difference loses a tangent point or a sliver
+            // narrower than its rounding tolerance, so test the normal on the grid first.
+            let covered = |at: &Point| piece.material.contains_point(pad.center, *at) && fits(at);
+            if let Some(edge) = bound
+                && let Some(points) = piece.material.set_back_points(pad, [edge.start, edge.end], Some(reach_nm))
+                && let Some(point) = points.into_iter().find(covered)
+            {
+                return Some(point);
+            }
+            // Irregular lands can have room off that normal. Check the rounded result against
+            // the actual piece and all edges, including open arcs, rather than padding the cut.
             let copper = piece.material.contour(pad.center);
             let mut rest = (*piece.material.regions).clone();
             for edge in outline.edges.iter().filter(|edge| edge.arc.is_none() && edge.measure(&copper).0 <= reach_nm) {
                 let near = Regions::rounded_core(&[[edge.start.x_nm, edge.start.y_nm], [edge.end.x_nm, edge.end.y_nm]], reach_nm).ok()?;
                 rest = rest.boolean(&near, Operation::Difference).ok()?;
             }
-            pad.annular_contact(&rest).filter(fits)
+            pad.annular_contact(&rest).filter(covered)
         };
         pieces.find_map(open).map(Some).ok_or_else(|| {
             CommandError::InvalidParams(format!(

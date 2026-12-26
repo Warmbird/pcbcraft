@@ -503,7 +503,6 @@ pub(crate) struct Land {
     pub(super) group: usize,
     /// Centre and diameter of the plated round hole through this land.
     pub(super) round_drill: Option<(Point, i64)>,
-    pub(super) castellated: bool,
     /// Whether this retained piece connects to the pad's plated barrel (always true for
     /// ordinary lands; false for a clipped castellated lobe severed by profiling).
     pub(super) barrel_connected: bool,
@@ -930,7 +929,6 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
                             None
                         };
                         vec![Land {
-                            castellated: pad.castellated,
                             barrel_connected: true,
                             contact: Some((c.edge, index, piece.material.clone())),
                             key: key.clone(),
@@ -952,7 +950,6 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
                         layers
                             .iter()
                             .map(|&layer| Land {
-                                castellated: pad.castellated,
                                 barrel_connected: false,
                                 contact: Some((c.edge, index, piece.material.clone())),
                                 key: key.clone(),
@@ -975,7 +972,6 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
                 .collect::<Vec<_>>();
         }
         vec![Land {
-            castellated: pad.castellated,
             barrel_connected: true,
             contact: None,
             key,

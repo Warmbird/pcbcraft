@@ -1301,12 +1301,15 @@ impl BoardView<'_> {
         drill_hook: impl FnOnce(&mut String, &mut Option<String>),
     ) -> Result<Fabrication, String> {
         let recording = plots.is_some();
+        let layers = self.layers();
         if self.check_castellations()? {
             if recording {
                 return Err("IPC-2581 cannot represent castellated holes; use the Gerber and plated drill package.".into());
             }
             if !selection.drill()
-                || self.layers().iter().any(|layer| {
+                || !selection.purpose(&layers, LayerPurpose::Outline, None)
+                || [Side::Front, Side::Back].into_iter().any(|side| !selection.purpose(&layers, LayerPurpose::Mask, Some(side)))
+                || layers.iter().any(|layer| {
                     matches!(layer.purpose, LayerPurpose::Copper | LayerPurpose::Mask | LayerPurpose::Outline) && !selection.layer(layer.id)
                 })
             {
@@ -1314,7 +1317,6 @@ impl BoardView<'_> {
             }
         }
         self.require_post_machining_support()?;
-        let layers = self.layers();
         Self::validate_selection(selection, &layers)?;
         let has_copper = layers.iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id));
         if selection.0.is_none() || has_copper {

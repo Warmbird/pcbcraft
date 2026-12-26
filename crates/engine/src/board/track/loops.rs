@@ -691,6 +691,60 @@ impl<'a> Strand<'a> {
         }
     }
 
+    /// A cut land can touch well away from the drill. Locate a station on this strand
+    /// whose full-width cap meets the actual piece, checking the rounded point that a
+    /// straight split would write. Arcs are indivisible and need only the graph station.
+    fn retained_station(&self, piece: &Regions, contour: &PadContour) -> Option<f64> {
+        let radius = self.width_nm() as f64 / 2.;
+        let signed_sweep = |arc: &ArcGeometry| if arc.direction() == Direction::Clockwise { arc.sweep() } else { -arc.sweep() };
+        let touches = |s: f64| match self {
+            Self::Straight(line) => {
+                let at = point_on_track(line, s);
+                contour.touches(&PadContour::capsule(at, at, radius))
+            }
+            Self::Circular(_, arc) => {
+                let (x, y) = arc.point_at_angle(arc.start_angle() + s * signed_sweep(arc));
+                piece.signed_point_margin_nm([x, y]).is_ok_and(|gap| gap.is_some_and(|d| d <= radius))
+            }
+        };
+        let [left, top, right, bottom] = contour.bounds();
+        let center = self.project((left.midpoint(right), top.midpoint(bottom)));
+        if center > 0. && center < 1. && touches(center) {
+            return Some(center);
+        }
+        // A concave piece need not cover its box centre. Bisect towards the nearer
+        // half using distances to whole sub-strands, not samples that can skip a tip.
+        let gap = |a: f64, b: f64| match self {
+            Self::Straight(line) => {
+                let point = |s: f64| {
+                    [
+                        line.start.x_nm as f64 + (line.end.x_nm - line.start.x_nm) as f64 * s,
+                        line.start.y_nm as f64 + (line.end.y_nm - line.start.y_nm) as f64 * s,
+                    ]
+                };
+                piece.segment_gap_nm(point(a), point(b))
+            }
+            Self::Circular(_, arc) => {
+                let (x, y) = arc.center();
+                let sweep = signed_sweep(arc);
+                piece.arc_gap_nm([x, y], arc.radius(), arc.start_angle() + a * sweep, (b - a) * sweep)
+            }
+        };
+        let (mut lo, mut hi) = (0_f64, 1_f64);
+        for _ in 0..f64::MANTISSA_DIGITS {
+            let mid = lo.midpoint(hi);
+            if touches(mid) {
+                return Some(mid);
+            }
+            if gap(lo, mid).ok()?? <= gap(mid, hi).ok()?? {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        None
+    }
+
     /// Where `p` lies along the strand, from 0 at its start to 1 at its end. A point beside the
     /// strand projects onto it, and one beyond an end gives that end.
     fn project(&self, (x, y): (f64, f64)) -> f64 {
@@ -938,8 +992,15 @@ impl ContactGraph {
                     && !hit_e
                     && let Some(track) = island_tracks.get(t).and_then(|&ti| tracks.get(ti))
                 {
-                    let center = as_f64(item_center(lo, lands, vias, island_lands, island_vias));
-                    self.push_interior(t, track.project(center), lo)?;
+                    let cut = island_lands.get(lo).and_then(|&li| lands.get(li)).and_then(|land| land.contact.as_ref());
+                    let station = if let Some((_, _, piece)) = cut {
+                        track
+                            .retained_station(&piece.regions, c_item)
+                            .ok_or_else(|| CommandError::InvalidParams("Cannot locate a loop split on retained castellated copper.".into()))?
+                    } else {
+                        track.project(as_f64(item_center(lo, lands, vias, island_lands, island_vias)))
+                    };
+                    self.push_interior(t, station, lo)?;
                 }
             }
             (true, true) => {
@@ -4737,7 +4798,7 @@ async fn verify_surviving_connectivity_async(
     true
 }
 
-/// Representative board point of a pad or via item for interior projection.
+/// Representative board point of an uncut pad or via for interior projection.
 fn item_center(item: usize, lands: &[Land], vias: &[Via], island_lands: &[usize], island_vias: &[usize]) -> Point {
     if let Some(&li) = island_lands.get(item)
         && let Some(land) = lands.get(li)

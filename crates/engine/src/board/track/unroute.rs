@@ -349,7 +349,6 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
                 role_membership: None,
                 group: 0,
                 round_drill: None,
-                castellated: false,
                 barrel_connected: true,
                 contact: None,
                 plated_slot: pad.plated_slot.and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),

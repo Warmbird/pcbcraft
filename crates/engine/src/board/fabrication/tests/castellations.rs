@@ -94,6 +94,37 @@ fn castellated_binding_does_not_waive_track_clearance_or_allow_partial_output() 
     assert_eq!(report.counts.get(&Kind::EdgeClearance), Some(&1), "{report:?}");
 }
 
+#[test]
+fn castellated_configured_packages_require_both_actual_mask_faces() {
+    use crate::board::output_recipe::SET_OUTPUT_RECIPE;
+    use std::sync::Arc;
+    for omitted in [&[][..], &["front"], &["back"], &["front", "back"]] {
+        let mut s = bound();
+        // A persisted stack may omit mask layers, even if every available ID is selected.
+        let mut setup = json!(view(&s).setup().unwrap());
+        setup["layers"].as_array_mut().unwrap().retain(|layer| layer["purpose"] != "mask" || !omitted.iter().any(|side| layer["side"] == *side));
+        let mut project = s.snapshot().unwrap();
+        Arc::make_mut(&mut Arc::make_mut(&mut project).board).setup = Some(serde_json::from_value(setup).unwrap());
+        s.open_snapshot(project);
+        let default = view(&s).fabrication_outputs().unwrap();
+        for face in [TOP[1], BOTTOM[1]] {
+            assert_eq!(read_gerber(&default, face).flashes.len(), 10);
+        }
+        let content = full_recipe(&s, "kit");
+        let recipe = Uuid::from_u128(0xca57);
+        s.apply(SET_OUTPUT_RECIPE, &json!({"recipe":recipe,"content":content,"expected_revision":s.revision()})).unwrap();
+        for params in [json!({"configuration":content}), json!({"recipe":recipe})] {
+            let result = s.export_fabrication_archive(&params);
+            if omitted.is_empty() {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("require copper, mask, plated drill and profile together"), "{omitted:?}: {error}");
+            }
+        }
+    }
+}
+
 /// Step one item at a time so separate layer groups straddle the job boundary.
 fn check_in_steps(s: &Session) {
     let mut job = s.design_check_job(&json!({})).unwrap();
@@ -670,6 +701,9 @@ fn castellated_pads_cut_through_the_hole_centre_route_at_the_default_edge_cleara
     route_both_ways(0, 150_000, true);
     // The usual contact is too near the edge for this width, but the copper reaches far enough.
     route_both_ways(0, 600_000, false);
+    // The last nanometre of legal depth, then only the point of tangency.
+    route_both_ways(0, 899_998, false);
+    route_both_ways(0, 900_000, false);
 }
 
 #[test]
@@ -711,10 +745,10 @@ fn castellated_pad_without_room_for_the_track_is_refused_by_name() {
     let front = copper_layers(&s)[0];
     let [first, second] = ["1", "2"].map(|pad| json!({"footprint":module,"pad":pad}));
     let centerline = [Point { x_nm: 4_000_000, y_nm: 2_850_000 }, Point { x_nm: 10_000_000, y_nm: 2_850_000 }];
-    // Half of 1 mm and the 0.3 mm clearance end 0.8 mm inside the edge; the copper ends at 0.75 mm.
-    let bundle = json!({"layer":front,"starts":[first,second],"centerline":centerline,"width_nm":1_000_000,"gap_nm":200_000});
+    // The required setback exceeds the 0.75 mm copper radius by just one nanometre.
+    let bundle = json!({"layer":front,"starts":[first,second],"centerline":centerline,"width_nm":900_002,"gap_nm":200_000});
     let coupled = json!({
-        "pair":pair,"layer":front,"centerline":centerline,"width_nm":1_000_000,"gap_nm":200_000,"start_positive":first,"start_negative":second
+        "pair":pair,"layer":front,"centerline":centerline,"width_nm":900_002,"gap_nm":200_000,"start_positive":first,"start_negative":second
     });
     for (command, mut params) in [(ROUTE_BUNDLE, bundle), (ROUTE_PAIR, coupled)] {
         params["expected_revision"] = json!(s.revision());
@@ -1651,6 +1685,44 @@ fn castellated_corner_cannot_drop_its_only_contact_with_a_loose_face() {
     let params = json!({"tracks":tracks,"radius_nm":1_000_000,"expected_revision":s.revision()});
     let error = s.apply(crate::board::round_corners::ROUND_CORNERS, &params).unwrap_err();
     assert!(matches!(error, CommandError::InvalidValue { reason: "corner_disconnects", .. }), "{error}");
+}
+
+#[test]
+fn castellated_loop_splits_at_the_loose_finger_not_the_drill() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    // At 1.7 mm only the width of the strand reaches the rounded finger tip.
+    for x in [1_200_000, 1_700_000] {
+        let (mut s, module) = split_castellation(true);
+        let layer = copper_layers(&s)[0];
+        let (start, end) = (p(x, 20_000_000), p(x, 24_500_000));
+        add_tracks(&mut s, layer, &[start, end]);
+        let original = view(&s).tracks()[0].id;
+        let points = [p(500_000, 22_000_000), p(500_000, 24_000_000), p(x, 24_000_000)];
+        for dry_run in [true, false] {
+            let params =
+                json!({"layer":layer,"width_nm":150_000,"points":points,"remove_loops":true,"dry_run":dry_run,"expected_revision":s.revision()});
+            let result = s.execute(crate::ADD_TRACKS, &params).unwrap();
+            let report = &result["loop_removal"];
+            assert_eq!(report["removed_tracks"], json!([original]), "{report}");
+            assert_eq!(report["split_tracks"][0]["original"], json!(original));
+            assert_eq!(report["split_tracks"][0]["kept_tracks"].as_array().unwrap().len(), 2);
+            if dry_run {
+                assert_eq!(view(&s).tracks().len(), 1);
+                assert_eq!(view(&s).tracks()[0].id, original);
+            }
+        }
+        let board = view(&s);
+        let tracks = board.tracks();
+        assert_eq!(tracks.len(), 4);
+        for (a, b) in [(start, p(x, 22_000_000)), (points[2], end)] {
+            assert!(tracks.iter().any(|t| (t.start, t.end) == (a, b) || (t.start, t.end) == (b, a)), "{tracks:?}");
+        }
+        let copper = board.copper().unwrap();
+        let island = copper.tracks[&tracks[0].id];
+        assert!(tracks.iter().all(|t| copper.tracks[&t.id] == island));
+        assert_ne!(island, copper.pads[&(module, "10".into())]);
+        assert_eq!(copper.loose.values().filter(|&&id| id == island).count(), 1);
+    }
 }
 
 #[test]

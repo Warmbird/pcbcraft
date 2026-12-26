@@ -1897,9 +1897,12 @@ fn design_check_job_report(s: &Session, params: &Value) -> crate::board::drc::Re
 /// Place a footprint built through shared commands onto a configured board with a closed
 /// 20 mm x 20 mm rectangular outline whose left edge lies on `x = 0`.
 pub(crate) fn place_castellated_board(item: &crate::authoring::Item, x_nm: i64) -> Session {
+    place_module(session(), item, x_nm)
+}
+
+fn place_module(mut s: Session, item: &crate::authoring::Item, x_nm: i64) -> Session {
     let y_nm = 0;
     let definition = item.footprint().unwrap();
-    let mut s = session();
     let manifest =
         json!({"format":crate::library::LIBRARY_FORMAT,"id":definition.library,"name":"Castellated module fixture","license":definition.license})
             .to_string();
@@ -1941,6 +1944,25 @@ pub(crate) fn place_castellated_board(item: &crate::authoring::Item, x_nm: i64) 
     )
     .unwrap();
     s
+}
+
+/// Missing setup means no physical lands, not permission to forget the placed pad intent.
+#[test]
+fn castellated_pads_are_reported_once_before_board_setup() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let s = place_module(s, &castellated_module_item(true), 0);
+    let board = s.project().unwrap().boards().next().unwrap();
+    assert!(board.setup().is_none());
+    assert!(crate::board::track::lands(board).is_empty());
+    let id = board.footprints().next().unwrap().id;
+    let report = board.check_design(Default::default());
+    let unresolved: Vec<_> = report.violations.iter().filter(|v| v.message.contains("Unresolved castellated pad")).collect();
+    assert_eq!(unresolved.len(), 10);
+    for number in 1..=10 {
+        assert!(unresolved.iter().any(|v| v.items == [format!("{id}:{number}")]));
+    }
+    assert_eq!(json!(design_check_job_report(&s, &json!({}))), json!(report));
 }
 
 /// Intent alone cannot waive ordinary DRC or authorize fabrication marking.

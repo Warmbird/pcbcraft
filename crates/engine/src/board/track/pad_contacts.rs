@@ -92,7 +92,6 @@ mod tests {
             plated_slot: None,
             group: 0,
             round_drill: None,
-            castellated: false,
             barrel_connected: true,
             contact: None,
             center,

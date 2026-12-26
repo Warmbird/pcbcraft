@@ -131,7 +131,16 @@ impl ContactPiece {
     /// Keep filled contours for plating, obstacles and click targets. Tracks, unlike clicks,
     /// must end outside the bore, including when the ordinary setback falls in the drill.
     pub(super) fn new(material: AnalyticLand, barrel_connected: bool, pad: &PadView, edge: [Point; 2]) -> Self {
-        let contact = if barrel_connected { material.set_back(pad, edge).or_else(|| pad.annular_contact(&material.regions)) } else { None };
+        let contact = if barrel_connected {
+            material
+                .set_back_points(pad, edge, None)
+                .into_iter()
+                .flatten()
+                .find(|&point| pad.outside_bore(point) && material.contains_point(pad.center, point))
+                .or_else(|| pad.annular_contact(&material.regions))
+        } else {
+            None
+        };
         Self { material, barrel_connected, contact }
     }
 }
@@ -207,9 +216,9 @@ impl AnalyticLand {
         std::iter::once(middle).chain(largest).map(whole).find(|point| self.contains_point(preferred, *point))
     }
 
-    /// The covered point at three quarters of the depth of this copper, measured square to the cut
-    /// `edge` from the foot of `hole` on it. All of this copper is on one side of the edge there.
-    fn set_back(&self, pad: &PadView, [a, b]: [Point; 2]) -> Option<Point> {
+    /// Grid candidates on the inward normal through the hole: ordinary routing targets, or
+    /// the required setback and the far rim. Callers check coverage after rounding.
+    pub(super) fn set_back_points(&self, pad: &PadView, [a, b]: [Point; 2], required_nm: Option<f64>) -> Option<[Point; 2]> {
         let hole = pad.center;
         let (dx, dy) = (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
         let length = (dx as f64).hypot(dy as f64);
@@ -228,7 +237,10 @@ impl AnalyticLand {
         };
         let offset = ((hole.x_nm as f64 - foot[0]) * nx as f64 + (hole.y_nm as f64 - foot[1]) * ny as f64) / length;
         let rim = offset + pad.drill_nm? as f64 / 2.;
-        [at(depth * 0.75), at((rim + depth) / 2.)].into_iter().find(|&point| pad.outside_bore(point) && self.contains_point(hole, point))
+        Some(match required_nm {
+            Some(distance) => [at(distance.max(rim)), at(depth)],
+            None => [at(depth * 0.75), at((rim + depth) / 2.)],
+        })
     }
 
     /// Transform the cached profile about its old anchor. Failure to place or transform it invalidates the preview land.

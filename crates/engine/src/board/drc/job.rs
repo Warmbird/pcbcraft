@@ -251,6 +251,7 @@ impl CheckJob {
                 self.courtyards.extend(footprints.iter().filter_map(super::courtyard::Courtyard::capture));
                 let silk = self.silk.get_or_insert_with(|| silkscreen::Capture::new(view));
                 for footprint in &footprints {
+                    self.found.check_bindings(footprint);
                     silk.footprint(view, footprint);
                 }
                 self.holes.extend(footprints.iter().flat_map(super::holes::footprint_holes));

@@ -498,7 +498,6 @@ struct Findings {
     counts: BTreeMap<Kind, usize>,
     ambiguous_outlines: std::collections::BTreeSet<Vec<String>>,
     // Layer groups of a pad are consecutive, but may straddle job steps.
-    last_unresolved: Option<String>,
     pending_crossing: Option<PendingCrossing>,
     total: usize,
     /// Findings at or before the page's `after` cursor; zero in offset mode.
@@ -520,6 +519,23 @@ impl Findings {
     /// Collect findings for one page, setting aside those the board's waivers cover.
     fn with_waivers(page: Page, view: BoardView<'_>) -> Self {
         Self { waivers: waivers::Applied::new(view), ..Self::new(page) }
+    }
+
+    /// Check intent once per placed pad, even before setup supplies any copper layers.
+    fn check_bindings(&mut self, footprint: &super::view::FootprintView<'_>) {
+        for pad in footprint.pads.iter().filter(|pad| pad.castellated && pad.contact.is_none()) {
+            let name = format!("{}:{}", footprint.id, pad.number);
+            self.push(Violation {
+                origin: Origin::Standard,
+                kind: Kind::EdgeClearance,
+                message: format!("Unresolved castellated pad {name}: bind one straight exterior edge"),
+                at: pad.center,
+                items: vec![name],
+                clearance: None,
+                nets: Vec::new(),
+                measure: None,
+            });
+        }
     }
 
     /// Emit any aggregated worst-layer crossing violation for a bound castellated pad.
@@ -1122,6 +1138,7 @@ impl BoardView<'_> {
         self.check_courtyards(keepouts.as_ref().ok(), &mut found);
         let mut silk = silkscreen::Capture::new(self);
         for footprint in self.footprints() {
+            found.check_bindings(&footprint);
             silk.footprint(self, &footprint);
         }
         let mut silk = silk.finish(self, self.silkscreen().pad_clearance_nm, &mut found);
@@ -1742,21 +1759,6 @@ impl BoardView<'_> {
                 nets: Vec::new(),
                 measure: None,
             });
-        }
-        for (item, land) in items.iter().zip(lands) {
-            if land.castellated && land.contact.is_none() && found.last_unresolved.as_ref() != Some(&item.name) {
-                found.last_unresolved = Some(item.name.clone());
-                found.push(Violation {
-                    origin: Origin::Standard,
-                    kind: Kind::EdgeClearance,
-                    message: format!("Unresolved castellated pad {}: bind one straight exterior edge", item.name),
-                    at: item.at,
-                    items: vec![item.name.clone()],
-                    clearance: None,
-                    nets: Vec::new(),
-                    measure: None,
-                });
-            }
         }
         if polygons.is_empty() {
             if !items.is_empty() || *drawn {
