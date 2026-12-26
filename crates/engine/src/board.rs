@@ -596,9 +596,9 @@ pub(crate) struct Board {
     by_component: BTreeMap<u64, usize>,
 }
 impl Board {
-    /// Return whether two boards have identical physical state. Three authored records are not
-    /// physical copper and are ignored: reference-only `relations`, `reference_intent` (plane
-    /// defaults and profiles) and `waivers`, so editing one alone never counts as a physical change.
+    /// Return whether two boards have identical physical state. Reference-only relations,
+    /// dimension follow, reference intent, net branch intent and waivers are not physical copper;
+    /// editing one alone never counts as a physical change.
     /// Exhaustively destructures `Board` so new physical fields are never missed.
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
         let Self {
@@ -625,7 +625,7 @@ impl Board {
             arcs,
             teardrops,
             matching_groups,
-            net_branches,
+            net_branches: _,
             waivers: _,
             definitions,
             footprints,
@@ -651,7 +651,6 @@ impl Board {
             && arcs == &other.arcs
             && teardrops == &other.teardrops
             && matching_groups == &other.matching_groups
-            && net_branches == &other.net_branches
             && definitions == &other.definitions
             && footprints == &other.footprints
             && by_component == &other.by_component

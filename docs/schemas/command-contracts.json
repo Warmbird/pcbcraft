@@ -3251,6 +3251,564 @@
         "type": "object"
       }
     },
+    "net_branches.apply": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "operations": {
+            "items": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "current_a": {
+                      "pattern": "^(?:[1-9][0-9]*|(?:0|[1-9][0-9]*)\\.[0-9]*[1-9])$",
+                      "type": "string"
+                    },
+                    "max_width_nm": {
+                      "maximum": 10000000,
+                      "minimum": 10000,
+                      "type": "integer"
+                    },
+                    "min_via_count": {
+                      "maximum": 64,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "min_via_diameter_nm": {
+                      "maximum": 10000000,
+                      "minimum": 50001,
+                      "type": "integer"
+                    },
+                    "min_via_drill_nm": {
+                      "maximum": 9999999,
+                      "minimum": 50000,
+                      "type": "integer"
+                    },
+                    "min_width_nm": {
+                      "maximum": 10000000,
+                      "minimum": 10000,
+                      "type": "integer"
+                    },
+                    "name": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "net": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "type": "string"
+                    },
+                    "op": {
+                      "const": "create"
+                    },
+                    "origin": {
+                      "enum": [
+                        "user",
+                        "agent",
+                        "import"
+                      ],
+                      "type": "string"
+                    },
+                    "pads": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "footprint": {
+                            "pattern": "^footprint-[1-9][0-9]*$",
+                            "type": "string"
+                          },
+                          "pad": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "footprint",
+                          "pad"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 256,
+                      "minItems": 2,
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "preferred_via_diameter_nm": {
+                      "maximum": 10000000,
+                      "minimum": 50001,
+                      "type": "integer"
+                    },
+                    "preferred_via_drill_nm": {
+                      "maximum": 9999999,
+                      "minimum": 50000,
+                      "type": "integer"
+                    },
+                    "preferred_width_nm": {
+                      "maximum": 10000000,
+                      "minimum": 10000,
+                      "type": "integer"
+                    },
+                    "temp_rise_k": {
+                      "pattern": "^(?:[1-9][0-9]*|(?:0|[1-9][0-9]*)\\.[0-9]*[1-9])$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "op",
+                    "name",
+                    "net",
+                    "pads"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "current_a": {
+                      "pattern": "^(?:[1-9][0-9]*|(?:0|[1-9][0-9]*)\\.[0-9]*[1-9])$",
+                      "type": "string"
+                    },
+                    "id": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "max_width_nm": {
+                      "maximum": 10000000,
+                      "minimum": 10000,
+                      "type": "integer"
+                    },
+                    "min_via_count": {
+                      "maximum": 64,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "min_via_diameter_nm": {
+                      "maximum": 10000000,
+                      "minimum": 50001,
+                      "type": "integer"
+                    },
+                    "min_via_drill_nm": {
+                      "maximum": 9999999,
+                      "minimum": 50000,
+                      "type": "integer"
+                    },
+                    "min_width_nm": {
+                      "maximum": 10000000,
+                      "minimum": 10000,
+                      "type": "integer"
+                    },
+                    "name": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "net": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "type": "string"
+                    },
+                    "op": {
+                      "const": "update"
+                    },
+                    "origin": {
+                      "enum": [
+                        "user",
+                        "agent",
+                        "import"
+                      ],
+                      "type": "string"
+                    },
+                    "pads": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "footprint": {
+                            "pattern": "^footprint-[1-9][0-9]*$",
+                            "type": "string"
+                          },
+                          "pad": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "footprint",
+                          "pad"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 256,
+                      "minItems": 2,
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "preferred_via_diameter_nm": {
+                      "maximum": 10000000,
+                      "minimum": 50001,
+                      "type": "integer"
+                    },
+                    "preferred_via_drill_nm": {
+                      "maximum": 9999999,
+                      "minimum": 50000,
+                      "type": "integer"
+                    },
+                    "preferred_width_nm": {
+                      "maximum": 10000000,
+                      "minimum": 10000,
+                      "type": "integer"
+                    },
+                    "temp_rise_k": {
+                      "pattern": "^(?:[1-9][0-9]*|(?:0|[1-9][0-9]*)\\.[0-9]*[1-9])$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "op",
+                    "id",
+                    "name",
+                    "net",
+                    "pads"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "op": {
+                      "const": "remove"
+                    }
+                  },
+                  "required": [
+                    "op",
+                    "id"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 256,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "operations"
+        ],
+        "type": "object"
+      }
+    },
+    "net_branches.create": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "current_a": {
+            "pattern": "^(?:[1-9][0-9]*|(?:0|[1-9][0-9]*)\\.[0-9]*[1-9])$",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_width_nm": {
+            "maximum": 10000000,
+            "minimum": 10000,
+            "type": "integer"
+          },
+          "min_via_count": {
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_via_diameter_nm": {
+            "maximum": 10000000,
+            "minimum": 50001,
+            "type": "integer"
+          },
+          "min_via_drill_nm": {
+            "maximum": 9999999,
+            "minimum": 50000,
+            "type": "integer"
+          },
+          "min_width_nm": {
+            "maximum": 10000000,
+            "minimum": 10000,
+            "type": "integer"
+          },
+          "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "net": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "note": {
+            "maxLength": 500,
+            "type": "string"
+          },
+          "origin": {
+            "enum": [
+              "user",
+              "agent",
+              "import"
+            ],
+            "type": "string"
+          },
+          "pads": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "footprint": {
+                  "pattern": "^footprint-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "pad": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "footprint",
+                "pad"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "minItems": 2,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "preferred_via_diameter_nm": {
+            "maximum": 10000000,
+            "minimum": 50001,
+            "type": "integer"
+          },
+          "preferred_via_drill_nm": {
+            "maximum": 9999999,
+            "minimum": 50000,
+            "type": "integer"
+          },
+          "preferred_width_nm": {
+            "maximum": 10000000,
+            "minimum": 10000,
+            "type": "integer"
+          },
+          "temp_rise_k": {
+            "pattern": "^(?:[1-9][0-9]*|(?:0|[1-9][0-9]*)\\.[0-9]*[1-9])$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "name",
+          "net",
+          "pads"
+        ],
+        "type": "object"
+      }
+    },
+    "net_branches.inspect": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "include_uncovered_pads": {
+            "type": "boolean"
+          },
+          "net": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "net_branches.remove": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    "net_branches.update": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "current_a": {
+            "pattern": "^(?:[1-9][0-9]*|(?:0|[1-9][0-9]*)\\.[0-9]*[1-9])$",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "max_width_nm": {
+            "maximum": 10000000,
+            "minimum": 10000,
+            "type": "integer"
+          },
+          "min_via_count": {
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_via_diameter_nm": {
+            "maximum": 10000000,
+            "minimum": 50001,
+            "type": "integer"
+          },
+          "min_via_drill_nm": {
+            "maximum": 9999999,
+            "minimum": 50000,
+            "type": "integer"
+          },
+          "min_width_nm": {
+            "maximum": 10000000,
+            "minimum": 10000,
+            "type": "integer"
+          },
+          "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "net": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "note": {
+            "maxLength": 500,
+            "type": "string"
+          },
+          "origin": {
+            "enum": [
+              "user",
+              "agent",
+              "import"
+            ],
+            "type": "string"
+          },
+          "pads": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "footprint": {
+                  "pattern": "^footprint-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "pad": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "footprint",
+                "pad"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "minItems": 2,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "preferred_via_diameter_nm": {
+            "maximum": 10000000,
+            "minimum": 50001,
+            "type": "integer"
+          },
+          "preferred_via_drill_nm": {
+            "maximum": 9999999,
+            "minimum": 50000,
+            "type": "integer"
+          },
+          "preferred_width_nm": {
+            "maximum": 10000000,
+            "minimum": 10000,
+            "type": "integer"
+          },
+          "temp_rise_k": {
+            "pattern": "^(?:[1-9][0-9]*|(?:0|[1-9][0-9]*)\\.[0-9]*[1-9])$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "id",
+          "name",
+          "net",
+          "pads"
+        ],
+        "type": "object"
+      }
+    },
     "net_classes.create": {
       "params": {
         "additionalProperties": false,
