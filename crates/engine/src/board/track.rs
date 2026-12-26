@@ -2196,8 +2196,8 @@ fn carrying_lands(view: BoardView<'_>, moved: &BTreeSet<String>) -> Vec<(Land, P
 }
 
 /// Find stationary ends that lose a moved pad or a separate finger of its copper. The barrel
-/// joins its pieces. For a loose finger, the piece holding the stationary end must also hold
-/// its former contact in the new pad frame; clipping order can change on a turn or flip.
+/// joins its pieces. Loose faces must share actual material in the footprint frame: clipping
+/// order can change, and a wide track cap can touch several fingers at the same time.
 pub(super) fn detached_tracks(before: BoardView<'_>, after: BoardView<'_>, moved: &BTreeSet<String>, removed: &BTreeSet<Uuid>) -> BTreeSet<Uuid> {
     if before.tracks().is_empty() || moved.is_empty() {
         return BTreeSet::new();
@@ -2213,8 +2213,13 @@ pub(super) fn detached_tracks(before: BoardView<'_>, after: BoardView<'_>, moved
                 if from.barrel_connected {
                     return true;
                 }
-                let carried = reframe(end, &from.corners, &to.corners);
-                to.contour().overlaps_segment(carried, carried, track.width_nm as f64 / 2.)
+                let Some(id) = crate::schematic::wiring::parse_id(&from.key.0, "footprint-") else { return false };
+                let (Some(a), Some(b)) = (before.project().board.placement(id), after.project().board.placement(id)) else { return false };
+                let (Some((_, _, original)), Some((_, _, next))) = (&from.contact, &to.contact) else { return false };
+                let flip = a.bottom != b.bottom;
+                let turn = if flip { (a.rotation + b.rotation) % 360 } else { (360 + b.rotation - a.rotation) % 360 };
+                let Some(placed) = original.preview_at(from.center, to.center, turn, flip) else { return false };
+                placed.regions.boolean(&next.regions, pcbcraft_geometry::planar::Operation::Intersection).is_ok_and(|common| !common.is_empty())
             })
         })
     };

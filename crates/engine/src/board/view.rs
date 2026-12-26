@@ -232,7 +232,7 @@ impl AnalyticLand {
     }
 
     /// Transform the cached profile about its old anchor. Failure to place or transform it invalidates the preview land.
-    fn preview_at(&self, from: Point, to: Point, turn: u16, flip: bool) -> Option<Self> {
+    pub(super) fn preview_at(&self, from: Point, to: Point, turn: u16, flip: bool) -> Option<Self> {
         let local = self.regions.place_profile([-from.x_nm, -from.y_nm])?;
         let rotation = if flip { 180 - i32::from(turn) } else { -i32::from(turn) };
         let placed = local.transform_profile([to.x_nm, to.y_nm], rotation * 1_000, flip).ok()?;
@@ -461,9 +461,15 @@ impl PadView {
     fn cut_land_on(&self, layer: Uuid, keep: impl Fn(&ContactPiece) -> bool) -> Option<PadLand> {
         let mut land = self.copper_land_on(layer)?;
         if let Some(pieces) = self.pieces_on(layer) {
-            let kept: Vec<_> = pieces.iter().filter(|piece| keep(piece)).map(|piece| (*piece.material.regions).clone()).collect();
-            let copper = pcbcraft_geometry::planar::Regions::union_all(&kept).ok().filter(|copper| !copper.is_empty())?;
-            land.analytic = Some(AnalyticLand::new(copper));
+            let mut kept = pieces.iter().filter(|piece| keep(piece));
+            let first = kept.next()?;
+            land.analytic = if let Some(second) = kept.next() {
+                let parts = [first, second].into_iter().chain(kept).map(|piece| (*piece.material.regions).clone()).collect::<Vec<_>>();
+                let copper = pcbcraft_geometry::planar::Regions::union_all(&parts).ok().filter(|copper| !copper.is_empty())?;
+                Some(AnalyticLand::new(copper))
+            } else {
+                Some(first.material.clone())
+            };
         }
         Some(land)
     }

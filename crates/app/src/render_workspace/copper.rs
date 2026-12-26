@@ -479,7 +479,7 @@ mod tests {
             }
             let board = session.project().unwrap().boards().next().unwrap();
             let fp = board.footprints().next().unwrap();
-            assert!(fp.pad_copper_error.is_none());
+            assert!(fp.pads.iter().all(|pad| pad.is_cut()));
             let net = |number| fp.pads.iter().find(|pad| pad.number == number).unwrap().net_membership.unwrap();
             let (owner, other) = (net("1"), net("2"));
             assert_ne!(owner, other);

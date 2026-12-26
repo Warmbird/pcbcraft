@@ -1314,6 +1314,7 @@ pub(super) fn show(
         }
         // Lands lowered beneath the tracks are already painted; a previewed footprint is the
         // working object and keeps full strength on top, as dragged tracks do.
+        inks.separate_cut_faces(&p, project, &footprint, &colors, &mut pads);
         inks.apply(&footprint, &mut pads, false, &mut pad_outlines);
         if let Some(rings) = &mut test_points {
             rings.footprint(project, &footprint, state, camera, rect);
@@ -2643,6 +2644,44 @@ struct PadInk<'a> {
 }
 
 impl PadInk<'_> {
+    /// The editor normally shows the authored artwork. During electrical emphasis, draw loose
+    /// copper separately so pad selection, route-end outlines and net focus only name the barrel.
+    fn separate_cut_faces(
+        &self,
+        painter: &egui::Painter,
+        project: BoardView<'_>,
+        footprint: &FootprintView<'_>,
+        colors: &FootprintColors,
+        pads: &mut [board::PadDrawing],
+    ) {
+        if !self.copper_focused && self.end_pads.is_none() && !self.inspected.contains_key(&footprint.id) {
+            return;
+        }
+        let mut physical = footprint.pads.iter();
+        for pad in pads {
+            let Some(source) = physical.find(|p| p.number == pad.number).filter(|p| p.is_cut()) else { continue };
+            let Some(layer) = land_layer(source, colors) else { continue };
+            let color = pad.color.unwrap_or(self.copper);
+            let mesh = |land: &pcbcraft_engine::board::view::PadLand| {
+                let mesh = land.analytic_layout_mesh()?;
+                let points =
+                    mesh.vertices_nm.iter().map(|&[x, y]| self.camera.screen(Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }, self.rect));
+                Some(board::PadContour::Mesh { points: points.collect(), triangles: mesh.triangles.clone() })
+            };
+            for (piece, loose) in source.loose_lands_on(layer) {
+                let Some(contour) = mesh(&loose) else { continue };
+                pad.contour = contour;
+                let lit = self.focus.is_some_and(|focus| focus.contains_loose(project, &((footprint.id.clone(), pad.number.clone()), layer, piece)));
+                board::paint_pad_copper(painter, pad, board::copper_emphasis(color, self.copper_focused.then_some(lit)));
+            }
+            if let Some(contour) = source.joined_land_on(layer).as_ref().and_then(mesh) {
+                pad.contour = contour;
+            } else {
+                pad.copper = None;
+            }
+        }
+    }
+
     /// Apply personal net colors, the inactive-layer dim when `faded`, inspection, net-focus or
     /// track-drag emphasis, routing collisions and the net-name overlay to one footprint's drawn
     /// pads. `pads` may be any subsequence of the footprint's pads in physical order. The dim

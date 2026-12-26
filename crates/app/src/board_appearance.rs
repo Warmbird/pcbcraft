@@ -186,6 +186,17 @@ impl<'a> CopperFocus<'a> {
         }
     }
 
+    /// A profiled-off finger can only borrow focus from its own physical copper island.
+    pub(super) fn contains_loose(self, board: BoardView<'_>, key: &pcbcraft_engine::board::track::LoosePiece) -> bool {
+        let Some(&island) = self.connectivity.copper.loose.get(key) else { return false };
+        let member = self.connectivity.net_memberships.get(island).copied().flatten();
+        match self.target {
+            FocusTarget::Net(target) => member.and_then(|net| board.net_membership_name(net)).as_deref() == Some(target),
+            FocusTarget::Membership(net) => member == Some(net),
+            FocusTarget::Island(target) => island == target,
+        }
+    }
+
     /// Whether this pad belongs to the emphasized net or island.
     pub(super) fn contains_pad(self, footprint: &str, number: &str, label: Option<&str>, membership: Option<usize>) -> bool {
         match self.target {
