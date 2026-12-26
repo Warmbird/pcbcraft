@@ -2780,10 +2780,15 @@ async fn measure_sliver(parent: &Regions, target: &Regions, opened: Option<&Regi
             }
         }
     }
-    let (width_nm, at) = match sample {
-        Some(sample) => sample,
-        None => sliver_sample(target, target, parent).await?,
-    };
+    // A nearly collapsed offset may shift the centre of a uniform strip by a
+    // nanometre. Prefer the original island's sample when it fits a wider disk.
+    if (sample.is_none() || opened.is_none())
+        && let Some(original) = sliver_sample(target, target, parent).await
+        && sample.is_none_or(|(width, _)| original.0 > width)
+    {
+        sample = Some(original);
+    }
+    let (width_nm, at) = sample?;
     if width_nm + WIDTH_TOL_NM >= limit_nm as f64 {
         return None;
     }
