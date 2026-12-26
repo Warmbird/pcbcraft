@@ -4,8 +4,9 @@
 //! Copper of either group is represented by exact primitives: a core line segment or circular
 //! arc and its round expansion. Straight edges, circular arc tracks, and curved region/pour
 //! boundaries keep their exact line/arc geometry without chord approximation. A board-outline
-//! arc becomes a chord polyline whose sagitta is at most [`OUTLINE_TOLERANCE_NM`]. Visibility
-//! uses that polygon itself, not a band of extra material around its edges.
+//! arc becomes a chord polyline whose sagitta is at most [`OUTLINE_TOLERANCE_NM`]. Chords
+//! that touch or cross a nonadjacent edge are refined before visibility or clipping uses
+//! the polygon. Visibility uses the polygon itself, not a band of extra material around it.
 //!
 //! In a simple polygon a shortest path bends only at reflex corners of the outline, so the
 //! distance is the smaller of a direct straight segment between the two groups and a
@@ -23,7 +24,7 @@
 //! Only outer closed contours bound the surface. Cut-outs, slots and non-plated holes are not
 //! obstacles yet, so the reported distance can be shorter than the true surface path; it is a
 //! distance finding against a caller-supplied creepage distance, not a compliance verdict.
-//! Outline nesting, surface clipping checks, filled-copper containment, visibility tests,
+//! Outline refinement and nesting, surface clipping checks, filled-copper containment, visibility tests,
 //! atom pair distances, sorting and the corner search share one [`STEP_BUDGET`]. The direct
 //! search retains at most `2 * DIRECT_BATCH` (8,192) candidate pairs at a time and returns
 //! `cap_exceeded` if the budget runs out.
@@ -32,7 +33,7 @@ use super::{
     arc::{Direction, geometry::CONTACT_TOLERANCE_NM},
     class_rules::NetRules,
     clearance::BoardGeometry,
-    drc::{ContourEdge, curved_outline::arc_chords},
+    drc::curved_outline::flatten_checked,
     geometry::Contour,
     setup::{LayerPurpose, Side},
     view::BoardView,
@@ -1154,28 +1155,23 @@ pub(crate) fn contour_atoms(contour: &Contour, out: &mut Vec<Atom>) -> Result<()
 }
 
 /// The outer closed contours of the board, and how many inner contours (cut-outs) were ignored.
-/// Nesting tests draw on the request's one `budget`.
+/// Refinement and nesting tests draw on the request's one `budget`.
 fn surfaces(view: BoardView<'_>, budget: &mut Budget) -> Result<(Vec<Surface>, usize), CommandError> {
     let outline = view.outline_edges();
     if let Some(problem) = outline.profile_problem() {
         return Err(CommandError::Unavailable(format!("The board outline cannot bound a surface path: {problem}")));
     }
     let mut contours = Vec::new();
-    for edges in outline.closed_contours() {
-        let mut points = Vec::new();
-        for edge in edges {
-            match *edge {
-                ContourEdge::Line(start, _) => points.push(xy(start)),
-                ContourEdge::Arc(arc) => {
-                    // Unlike display tessellation, the outline subdivision reserves rounding
-                    // error and refuses an arc that cannot meet the tolerance within its cap.
-                    let inside = arc_chords(arc, OUTLINE_TOLERANCE_NM as i64, 1).map_err(CommandError::Unavailable)?;
-                    points.push(xy(arc.start));
-                    points.extend(inside.into_iter().map(xy));
-                }
-            }
-        }
-        contours.extend(Surface::new(points));
+    for contour in &outline.polygons {
+        // Charge each subdivision and its comparisons with earlier segments before the
+        // topology check, including failed attempts. Rounding can only reduce the work.
+        let work = |n: usize| {
+            let n = n as u64;
+            n * (n + 1) / 2
+        };
+        let charge = |old, new| budget.spend(work(new) - work(old));
+        let (points, _) = flatten_checked(contour, OUTLINE_TOLERANCE_NM as i64, charge, CommandError::Unavailable)?;
+        contours.extend(Surface::new(points.into_iter().map(xy).collect()));
     }
     if contours.is_empty() {
         return Err(CommandError::Unavailable("Draw a closed Board Outline before measuring surface paths.".into()));

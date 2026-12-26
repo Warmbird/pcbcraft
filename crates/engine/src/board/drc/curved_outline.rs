@@ -507,6 +507,25 @@ fn contour_material(points: &[Point]) -> Result<Regions, String> {
 /// # Errors
 /// Refuses a contour that needs more points than remain in `budget`.
 fn flatten(contour: &OutlineContour, budget: &mut usize, tolerance: i64) -> Result<Vec<Point>, String> {
+    let check = |_: usize, total: usize| if total > *budget { Err(too_many_points(tolerance)) } else { Ok(()) };
+    let (points, spent) = flatten_checked(contour, tolerance, check, std::convert::identity)?;
+    *budget -= spent;
+    Ok(points)
+}
+
+/// Flatten a closed contour, refining chords that touch or cross another edge. Before
+/// appending each source edge's chords, `check` sees the old and new subdivision totals
+/// for this pass. Fill limits the final point count; surface paths charge work on every
+/// attempt. The returned count includes subdivisions collapsed by rounding.
+///
+/// # Errors
+/// Propagates the caller's budget refusal or an invalid or unresolvable outline.
+pub(in crate::board) fn flatten_checked<E>(
+    contour: &OutlineContour,
+    tolerance: i64,
+    mut check: impl FnMut(usize, usize) -> Result<(), E>,
+    invalid: impl Fn(String) -> E,
+) -> Result<(Vec<Point>, usize), E> {
     // Even an accurate chord can cross a shallow cut-out's return. Keep the source
     // edge of each segment so only the arcs involved need a finer subdivision.
     let mut counts = vec![1; contour.edges.len()];
@@ -517,13 +536,11 @@ fn flatten(contour: &OutlineContour, budget: &mut usize, tolerance: i64) -> Resu
             let mut start = edge.start();
             let (inside, end) = match edge {
                 ContourEdge::Line(_, end) => (Vec::new(), end),
-                ContourEdge::Arc(arc) => (arc_chords(arc, tolerance, counts[index])?, arc.end),
+                ContourEdge::Arc(arc) => (arc_chords(arc, tolerance, counts[index]).map_err(&invalid)?, arc.end),
             };
             counts[index] = inside.len() + 1;
+            check(spent, spent + counts[index])?;
             spent += counts[index];
-            if spent > *budget {
-                return Err(too_many_points(tolerance));
-            }
             for point in inside.into_iter().chain([end]) {
                 if start != point {
                     segments.push((ContourEdge::Line(start, point), index));
@@ -531,9 +548,8 @@ fn flatten(contour: &OutlineContour, budget: &mut usize, tolerance: i64) -> Resu
                 }
             }
         }
-        if !contour.curved || !refine_crossings(&segments, contour, &mut counts)? {
-            *budget -= spent;
-            return Ok(segments.iter().map(|(edge, _)| edge.start()).collect());
+        if !refine_crossings(&segments, contour, &mut counts).map_err(&invalid)? {
+            return Ok((segments.iter().map(|(edge, _)| edge.start()).collect(), spent));
         }
     }
 }
@@ -583,7 +599,7 @@ fn refine_crossings(segments: &[(ContourEdge, usize)], contour: &OutlineContour,
 ///
 /// # Errors
 /// Refuses an invalid arc or one that needs more than [`MAX_OUTLINE_POINTS`] chords.
-pub(in crate::board) fn arc_chords(arc: ArcEdge, tolerance: i64, minimum: usize) -> Result<Vec<Point>, String> {
+fn arc_chords(arc: ArcEdge, tolerance: i64, minimum: usize) -> Result<Vec<Point>, String> {
     let (start, sweep, sign) = arc_angles(arc);
     let radius = arc_radius(arc);
     if !sweep.is_finite() || !radius.is_finite() || sweep <= 0. || radius <= 0. {

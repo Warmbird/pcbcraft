@@ -539,6 +539,59 @@ fn split_and_unsplit_notch_walls_give_the_same_detour_without_a_finding() {
     }
 }
 
+/// The left wall bows 80 nm away from the return. Its single, tolerance-compliant
+/// chord would touch the return tip or cross both its sides, closing the notch.
+#[test]
+fn curved_notch_stays_open_when_the_first_chord_meets_the_return() {
+    for (tip, reverse) in [(0, false), (0, true), (-40, false), (-40, true)] {
+        let mut f = fixture();
+        let layer = view(&f.session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let (x, y) = (f.x, f.y);
+        let p = |dx, dy| at(x + dx, y + dy);
+        let mut points = [
+            p(-20_000_000, -10_000_000),
+            p(0, -10_000_000),
+            p(0, -100_000),
+            p(0, 100_000),
+            p(0, 5_000_000),
+            p(150, 5_000_000),
+            p(150, 100_000),
+            p(tip, 0),
+            p(150, -100_000),
+            p(150, -10_000_000),
+            p(25_000_000, -10_000_000),
+            p(25_000_000, 12_000_000),
+            p(-20_000_000, 12_000_000),
+        ];
+        let (edge, direction) = if reverse {
+            points.reverse();
+            (points.len() - 4, "clockwise")
+        } else {
+            (2, "counterclockwise")
+        };
+        let arcs = json!([{"edge":edge,"center":p(62_500_000, 0),"direction":direction}]);
+        apply(&mut f.session, ADD_DRAWING, json!({"layer":layer,"closed":true,"points":points,"arcs":arcs}));
+
+        // The first pass alone costs 13 subdivisions + 78 pairs; a retry must also pay.
+        assert!(matches!(surfaces(view(&f.session), &mut Budget::new(92)), Err(CommandError::CapExceeded(_))));
+        let (boards, _) = surfaces(view(&f.session), &mut budget()).unwrap();
+        let (left, right) = (xy(p(-1_625_000, 0)), xy(p(1_625_000, 0)));
+        for (from, to) in [(left, right), (right, left)] {
+            assert!(!boards[0].sees(from, to, &mut budget()).unwrap());
+        }
+        let expected = 1_625_000_f64.hypot(5_000_000.0) + 150.0 + 1_624_850_f64.hypot(5_000_000.0) - 250_000.0;
+        for (a, b) in [(f.mains, f.selv), (f.selv, f.mains)] {
+            let limits = json!([{"class_a":a,"class_b":b,"required_creepage_nm":4_000_000}]);
+            let report = measure_command(&mut f.session, json!({"class_a":a,"class_b":b,"limits":limits})).unwrap();
+            let face = &report["pairs"][0]["faces"][0];
+            assert_eq!(face["route"], "around_board_edge", "{report}");
+            assert_eq!(face["distance_nm"], reported_nm(expected), "{report}");
+            assert!(face["distance_nm"].as_i64().unwrap() > 10_000_000);
+            assert_eq!(report["findings"], json!([]));
+        }
+    }
+}
+
 #[test]
 fn presence_on_the_face_is_determined_after_clipping_to_board_pieces() {
     let (mut session, mains, selv) = classified_pair([2, 6, 30, 34].map(|x| at(x * 1_000_000, 5_000_000)));

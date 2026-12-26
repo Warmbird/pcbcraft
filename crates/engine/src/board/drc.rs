@@ -2326,11 +2326,6 @@ fn outline_anchors(contour: &Contour) -> impl Iterator<Item = Point> + '_ {
 }
 
 impl Outline {
-    /// The edges of each closed contour in drawing order, for consumers that walk the boundary.
-    pub(super) fn closed_contours(&self) -> impl Iterator<Item = &[ContourEdge]> + '_ {
-        self.polygons.iter().map(|polygon| polygon.edges.as_slice())
-    }
-
     /// Why the closed drawings do not define one board profile: meeting contours whose nesting
     /// is ambiguous, or footprint cut-outs that could not be resolved.
     pub(super) fn profile_problem(&self) -> Option<String> {
