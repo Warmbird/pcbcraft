@@ -138,12 +138,16 @@ fn both_sides_layer_pairs_and_power_open_match_the_design_check() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
 }
 
-/// Compare actual pads, net and terminals, not just the number of findings. The solid-pour
-/// fixture has no class overlap, so each edge should consume exactly one DRC finding.
+/// Compare actual pads, net and terminals, not just the number of findings. These fixtures
+/// have no class overlap, so each edge should consume exactly one DRC finding.
 fn check_pour_edges(s: &Session, stats: &Statistics) -> usize {
     let board = view(s);
     let check = board.check_design(board.effective_rules().values);
     let mut opens: Vec<_> = check.violations.iter().filter(|v| v.kind == Kind::Unconnected).collect();
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    while !job.step(256) {}
+    let live = job.take_report().unwrap();
+    assert_eq!(live.violations.iter().filter(|v| v.kind == Kind::Unconnected).collect::<Vec<_>>(), opens);
     let count = opens.len();
     for group in stats.layout.unrouted_by_class.value.as_ref().unwrap() {
         assert_eq!(group.count, group.connections.len());
@@ -158,6 +162,26 @@ fn check_pour_edges(s: &Session, stats: &Statistics) -> usize {
     }
     assert!(opens.is_empty());
     count
+}
+
+/// A zero-zone refill joins the two terminals through an overlapping third pad. Only
+/// a board with routed copper (here a distant via) uses those islands for airwires.
+#[test]
+fn zero_zone_refill_matches_live_and_headless_checks() {
+    for routed in [false, true] {
+        let (mut s, _) = crate::board::ratsnest::tests::resistor_net(vec![(0, -550_000), (0, 550_000)], Some((0, 0)));
+        if routed {
+            via(&mut s, 0, 15, 600_000, 300_000);
+        }
+        let board = view(&s);
+        assert_eq!(board.ratsnest().unwrap().lines.len(), 1);
+        let fill = board.fill_for_check().unwrap();
+        assert!(fill.zones.is_empty());
+        assert!(board.ratsnest_with_copper(&fill.copper).unwrap().lines.is_empty());
+        let captured = s.statistics_source(board.target).unwrap().derive().unwrap();
+        assert_eq!(check_pour_edges(&s, &captured.statistics), usize::from(!routed));
+        assert_eq!(report(&mut s)["unrouted_by_class"], json!(captured.statistics.layout.unrouted_by_class));
+    }
 }
 
 #[test]

@@ -200,7 +200,7 @@ fn cross_with_bridge(bridge: bool) -> (Session, uuid::Uuid) {
 }
 
 /// Connect pad 2 at each requested center, leaving the optional extra resistor off the net.
-fn resistor_net(mut offsets: Vec<(i64, i64)>, bridge: Option<(i64, i64)>) -> (Session, uuid::Uuid) {
+pub(in crate::board) fn resistor_net(mut offsets: Vec<(i64, i64)>, bridge: Option<(i64, i64)>) -> (Session, uuid::Uuid) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     session
