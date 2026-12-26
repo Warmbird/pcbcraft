@@ -42,6 +42,87 @@ fn native_library_publication_refuses_packaged_footprint_assets() {
     assert_eq!(prepared.item().footprint().unwrap().assets[0].storage, Storage::LibraryRelative);
 }
 
+/// Mark both ends in the same table edit, leaving the other contacts alone.
+fn pair_first_two(item: &Item) -> Action {
+    use crate::schematic::DifferentialPolarity::{Negative, Positive};
+    let changes = [(1, "2", Positive), (3, "1", Negative)]
+        .into_iter()
+        .map(|(object, partner, polarity)| {
+            let mut primitive = item.objects[&object].clone();
+            let Primitive::Pin { partner_terminal_id, role, .. } = &mut primitive else { panic!("pin expected") };
+            *partner_terminal_id = Some(partner.into());
+            *role = Some(polarity);
+            pin_edit::PinChange::Replace { unit: item.unit.clone(), object, primitive }
+        })
+        .collect();
+    Action::EditPins { changes }
+}
+
+/// An incomplete or conflicting draft can be reopened but not exported, published or saved as a new item.
+#[test]
+fn differential_partners_must_be_valid_for_publication_and_save_as() {
+    let item = Item::new(Kind::Symbol).unwrap();
+    let manifest = new_library("workshop", "Workshop", &item.license).unwrap();
+    let mut editor = Session::new(item.clone(), true).unwrap();
+    editor.execute(0, pair_first_two(&item)).unwrap();
+    let valid = editor.snapshot();
+    for (conflict, diagnostic) in [(false, "does not link back"), (true, "conflicting differential partner")] {
+        let mut broken = (*valid).clone();
+        if conflict {
+            let mut third = broken.objects[&1].clone();
+            let Primitive::Pin { number, at, .. } = &mut third else { panic!("pin expected") };
+            *number = "3".into();
+            at.y_nm = 5_080_000;
+            broken.objects.insert(4, third);
+            broken.allocation.object = 4;
+        } else {
+            broken.objects.insert(3, item.objects[&3].clone());
+        }
+        let reopened = Arc::new(Item::decode(&broken.encode().unwrap()).unwrap());
+        let error = reopened.export_native().unwrap_err();
+        assert!(error.contains(diagnostic), "{error}");
+        assert_eq!(prepare(reopened.clone(), &manifest, 0, None, false).unwrap_err(), error);
+        assert_eq!(publishing::prepare_copy(reopened, &manifest).unwrap_err(), error);
+    }
+    for prepared in [prepare(valid.clone(), &manifest, 0, None, false).unwrap(), publishing::prepare_copy(valid, &manifest).unwrap()] {
+        let native = prepared.item().export_native().unwrap();
+        assert_eq!(native["terminals"][0]["partner_terminal_id"], "2");
+        assert_eq!(native["terminals"][1]["partner_terminal_id"], "1");
+    }
+}
+
+/// A format-12 symbol already permits stacked contacts. Adding polarity elsewhere must not narrow it.
+#[test]
+fn differential_promotion_keeps_swap_groups_and_shared_contacts() {
+    let mut item = Item::new(Kind::Symbol).unwrap();
+    item.format = SWAP_GROUP_FORMAT.into();
+    item.swap_groups.pins.push(vec!["3".into(), "4".into()]);
+    for id in [4, 5] {
+        let mut pin = item.objects[&1].clone();
+        let Primitive::Pin { number, at, .. } = &mut pin else { panic!("pin expected") };
+        *number = (id - 1).to_string();
+        at.y_nm = 5_080_000;
+        item.objects.insert(id, pin);
+    }
+    item.allocation.object = 5;
+    let original = item.export_native().unwrap();
+    assert_eq!(original["format"], library::SWAP_GROUP_FORMAT);
+    let mut editor = Session::new(Item::decode(&item.encode().unwrap()).unwrap(), true).unwrap();
+    editor.execute(0, pair_first_two(&item)).unwrap();
+    let promoted = editor.snapshot().export_native().unwrap();
+    assert_eq!(promoted["format"], library::SYMBOL_FORMAT_V14);
+    assert_eq!(promoted["swap_groups"], original["swap_groups"]);
+    assert_eq!(promoted["units"], original["units"]);
+    editor.execute(1, Action::Undo).unwrap();
+    assert_eq!(editor.snapshot().export_native().unwrap(), original);
+
+    // A previous promotion from a restrictive format must not lose its existing guard.
+    item.refuses_shared_contacts = true;
+    let mut guarded = Session::new(item.clone(), true).unwrap();
+    assert!(guarded.execute(0, pair_first_two(&item)).unwrap_err().contains("shares a position"));
+    assert!(!guarded.can_undo());
+}
+
 /// Native source limits remain editable without validating a temporary fork label first.
 #[test]
 fn footprint_reconstruction_preserves_maximum_native_source_text() {

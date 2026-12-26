@@ -125,7 +125,7 @@ fn changes(item: &Item, pins: &[PinRemap]) -> Result<Vec<Change>, String> {
     Ok(changes)
 }
 
-/// Remap appearances, power roles, simulation bindings and swap-group terminal IDs together.
+/// Remap appearances, differential partners, power roles, simulation bindings and swap groups together.
 /// Session validation and history publication remain the sole authored transaction authority.
 pub(super) fn apply(item: &mut Item, pins: &[PinRemap]) -> Result<(), String> {
     let changes = changes(item, pins)?;
@@ -136,8 +136,11 @@ pub(super) fn apply(item: &mut Item, pins: &[PinRemap]) -> Result<(), String> {
         }
     };
     for primitive in item.objects.values_mut().chain(item.other_units.values_mut().flat_map(|objects| objects.values_mut())) {
-        if let Primitive::Pin { number, .. } = primitive {
+        if let Primitive::Pin { number, partner_terminal_id, .. } = primitive {
             remap_terminal(number);
+            if let Some(partner) = partner_terminal_id {
+                remap_terminal(partner);
+            }
         }
     }
     if let Some(Behavior::Power { terminal }) = &mut item.behavior {

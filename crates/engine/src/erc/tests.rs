@@ -1623,6 +1623,62 @@ fn differential_polarity_round_trips_through_project_save_and_authoring() {
     assert_eq!(unmarked.pins()[0].partner_terminal_id, None);
 }
 
+/// Both ends follow logical renumbering, including an appearance outside the active unit.
+/// Reopen the actual export and check that ERC still identifies the negative terminal.
+#[test]
+fn differential_partners_survive_single_and_cyclic_remaps() {
+    use authoring::{Action, remap::PinRemap};
+
+    let mut docs = usb_library_documents(true);
+    let mut source: Value = serde_json::from_str(&docs["symbols/usb-port.json"]).unwrap();
+    source["units"].as_array_mut().unwrap().push(json!({
+        "id": "second", "drawing": [], "pins": [{"terminal": "2", "at_nm": [0, 0]}]
+    }));
+    docs.insert("symbols/usb-port.json".into(), source.to_string());
+    let mut original = Session::default();
+    original.apply("project.new", &json!({})).unwrap();
+    original.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": docs})).unwrap();
+    let definition = original.libraries().symbol("usb-parts", "usb-port", 1).unwrap();
+    let item = authoring::Item::edit_symbol(&definition).unwrap();
+    let mut editor = authoring::Session::new(item.clone(), true).unwrap();
+    let remap = |object, number: &str| PinRemap { unit: "main".into(), object, number: number.into() };
+    for (pins, positive, negative) in [(vec![remap(1, "3")], "3", "2"), (vec![remap(1, "2"), remap(2, "1")], "2", "1")] {
+        editor.execute(editor.revision(), Action::RemapPins { pins }).unwrap();
+        let reopened = authoring::Item::decode(&editor.snapshot().encode().unwrap()).unwrap();
+        let native = reopened.export_native().unwrap();
+        assert_eq!(native["terminals"][0]["partner_terminal_id"], negative);
+        assert_eq!(native["terminals"][1]["partner_terminal_id"], positive);
+        assert_eq!(native["units"][1]["pins"][0]["terminal"], negative);
+        docs.insert("symbols/usb-port.json".into(), native.to_string());
+        let mut s = Session::default();
+        s.apply("project.new", &json!({})).unwrap();
+        s.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": docs})).unwrap();
+        let loaded = s.libraries().symbol("usb-parts", "usb-port", reopened.revision).unwrap();
+        let digest = symbol_digest(&loaded).unwrap();
+        s.apply(
+            PLACE_SYMBOL,
+            &json!({
+                "library": "usb-parts", "definition": "usb-port", "definition_revision": reopened.revision,
+                "definition_digest": digest, "unit": "main", "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()
+            }),
+        )
+        .unwrap();
+        let at = s.project().unwrap().symbols()[0].pins()[1];
+        for (name, x, y) in [("USB_P", at.x_nm, at.y_nm), ("USB_N", 25_400_000, 0)] {
+            s.apply(crate::net_labels::ADD, &json!({"name": name, "style": "local", "x_nm": x, "y_nm": y, "expected_revision": s.revision()}))
+                .unwrap();
+        }
+        declare_pair_with_policy(&mut s, 9130, "USB", "USB_P", "USB_N", Some(crate::nets::PolarityPolicy::Required));
+        let report = run(s.project().unwrap(), s.revision());
+        let pair = report.differential_pair().unwrap();
+        assert_eq!((pair.total_findings, pair.total_errors), (1, 1));
+        assert_eq!(pair.polarity_findings[0].target.terminal, negative);
+        assert_eq!(pair.polarity_findings[0].target.pin_name.as_deref(), Some("D-"));
+        editor.execute(editor.revision(), Action::Undo).unwrap();
+        assert_eq!(editor.snapshot().export_native().unwrap(), item.export_native().unwrap());
+    }
+}
+
 /// A Project-only fork must carry both the pinned origin and the fixed-function terminal roles.
 #[test]
 fn project_only_symbol_keeps_differential_partners_after_reopen() {

@@ -159,12 +159,8 @@ pub fn prepare(item: Arc<Item>, manifest: &str, latest: u32, base: Option<u32>, 
         return Err("Library revision limit reached.".into());
     }
     published.allocation.revision = published.allocation.revision.max(published.revision);
-    published.validate()?;
-    let mut native = published.native()?;
-    if item.kind == Kind::Symbol {
-        // Standalone symbols obtain library identity and attribution from their manifest.
-        native.as_object_mut().ok_or("Invalid native symbol.")?.remove("library");
-    }
+    // Publish and Save As require the same complete relationships as standalone export.
+    let native = published.export_native()?;
     let kind = if item.kind == Kind::Symbol { library::sources::Kind::Symbol } else { library::sources::Kind::Footprint };
     let path = library::file_names::path(None, kind, &published.id, &published.name, published.revision)?;
     let mut text = serde_json::to_string_pretty(&native).map_err(|e| e.to_string())?;

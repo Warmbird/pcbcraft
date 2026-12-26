@@ -2108,7 +2108,12 @@ impl Session {
                     // the earlier format had no shared contacts.
                     next.refuses_shared_contacts |= !matches!(
                         next.format.as_str(),
-                        SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT | SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT
+                        SHARED_CONTACT_FORMAT
+                            | WIDE_SYMBOL_FORMAT
+                            | SOURCED_SYMBOL_FORMAT
+                            | SIMULATION_SYMBOL_FORMAT
+                            | SEMICONDUCTOR_SYMBOL_FORMAT
+                            | SWAP_GROUP_FORMAT
                     );
                     next.format = DIFFERENTIAL_POLARITY_FORMAT.into();
                 } else if !matches!(
