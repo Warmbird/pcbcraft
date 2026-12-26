@@ -380,8 +380,12 @@ editor and the agent share one undo history and the status bar names each edit
 available steps, newest first. Edits made by live commands (including project
 commands, version restores, board color commands, and queued UI input) carry a
 local MCP session number (shared by clients of the same enabled endpoint) or
-Assistant conversation number. These numbers are not credentials, do not come
-from request parameters, and are not saved in project files. Read-only calls,
+Assistant conversation number. When a UI action starts background work, the
+label follows the action that requested the edit. For example, moving the
+pointer while **Matching groups** applies a change does not claim that change
+for the moving client. Undo and Redo keep the original label. These numbers
+are not credentials, do not come from request parameters, and are not saved
+in project files. Read-only calls,
 refusals and no-ops do not add entries. `project.new` waits until the open
 project's unsaved changes are saved or discarded in the editor. Headless-only
 commands, such as the [KiCad schematic import](schematic/kicad-import.md), are not in the

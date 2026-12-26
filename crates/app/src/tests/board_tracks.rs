@@ -6142,6 +6142,35 @@ fn modify_menu_merges_selected_straight_run_in_one_undo_step() {
     assert_eq!(h.state().message, None);
     assert_eq!(tracks(&h), segments, "one Undo restores the original segments");
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    // Repeat through live input. The click ticket retires before the prepared edit publishes.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        h.set_size(egui::vec2(2000., 1000.));
+        let live = crate::live_control::LiveControl::start(&h.ctx).unwrap();
+        let actor = live.automation_owner(false, live.current()).source;
+        h.state_mut().live_control = Some(live);
+        h.state_mut().automation.observing = true;
+        h.state_mut().views.active.board.tracks.selected = segments.iter().map(|t| t.id).collect();
+        h.state_mut().views.active.board.tracks.pause_publication(true);
+        h.run();
+        let revision = h.state().session.revision();
+        crate::ui_automation::click_handle(&mut h, "toolbar:Modify:menu");
+        crate::ui_automation::click_handle(&mut h, "toolbar:Modify:menu:Merge Tracks");
+        assert!(!h.state().automation.busy());
+        assert!(h.state().views.active.board.tracks.publication_waits());
+        assert_eq!(h.state().session.revision(), revision);
+        h.state_mut().views.active.board.tracks.pause_publication(false);
+        h.run();
+        let label = pcbcraft_engine::edits::HistoryLabel { title: "Merge Tracks", source: Some(actor) };
+        assert_eq!(h.state().session.revision(), revision + 1);
+        assert_eq!(h.state().session.undo_labels().next(), Some(label));
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(tracks(&h), segments);
+        h.state_mut().run("edit.redo", &json!({}));
+        assert_eq!(tracks(&h).len(), 1);
+        assert_eq!(h.state().session.undo_labels().next(), Some(label));
+    }
 }
 
 /// Both selection forms preview the command's proposal. Only accepting publishes copper.

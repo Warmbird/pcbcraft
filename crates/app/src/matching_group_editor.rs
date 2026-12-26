@@ -151,8 +151,10 @@ pub(super) struct Edit {
     member: Option<Member>,
     error: Option<String>,
     preparation: jobs::Queue<MatchingGroupEditJob>,
-    /// The command of the queued edit, which decides the selection after it commits.
-    submitted: Option<&'static str>,
+    /// The initiating action owns both the selection after commit and the undo label.
+    submitted: Option<(&'static str, Option<pcbcraft_engine::edits::EditSource>)>,
+    #[cfg(test)]
+    pause_publication: bool,
     /// Scroll both columns to the top on the next frame: set when the window opens, so a
     /// reopened window does not keep the scroll position it was closed at. A reload after an
     /// edit keeps the position.
@@ -203,6 +205,8 @@ impl Edit {
             error: None,
             preparation: jobs::Queue::default(),
             submitted: None,
+            #[cfg(test)]
+            pause_publication: false,
             scroll_to_top: false,
         }
     }
@@ -813,17 +817,25 @@ impl PcbApp {
             if !current {
                 edit.preparation.cancel();
             }
+            #[cfg(test)]
+            if edit.pause_publication && current {
+                self.dialog = Dialog::MatchingGroups(edit);
+                return;
+            }
             if let Some(done) = edit.preparation.poll() {
+                let submitted = edit.submitted.take();
                 if current && done.source.is_current(&self.session) {
                     let result = done.report.and_then(|prepared| {
                         let prepared =
                             prepared.ok_or_else(|| "Matching group preparation canceled".to_owned())?.map_err(|error| error.to_string())?;
-                        self.session.commit_matching_group_edit(prepared).map_err(|error| error.to_string())
+                        let actor = submitted.and_then(|(_, actor)| actor);
+                        pcbcraft_engine::edits::with_input_source(actor, || self.session.commit_matching_group_edit(prepared))
+                            .map_err(|error| error.to_string())
                     });
                     match result {
                         Ok((_, reply)) => {
-                            let selected = match edit.submitted {
-                                Some(matching_groups::REMOVE) => None,
+                            let selected = match submitted {
+                                Some((matching_groups::REMOVE, _)) => None,
                                 _ => reply.and_then(|reply| serde_json::from_value(reply["matching_group"]["id"].clone()).ok()),
                             };
                             self.file_notice = None;
@@ -845,7 +857,6 @@ impl PcbApp {
                         Err(error) => edit.error = Some(error),
                     }
                 }
-                edit.submitted = None;
                 ctx.request_repaint();
             }
         } else if actions.discard || (current && actions.pick.is_some()) {
@@ -856,7 +867,7 @@ impl PcbApp {
             match self.prepare_matching_group(&edit, actions.remove) {
                 Ok((command, job)) => {
                     edit.error = None;
-                    edit.submitted = Some(command);
+                    edit.submitted = Some((command, self.current_edit_source()));
                     edit.preparation.submit(jobs::Request { id: 0, job });
                 }
                 Err(error) => edit.error = Some(error),

@@ -18,6 +18,30 @@ pub enum EditSource {
     Mcp(u64),
 }
 
+thread_local! {
+    static INPUT_SOURCE: std::cell::Cell<Option<EditSource>> = const { std::cell::Cell::new(None) };
+}
+
+/// The source of the input being dispatched on this thread. A deferred action captures
+/// this when requested, not when polled; worker threads start without an input source.
+pub fn input_source() -> Option<EditSource> {
+    INPUT_SOURCE.get()
+}
+
+/// Attribute transactions made synchronously by `dispatch`. Deferred publications must
+/// supply their captured source, including `None` for a manual action, even when nested
+/// inside another input dispatch. Restore the outer dispatch on return or unwind.
+pub fn with_input_source<T>(source: Option<EditSource>, dispatch: impl FnOnce() -> T) -> T {
+    struct Restore(Option<EditSource>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INPUT_SOURCE.set(self.0);
+        }
+    }
+    let _restore = Restore(INPUT_SOURCE.replace(source));
+    dispatch()
+}
+
 /// Human-facing metadata for one undoable change. Not saved with the project.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HistoryLabel {
@@ -116,6 +140,25 @@ mod tests {
         assert_eq!(session.undo_labels().next(), Some(first));
         session.open_snapshot(session.snapshot().unwrap());
         assert_eq!(session.undo_labels().count(), 0);
+    }
+
+    /// Each transaction takes its own actor, including an explicitly manual deferred edit
+    /// published during a synthetic action. Leaving dispatch restores ordinary GUI ownership.
+    #[test]
+    fn undo_labels_follow_nested_input_dispatch() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let outer = Some(EditSource::Mcp(1));
+        let inner = Some(EditSource::Assistant(2));
+        let mut rename = |name| session.apply("project.rename", &json!({"name":name})).unwrap();
+        with_input_source(outer, || {
+            rename("First");
+            with_input_source(None, || rename("Manual"));
+            with_input_source(inner, || rename("Deferred"));
+            rename("Last");
+        });
+        rename("Outside");
+        assert_eq!(session.undo_labels().take(5).map(|label| label.source).collect::<Vec<_>>(), [None, outer, inner, None, outer]);
     }
 
     /// Host-local history interleaves with an authored transition without owning its label or revision.

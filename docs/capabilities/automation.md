@@ -19,9 +19,10 @@
 - Opt-in Assistant chat with installed ACP agents (Claude Code, Codex and others) or
   OpenAI-/Anthropic-compatible model endpoints, running the same commands with SolidCraft's
   permission modes and approvals.
-- **File → Undo History** identifies the local MCP session or Assistant conversation for each
-  live edit (project commands, version restores, board color commands, and queued UI input),
-  without storing that attribution in the project.
+- **File → Undo History** shows the local MCP session or Assistant conversation that initiated
+  a project edit, version restore or board color change. For queued UI actions such as
+  **Merge Tracks**, the label follows the action through preparation, not the input displayed
+  when it finishes. These labels stay out of the project file.
 - Endpoint keys in the system keychain.
 - [Review comments](../review-comments.md) pinned to schematic and board objects, with replies and an open
   or resolved state, through `comment.*` commands. In the editor, the Comments card lists them and markers show them on

@@ -126,6 +126,12 @@ fn command(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) -> Result<Value
 
 /// Drive the native raw-input hook until the reported input ticket has retired.
 fn interact(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) {
+    dispatch_input(h, id, params);
+    h.run();
+}
+
+/// Stop at ticket retirement, before any unrelated settling pass can publish a pending edit.
+fn dispatch_input(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) {
     command(h, id, params.clone()).unwrap_or_else(|error| panic!("{id} {params}: {error}"));
     let ctx = h.ctx.clone();
     for _ in 0..32 {
@@ -136,7 +142,6 @@ fn interact(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) {
         let status = command(h, "ui.inspect", Value::Null).unwrap();
         if status["operation"]["state"] != "pending" {
             assert_eq!(status["operation"]["state"], "completed", "{params}: {status}");
-            h.run();
             return;
         }
     }
@@ -382,6 +387,9 @@ fn ribbon_window_creates_a_group_of_pairs_and_a_net_and_shows_its_report() {
     click(h, "dialog:matching_groups:primary");
     wait_for_edit(h);
     assert_eq!(h.state().session.revision(), revision + 1, "{:?}", window(h).error);
+    let live = h.state().live_control.as_ref().unwrap();
+    let source = Some(live.automation_owner(false, live.current()).source);
+    assert_eq!(h.state().session.undo_labels().next(), Some(pcbcraft_engine::edits::HistoryLabel { title: "Create Matching Group", source }));
 
     let groups = stored(h, fixture.target);
     assert_eq!(groups.len(), 1);
@@ -430,6 +438,7 @@ fn ribbon_window_creates_a_group_of_pairs_and_a_net_and_shows_its_report() {
     assert_eq!(h.state().session.revision(), revision + 1);
     assert!(stored(h, fixture.target).is_empty());
     assert_eq!(window(h).selected, None, "an empty board leaves a new draft");
+    assert_eq!(h.state().session.undo_labels().next(), Some(pcbcraft_engine::edits::HistoryLabel { title: "Remove Matching Group", source }));
 }
 
 /// Tolerance and skew edits apply as one `matching_groups.update`, giving the same project as
@@ -454,6 +463,10 @@ fn tolerance_and_skew_edits_apply_through_the_command_and_undo_in_one_step() {
     click(h, "dialog:matching_groups:primary");
     wait_for_edit(h);
     assert_eq!(h.state().session.revision(), revision + 1, "{:?}", window(h).error);
+    let endpoint = h.state().live_control.as_ref().unwrap();
+    let source = Some(endpoint.automation_owner(false, endpoint.current()).source);
+    let label = pcbcraft_engine::edits::HistoryLabel { title: "Update Matching Group", source };
+    assert_eq!(h.state().session.undo_labels().next(), Some(label));
     let edited = &stored(h, fixture.target)[0];
     assert_eq!(edited["tolerance"], json!({"kind": "absolute", "length_nm": 2 * MM}));
     assert_eq!(edited["max_pair_skew_nm"], 100_000);
@@ -472,6 +485,51 @@ fn tolerance_and_skew_edits_apply_through_the_command_and_undo_in_one_step() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
     h.run();
     assert_eq!(bytes(h.state()), before, "one Undo restores the group");
+    h.state_mut().run("edit.redo", &json!({}));
+    assert_eq!(h.state().session.undo_labels().next(), Some(label));
+}
+
+/// A new endpoint moving the pointer cannot claim a pending manual or agent Apply.
+#[test]
+fn matching_group_undo_label_belongs_to_apply_not_the_move_that_polls_it() {
+    for manual in [true, false] {
+        let mut fixture = fixture();
+        let created = mipi(&fixture);
+        let h = &mut fixture.h;
+        edit(h, matching_groups::CREATE, created);
+        let scope = open(h);
+        let unit = window(h).unit;
+        type_into(h, &format!("{scope}:tolerance"), &units::edit_label(2 * MM, unit));
+        let revision = h.state().session.revision();
+        let Dialog::MatchingGroups(edit) = &mut h.state_mut().dialog else { unreachable!() };
+        edit.pause_publication = true;
+        let actor = if manual {
+            crate::tests::click(h, "Apply");
+            None
+        } else {
+            click(h, "dialog:matching_groups:primary");
+            let live = h.state().live_control.as_ref().unwrap();
+            Some(live.automation_owner(false, live.current()).source)
+        };
+        assert_eq!(window(h).submitted, Some((matching_groups::UPDATE, actor)));
+        assert_eq!(h.state().session.revision(), revision);
+        let live = h.state().live_control.as_ref().unwrap();
+        live.renew_history_session();
+        assert_ne!(Some(live.automation_owner(false, live.current()).source), actor);
+        let Dialog::MatchingGroups(edit) = &mut h.state_mut().dialog else { unreachable!() };
+        edit.pause_publication = false;
+        for _ in 0..100 {
+            dispatch_input(h, "ui.move", json!({"window":0,"target":{"handle":"dialog:matching_groups:cancel"}}));
+            if !window(h).preparation.busy() {
+                break;
+            }
+        }
+        assert_eq!(h.state().session.revision(), revision + 1, "{:?}", window(h).error);
+        assert_eq!(
+            h.state().session.undo_labels().next(),
+            Some(pcbcraft_engine::edits::HistoryLabel { title: "Update Matching Group", source: actor })
+        );
+    }
 }
 
 /// An edit the engine refuses shows the engine's message in the window and changes nothing:

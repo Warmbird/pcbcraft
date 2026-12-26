@@ -43,11 +43,13 @@ pub(super) struct Adoption {
     pub replacements: Vec<Replacement>,
     pub via_moves: Vec<ViaMove>,
     pub action: Action,
+    pub actor: Option<pcbcraft_engine::edits::EditSource>,
 }
 struct Wanted {
     key: Key,
     generation: u64,
     action: Option<Action>,
+    actor: Option<pcbcraft_engine::edits::EditSource>,
     /// Explicit finish arriving while the captured vertex is still validating.
     finish_requested: bool,
     /// Retargeted to a preview's first leg; only a two-point single-leg plan may adopt.
@@ -209,6 +211,7 @@ impl Planning {
                     }
                     wanted.finish_requested = false;
                     wanted.first_section_replan = false;
+                    wanted.actor = pcbcraft_engine::edits::input_source();
                 }
                 wanted.action = action.or(wanted.action.take());
                 return;
@@ -217,7 +220,8 @@ impl Planning {
         }
         self.queue.cancel();
         self.generation = self.generation.wrapping_add(1);
-        self.wanted = Some(Wanted { key, generation: self.generation, action, finish_requested: false, first_section_replan: false });
+        let actor = action.as_ref().and_then(|_| pcbcraft_engine::edits::input_source());
+        self.wanted = Some(Wanted { key, generation: self.generation, action, actor, finish_requested: false, first_section_replan: false });
         self.prepared_generation = None;
         self.submitted = false;
         self.error = None;
@@ -306,6 +310,7 @@ impl Planning {
             self.submitted = false;
         }
         wanted.finish_requested = false;
+        wanted.actor = pcbcraft_engine::edits::input_source();
         wanted.action = Some(if wanted.first_section_replan {
             Action::Vertex { finish: false }
         } else {
@@ -324,6 +329,9 @@ impl Planning {
         if let Some(wanted) = &mut self.wanted
             && matches!(wanted.action, Some(Action::Vertex { .. } | Action::NextSection { .. }))
         {
+            if !wanted.finish_requested && !matches!(wanted.action, Some(Action::Vertex { finish: true })) {
+                wanted.actor = pcbcraft_engine::edits::input_source();
+            }
             wanted.finish_requested = true;
         }
     }
@@ -569,6 +577,7 @@ impl Planning {
                         key: next_key,
                         generation: self.generation,
                         action: Some(Action::Vertex { finish }),
+                        actor: wanted.actor,
                         finish_requested: finish,
                         first_section_replan: true,
                     });
@@ -632,8 +641,10 @@ impl Planning {
                 } else if wanted.finish_requested {
                     action = Action::Vertex { finish: true };
                 }
+                let actor = wanted.actor;
                 self.wanted = None;
                 return Some(Ok(Adoption {
+                    actor,
                     points,
                     narrowed: ready.plan.narrowed,
                     replacements: ready.plan.replacements.clone(),

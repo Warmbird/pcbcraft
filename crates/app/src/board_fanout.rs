@@ -83,6 +83,7 @@ pub(super) struct Edit {
     snapshot: work::Source,
     params: Value,
     queue: Queue<CopperEditJob>,
+    apply_source: Option<pcbcraft_engine::edits::EditSource>,
     preview: Option<Preview>,
     error: Option<String>,
 }
@@ -132,7 +133,7 @@ impl PcbApp {
                 let mut queue = Queue::default();
                 queue.submit(Request { id: 0, job });
                 self.message = None;
-                self.dialog = Dialog::Fanout(Box::new(Edit { source, snapshot, params, queue, preview: None, error: None }));
+                self.dialog = Dialog::Fanout(Box::new(Edit { source, snapshot, params, queue, apply_source: None, preview: None, error: None }));
             }
             Err(error) => self.message = Some(error.to_string()),
         }
@@ -201,7 +202,7 @@ impl PcbApp {
             return;
         }
         if current && let Some(prepared) = ready {
-            match self.session.commit_copper_edit(prepared) {
+            match pcbcraft_engine::edits::with_input_source(edit.apply_source.take(), || self.session.commit_copper_edit(prepared)) {
                 Ok(_) => {
                     self.views.sync(&self.session);
                     self.message = None;
@@ -214,7 +215,10 @@ impl PcbApp {
         } else if accept && can_apply {
             edit.params["dry_run"] = json!(false);
             match self.session.prepare_copper_edit(FANOUT_PADS, &edit.params) {
-                Ok(job) => edit.queue.submit(Request { id: 1, job }),
+                Ok(job) => {
+                    edit.apply_source = self.current_edit_source();
+                    edit.queue.submit(Request { id: 1, job });
+                }
                 Err(error) => edit.error = Some(error.to_string()),
             }
         }

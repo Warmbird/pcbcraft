@@ -13559,7 +13559,7 @@ impl Session {
             snapshot: previous,
             retained,
             committed_at: self.revision,
-            label: edits::HistoryLabel { title: "Edit", source: None },
+            label: edits::HistoryLabel { title: "Edit", source: edits::input_source() },
         });
         if let Err(error) = check(self) {
             if let Some(HistoryEntry::Project { snapshot: previous, .. }) = self.undo.pop() {

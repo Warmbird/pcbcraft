@@ -28,7 +28,18 @@ struct Wanted {
     key: Key,
     generation: u64,
     commit: bool,
+    actor: Option<pcbcraft_engine::edits::EditSource>,
     route: Option<RoutePublication>,
+}
+
+impl Wanted {
+    /// A preview has no author. Only the first request to publish it owns the edit.
+    fn promote(&mut self) {
+        if !self.commit {
+            self.commit = true;
+            self.actor = pcbcraft_engine::edits::input_source();
+        }
+    }
 }
 
 /// Captured placement geometry belongs to the requesting command, never the live hover.
@@ -39,6 +50,7 @@ pub(super) struct RoutePublication {
 }
 struct Completion {
     source: ViewInput,
+    actor: Option<pcbcraft_engine::edits::EditSource>,
     command: &'static str,
     edit: PreparedCopperEdit,
     route: Option<RoutePublication>,
@@ -136,7 +148,9 @@ impl Preparation {
                 self.retryable_failure = false;
                 self.notice = None;
             }
-            wanted.commit |= commit;
+            if commit {
+                wanted.promote();
+            }
             return Ok(());
         }
         if self.committing() {
@@ -149,7 +163,11 @@ impl Preparation {
         }
         self.queue.cancel();
         self.ready = None;
-        self.wanted = Some(Wanted { key, generation: self.generation, commit, route: None });
+        let mut wanted = Wanted { key, generation: self.generation, commit: false, actor: None, route: None };
+        if commit {
+            wanted.promote();
+        }
+        self.wanted = Some(wanted);
         self.notice = None;
         self.collisions.clear();
         self.zone_choices = None;
@@ -182,7 +200,7 @@ impl Preparation {
         if self.stop_landing().is_some()
             && let Some(wanted) = &mut self.wanted
         {
-            wanted.commit = true;
+            wanted.promote();
         }
     }
     /// Check whether the current request remains authorized after a ribbon size change.
@@ -362,12 +380,13 @@ impl Preparation {
                 let source = wanted.key.source;
                 let route = wanted.route.clone();
                 let command = wanted.key.command;
+                let actor = wanted.actor;
                 self.wanted = None;
                 self.queue.cancel();
                 // Publication retires this source even before the next host poll. A new
                 // property edit must capture the published revision rather than inherit it.
                 self.context = None;
-                return Some(Ok(Completion { source, command, edit: ready.edit, route }));
+                return Some(Ok(Completion { source, actor, command, edit: ready.edit, route }));
             }
             self.ready = Some(ready);
         }
@@ -468,7 +487,7 @@ impl PcbApp {
             let validation = tracks.planning.validation_current().then(|| tracks.preparation.validation()).flatten();
             if let Some(result) = tracks.planning.poll(&self.session, source, layer.as_deref(), sizes, validation) {
                 match result {
-                    Ok(planning::Adoption { points, narrowed, replacements, via_moves, action }) => {
+                    Ok(planning::Adoption { points, narrowed, replacements, via_moves, action, actor }) => {
                         if let Some(mut draft) = tracks.draft.take().filter(|draft| Some(draft.source) == source) {
                             let original = matches!(action, planning::Action::CircleEntry).then(|| draft.clone());
                             draft.adopt_path(points, sizes.0, narrowed);
@@ -487,17 +506,19 @@ impl PcbApp {
                                         if let Some(target) = target {
                                             edit.params["board"] = json!(target.board);
                                         }
-                                        let request = if circle_entry && let (Some(layer), Some(point)) = (layer.clone(), landing) {
-                                            tracks.preparation.request_route(
-                                                edit,
-                                                layer.clone(),
-                                                sizes,
-                                                true,
-                                                RoutePublication { landing: (layer, point), continuation: Some(point) },
-                                            )
-                                        } else {
-                                            tracks.preparation.request(edit, layer.clone(), sizes, true)
-                                        };
+                                        let request = pcbcraft_engine::edits::with_input_source(actor, || {
+                                            if circle_entry && let (Some(layer), Some(point)) = (layer.clone(), landing) {
+                                                tracks.preparation.request_route(
+                                                    edit,
+                                                    layer.clone(),
+                                                    sizes,
+                                                    true,
+                                                    RoutePublication { landing: (layer, point), continuation: Some(point) },
+                                                )
+                                            } else {
+                                                tracks.preparation.request(edit, layer.clone(), sizes, true)
+                                            }
+                                        });
                                         if let Err(error) = request {
                                             self.message = Some(error.into());
                                         }
@@ -539,7 +560,7 @@ impl PcbApp {
             if let Some(completion) = completion {
                 let mut route = None;
                 let result = completion.and_then(|completion| {
-                    let Completion { source: input, command, edit, route: captured } = completion;
+                    let Completion { source: input, actor, command, edit, route: captured } = completion;
                     route = captured.filter(|_| {
                         matches!(
                             command,
@@ -551,7 +572,7 @@ impl PcbApp {
                     if Some(input) != source {
                         return Err("route input changed before publication".into());
                     }
-                    self.session.commit_copper_edit(edit).map_err(|e| e.to_string())
+                    pcbcraft_engine::edits::with_input_source(actor, || self.session.commit_copper_edit(edit)).map_err(|e| e.to_string())
                 });
                 tracks.committed = None;
                 tracks.committed_paths.clear();
@@ -754,9 +775,16 @@ mod tests {
         }
         assert!(p.ready());
         let revision = s.revision();
+        let initiating = pcbcraft_engine::edits::EditSource::Assistant(42);
+        pcbcraft_engine::edits::with_input_source(Some(initiating), || {
+            p.request(command(&s, &view, &layer, 99_000_000), Some(layer.clone()), (250_000, 600_000, 300_000), true).unwrap();
+        });
+        // A duplicate request must not take ownership from the original promotion.
         p.request(command(&s, &view, &layer, 99_000_000), Some(layer.clone()), (250_000, 600_000, 300_000), true).unwrap();
-        let Completion { edit, .. } = poll(&mut p, &s, &view, &layer).unwrap().unwrap();
-        s.commit_copper_edit(edit).unwrap();
+        let Completion { edit, actor, .. } = poll(&mut p, &s, &view, &layer).unwrap().unwrap();
+        assert_eq!(actor, Some(initiating));
+        pcbcraft_engine::edits::with_input_source(actor, || s.commit_copper_edit(edit)).unwrap();
+        assert_eq!(s.undo_labels().next().unwrap().source, Some(initiating));
         assert_eq!(s.revision(), revision + 1);
         assert_eq!(s.project().unwrap().board_view(view.board.target.unwrap()).unwrap().tracks()[0].end.x_nm, 99_000_000);
     }

@@ -1630,7 +1630,7 @@ fn named_input_moves_a_sheet_pin_by_its_menu_and_by_a_drag() {
 }
 
 /// Wait for a named click's accepted UI pass before inspecting or sending more input.
-fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
+pub(crate) fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
     let result = finish(h);
     assert_eq!(result["state"], "completed", "clicking {handle}: {result}");

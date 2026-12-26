@@ -1387,7 +1387,7 @@ impl PcbApp {
     fn current_edit_source(&self) -> Option<pcbcraft_engine::edits::EditSource> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.live_edit_source.or_else(|| self.active_ui_edit_source())
+            self.live_edit_source.or_else(pcbcraft_engine::edits::input_source)
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -4902,6 +4902,12 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         let painted_dialog = std::mem::discriminant(&self.dialog);
         pcbcraft_chrome::automation::begin(ui.ctx(), observing);
+        // Only dispatch of this host's input can originate a synchronous UI edit. Queued
+        // actions capture this source and re-enter their own scope when they publish.
+        #[cfg(not(target_arch = "wasm32"))]
+        let workspace =
+            pcbcraft_engine::edits::with_input_source(self.active_ui_edit_source(), || self.editor_host_contents(ui, integrated_titlebar));
+        #[cfg(target_arch = "wasm32")]
         let workspace = self.editor_host_contents(ui, integrated_titlebar);
         self.paint_frame_rate(ui, workspace);
         // Native host gestures remain outside every workspace's early return,

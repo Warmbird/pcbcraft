@@ -18,6 +18,8 @@ mod screenshot;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+pub(crate) use tests::click_handle;
+#[cfg(test)]
 pub(crate) use tests::exercise_diagnostic_controls;
 mod window;
 
@@ -470,13 +472,6 @@ impl PcbApp {
     /// screenshots of this window that have settled ask it for this pass's frame.
     pub(super) fn automation_painted(&mut self, ctx: &egui::Context, painted_dialog: std::mem::Discriminant<crate::Dialog>) {
         let host = self.views.host;
-        if let Some(job) = &self.automation.job
-            && job.host == host
-            && job.issued
-            && let Some(owner) = &job.owner
-        {
-            self.session.attribute_edit(job.authority.revision, owner.source);
-        }
         if !self.automation.observing || ctx.will_discard() {
             return;
         }
