@@ -1,0 +1,168 @@
+use super::*;
+use crate::{
+    board::{definition, drc::Kind, rules, track::copper_stack},
+    net_classes,
+    nets::{Anchor, AnchorKind, ClassTarget},
+    persistence::encode_documents,
+};
+use uuid::Uuid;
+
+fn edit(s: &mut Session, command: &str, mut params: Value) {
+    params["expected_revision"] = json!(s.revision());
+    s.apply(command, &params).unwrap();
+}
+
+fn assign(s: &mut Session, index: usize, classes: &[Uuid]) {
+    let project = s.project().unwrap();
+    let anchor = Anchor {
+        kind: AnchorKind::Terminal,
+        project: project.id,
+        scope: project.net_scope(),
+        occurrence: Uuid::nil(),
+        object: project.symbols()[index].component,
+        terminal: "1".into(),
+    };
+    edit(s, crate::nets::SET_CLASSES, json!({"target":ClassTarget::Derived{anchor},"classes":classes}));
+}
+
+fn class(s: &mut Session, name: &str, rules: Value) -> Uuid {
+    edit(s, net_classes::CREATE, json!({"name":name,"rules":rules}));
+    view(s).net_class_names().find(|(_, label)| *label == name).unwrap().0
+}
+
+/// Ten front and four back placements. Four copper layers allow real blind vias.
+fn two_sides() -> Session {
+    let mut s = bare();
+    let part = definition::basic_components("resistor-0402").unwrap();
+    for i in 0..14 {
+        edit(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":(i%2)*10*MM,"y_nm":(i/2)*10*MM}));
+        let component = s.project().unwrap().symbols().last().unwrap().component_id();
+        edit(
+            &mut s,
+            crate::ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":part.library,"definition":part.id,
+            "definition_revision":part.revision,"mapping":{"1":"2","2":"1"}}),
+        );
+        let side = if i < 10 { "front" } else { "back" };
+        edit(&mut s, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":(i%5)*4*MM,"y_nm":(i/5)*5*MM,"side":side}));
+    }
+    for i in [0, 2] {
+        let symbols = s.project().unwrap().symbols();
+        let params = json!({"from":{"symbol":symbols[i].id(),"terminal":"1"},"to":{"symbol":symbols[i+1].id(),"terminal":"1"}});
+        edit(&mut s, crate::CONNECT_PINS, params);
+    }
+    edit(&mut s, crate::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let power = class(&mut s, "POWER", json!({"preferred_track_width_nm":500_000}));
+    assign(&mut s, 0, &[power]);
+    outline(&mut s);
+    for i in 0..6 {
+        via(&mut s, i * 3, 20, 600_000, 300_000);
+    }
+    let stack = copper_stack(s.project().unwrap());
+    for x in [0, 5] {
+        edit(&mut s, ADD_VIA, json!({"at":{"x_nm":x*MM,"y_nm":25*MM},"span":{"start":stack[1],"end":stack[0]}}));
+    }
+    let board = view(&s).target.board;
+    let pad = json!({"kind":"pad","footprint":view(&s).footprints().next().unwrap().id,"pad":"1"});
+    let via = json!({"kind":"via","via":view(&s).vias().iter().find(|via| via.span.is_none()).unwrap().id});
+    for (target, purpose, sides) in [(&pad, "assembly", "top"), (&via, "assembly", "both"), (&via, "fabrication", "bottom")] {
+        edit(&mut s, SET_TEST_POINT, json!({"board":board,"target":target,"purpose":purpose,"sides":sides}));
+    }
+    s
+}
+
+#[test]
+fn both_sides_layer_pairs_and_power_open_match_the_design_check() {
+    let mut s = two_sides();
+    let board = view(&s);
+    let check = board.check_design(rules::Values::default());
+    let opens: Vec<_> = check.violations.iter().filter(|v| v.kind == Kind::Unconnected).collect();
+    assert_eq!(opens.len(), 2);
+    let report = s.board_statistics(board.target).unwrap();
+    let layout = &report.layout;
+    assert_eq!((report.counts.surface_pads, report.counts.through_pads, report.counts.test_points), (28, 0, 2));
+    for (side, count, tests) in [(&layout.front_density, 10, 2), (&layout.back_density, 4, 1)] {
+        assert_eq!((side.parts, side.test_points), (count, tests));
+        let area = count as f64 * 2_150_000. * 1_100_000.;
+        assert_eq!(side.part_area_nm2.value, Some(area));
+        assert!((side.board_percent.value.unwrap() - 100. * area / 1.2e15).abs() < 1e-9);
+    }
+    let pairs = layout.vias_by_span.value.as_ref().unwrap();
+    use crate::board::setup::via_types::Kind::{Blind, Through};
+    assert_eq!(pairs.iter().map(|v| (v.first, v.last, v.kind, v.count)).collect::<Vec<_>>(), [(1, 2, Blind, 2), (1, 4, Through, 6)]);
+    let groups = layout.unrouted_by_class.value.as_ref().unwrap();
+    assert_eq!(groups.len(), 2);
+    let power = groups.iter().find(|row| row.class_name.as_deref() == Some("POWER")).unwrap();
+    assert_eq!(power.track_width_nm.value, Some(500_000));
+    assert!(power.connections[0].terminals.iter().any(|end| end.component == s.project().unwrap().symbols()[0].component));
+    for group in groups {
+        assert_eq!((group.count, group.connections.len()), (1, 1));
+        let open = &group.connections[0];
+        let finding = opens.iter().find(|v| v.items == open.pads).unwrap();
+        let mut terminals = open.terminals.clone();
+        terminals.sort();
+        assert_eq!(finding.nets[0].terminals, terminals);
+        assert_eq!(finding.nets[0].net, open.net);
+        assert_eq!(Some(&finding.nets[0].name), open.name.as_ref());
+    }
+    let target = board.target;
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let captured = Captured::derive(s.statistics_source(target).unwrap()).unwrap();
+    assert_eq!(captured.statistics, report);
+    for format in FORMATS {
+        let file = captured.file(&s, format).unwrap();
+        assert_eq!(file, s.statistics_file(target, format).unwrap());
+        for _ in 0..2 {
+            let reply = s.execute(STATISTICS, &json!({"format":format})).unwrap();
+            assert_eq!(reply["file"]["contents"], file.1);
+            assert_eq!(reply["statistics"]["unrouted_by_class"]["value"], json!(groups));
+        }
+        if format == "csv" {
+            assert!(file.1.contains("Unrouted,Unrouted: POWER at 0.500000 mm,1,"));
+            assert!(file.1.contains(&power.connections[0].label()));
+            assert!(file.1.contains("Vias by span,Blind vias L1–L2,2,"));
+        }
+    }
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(captured.file(&s, "csv").is_err());
+    assert_eq!(view(&s).vias().iter().filter(|v| v.test_points.fabrication.is_some()).count(), 0);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+}
+
+#[test]
+fn multiple_widths_and_conflicts_keep_their_connections() {
+    let mut s = two_sides();
+    let common = class(&mut s, "Common", json!({}));
+    let power = view(&s).net_class_names().find(|(_, name)| *name == "POWER").unwrap().0;
+    assign(&mut s, 0, &[common, power]);
+    assign(&mut s, 2, &[common]);
+    let groups = report(&mut s)["unrouted_by_class"]["value"].as_array().unwrap().clone();
+    let widths: Vec<_> =
+        groups.iter().filter(|row| row["class"] == json!(common)).map(|row| row["track_width_nm"]["value"].as_i64().unwrap()).collect();
+    assert_eq!(widths, [250_000, 500_000]);
+    let conflict = class(&mut s, "Other", json!({"preferred_track_width_nm":600_000}));
+    assign(&mut s, 0, &[power, conflict]);
+    let got = report(&mut s);
+    let row = got["unrouted_by_class"]["value"].as_array().unwrap().iter().find(|row| row["class"] == json!(power)).unwrap();
+    assert!(row["track_width_nm"]["unavailable"].is_string());
+    assert_eq!(row["count"], 1);
+}
+
+#[test]
+fn buried_span_and_empty_section_survive_export() {
+    let mut s = bare();
+    let stack = copper_stack(s.project().unwrap());
+    edit(&mut s, ADD_VIA, json!({"at":{"x_nm":0,"y_nm":0},"span":{"start":stack[1],"end":stack[2]}}));
+    let got = report(&mut s);
+    let span = &got["vias_by_span"]["value"][0];
+    assert_eq!(span["kind"], "buried");
+    assert_eq!(span["first_layer"], json!(stack[1]));
+    assert_eq!(span["last_layer"], json!(stack[2]));
+    assert_eq!(got["unrouted_by_class"], json!({"value":[]}));
+    assert!(got["front_density"]["board_percent"]["unavailable"].is_string());
+    assert!(s.statistics_file(view(&s).target, "csv").unwrap().1.contains("Unrouted,Unrouted connections,0,"));
+}

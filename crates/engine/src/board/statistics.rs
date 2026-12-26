@@ -16,6 +16,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+mod layout;
+pub use layout::{Connection, Density, Layout, Unrouted, ViaPair};
+
 /// Report board size, hole, part and copper counts and the smallest features, without editing.
 pub const STATISTICS: &str = "pcb.board_statistics";
 
@@ -117,6 +120,8 @@ pub struct Statistics {
     pub holes: Figure<Vec<HoleRow>>,
     pub counts: Counts,
     pub smallest: Smallest,
+    #[serde(flatten)]
+    pub layout: Layout,
 }
 
 /// File formats the report can be saved in.
@@ -128,6 +133,7 @@ pub(crate) const FORMATS: [&str; 2] = ["csv", "json"];
 pub enum Quantity {
     LengthNm(f64),
     AreaNm2(f64),
+    Percent(f64),
     Count(usize),
     /// There is nothing of this kind on the board, or it is not specified.
     None,
@@ -235,6 +241,7 @@ impl Statistics {
                 items: feature.value.as_ref().map_or_else(Vec::new, |feature| feature.items.clone()),
             });
         }
+        self.layout.append_rows(&mut rows);
         rows
     }
 
@@ -247,6 +254,7 @@ impl Statistics {
             let (value, unit, note) = match row.quantity {
                 Quantity::LengthNm(nm) => (mm(nm, 6), "mm", String::new()),
                 Quantity::AreaNm2(area) => (mm(area / 1e6, 3), "mm2", String::new()),
+                Quantity::Percent(percent) => (format!("{percent:.6}"), "%", String::new()),
                 Quantity::Count(count) => (count.to_string(), "", String::new()),
                 Quantity::None => (String::new(), "", "none or not specified".into()),
                 Quantity::Unavailable(reason) => (String::new(), "", reason),
@@ -256,7 +264,8 @@ impl Statistics {
                 Some(nm) => format!("{} mm {}", super::fabrication::mm(nm, super::fabrication::DRILL_DECIMALS), row.label),
                 None => row.label,
             };
-            rows.push(vec![row.section.into(), label, value, unit.into(), x, y, row.items.join(" "), note]);
+            let separator = if row.section == "Unrouted" { "; " } else { " " };
+            rows.push(vec![row.section.into(), label, value, unit.into(), x, y, row.items.join(separator), note]);
         }
         let header = ["Section", "Item", "Value", "Unit", "X (mm)", "Y (mm)", "Objects", "Note"].map(str::to_owned).to_vec();
         super::assembly::Grid { header, rows }.csv()
@@ -281,13 +290,15 @@ impl BoardView<'_> {
     /// from this same snapshot, so only [`Session::board_statistics`] calls this.
     fn statistics(self, query: Result<&ClearanceQuery, String>) -> Statistics {
         let setup = self.setup();
+        let area_nm2 = Figure::from_result(self.outline_edges().material_area_nm2().map(Some));
         Statistics {
+            layout: Layout::derive(self, &area_nm2),
             size: Figure::from_result(
                 self.outline_bounds()
                     .map(|(min, max)| Some(Size { width_nm: max.x_nm - min.x_nm, height_nm: max.y_nm - min.y_nm }))
                     .ok_or_else(|| "The board has no Board Outline.".to_owned()),
             ),
-            area_nm2: Figure::from_result(self.outline_edges().material_area_nm2().map(Some)),
+            area_nm2,
             copper_layers: self.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).count(),
             finished_thickness_nm: setup.and_then(|setup| setup.stackup().finished_thickness_nm),
             laminate_thickness_nm: setup.and_then(super::setup::BoardSetup::laminate_thickness_nm),
@@ -437,7 +448,57 @@ impl BoardView<'_> {
     }
 }
 
+/// Figures computed away from the editor, tied to the snapshot that produced them.
+#[derive(Clone, Debug)]
+pub struct Captured {
+    source: super::work::Source,
+    pub statistics: Statistics,
+}
+
+impl Captured {
+    /// Derive the same figures as the command without borrowing the live session.
+    ///
+    /// # Errors
+    /// Returns `NotFound` if the captured board is missing.
+    pub fn derive(source: super::work::Source) -> Result<Self, CommandError> {
+        let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
+        let query = ClearanceQuery::for_source(&source).map_err(|error| error.to_string());
+        let statistics = view.statistics(query.as_ref().map_err(Clone::clone));
+        Ok(Self { source, statistics })
+    }
+
+    /// Save the exact displayed figures without repeating clearance or connectivity work.
+    ///
+    /// # Errors
+    /// Refuses a stale snapshot, unknown format or serialization failure.
+    pub fn file(&self, session: &Session, format: &str) -> Result<(String, String), CommandError> {
+        if !self.source.is_current(session) {
+            return Err(CommandError::Unavailable("The board changed. Reopen Statistics.".into()));
+        }
+        session.write_statistics_file(self.source.target, &self.statistics, format)
+    }
+}
+
 impl Session {
+    /// Capture the board and saved rules for statistics without starting geometry work.
+    ///
+    /// # Errors
+    /// Refuses a missing project or unknown board.
+    pub fn statistics_source(&self, target: super::view::BoardTarget) -> Result<super::work::Source, CommandError> {
+        let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+        let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
+        Ok(super::work::Source {
+            effective: view.effective_rules(),
+            fill_authority: snapshot.fill_authority(),
+            fill_slot_stamp: None,
+            snapshot,
+            session: self.clearance_identity.clone(),
+            opening: self.history_root_revision(),
+            revision: self.revision(),
+            target,
+        })
+    }
+
     /// Answer [`STATISTICS`] without changing revision, history or saved bytes. Figures that
     /// cannot be derived carry their reason; an unknown board is refused. A requested file is
     /// written from the same report, which is derived once.

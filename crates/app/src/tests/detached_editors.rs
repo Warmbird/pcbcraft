@@ -3062,8 +3062,8 @@ fn statistics_jump_in_the_window_they_opened_from() {
     h.state_mut().views.bind(child);
     h.state_mut().open_statistics();
     h.state_mut().views.bind(drawn);
-    let Dialog::Statistics(report) = &h.state().dialog else { panic!("no report") };
-    let report = report.clone();
+    assert!(matches!(h.state().dialog, Dialog::Statistics(_)));
+    // Close while the second request is pending, then try the first report's saved action.
     assert_eq!(h.state().window_dialog_host(), Some(HostId(1)), "the other window's commands wait");
     let ctx = h.ctx.clone();
     h.state_mut().close_editor_host(HostId(1), &ctx);

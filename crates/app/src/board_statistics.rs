@@ -1,7 +1,12 @@
 //! The board statistics window from Analyze > Reports in PCB Layout. It lists the engine's
 //! `pcb.board_statistics` figures in the display unit, jumps to the smallest features and saves
 //! the report as CSV or JSON through the board output export slot.
-use crate::{Dialog, PcbApp, board_outputs, editor_view::ViewId};
+use crate::{
+    Dialog, PcbApp,
+    board_drc::jobs::{Queue, Request, Work},
+    board_outputs,
+    editor_view::ViewId,
+};
 use pcbcraft_chrome::{
     Tokens, controls,
     library_workspace::{self as tables, ItemAction, TableEntry},
@@ -11,8 +16,9 @@ use pcbcraft_chrome::{
 };
 use pcbcraft_engine::{
     board::{
-        statistics::{Quantity, Row, STATISTICS},
+        statistics::{Captured, Quantity, Row, STATISTICS},
         view::BoardTarget,
+        work::{Progress, Source},
     },
     schematic::Point,
 };
@@ -20,17 +26,59 @@ use pcbcraft_engine::{
 /// The tool's description, which is also its accessible name.
 pub(super) const DESCRIPTION: &str = "Show board size, hole and part counts and smallest features";
 
+/// Keep a large net's terminal list out of the per-frame summary table.
+const PAGE: usize = 100;
+
 /// File formats offered by the window, as (engine key, label).
 const FORMATS: [(&str, &str); 2] = [("csv", "CSV"), ("json", "JSON")];
 
-/// The report captured when the window opened. It is modal, so the project cannot change under it.
-#[derive(Clone, Debug)]
+/// The desktop snapshot queue keeps copper and ratsnest work off the UI thread.
+struct Job {
+    source: Source,
+    output: Option<Result<(Captured, Vec<Row>), String>>,
+}
+
+impl Work for Job {
+    type Source = Source;
+    type Output = (Captured, Vec<Row>);
+
+    fn source(&self) -> &Source {
+        &self.source
+    }
+
+    fn progress(&self) -> Progress {
+        Progress { stage: "Calculating board statistics", completed: usize::from(self.output.is_some()), total: 1 }
+    }
+
+    fn step(&mut self, _budget: usize) -> bool {
+        self.output = Some(
+            Captured::derive(self.source.clone())
+                .map(|report| {
+                    let rows = report.statistics.rows();
+                    (report, rows)
+                })
+                .map_err(|error| error.to_string()),
+        );
+        true
+    }
+
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        self.output.take().transpose()
+    }
+}
+
+/// The report captured when the window opened. Closing it also drops the pending request.
+#[derive(Debug)]
 pub(super) struct Report {
     /// The board view the window opened from. It draws in that view's window, and features are
     /// shown in that view.
     pub(super) view: ViewId,
     board: BoardTarget,
     pub(super) rows: Vec<Row>,
+    work: Queue<Job>,
+    captured: Option<Captured>,
+    /// Index of the selected unrouted group and its first visible connection.
+    details: Option<(usize, usize)>,
     format: String,
 }
 
@@ -42,6 +90,7 @@ fn value(quantity: &Quantity, unit: Unit) -> String {
             Unit::Mm => format!("{:.2} cm²", area / 1e14),
             Unit::Mil => format!("{:.3} in²", area / (units::NM_PER_MIL as f64 * 1e3).powi(2)),
         },
+        Quantity::Percent(percent) => format!("{percent:.3}%"),
         Quantity::Count(count) => count.to_string(),
         Quantity::None => "–".into(),
         Quantity::Unavailable(reason) => reason.clone(),
@@ -84,10 +133,19 @@ impl PcbApp {
     /// Derive the active board's report and open the window, or show why it cannot be derived.
     pub(super) fn open_statistics(&mut self) {
         let Some(board) = self.views.active.board.target else { return };
-        match self.session.board_statistics(board) {
-            Ok(statistics) => {
-                self.dialog =
-                    Dialog::Statistics(Box::new(Report { view: self.views.active.id(), board, rows: statistics.rows(), format: "csv".into() }));
+        match self.session.statistics_source(board) {
+            Ok(source) => {
+                let mut work = Queue::default();
+                work.submit(Request { id: source.revision(), job: Job { source, output: None } });
+                self.dialog = Dialog::Statistics(Box::new(Report {
+                    view: self.views.active.id(),
+                    board,
+                    work,
+                    captured: None,
+                    rows: Vec::new(),
+                    details: None,
+                    format: "csv".into(),
+                }));
             }
             Err(error) => self.message = Some(error.to_string()),
         }
@@ -96,13 +154,29 @@ impl PcbApp {
     /// Draw the figures and the export row. A click on a smallest feature closes the window and
     /// frames the objects that make it in the view the window opened from.
     pub(super) fn statistics_dialog(&mut self, ctx: &egui::Context, mut report: Box<Report>) {
+        if let Some(done) = report.work.poll() {
+            match done.report {
+                Ok(Some((captured, rows))) if done.source.is_current(&self.session) => {
+                    report.captured = Some(captured);
+                    report.rows = rows;
+                }
+                result => {
+                    self.message = Some(result.err().unwrap_or_else(|| "The board changed. Reopen Statistics.".into()));
+                    return;
+                }
+            }
+        }
         let unit = self.preferences.units;
         let entries: Vec<TableEntry> = report
             .rows
             .iter()
             .map(|row| TableEntry {
                 key: format!("{}: {}", label(row, unit), value(&row.quantity, unit)),
-                cells: vec![label(row, unit), value(&row.quantity, unit), position(row.at, unit)],
+                cells: vec![
+                    label(row, unit),
+                    value(&row.quantity, unit),
+                    if row.section == "Unrouted" && !row.items.is_empty() { "View list".into() } else { position(row.at, unit) },
+                ],
                 selected: false,
                 branch: None,
                 nested: false,
@@ -110,20 +184,51 @@ impl PcbApp {
             .collect();
         let handles: Vec<String> = report.rows.iter().map(|row| format!("dialog:statistics:row:{}", row.key)).collect();
         let formats = FORMATS.map(|(key, label)| (key, label.to_owned()));
-        let idle = !self.fabrication_exports.busy() && !self.files.busy() && !self.project_action_pending();
+        let idle = report.captured.is_some() && !self.fabrication_exports.busy() && !self.files.busy() && !self.project_action_pending();
         let (mut picked, mut export, mut close) = (None, false, false);
         let closing = shell::dialog_width(ctx, "statistics", "Board statistics", 640., |ui| {
             let t = Tokens::get();
             let reserved = t.control_height * 5. + t.space_16 * 6.;
             let height = (ctx.content_rect().height() - reserved).clamp(t.control_height * 4., t.control_height * 16.);
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), height), egui::Layout::top_down(egui::Align::Min), |ui| {
-                tables::table_with_reveal(ui, &["Figure", "Value", "Position"], &entries, false, &handles, |action| {
+                if report.work.busy() {
+                    ui.label("Calculating board statistics…");
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    return;
+                }
+                if let Some((index, start)) = report.details {
+                    let group = &report.rows[index];
+                    ui.strong(&group.label);
+                    egui::ScrollArea::vertical().id_salt(("unrouted", index, start)).show(ui, |ui| {
+                        for item in group.items.iter().skip(start).take(PAGE) {
+                            ui.label(item);
+                        }
+                    });
+                    return;
+                }
+                tables::table_with_reveal(ui, &["Figure", "Value", "Position / list"], &entries, false, &handles, |action| {
                     if let ItemAction::Select(index) = action {
                         picked = Some(index);
                     }
                 });
             });
-            ui.label("Clearance leaves out zone copper. Click a smallest feature to show it on the board.");
+            if let Some((index, start)) = report.details {
+                let count = report.rows[index].items.len();
+                ui.horizontal(|ui| {
+                    if controls::named_button(ui, true, "Back to figures", crate::dialog_target!("statistics", "figures")).clicked() {
+                        report.details = None;
+                    }
+                    if controls::named_button(ui, start > 0, "Previous", crate::dialog_target!("statistics", "previous")).clicked() {
+                        report.details = Some((index, start.saturating_sub(PAGE)));
+                    }
+                    ui.label(format!("{}–{} of {count}", start + 1, (start + PAGE).min(count)));
+                    if controls::named_button(ui, start + PAGE < count, "Next", crate::dialog_target!("statistics", "next")).clicked() {
+                        report.details = Some((index, start + PAGE));
+                    }
+                });
+            } else {
+                ui.label("Clearance leaves out zone copper. Click a smallest feature to show it on the board.");
+            }
             properties::named_choice(ui, "Format", "statistics_format", &mut report.format, &formats, crate::dialog_target!("statistics", "format"));
             ui.horizontal(|ui| {
                 export = controls::named_button(ui, idle, "Export file", crate::dialog_target!("statistics", "export")).clicked();
@@ -132,6 +237,12 @@ impl PcbApp {
         });
         if export {
             self.message = self.start_statistics_file(ctx, &report).err();
+        }
+        if let Some(index) = picked
+            && report.rows[index].section == "Unrouted"
+            && !report.rows[index].items.is_empty()
+        {
+            report.details = Some((index, 0));
         }
         let shown = picked.and_then(|index| report.rows.get(index)).is_some_and(|row| self.show_feature(&report, row));
         if !(shown || close || closing) {
@@ -152,7 +263,8 @@ impl PcbApp {
 
     /// Write the report in the chosen format from the current project and start its save.
     fn start_statistics_file(&mut self, ctx: &egui::Context, report: &Report) -> Result<(), String> {
-        let (name, contents) = self.session.statistics_file(report.board, &report.format).map_err(|error| error.to_string())?;
+        let captured = report.captured.as_ref().ok_or("Statistics are still being calculated.")?;
+        let (name, contents) = captured.file(&self.session, &report.format).map_err(|error| error.to_string())?;
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.file_notice = None;
         self.fabrication_exports.start_file(ctx, board_outputs::Kind::Statistics, name, contents.into_bytes(), directory)
@@ -171,6 +283,7 @@ mod tests {
         assert_eq!(value(&Quantity::AreaNm2(1.2e15), Unit::Mm), "12.00 cm²");
         assert_eq!(value(&Quantity::AreaNm2(6.4516e14), Unit::Mil), "1.000 in²");
         assert_eq!(value(&Quantity::Count(7), Unit::Mm), "7");
+        assert_eq!(value(&Quantity::Percent(12.5), Unit::Mil), "12.500%");
         assert_eq!(value(&Quantity::None, Unit::Mm), "–");
         assert_eq!(value(&Quantity::Unavailable("No outline.".into()), Unit::Mm), "No outline.");
         assert_eq!(position(Some(Point { x_nm: 1_000_000, y_nm: -500_000 }), Unit::Mm), "1, -0.5 mm");

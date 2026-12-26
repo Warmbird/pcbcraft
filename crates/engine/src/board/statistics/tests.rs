@@ -7,6 +7,8 @@ use crate::board::{
 };
 use crate::{ADD_DRAWING, ADD_TRACKS, ADD_VIA, INITIALIZE_BOARD_SETUP, error_codes::ErrorCode};
 
+mod layout;
+
 const MM: i64 = 1_000_000;
 
 /// A four-layer board with neither an outline nor any footprint.
@@ -379,7 +381,10 @@ fn pad_markers_are_not_counted_as_surface_mount() {
             let setup = json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()});
             s.apply(INITIALIZE_BOARD_SETUP, &setup).unwrap();
         }
-        let counts = report(&mut s)["counts"].clone();
+        let statistics = report(&mut s);
+        assert!(statistics["front_density"]["part_area_nm2"]["unavailable"].as_str().unwrap().contains("footprint-"));
+        assert!(statistics["unrouted_by_class"]["unavailable"].as_str().unwrap().contains("accepted connectivity"));
+        let counts = statistics["counts"].clone();
         assert_eq!([&counts["surface_pads"], &counts["through_pads"]], [0, 0]);
         assert_eq!(counts["front_parts"], json!({"surface_mount":0,"through_hole":0,"without_pads":1}));
     }
