@@ -4,9 +4,11 @@
 //! Copper of either group is represented by exact primitives: a core line segment or circular
 //! arc and its round expansion. Straight edges, circular arc tracks, and curved region/pour
 //! boundaries keep their exact line/arc geometry without chord approximation. A board-outline
-//! arc becomes a chord polyline whose sagitta is at most [`OUTLINE_TOLERANCE_NM`]. Chords
-//! that touch or cross a nonadjacent edge are refined before visibility or clipping uses
-//! the polygon. Visibility uses the polygon itself, not a band of extra material around it.
+//! arc becomes a chord polyline whose sagitta is at most [`OUTLINE_TOLERANCE_NM`]. Outer
+//! vs inner contour nesting is decided on the true authored line/arc contours, and chords
+//! that touch or cross a nonadjacent edge or another outer contour (or enclose another
+//! outer contour) are refined before visibility or clipping uses the polygons. Visibility
+//! uses the polygon itself, not a band of extra material around it.
 //!
 //! In a simple polygon a shortest path bends only at reflex corners of the outline, so the
 //! distance is the smaller of a direct straight segment between the two groups and a
@@ -33,7 +35,7 @@ use super::{
     arc::{Direction, geometry::CONTACT_TOLERANCE_NM},
     class_rules::NetRules,
     clearance::BoardGeometry,
-    drc::curved_outline::flatten_checked,
+    drc::curved_outline::flatten_disjoint_checked,
     geometry::Contour,
     setup::{LayerPurpose, Side},
     view::BoardView,
@@ -1155,43 +1157,33 @@ pub(crate) fn contour_atoms(contour: &Contour, out: &mut Vec<Atom>) -> Result<()
 }
 
 /// The outer closed contours of the board, and how many inner contours (cut-outs) were ignored.
-/// Refinement and nesting tests draw on the request's one `budget`.
+/// Exact line/arc nesting and chord refinement draw on the request's one `budget`.
 fn surfaces(view: BoardView<'_>, budget: &mut Budget) -> Result<(Vec<Surface>, usize), CommandError> {
     let outline = view.outline_edges();
     if let Some(problem) = outline.profile_problem() {
         return Err(CommandError::Unavailable(format!("The board outline cannot bound a surface path: {problem}")));
     }
-    let mut contours = Vec::new();
-    for contour in &outline.polygons {
-        // Charge each subdivision and its comparisons with earlier segments before the
-        // topology check, including failed attempts. Rounding can only reduce the work.
-        let work = |n: usize| {
-            let n = n as u64;
-            n * (n + 1) / 2
-        };
-        let charge = |old, new| budget.spend(work(new) - work(old));
-        let (points, _) = flatten_checked(contour, OUTLINE_TOLERANCE_NM as i64, charge, CommandError::Unavailable)?;
-        contours.extend(Surface::new(points.into_iter().map(xy).collect()));
-    }
-    if contours.is_empty() {
+    let (outer_contours, inner) = outline.outer_contours(|steps| budget.spend(steps))?;
+    if outer_contours.is_empty() {
         return Err(CommandError::Unavailable("Draw a closed Board Outline before measuring surface paths.".into()));
     }
-    let mut outer = Vec::new();
-    let mut inner = 0;
-    for (index, contour) in contours.iter().enumerate() {
-        budget.spend(contours.len() as u64)?;
-        let mut nested = false;
-        for (other, around) in contours.iter().enumerate() {
-            if other != index && around.contains(contour.points[0], budget)? && !contour.contains(around.points[0], budget)? {
-                nested = true;
-                break;
-            }
-        }
-        if nested {
-            inner += 1;
-        } else {
-            outer.push(contour.clone());
-        }
+    // Charge each subdivision and its comparisons with all earlier segments across every
+    // outer contour before same-contour and cross-contour topology checks, including failed
+    // attempts. Rounding can only reduce the work.
+    let work = |n: usize| {
+        let n = n as u64;
+        n * (n + 1) / 2
+    };
+    let (flattened, _) = flatten_disjoint_checked(
+        &outer_contours,
+        OUTLINE_TOLERANCE_NM as i64,
+        |old, new| budget.spend(work(new) - work(old)),
+        |steps| budget.spend(steps),
+        CommandError::Unavailable,
+    )?;
+    let outer: Vec<Surface> = flattened.into_iter().filter_map(|points| Surface::new(points.into_iter().map(xy).collect())).collect();
+    if outer.is_empty() {
+        return Err(CommandError::Unavailable("Draw a closed Board Outline before measuring surface paths.".into()));
     }
     Ok((outer, inner))
 }

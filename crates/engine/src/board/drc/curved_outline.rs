@@ -67,6 +67,49 @@ impl Outline {
         Ok(())
     }
 
+    /// Partition disjoint closed contours into outer contours (not nested inside any other
+    /// contour along true straight and circular-arc edges) and the count of ignored inner
+    /// contours. Callers must check [`Outline::profile_problem`] first so contours are disjoint.
+    /// Charges `spend` for every contour pair tested and for every edge of each contour whose
+    /// bounding box contains the tested vertex.
+    ///
+    /// # Errors
+    /// Propagates the caller's budget refusal.
+    pub(in crate::board) fn outer_contours<E>(&self, mut spend: impl FnMut(u64) -> Result<(), E>) -> Result<(Vec<&OutlineContour>, usize), E> {
+        let mut outer = Vec::new();
+        let mut inner = 0;
+        for (index, contour) in self.polygons.iter().enumerate() {
+            spend(self.polygons.len() as u64)?;
+            let Some(vertex) = contour.edges.first().map(|edge| edge.start()) else {
+                continue;
+            };
+            let mut nested = false;
+            for (other, around) in self.polygons.iter().enumerate() {
+                if other == index {
+                    continue;
+                }
+                if vertex.x_nm < around.bounds[0]
+                    || vertex.x_nm > around.bounds[2]
+                    || vertex.y_nm < around.bounds[1]
+                    || vertex.y_nm > around.bounds[3]
+                {
+                    continue;
+                }
+                spend(around.edges.len() as u64)?;
+                if in_contour(vertex, around) {
+                    nested = true;
+                    break;
+                }
+            }
+            if nested {
+                inner += 1;
+            } else {
+                outer.push(contour);
+            }
+        }
+        Ok((outer, inner))
+    }
+
     /// Build exact planar clearance exclusions around every open Board Outline edge, or
     /// `None` when the outline has no open paths.
     ///
@@ -508,59 +551,86 @@ fn contour_material(points: &[Point]) -> Result<Regions, String> {
 /// Refuses a contour that needs more points than remain in `budget`.
 fn flatten(contour: &OutlineContour, budget: &mut usize, tolerance: i64) -> Result<Vec<Point>, String> {
     let check = |_: usize, total: usize| if total > *budget { Err(too_many_points(tolerance)) } else { Ok(()) };
-    let (points, spent) = flatten_checked(contour, tolerance, check, std::convert::identity)?;
+    let (mut polygons, spent) = flatten_disjoint_checked(&[contour], tolerance, check, |_| Ok(()), std::convert::identity)?;
     *budget -= spent;
-    Ok(points)
+    Ok(polygons.pop().unwrap_or_default())
 }
 
-/// Flatten a closed contour, refining chords that touch or cross another edge. Before
-/// appending each source edge's chords, `check` sees the old and new subdivision totals
-/// for this pass. Fill limits the final point count; surface paths charge work on every
-/// attempt. The returned count includes subdivisions collapsed by rounding.
+/// Flatten one or more disjoint closed contours, refining arc chords that touch or cross
+/// another edge of the same contour, touch or cross a chord of another contour, or cause
+/// another disjoint contour's vertex to fall inside a flattened curved contour. Before
+/// appending each source edge's chords, `check` sees the old and new total subdivision
+/// counts across all contours for this pass. Any cross-contour containment scan charges
+/// `spend` before testing edges. The returned count includes subdivisions collapsed by
+/// rounding.
 ///
 /// # Errors
 /// Propagates the caller's budget refusal or an invalid or unresolvable outline.
-pub(in crate::board) fn flatten_checked<E>(
-    contour: &OutlineContour,
+pub(in crate::board) fn flatten_disjoint_checked<E>(
+    contours: &[&OutlineContour],
     tolerance: i64,
     mut check: impl FnMut(usize, usize) -> Result<(), E>,
+    mut spend: impl FnMut(u64) -> Result<(), E>,
     invalid: impl Fn(String) -> E,
-) -> Result<(Vec<Point>, usize), E> {
-    // Even an accurate chord can cross a shallow cut-out's return. Keep the source
-    // edge of each segment so only the arcs involved need a finer subdivision.
-    let mut counts = vec![1; contour.edges.len()];
+) -> Result<(Vec<Vec<Point>>, usize), E> {
+    // Even an accurate chord can cross a shallow notch's return or another outer contour.
+    // Keep the source edge of each segment so only the arcs involved need finer subdivision.
+    let mut counts: Vec<Vec<usize>> = contours.iter().map(|contour| vec![1; contour.edges.len()]).collect();
     loop {
-        let mut segments = Vec::new();
+        let mut all_segments: Vec<Vec<(ContourEdge, usize)>> = Vec::with_capacity(contours.len());
+        let mut all_bounds: Vec<[i64; 4]> = Vec::with_capacity(contours.len());
         let mut spent = 0;
-        for (index, &edge) in contour.edges.iter().enumerate() {
-            let mut start = edge.start();
-            let (inside, end) = match edge {
-                ContourEdge::Line(_, end) => (Vec::new(), end),
-                ContourEdge::Arc(arc) => (arc_chords(arc, tolerance, counts[index]).map_err(&invalid)?, arc.end),
-            };
-            counts[index] = inside.len() + 1;
-            check(spent, spent + counts[index])?;
-            spent += counts[index];
-            for point in inside.into_iter().chain([end]) {
-                if start != point {
-                    segments.push((ContourEdge::Line(start, point), index));
-                    start = point;
+        for (contour, counts) in contours.iter().zip(&mut counts) {
+            let mut segments = Vec::new();
+            let mut bounds = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+            for (index, &edge) in contour.edges.iter().enumerate() {
+                let mut start = edge.start();
+                let (inside, end) = match edge {
+                    ContourEdge::Line(_, end) => (Vec::new(), end),
+                    ContourEdge::Arc(arc) => (arc_chords(arc, tolerance, counts[index]).map_err(&invalid)?, arc.end),
+                };
+                counts[index] = inside.len() + 1;
+                check(spent, spent + counts[index])?;
+                spent += counts[index];
+                for point in inside.into_iter().chain([end]) {
+                    if start != point {
+                        let segment = ContourEdge::Line(start, point);
+                        let eb = segment.bounds();
+                        bounds = [bounds[0].min(eb[0]), bounds[1].min(eb[1]), bounds[2].max(eb[2]), bounds[3].max(eb[3])];
+                        segments.push((segment, index));
+                        start = point;
+                    }
+                }
+            }
+            all_segments.push(segments);
+            all_bounds.push(bounds);
+        }
+        let mut refine: Vec<Vec<bool>> = counts.iter().map(|c| vec![false; c.len()]).collect();
+        for ((segments, contour), refine) in all_segments.iter().zip(contours).zip(&mut refine) {
+            mark_same_contour_crossings(segments, contour, refine).map_err(&invalid)?;
+        }
+        mark_cross_contour_conflicts(contours, &all_segments, &all_bounds, &mut refine, &mut spend, &invalid)?;
+        let mut any = false;
+        for (counts, refine) in counts.iter_mut().zip(&refine) {
+            for (count, &split) in counts.iter_mut().zip(refine) {
+                if split {
+                    *count *= 2;
+                    any = true;
                 }
             }
         }
-        if !refine_crossings(&segments, contour, &mut counts).map_err(&invalid)? {
-            return Ok((segments.iter().map(|(edge, _)| edge.start()).collect(), spent));
+        if !any {
+            let polygons = all_segments.into_iter().map(|segments| segments.into_iter().map(|(edge, _)| edge.start()).collect()).collect();
+            return Ok((polygons, spent));
         }
     }
 }
 
-/// Double the chord counts of arcs whose chords meet away from a shared corner.
-/// Each retry increases the total subdivision count, capped by the outline budget.
+/// Mark arcs whose chords meet away from a shared corner within one contour.
 ///
 /// # Errors
 /// A crossing between two straight edges cannot be repaired by refining arcs.
-fn refine_crossings(segments: &[(ContourEdge, usize)], contour: &OutlineContour, counts: &mut [usize]) -> Result<bool, String> {
-    let mut refine = vec![false; counts.len()];
+fn mark_same_contour_crossings(segments: &[(ContourEdge, usize)], contour: &OutlineContour, refine: &mut [bool]) -> Result<(), String> {
     for (i, &(first, a)) in segments.iter().enumerate() {
         for (j, &(second, b)) in segments.iter().enumerate().skip(i + 1) {
             let conflict = if j == i + 1 {
@@ -584,12 +654,95 @@ fn refine_crossings(segments: &[(ContourEdge, usize)], contour: &OutlineContour,
             }
         }
     }
-    for (count, &split) in counts.iter_mut().zip(&refine) {
-        if split {
-            *count *= 2;
+    Ok(())
+}
+
+/// Mark arcs whose chords touch or cross another outer contour's chords, or enclose another
+/// disjoint outer contour's vertex inside a flattened curved contour.
+///
+/// # Errors
+/// Propagates the caller's budget refusal or an unrepairable straight-edge overlap.
+fn mark_cross_contour_conflicts<E>(
+    contours: &[&OutlineContour],
+    all_segments: &[Vec<(ContourEdge, usize)>],
+    all_bounds: &[[i64; 4]],
+    refine: &mut [Vec<bool>],
+    spend: &mut impl FnMut(u64) -> Result<(), E>,
+    invalid: &impl Fn(String) -> E,
+) -> Result<(), E> {
+    if contours.len() < 2 {
+        return Ok(());
+    }
+    for c1 in 0..contours.len() {
+        for c2 in (c1 + 1)..contours.len() {
+            if !super::bounds_meet(all_bounds[c1], all_bounds[c2]) {
+                continue;
+            }
+            for &(first, a) in &all_segments[c1] {
+                for &(second, b) in &all_segments[c2] {
+                    if super::contour_edges_meet(first, second) {
+                        let mut repairable = false;
+                        for (ci, ei) in [(c1, a), (c2, b)] {
+                            if matches!(contours[ci].edges[ei], ContourEdge::Arc(_)) {
+                                refine[ci][ei] = true;
+                                repairable = true;
+                            }
+                        }
+                        if !repairable {
+                            return Err(invalid("Straight edges of the Board Outline overlap or cross.".to_string()));
+                        }
+                    }
+                }
+            }
         }
     }
-    Ok(refine.contains(&true))
+    // Two disjoint contours whose flattened chords do not meet can still nest if one sits
+    // wholly inside the circular segment between a curved edge of the other and its chords.
+    spend((contours.len() as u64).saturating_mul(contours.len().saturating_sub(1) as u64))?;
+    for c1 in 0..contours.len() {
+        let Some(&(first_seg, _)) = all_segments[c1].first() else {
+            continue;
+        };
+        let vertex = first_seg.start();
+        for c2 in 0..contours.len() {
+            if c1 == c2 || !contours[c2].curved {
+                continue;
+            }
+            let b = all_bounds[c2];
+            if vertex.x_nm < b[0] || vertex.x_nm > b[2] || vertex.y_nm < b[1] || vertex.y_nm > b[3] {
+                continue;
+            }
+            spend((all_segments[c2].len() + contours[c2].edges.len()) as u64)?;
+            let mut flat_parity = vec![0usize; contours[c2].edges.len()];
+            let mut total = 0usize;
+            let mut on_chord = false;
+            for &(segment, edge_index) in &all_segments[c2] {
+                let Some(hits) = super::contour_edge_crossings(vertex, segment, true) else {
+                    on_chord = true;
+                    break;
+                };
+                flat_parity[edge_index] ^= hits & 1;
+                total ^= hits & 1;
+            }
+            if on_chord || total == 0 {
+                continue;
+            }
+            let mut repairable = false;
+            for (edge_index, &edge) in contours[c2].edges.iter().enumerate() {
+                if let ContourEdge::Arc(_) = edge
+                    && let Some(true_hits) = super::contour_edge_crossings(vertex, edge, true)
+                    && (true_hits & 1) != flat_parity[edge_index]
+                {
+                    refine[c2][edge_index] = true;
+                    repairable = true;
+                }
+            }
+            if !repairable {
+                return Err(invalid("Flattened Board Outline contours overlap.".to_string()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The chord ends strictly inside one arc's sweep, in sweep order, on the circle through the
