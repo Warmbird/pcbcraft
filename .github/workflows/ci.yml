@@ -157,6 +157,15 @@ jobs:
           python -B scripts/build-plugin-fixtures.py --rust "$PCBCRAFT_RUST_PROOF"
           cargo test --locked --profile ci -p pcbcraft-app -p pcbcraft-mcp -p pcbcraft-cli --features plugins --lib plugin_tests
           cargo test --locked --profile ci -p pcbcraft-cli --features plugins --test plugin_output
+      - name: Verify the Python guest and its native transaction
+        env:
+          PCBCRAFT_PYTHON_PLAIN: ${{ github.workspace }}/plugins/python/target/verified/plain.wasm
+        run: |
+          rustup target add wasm32-unknown-unknown
+          env -u PCBCRAFT_PYTHON_PLAIN cargo test --locked --profile ci -p pcbcraft-engine --features plugins --lib python_component_contract_and_snapshot_answers
+          python -B plugins/python/build.py --verify
+          cargo test --locked --profile ci -p pcbcraft-engine --features plugins --lib plugin_host::runtime_tests::python:: -- --nocapture --test-threads=1
+          cargo test --locked --profile ci -p pcbcraft-mcp --features plugins --lib bundled_python_uses_plugin_inspect_and_run
       - name: Test command-contract workflow baseline
         run: python -B -m unittest discover -s scripts -p 'test_command_contract_workflow.py'
 
@@ -287,6 +296,8 @@ jobs:
       - name: Install cargo-deny
         run: cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
       - run: cargo deny --locked check licenses sources bans
+      - run: cargo deny --locked check licenses sources bans
+        working-directory: plugins/python
 
   checks:
     # Report the selected stage honestly: passing quick feedback is green, not full qualification.

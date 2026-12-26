@@ -166,7 +166,7 @@ pub fn plugin_descriptors() -> Vec<Value> {
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Path to a plugin package folder containing manifest.json and its WebAssembly component (native builds)."
+                        "description": "Native package folder containing manifest.json and its WebAssembly component, or builtin:python for the bundled script interpreter."
                     },
                     "folder": {
                         "type": "string",
@@ -193,7 +193,7 @@ pub fn plugin_descriptors() -> Vec<Value> {
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Path to the inspected plugin package folder."
+                        "description": "Path to the inspected plugin package folder, or builtin:python. Approval covers the package, not the script."
                     },
                     "approval": {
                         "type": "string",

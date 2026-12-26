@@ -65,7 +65,7 @@ def plan(event: str, payload: dict, paths: list[str] | None) -> dict[str, str]:
                 mode, selected, quick = "quick", dict.fromkeys(OUTPUTS, False), True
             if mode in {"quick", "approved"}:
                 selected["licenses"] = paths is None or any(
-                    path in {"Cargo.toml", "Cargo.lock", "deny.toml"} or path.endswith("/Cargo.toml")
+                    path in {"Cargo.toml", "Cargo.lock", "deny.toml", "plugins/python/Cargo.lock", "plugins/python/deny.toml"} or path.endswith("/Cargo.toml")
                     for path in paths)
     return {**{key: str(value).lower() for key, value in selected.items()},
             "quick": str(quick).lower(), "mode": mode}

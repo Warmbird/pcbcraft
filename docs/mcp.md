@@ -1058,6 +1058,24 @@ totals with:
 pcbcraft-cli timing-summary mcp-timing.jsonl
 ```
 
+## Python scripts in a native session
+
+With the desktop or headless host built with `--features plugins`, open a project in an editable session. Use the existing `execute` tool twice. First inspect the built-in package:
+
+```json
+{"command":"plugin.inspect","params":{"path":"builtin:python"}}
+```
+
+Review the manifest's commands and limits. If you approve the package, substitute the returned `approval` hash below. Review the **script itself** too: the hash covers the package, not the script or its arguments.
+
+```json
+{"command":"plugin.run","params":{"path":"builtin:python","approval":"<approval>","entry":"run","params":{"script":"print(args['label'])\nsheet = run('schematic.inspect_sheet', {})\nlist(sheet)","args":{"label":"Sheet fields"}}}}
+```
+
+`result` is the last expression converted to JSON. Omitted `args` is `None`. `print` goes to `logs` (up to 1,024 UTF-8 bytes in total; `⏎` marks a newline). There is no standard library, file access or browser execution. Scripts have the five commands listed in the manifest, not the full editor API. Use the revision returned by one edit as `expected_revision` for the next where required. A successful sequence of edits adds one Undo step, not a save; read-only scripts add none. A failed command poisons the transaction even if caught. An uncaught exception, trap, cancellation or stale live revision also discards the edits. Use Stop in the editor to cancel.
+
+See [building and verifying the component](../plugins/python/README.md) for resource budgets and reproducibility.
+
 ## Ordered batches
 
 Headless MCP sessions offer `engine.execute_batch` to run 1 to 256 allowlisted

@@ -2,6 +2,12 @@
 
 PCBCraft's own code is MIT OR Apache-2.0. This file lists what came from elsewhere. Add to it in the same PR whenever you bring something in: source, revision, license, and what changed.
 
+## Python command component
+
+The isolated [Python plugin](plugins/python/README.md) uses [RustPython 0.6.0](https://github.com/RustPython/RustPython) (MIT, RustPython contributors), including a [modified rustpython-common](plugins/python/vendor/rustpython-common/PATCH.md). A local [compatibility shim](plugins/python/vendor/malachite-bigint/PATCH.md) supplies num-bigint rather than Malachite; the numeric changes use num-rational (both MIT OR Apache-2.0). RustPython's bundled documentation data uses Python-2.0.1.
+
+The command-only WIT subset comes from [SolidCraft's plugin interface](https://github.com/tangency-labs/solidcraft/blob/dd93d97dabb9425838c3523bcd2a2a827ea37c09/crates/craft-plugin/wit/plugin.wit) (MIT OR Apache-2.0). [Wizer 10.0.0](https://github.com/bytecodealliance/wizer) (Apache-2.0 WITH LLVM-exception) runs only at build time, not in the editor.
+
 ## Browser board viewport
 
 The browser's board shaders and render passes in `crates/app/src/native_viewport/`

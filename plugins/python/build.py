@@ -14,8 +14,11 @@ ARCH = 'wasm32-unknown-unknown'
 
 
 def guest(directory, *flags):
-    env = dict(os.environ, RUSTFLAGS='--cfg getrandom_backend="custom"')
-    env.pop('CARGO_ENCODED_RUSTFLAGS', None)
+    cargo_home = Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo')).resolve()
+    options = ['--cfg', 'getrandom_backend="custom"', f'--remap-path-prefix={cargo_home}=/cargo',
+               f'--remap-path-prefix={HERE}=/guest', f'--remap-path-prefix={directory}=/build']
+    env = dict(os.environ, RUSTC_WRAPPER=str(HERE / 'reproducible-rustc.py'),
+               CARGO_ENCODED_RUSTFLAGS='\x1f'.join(options))
     subprocess.run(['cargo', 'build', '--locked', '--release', '-p', 'pcbcraft-python',
                     '--target', ARCH, '--target-dir', directory, *flags], cwd=HERE, env=env, check=True)
     return directory / ARCH / 'release' / 'pcbcraft_python.wasm'
