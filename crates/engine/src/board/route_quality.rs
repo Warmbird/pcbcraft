@@ -272,7 +272,9 @@ impl Graph {
     /// on that layer. Both contacts use the copper connectivity test.
     fn end_node(&mut self, net: &NetCopper<'_>, layer: Uuid, at: Point, half_width_nm: f64) -> usize {
         let cap = round_end(at, half_width_nm);
-        if let Some(index) = net.vias.iter().position(|via| linear_copper_touches(&round_end(via.at, via.diameter_nm as f64 / 2.), &cap)) {
+        if let Some(index) =
+            net.vias.iter().position(|via| via.reaches(layer) && linear_copper_touches(&round_end(via.at, via.diameter_nm as f64 / 2.), &cap))
+        {
             return index + net.pads.len();
         }
         if let Some(index) = net.pads.iter().position(|pad| pad.touches(layer, &cap)) {
@@ -316,7 +318,7 @@ impl Graph {
             for node in grid.near(track.start, track.end) {
                 let (at, reach) = match graph.nodes[node] {
                     Node::Point(layer, at) if layer == track.layer => (at, half),
-                    Node::Via(index) => (net.vias[index].at, net.vias[index].diameter_nm as f64 / 2. + half),
+                    Node::Via(index) if net.vias[index].reaches(track.layer) => (net.vias[index].at, net.vias[index].diameter_nm as f64 / 2. + half),
                     _ => continue,
                 };
                 if node == start || node == end {
@@ -672,8 +674,9 @@ impl Session {
     /// whose location lies in the box; `limit` (default 100, at most 500) bounds
     /// both the findings and the net rows, with totals and omitted counts
     /// reported. Boards with teardrops are refused as unavailable. The result
-    /// remains available when MCP suppresses ordinary project inspection.
-    pub(crate) fn route_quality_query(&self, params: &Value) -> Result<Value, CommandError> {
+    /// remains available when MCP suppresses ordinary project inspection. `params` hold resolved
+    /// addresses; the report echoes the target in `request_params`, as the caller sent it.
+    pub(crate) fn route_quality_query(&self, params: &Value, request_params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
@@ -753,7 +756,7 @@ impl Session {
             "route_quality": {
                 "version": REPORT_VERSION,
                 "board": board,
-                "target": params.get("target"),
+                "target": request_params.get("target"),
                 "region": params.get("region"),
                 "nets": rows,
                 "net_total": net_total,

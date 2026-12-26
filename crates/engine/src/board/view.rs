@@ -109,6 +109,8 @@ pub struct PadView {
     /// Tolerance and press-fit of the plated drill or slot, from the footprint definition.
     pub finished_hole: Option<super::finished_hole::FinishedHole>,
     pub through_hole: bool,
+    /// Circular plated through-hole pad marked castellated (half-cut at board outline).
+    pub castellated: bool,
     /// Snapshot-local connectivity label, matching Net Inspector; not a persisted net identity.
     pub net: Option<String>,
     /// Accepted board membership, or whole-project connectivity index on a legacy board.
@@ -411,6 +413,8 @@ pub struct GraphicView {
     /// Triangles of a solid fill as indices into `points`, for filled closed silkscreen artwork;
     /// empty for an outline. A repeated closing point at the end of `points` is never indexed.
     pub triangles: Vec<[u32; 3]>,
+    /// The exact circle or arc that `points` samples.
+    pub curve: Option<crate::library_graphics::Curve>,
 }
 
 /// One disposable board presentation cache shared by history and sheet projections. Changing
@@ -453,6 +457,8 @@ pub struct UserGraphicView {
     pub closed: bool,
     pub stroke_nm: i64,
     pub triangles: Vec<[u32; 3]>,
+    /// The exact circle or arc that `points` samples.
+    pub curve: Option<crate::library_graphics::Curve>,
 }
 
 /// Resolve the same bounded placement value for path generation and the artwork byte budget.
@@ -660,6 +666,11 @@ impl<'a> BoardView<'a> {
         self.project.board.footprints().iter().map(|footprint| format!("footprint-{}", footprint.id))
     }
 
+    /// The stored position of one canonical placement, without resolving its geometry.
+    pub(crate) fn footprint_position(self, id: &str) -> Option<crate::schematic::Point> {
+        self.placement(id).map(|footprint| footprint.reference_point())
+    }
+
     /// Read the stored lock of a canonical placement without resolving geometry or net membership.
     /// Unknown IDs and noncanonical aliases return `None`.
     pub fn footprint_locked(self, id: &str) -> Option<bool> {
@@ -716,7 +727,7 @@ impl<'a> BoardView<'a> {
 
     /// [`Self::footprints_for_copper`] for some of this board's placements. They share one
     /// accepted-net index, which is not built when there are none.
-    pub(super) fn copper_of<'s>(self, placements: impl Iterator<Item = &'a super::Footprint> + 's) -> impl Iterator<Item = FootprintView<'a>> + 's
+    pub(crate) fn copper_of<'s>(self, placements: impl Iterator<Item = &'a super::Footprint> + 's) -> impl Iterator<Item = FootprintView<'a>> + 's
     where
         'a: 's,
     {
@@ -796,7 +807,7 @@ impl<'a> BoardView<'a> {
     }
 
     /// Find a canonical placement without resolving geometry or accepted-net membership.
-    pub(super) fn placement(self, id: &str) -> Option<&'a super::Footprint> {
+    pub(crate) fn placement(self, id: &str) -> Option<&'a super::Footprint> {
         let ordinal = crate::schematic::wiring::parse_id(id, "footprint-")?;
         if id != format!("footprint-{ordinal}") {
             return None;
@@ -918,6 +929,7 @@ impl<'a> BoardView<'a> {
                                 .and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
                             finished_hole: physical.and_then(|p| footprint.library_pad(definition, p).finished_hole),
                             through_hole: physical.is_some_and(|p| p.copper == super::definition::CopperBinding::AllCopper),
+                            castellated: physical.is_some_and(|p| p.castellated),
                             net,
                             net_membership,
                         }
@@ -1193,6 +1205,7 @@ fn user_graphics(
                     points.pop();
                 }
                 Some(UserGraphicView {
+                    curve: None,
                     layer,
                     copper_owner: Some(owner.clone()),
                     points: points.into_iter().map(|point| footprint.point(point)).collect(),
@@ -1214,6 +1227,7 @@ fn user_graphics(
         super::user_artwork::placed_paths(&artwork, &fields, (reference, &value), readability, |layer| resolve(layer).is_some())
             .filter_map(|(local_layer, path)| {
                 Some(UserGraphicView {
+                    curve: path.curve.map(|curve| crate::library_graphics::Curve { center: footprint.point(curve.center), ..curve }),
                     layer: resolve(local_layer)?,
                     copper_owner: match local_layer {
                         super::user_artwork::LayerRef::Copper { owner, .. } => Some(owner.clone()),
@@ -1232,6 +1246,7 @@ fn user_graphics(
     {
         let paths = definition.outline_cutouts.iter().map(|ring| (ring, true)).chain(definition.outline_segments.iter().map(|line| (line, false)));
         graphics.extend(paths.map(|(points, closed)| UserGraphicView {
+            curve: None,
             layer: layer.id,
             copper_owner: None,
             points: points.iter().map(|&point| footprint.point(point)).collect(),
@@ -1281,6 +1296,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
         .graphics
         .iter()
         .map(|g| GraphicView {
+            curve: None,
             purpose: g.purpose,
             side,
             points: rectangle_points(footprint, g.center, g.width_nm, g.height_nm, g.rotation).to_vec(),
@@ -1304,6 +1320,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
                 points.push(first);
             }
             result.push(GraphicView {
+                curve: artwork.graphic.curve().map(|curve| crate::library_graphics::Curve { center: footprint.point(curve.center), ..curve }),
                 purpose: artwork.purpose,
                 side,
                 points: points.into_iter().map(|p| footprint.point(p)).collect(),
@@ -1321,6 +1338,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
         }
     }
     result.extend(definition.silkscreen.iter().map(|path| GraphicView {
+        curve: None,
         purpose: super::definition::GraphicPurpose::Silkscreen,
         side,
         points: path.points.iter().map(|&point| footprint.point(point)).collect(),
@@ -1372,6 +1390,7 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
         )
         .into_iter()
         .map(|path| GraphicView {
+            curve: None,
             purpose: super::definition::GraphicPurpose::Silkscreen,
             side,
             points: path.into_iter().map(|point| footprint.point(point)).collect(),

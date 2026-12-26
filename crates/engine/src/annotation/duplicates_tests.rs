@@ -105,11 +105,11 @@ fn duplicate_merge_opens_repairs_only_duplicate_undoes_and_round_trips() {
 
     // With options.reset_duplicates off (default), old behavior is unchanged: error reported,
     // duplicates left alone, and apply is refused.
-    let ids = ids.map(|id| part_uuid(&session, &id));
+    let uuids = ids.each_ref().map(|id| part_uuid(&session, id));
     let default_preview = session.execute(PREVIEW, &json!({})).unwrap();
     assert_eq!(
         default_preview["annotation_preview"]["errors"],
-        json!([{"code":"duplicate_reference","reference":"R5","part_instances":[ids[2], ids[3]]}])
+        json!([{"code":"duplicate_reference","reference":"R5","part_instances":[ids[2], ids[3]],"part_instance_uuids":[uuids[2], uuids[3]]}])
     );
     assert!(matches!(
         session.apply(APPLY, &json!({"token":default_preview["token"]})),
@@ -165,7 +165,7 @@ fn reset_duplicates_keeps_locked_part_even_when_later_in_order() {
         .filter(|row| row["current"] != row["proposed"])
         .map(|row| (row["part_instance"].as_str().unwrap(), row["current"].as_str().unwrap(), row["proposed"].as_str().unwrap()))
         .collect();
-    assert_eq!(changed, [(part_uuid(&session, &ids[2]).as_str(), "R5", "R2")]);
+    assert_eq!(changed, [(ids[2].as_str(), "R5", "R2")]);
     session.apply(APPLY, &json!({"token":preview["token"]})).unwrap();
     let after: Vec<(&str, bool)> = session.project().unwrap().components().map(|part| (part.reference(), part.designator_locked())).collect();
     assert_eq!(after, [("R1", false), ("R?", false), ("R2", false), ("R5", true)]);
@@ -180,7 +180,8 @@ fn reset_duplicates_reports_conflict_when_two_parts_are_locked_and_allows_unlock
     let preview = session.execute(PREVIEW, &json!({"options":{"reset_duplicates":true}})).unwrap();
     assert_eq!(
         preview["annotation_preview"]["errors"],
-        json!([{"code":"duplicate_locked_reference","reference":"R5","part_instances":[part_uuid(&session,&ids[2]), part_uuid(&session,&ids[3])]}])
+        json!([{"code":"duplicate_locked_reference","reference":"R5","part_instances":[ids[2], ids[3]],
+            "part_instance_uuids":[part_uuid(&session,&ids[2]), part_uuid(&session,&ids[3])]}])
     );
     let rows = preview["annotation_preview"]["rows"].as_array().unwrap();
     assert!(rows.iter().all(|row| row["current"] == row["proposed"]));
@@ -276,7 +277,8 @@ fn reset_duplicates_keeps_multi_unit_part_units_together() {
     // Exactly two rows (one per physical part), never one per unit.
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["proposed"], "U1");
-    assert_eq!(rows[1]["part_instance"], part_uuid(&session, &multi_part_id));
+    assert_eq!(rows[1]["part_instance"], json!(multi_part_id));
+    assert_eq!(rows[1]["part_instance_uuid"], part_uuid(&session, &multi_part_id));
     assert_eq!(rows[1]["proposed"], "U2");
     assert_eq!(rows[1]["sheets"], json!([first_sheet, second_sheet]));
 
@@ -319,7 +321,8 @@ fn scoped_renames_report_outside_duplicates_before_apply() {
     let selected = place(&mut base, PLACE_RESISTOR, json!({"sheet":second,"x_nm":0,"y_nm":0}));
     let project = base.project().unwrap();
     let [a, b, selected] = [a, b, selected].map(|sym| project.all_symbols().find(|u| u.id() == sym).unwrap().component);
-    let claimants = [a, b].map(|id| project.object_uuid(Kind::PartInstance, id).unwrap());
+    let claimants = [a, b].map(|id| project.components[&id].id());
+    let claimant_uuids = [a, b].map(|id| project.object_uuid(Kind::PartInstance, id).unwrap());
     let target = project.components[&selected].id();
     for (current, renumber) in [("R?", false), ("R7", true)] {
         let mut session = open_docs(&merge_duplicate_references(&base, &[(a, "R5"), (b, "R5"), (selected, current)]));
@@ -330,10 +333,14 @@ fn scoped_renames_report_outside_duplicates_before_apply() {
             }
             let preview = session.execute(PREVIEW, &params).unwrap();
             let review = &preview["annotation_preview"];
-            assert_eq!(review["errors"], json!([{"code":"duplicate_reference","reference":"R5","part_instances":claimants}]));
+            assert_eq!(
+                review["errors"],
+                json!([{"code":"duplicate_reference","reference":"R5","part_instances":claimants,"part_instance_uuids":claimant_uuids}])
+            );
             let rows = review["rows"].as_array().unwrap();
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0]["part_instance"], part_uuid(&session, &target));
+            assert_eq!(rows[0]["part_instance"], json!(target));
+            assert_eq!(rows[0]["part_instance_uuid"], part_uuid(&session, &target));
             assert_eq!(rows[0]["current"], current);
             assert_eq!(rows[0]["proposed"], "R1");
             assert!(matches!(
@@ -391,8 +398,12 @@ fn reset_duplicates_respects_order_sheet_numbering_and_refuses_leaving_duplicate
     // Scoped repair on Sheet 2 alone would leave Sheet 1's duplicate R5 -> apply must refuse!
     let scoped = session.execute(PREVIEW, &json!({"sheet":second,"options":{"reset_duplicates":true}})).unwrap();
     let review = &scoped["annotation_preview"];
-    let claimants = [&s1_low, &s1_high].map(|sym| base.project().unwrap().object_uuid(Kind::PartInstance, ord_of(sym)).unwrap());
-    assert_eq!(review["errors"], json!([{"code":"duplicate_reference","reference":"R5","part_instances":claimants}]));
+    let claimants = [&s1_low, &s1_high].map(|sym| format!("component-{}", ord_of(sym)));
+    let claimant_uuids = [&s1_low, &s1_high].map(|sym| base.project().unwrap().object_uuid(Kind::PartInstance, ord_of(sym)).unwrap());
+    assert_eq!(
+        review["errors"],
+        json!([{"code":"duplicate_reference","reference":"R5","part_instances":claimants,"part_instance_uuids":claimant_uuids}])
+    );
     let rows = review["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|row| row["sheet"] == json!(second) && row["current"] == "C5"));

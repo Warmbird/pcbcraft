@@ -31,8 +31,8 @@ fn annotation_omitted_options_use_default_order() {
     let defaults = session.execute(PREVIEW, &json!({})).unwrap();
     assert_eq!(defaults["annotation_preview"], explicit_defaults["annotation_preview"]);
     let rows = defaults["annotation_preview"]["rows"].as_array().unwrap();
-    assert_eq!(rows[0]["symbol"], left);
-    assert_eq!(rows[1]["symbol"], right);
+    assert_eq!(rows[0]["symbol_uuid"], left);
+    assert_eq!(rows[1]["symbol_uuid"], right);
     assert_eq!(rows[0]["at"], json!({"x_nm":0,"y_nm":100_000}));
     assert_eq!(rows[0]["proposed"], "R1");
     session.apply(APPLY, &json!({"token":defaults["token"]})).unwrap();
@@ -67,7 +67,7 @@ fn annotation_designator_anchor_uses_automatic_and_transformed_offsets() {
         let rows = preview["annotation_preview"]["rows"].as_array().unwrap();
         assert_eq!(rows.len(), expected.len());
         for (row, (symbol, x, y)) in rows.iter().zip(expected) {
-            assert_eq!(row["symbol"].as_str(), Some(symbol.as_str()), "{origin}");
+            assert_eq!(row["symbol_uuid"].as_str(), Some(symbol.as_str()), "{origin}");
             assert_eq!(row["at"], json!({"x_nm":x,"y_nm":y}), "{origin} {symbol}");
         }
     }
@@ -113,7 +113,7 @@ fn annotation_orders_and_origins_with_page_numbering() {
             let rows = preview["annotation_preview"]["rows"].as_array().unwrap();
             assert_eq!(preview["annotation_preview"]["errors"], json!([]), "{order} {origin}");
             for (row, expected) in rows.iter().zip(expected) {
-                assert_eq!(row["symbol"], symbols[expected], "{order} {origin}");
+                assert_eq!(row["symbol_uuid"], symbols[expected], "{order} {origin}");
             }
             assert_eq!(
                 rows.iter().map(|row| row["proposed"].as_str().unwrap()).collect::<Vec<_>>(),

@@ -1,6 +1,6 @@
 use super::*;
 use crate::board::{
-    power::tests::command::drop_command::net_pads,
+    power::tests::command::drop_command::{CommittedLog, derived_uuid_target, net_pads},
     route_length::MEASURE_ROUTES,
     track::tests::{copper_layers, route, routed_fixture, view},
 };
@@ -112,6 +112,46 @@ fn the_edit_observer_hears_each_tuning_once() {
     assert_eq!(events, [(replaced.clone(), applied), ("edit.undo".to_owned(), undone), (replaced, executed)]);
 }
 
+/// A tuning is reported as the path replacement it becomes, with that command's own parameters:
+/// running the reported edit on the untuned board draws the same copper. The net target may name
+/// its anchor's owner by permanent UUID, also when display handles are not accepted.
+#[test]
+fn the_observer_receives_parameters_that_replay_the_tuning() {
+    use crate::identity::AddressMode;
+    let shape = |s: &Session| {
+        let mut ends: Vec<_> = view(s).tracks().iter().map(|t| (t.start.x_nm, t.start.y_nm, t.end.x_nm, t.end.y_nm)).collect();
+        ends.sort_unstable();
+        ends
+    };
+    for mode in [AddressMode::HandleOrUuid, AddressMode::UuidOnly] {
+        for via_execute in [true, false] {
+            let (mut s, persistent, _, _, middle, away) = tunable();
+            let target = derived_uuid_target(&s, &persistent);
+            let goal = measured(&mut s, &persistent, None) + 2_000_000;
+            s.set_address_mode(mode);
+            let log = std::sync::Arc::new(CommittedLog::default());
+            s.observe_edits(Some(log.clone()));
+            let request = json!({"track":middle,"target_length_nm":goal,"target":target,"amplitude_max_nm":3_000_000,"side":away,"expected_revision":s.revision()});
+            if via_execute {
+                s.execute(TUNE_TRACK_LENGTH, &request).unwrap();
+            } else {
+                s.apply(TUNE_TRACK_LENGTH, &request).unwrap();
+            }
+            let tuned = shape(&s);
+            s.observe_edits(None);
+            let mut events = log.0.lock().unwrap().clone();
+            assert_eq!(events.len(), 1);
+            let (command, mut params) = events.remove(0);
+            assert_eq!(command, super::super::REPLACE_TRACK_PATH);
+            s.apply("edit.undo", &json!({})).unwrap();
+            assert_ne!(shape(&s), tuned);
+            params["expected_revision"] = json!(s.revision());
+            s.apply(&command, &params).unwrap();
+            assert_eq!(shape(&s), tuned, "via_execute={via_execute}");
+        }
+    }
+}
+
 /// A pad-to-pad target on a segment that a stub meets partway along is refused, dry run or
 /// not, since the path may use only part of the segment and a bump on the rest would not
 /// lengthen it. The board stays unchanged.
@@ -187,21 +227,24 @@ fn the_default_spacing_is_the_larger_of_clearance_and_three_widths() {
 }
 
 /// A bump that comes near another net's track without touching it is refused with the object's
-/// kind, net, the real edge-to-edge gap and the required clearance, not "0 nm".
+/// kind, net, the real edge-to-edge gap and the required clearance, not "0 nm". A gap 1 nm below
+/// the clearance reads 199999 nm, not the rule value rounded up (#1871).
 #[test]
 fn a_near_miss_reports_the_real_gap_and_the_clearance() {
-    let (mut s, _, _, _, middle, away) = tunable();
-    let request = json!({"track":middle,"add_length_nm":1_900_000,"amplitude_max_nm":1_600_000,"layout":"packed","side":away,"dry_run":true});
-    let amplitude = tune(&mut s, request.clone()).unwrap()["tune_track_length"]["amplitude_nm"]["max"].as_i64().unwrap();
-    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
-    // Bump top centerline at `amplitude`, so the copper gap is the offset less two half widths.
-    let offset = amplitude + DEFAULT_WIDTH_NM + 120_000;
-    let offset = if away == "right" { offset } else { -offset };
-    let beside = [segment.start, segment.end].map(|p| Point { x_nm: p.x_nm, y_nm: p.y_nm + offset });
-    route(&mut s, segment.layer, &beside).unwrap();
-    let obstacle = view(&s).tracks().iter().find(|t| t.start == beside[0]).unwrap().id;
-    let error = tune(&mut s, request).unwrap_err();
-    assert!(error.contains(&format!("come 120000 nm from track {obstacle} (no net), inside the 200000 nm clearance")), "{error}");
+    for gap in [120_000, 199_999] {
+        let (mut s, _, _, _, middle, away) = tunable();
+        let request = json!({"track":middle,"add_length_nm":1_900_000,"amplitude_max_nm":1_600_000,"layout":"packed","side":away,"dry_run":true});
+        let amplitude = tune(&mut s, request.clone()).unwrap()["tune_track_length"]["amplitude_nm"]["max"].as_i64().unwrap();
+        let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+        // Bump top centerline at `amplitude`, so the copper gap is the offset less two half widths.
+        let offset = amplitude + DEFAULT_WIDTH_NM + gap;
+        let offset = if away == "right" { offset } else { -offset };
+        let beside = [segment.start, segment.end].map(|p| Point { x_nm: p.x_nm, y_nm: p.y_nm + offset });
+        route(&mut s, segment.layer, &beside).unwrap();
+        let obstacle = view(&s).tracks().iter().find(|t| t.start == beside[0]).unwrap().id;
+        let error = tune(&mut s, request).unwrap_err();
+        assert!(error.contains(&format!("come {gap} nm from track {obstacle} (no net), inside the 200000 nm clearance")), "{error}");
+    }
 }
 
 /// Same-net copper beyond the clearance rule but inside the requested leg spacing still blocks a

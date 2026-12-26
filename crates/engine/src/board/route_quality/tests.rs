@@ -5,7 +5,7 @@ use super::ROUTE_QUALITY;
 use crate::{
     ADD_TRACKS, ADD_VIA, Session,
     board::{
-        power::resolve_net_membership,
+        power::{resolve_net_membership, tests::command::drop_command::derived_uuid_target},
         track::tests::{copper_layers, routed_fixture, view},
     },
     nets::{ClassTarget, State},
@@ -98,6 +98,23 @@ fn items(finding: &Value) -> Vec<String> {
     let mut ids: Vec<String> = finding["items"].as_array().unwrap().iter().map(|id| id.as_str().unwrap().to_owned()).collect();
     ids.sort();
     ids
+}
+
+/// The reply repeats the net target as it was sent, with the anchor's owner as a permanent
+/// UUID, and reports the same nets as the saved identity. A whole-board report has no target.
+#[test]
+fn the_report_echoes_a_uuid_net_target() {
+    let mut session = routed_fixture();
+    let front = copper_layers(&session)[0];
+    let [_, (persistent, pads)] = nets(&session);
+    route_clean(&mut session, front, &pads);
+    let target = derived_uuid_target(&session, &persistent);
+    let expected = report(&mut session, json!({"target":persistent}));
+    session.set_address_mode(crate::identity::AddressMode::UuidOnly);
+    let reply = report(&mut session, json!({"target":target}));
+    assert_eq!(reply["target"], target);
+    assert_eq!(reply["nets"], expected["nets"]);
+    assert_eq!(report(&mut session, json!({}))["target"], json!(null));
 }
 
 /// One clean net and one net with a dangling stub, a via pair hopping to the
@@ -373,6 +390,7 @@ mod graph {
             locked: false,
             stitch_group: None,
             protection: None,
+            span: None,
             at: Point { x_nm: at.0, y_nm: at.1 },
             diameter_nm: 500_000,
             drill_nm: 300_000,
@@ -462,6 +480,19 @@ mod graph {
         let stub = [track(2, front, (10_000_000, 0), (12_000_000, 0))];
         let single = |zoned| run(&stub, &lonely, zoned).findings.iter().filter(|finding| finding.kind == "single_layer_via").count();
         assert_eq!((single(false), single(true)), (1, 0));
+    }
+
+    /// A blind via does not split a track of its net on a layer it does not reach, so it still counts
+    /// as a via on a single layer.
+    #[test]
+    fn a_blind_via_only_meets_tracks_on_its_layers() {
+        let layers = [1_000_000, 1_000_001, 1_000_002].map(id);
+        let mut blind = via(100, (0, 0));
+        let tracks = [track(0, layers[0], (0, 0), (3_000_000, 0)), track(1, layers[2], (0, -2_000_000), (0, 2_000_000))];
+        let single = |vias: &[Via]| run(&tracks, vias, false).findings.iter().filter(|finding| finding.kind == "single_layer_via").count();
+        assert_eq!(single(std::slice::from_ref(&blind)), 0, "a through via joins both");
+        blind.span = crate::board::via_span::ViaSpan::between(layers[0], layers[1], &layers).unwrap();
+        assert_eq!(single(&[blind]), 1);
     }
 
     /// A track ending on a polygon pad's stroke, outside the polygon's points,

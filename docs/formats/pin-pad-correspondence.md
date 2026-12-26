@@ -47,12 +47,13 @@ Pass `expected_revision` from `inspect_project.revision`, the project UUID from
 A pad source instead uses `kind: "pad"`, `project`, `board`, `footprint` and
 `pad`. Prefer the symbol's `uuid` from inspection; during the compatibility
 window, MCP `resolve_counterparts` also accepts a canonical `symbol-N` display
-handle (`^symbol-[1-9][0-9]*$`, without a separate `version` parameter), echoes
-`source` as supplied, and returns canonical symbol UUIDs in `terminals`.
+handle (`^symbol-[1-9][0-9]*$`, without a separate `version` parameter) and echoes
+`source` as supplied. `terminals` keep the display handle in `symbol`, and
+`symbol_uuids` lists their permanent UUIDs in the same order.
 Pad addresses are unchanged. Unknown fields and malformed addresses (including
 non-canonical handles such as `symbol-02` or `symbol-+2`) are refused. The response has `format: "pcbcraft-counterparts/1"`,
-`source`, `status`, `component` (null if unavailable), `terminals` and `pads`, plus
-the current `revision` and runtime `opening`. Each endpoint in the arrays is
+`source`, `status`, `component` (null if unavailable), `terminals`, `symbol_uuids` and `pads`, plus
+the current `revision` and runtime `opening`. Each endpoint in `terminals` and `pads` is
 itself a qualified source address. Resolved results include the complete
 terminal/land group in either query direction. An `unplaced_package` result
 naming a board-eligible component also includes `pending_update: true` if the
@@ -63,8 +64,9 @@ pending package does not supply pad targets.
 The existing `cross_probe` tool and `Project::pad_for_terminal` /
 `terminal_for_pad` retain their representative, singular compatibility behavior.
 MCP `cross_probe` accepts a symbol UUID (or a canonical `symbol-N` display
-handle during the compatibility window) and returns a symbol UUID in its
-`terminal` object.
+handle during the compatibility window). A pad lookup returns `terminal` with the
+display handle in `symbol`, and the symbol's UUID beside it in `symbol_uuid`. A pad
+without a linked pin returns only `"terminal": null`.
 No existing singular response becomes an array, and no native format changes.
 
 ## Unavailable results

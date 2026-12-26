@@ -15,7 +15,8 @@ use pcbcraft_engine::{
     library::{
         parts::Reference,
         sources::{
-            APPLY_ADOPTION, AVAILABLE_REVISIONS, Documents, Key, Kind as NativeKind, LOAD, PREVIEW_ADOPTION, PREVIEW_FOOTPRINT_REVISION, WHERE_USED,
+            APPLY_ADOPTION, APPLY_LOCAL_FOOTPRINT, APPLY_LOCAL_SYMBOL, AVAILABLE_REVISIONS, Documents, Key, Kind as NativeKind, LOAD,
+            PREVIEW_ADOPTION, PREVIEW_FOOTPRINT_REVISION, PREVIEW_LOCAL_FOOTPRINT, PREVIEW_LOCAL_SYMBOL, WHERE_USED,
             lifecycle::{self, Assertion, Policy, Provenance},
             symbol_digest,
         },
@@ -99,10 +100,11 @@ fn available_revisions_and_where_used_match_live_and_headless() {
     let headless_report = headless.call("engine.execute", query.clone()).unwrap();
     let live_report = call_editor(&mut editor, &json!({"method":"engine.execute","params":query})).unwrap();
     assert_eq!(headless_report, live_report);
-    // Instances are reported by the permanent UUIDs that inspection shows and commands accept.
+    // Instances are reported by the display handles and permanent UUIDs that inspection shows.
     let components = before["project"]["components"].as_array().unwrap();
-    let ids: Vec<_> = components.iter().take(2).map(|component| component["uuid"].clone()).collect();
-    assert_eq!(live_report["outdated_instances"], json!(ids));
+    let column = |field: &str| components.iter().take(2).map(|component| component[field].clone()).collect::<Vec<_>>();
+    assert_eq!(live_report["outdated_instances"], json!(column("id")));
+    assert_eq!(live_report["outdated_instance_uuids"], json!(column("uuid")));
     assert_eq!(live_report["board"], json!(snapshot.board_target().unwrap().board));
     let command = body(&call(&mut server(), "describe_command", json!({"command":WHERE_USED})));
     assert_eq!(command["params"]["required"], json!(["library", "kind", "definition", "definition_revision"]));
@@ -111,7 +113,7 @@ fn available_revisions_and_where_used_match_live_and_headless() {
         "library":item.library,"kind":"symbol","definition":item.id,"definition_revision":item.revision}});
     let live_uses = call_editor(&mut editor, &json!({"method":"engine.execute","params":where_used})).unwrap();
     assert_eq!(headless.call("engine.execute", where_used).unwrap(), live_uses);
-    // Where-used rows keep naming part instances by display handle; only the revision report moved to UUIDs.
+    // Where-used rows name part instances by the same display handles.
     let handles: Vec<_> = snapshot.components().take(2).map(|instance| instance.id()).collect();
     assert_eq!(live_uses["instances"].as_array().unwrap().iter().map(|row| row["part_instance"].as_str().unwrap()).collect::<Vec<_>>(), handles);
     assert_eq!(live_uses["newest_revision"], false);
@@ -299,7 +301,8 @@ fn footprint_revision_preview_is_discoverable_and_retained_for_both_backends() {
     let live_report = call_editor(&mut editor, &json!({"method":"engine.execute","params":query})).unwrap();
     assert_eq!(headless_report, live_report);
     assert_eq!(live_report["delta"]["pads"][0]["center_shift_nm"], 200_000.0);
-    assert_eq!(live_report["part_instance"], component);
+    assert_eq!(live_report["part_instance_uuid"], component);
+    assert_eq!(live_report["part_instance"], snapshot.components().next().unwrap().id());
 
     let mut read_only = Headless::with_scope(SessionScope::ReadOnly, Some(snapshot.clone()));
     read_only.install_fixture_source("test", &documents);
@@ -429,4 +432,133 @@ impl Editor for OpenEditor {
     fn run_window_command(&mut self, _: &str, _: &Value) -> Result<(), Failure> {
         Err(Failure::new(ErrorCode::Unavailable, "not a window command"))
     }
+}
+
+/// Local footprint preview and apply are discoverable in MCP and return their full change record even with inspect:false.
+#[test]
+fn local_footprint_preview_and_apply_return_change_record_with_inspect_false() {
+    let mut server = server();
+    for command in [PREVIEW_LOCAL_FOOTPRINT, APPLY_LOCAL_FOOTPRINT] {
+        let description = body(&call(&mut server, "describe_command", json!({"command":command})));
+        assert_eq!(description["id"], command);
+    }
+    body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::PLACE_RESISTOR,"params":{"x_nm":0,"y_nm":0,"expected_revision":1}})));
+    let project = body(&call(&mut server, "inspect_project", json!({})));
+    let component = project["project"]["components"][0]["id"].as_str().unwrap().to_owned();
+    let rev = project["revision"].as_u64().unwrap();
+    let assign = call(
+        &mut server,
+        "execute",
+        json!({
+            "command": ASSIGN_FOOTPRINT,
+            "params": {
+                "component": component,
+                "library": "basic-components",
+                "definition": "resistor-0603",
+                "definition_revision": 4,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": rev,
+            }
+        }),
+    );
+    assert_ne!(assign["isError"], true, "{assign}");
+    let place = call(
+        &mut server,
+        "execute",
+        json!({
+            "command": PLACE_ASSIGNED_FOOTPRINT,
+            "params": {"component": component, "x_nm": 0, "y_nm": 0, "expected_revision": rev + 1}
+        }),
+    );
+    assert_ne!(place["isError"], true, "{place}");
+    let mut draft = Item::new(Kind::Footprint).unwrap();
+    for primitive in draft.objects.values_mut() {
+        if let Primitive::Pad { pad } = primitive
+            && pad.number == "1"
+        {
+            pad.width_nm += 300_000;
+        }
+    }
+    let preview = body(&call(
+        &mut server,
+        "execute",
+        json!({
+            "command": PREVIEW_LOCAL_FOOTPRINT,
+            "params": {"part_instance": component, "item": draft, "expected_revision": rev + 2},
+            "inspect": false,
+        }),
+    ));
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["part_instance"], component);
+    assert!(preview["local_footprint"]["library"].as_str().unwrap().starts_with("project-"));
+    assert!(preview["delta"].is_object());
+
+    let applied = body(&call(
+        &mut server,
+        "execute",
+        json!({
+            "command": APPLY_LOCAL_FOOTPRINT,
+            "params": {"part_instance": component, "item": draft, "expected_revision": rev + 2},
+            "inspect": false,
+        }),
+    ));
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["revision"], rev + 3);
+    assert!(applied["local_footprint"]["library"].as_str().unwrap().starts_with("project-"));
+    assert!(applied["delta"].is_object());
+}
+
+/// Project-only symbol preview and apply are discoverable in MCP and return their full change record even with inspect:false.
+#[test]
+fn local_symbol_preview_and_apply_return_change_record_with_inspect_false() {
+    let mut server = server();
+    for command in [PREVIEW_LOCAL_SYMBOL, APPLY_LOCAL_SYMBOL] {
+        let description = body(&call(&mut server, "describe_command", json!({"command":command})));
+        assert_eq!(description["id"], command);
+    }
+    body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":false}})));
+    body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::PLACE_RESISTOR,"params":{"x_nm":0,"y_nm":0,"expected_revision":1}})));
+    let project = body(&call(&mut server, "inspect_project", json!({})));
+    let component = project["project"]["components"][0]["id"].as_str().unwrap().to_owned();
+    let rev = project["revision"].as_u64().unwrap();
+    let resistor = pcbcraft_engine::library::basic_components().symbol("resistor").unwrap();
+    let mut draft = Item::from_symbol(resistor).unwrap();
+    for primitive in draft.objects.values_mut() {
+        if let Primitive::Pin { number, name, .. } = primitive
+            && number == "1"
+        {
+            *name = Some("IN".into());
+        }
+    }
+    let preview = body(&call(
+        &mut server,
+        "execute",
+        json!({
+            "command": PREVIEW_LOCAL_SYMBOL,
+            "params": {"instances": [component], "item": draft, "expected_revision": rev},
+            "inspect": false,
+        }),
+    ));
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["instances"][0]["part_instance"], component);
+    assert!(preview["instances"][0]["local_part"].is_null());
+    assert_eq!(preview["origin_symbol"], json!({"library":"basic-components","kind":"symbol","id":"resistor","revision":3}));
+    assert!(preview["local_symbol"]["library"].as_str().unwrap().starts_with("project-"));
+    assert_eq!(preview["delta"]["changed_pin_count"], 1);
+
+    let applied = body(&call(
+        &mut server,
+        "execute",
+        json!({
+            "command": APPLY_LOCAL_SYMBOL,
+            "params": {"instances": [component], "item": draft, "expected_revision": rev},
+            "inspect": false,
+        }),
+    ));
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["revision"], rev + 1);
+    assert!(applied["local_symbol"]["library"].as_str().unwrap().starts_with("project-"));
+    assert_eq!(applied["origin_symbol"], json!({"library":"basic-components","kind":"symbol","id":"resistor","revision":3}));
+    assert_eq!(applied["delta"]["changed_pin_count"], 1);
 }

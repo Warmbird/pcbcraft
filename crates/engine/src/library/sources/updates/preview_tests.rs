@@ -28,12 +28,12 @@ fn fixture(edit_pad: impl FnOnce(&mut RectPad), owned_part: bool) -> (Session, D
 
 /// Author both versions when the change also needs a non-default starting shape.
 fn fixture_with_original(original: impl FnOnce(&mut RectPad), edit_pad: impl FnOnce(&mut RectPad), owned_part: bool) -> (Session, Documents, Value) {
-    build_package_fixture(original, edit_pad, owned_part, false)
+    build_package_fixture(original, edit_pad, owned_part, false, load)
 }
 
 /// Optionally add pad 9 only to the candidate; use the default original land geometry.
 fn package_fixture(edit_pad: impl FnOnce(&mut RectPad), owned_part: bool, add_pad_nine: bool) -> (Session, Documents, Value) {
-    build_package_fixture(|_| {}, edit_pad, owned_part, add_pad_nine)
+    build_package_fixture(|_| {}, edit_pad, owned_part, add_pad_nine, load)
 }
 
 /// Author both source revisions and place the original; a new pad and its native mapping belong only to the candidate.
@@ -42,6 +42,7 @@ fn build_package_fixture(
     edit_pad: impl FnOnce(&mut RectPad),
     owned_part: bool,
     add_pad_nine: bool,
+    load: impl FnOnce(&mut Session, &Documents),
 ) -> (Session, Documents, Value) {
     let manifest = new_library("preview-test", "Preview test", "MIT OR Apache-2.0").unwrap();
     let symbol = prepare(Arc::new(Draft::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
@@ -380,6 +381,34 @@ fn footprint_preview_reports_plated_slot_only_changes() {
     assert_eq!(pad["loose_ends"], json!([]));
 }
 
+/// Toggling castellation on a circular plated through-hole pad reports only a `castellated`
+/// change with no loose ends.
+#[test]
+fn footprint_preview_reports_castellation_only_changes() {
+    for (initial, updated) in [(false, true), (true, false)] {
+        let (mut session, _, params) = fixture_with_original(
+            |pad| {
+                pad.width_nm = 1_500_000;
+                pad.height_nm = 1_500_000;
+                pad.shape = PadShape::Circle;
+                pad.corner_radius_nm = 0;
+                pad.copper = CopperBinding::AllCopper;
+                pad.drill_nm = Some(800_000);
+                pad.castellated = initial;
+            },
+            |pad| pad.castellated = updated,
+            false,
+        );
+        let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap();
+        let pad = &report["delta"]["pads"][0];
+        assert_eq!(pad["number"], "2");
+        assert_eq!(pad["changes"], json!(["castellated"]));
+        assert_eq!(pad["loose_ends"], json!([]));
+        assert_eq!(pad["before"]["geometry"].get("castellated").and_then(Value::as_bool).unwrap_or(false), initial);
+        assert_eq!(pad["after"]["geometry"].get("castellated").and_then(Value::as_bool).unwrap_or(false), updated);
+    }
+}
+
 /// A smaller centred aperture, used as a process-opening or copper override in a pad stack.
 fn inset_feature() -> LayerFeature {
     let geometry = LandGeometry { width_nm: 300_000, height_nm: 300_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 };
@@ -547,20 +576,23 @@ fn footprint_preview_bounds_dense_single_pad_replies() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
-/// The part instance is addressed only by its permanent UUID, the one that inspection and
-/// `library.available_revisions` report, and the preview names it by that UUID again. A counter
+/// The preview and `library.available_revisions` both report the part instance by display handle
+/// with its permanent UUID beside it. When only UUIDs are accepted as addresses, a counter
 /// handle, a symbol's UUID and a malformed value are refused without changing the session.
 #[test]
-fn footprint_preview_addresses_and_reports_the_part_instance_by_uuid() {
+fn footprint_preview_accepts_the_uuid_and_reports_both_part_addresses() {
     let (mut session, _, params) = fixture(|pad| pad.center.x_nm += 200_000, false);
     let before = session.snapshot().unwrap();
     let uuid = params["part_instance"].clone();
     let available = session.execute(crate::library::sources::AVAILABLE_REVISIONS, &json!({})).unwrap();
-    assert_eq!(available["instances"][0]["part_instance"], uuid);
-    assert_eq!(available["outdated_instances"], json!([uuid]));
-    let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap();
-    assert_eq!(report["part_instance"], uuid);
     let counter = before.components().next().unwrap().id();
+    assert_eq!(available["instances"][0]["part_instance"], json!(counter));
+    assert_eq!(available["instances"][0]["part_instance_uuid"], uuid);
+    assert_eq!(available["outdated_instances"], json!([counter]));
+    assert_eq!(available["outdated_instance_uuids"], json!([uuid]));
+    let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap();
+    assert_eq!(report["part_instance"], json!(counter));
+    assert_eq!(report["part_instance_uuid"], uuid);
     let symbol = session.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
     session.set_address_mode(crate::identity::AddressMode::UuidOnly);
     for (address, message) in [
