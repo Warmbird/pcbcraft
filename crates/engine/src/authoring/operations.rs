@@ -121,7 +121,12 @@ pub(super) fn paste(item: &mut Item, primitives: &[Primitive], offset: Point, cu
     for original in primitives {
         let mut primitive = original.translated(offset)?;
         match &mut primitive {
-            Primitive::Pin { number, .. } => *number = next_number(item, number)?,
+            Primitive::Pin { number, partner_terminal_id, role, .. } => {
+                *number = next_number(item, number)?;
+                // Fixed-function differential links identify one original pair, never fresh copies.
+                *partner_terminal_id = None;
+                *role = None;
+            }
             Primitive::Pad { pad } => pad.number = next_number(item, &pad.number)?,
             _ => {}
         }

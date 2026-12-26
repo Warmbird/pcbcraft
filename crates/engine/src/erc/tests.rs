@@ -1679,6 +1679,122 @@ fn differential_partners_survive_single_and_cyclic_remaps() {
     }
 }
 
+/// Duplicating, arraying or pasting pins from a paired symbol gives the new terminals fresh
+/// numbers with no differential partner metadata, keeping the original pair valid for export,
+/// publication, ERC and single-step Undo.
+#[test]
+fn differential_partners_clear_on_duplicate_array_and_paste() {
+    use authoring::{
+        Action, Kind, Primitive,
+        publishing::{new_library, prepare, prepare_copy},
+    };
+
+    let mut docs = usb_library_documents(true);
+    let mut original = Session::default();
+    original.apply("project.new", &json!({})).unwrap();
+    original.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": docs})).unwrap();
+    let definition = original.libraries().symbol("usb-parts", "usb-port", 1).unwrap();
+    let item = authoring::Item::edit_symbol(&definition).unwrap();
+    let before_export = item.export_native().unwrap();
+    let manifest = new_library("usb-parts", "USB Parts", &item.license).unwrap();
+    let mut editor = authoring::Session::new(item.clone(), true).unwrap();
+
+    let offset = Point { x_nm: 0, y_nm: 5_080_000 };
+    let cases = [
+        (Action::Duplicate { objects: vec![1], offset }, vec!["3"]),
+        (Action::Duplicate { objects: vec![1, 2], offset }, vec!["3", "4"]),
+        (
+            Action::Array { objects: vec![1, 2], columns: 1, rows: 2, column_step: Point { x_nm: 0, y_nm: 0 }, row_step: offset, numbering: None },
+            vec!["3", "4"],
+        ),
+        (Action::Paste { primitives: vec![item.objects[&1].clone(), item.objects[&2].clone()], offset }, vec!["3", "4"]),
+    ];
+
+    for (action, expected_new) in cases {
+        editor.execute(editor.revision(), action).unwrap();
+        let snapshot = editor.snapshot();
+
+        // Original pair stays intact; fresh copies carry no differential partner metadata.
+        assert!(matches!(
+            &snapshot.objects[&1],
+            Primitive::Pin { number, partner_terminal_id, role, .. }
+                if number == "1" && partner_terminal_id.as_deref() == Some("2") && *role == Some(DifferentialPolarity::Positive)
+        ));
+        assert!(matches!(
+            &snapshot.objects[&2],
+            Primitive::Pin { number, partner_terminal_id, role, .. }
+                if number == "2" && partner_terminal_id.as_deref() == Some("1") && *role == Some(DifferentialPolarity::Negative)
+        ));
+        let mut added = Vec::new();
+        for (&id, primitive) in &snapshot.objects {
+            if id <= 3 {
+                continue;
+            }
+            let Primitive::Pin { number, partner_terminal_id, role, .. } = primitive else { panic!("pin expected") };
+            assert_eq!(partner_terminal_id, &None, "copied pin {number} must clear partner_terminal_id");
+            assert_eq!(role, &None, "copied pin {number} must clear differential role");
+            added.push(number.as_str());
+        }
+        assert_eq!(added, expected_new);
+
+        let reopened = authoring::Item::decode(&snapshot.encode().unwrap()).unwrap();
+        let native = reopened.export_native().unwrap();
+        assert_eq!(native["format"], library::SYMBOL_FORMAT_V14);
+        assert_eq!(native["terminals"][0]["partner_terminal_id"], "2");
+        assert_eq!(native["terminals"][0]["role"], "positive");
+        assert_eq!(native["terminals"][1]["partner_terminal_id"], "1");
+        assert_eq!(native["terminals"][1]["role"], "negative");
+        for terminal in &native["terminals"].as_array().unwrap()[2..] {
+            assert!(terminal.get("partner_terminal_id").is_none());
+            assert!(terminal.get("role").is_none());
+        }
+
+        prepare(snapshot.clone(), &manifest, 1, Some(1), false).unwrap();
+        prepare_copy(snapshot.clone(), &manifest).unwrap();
+
+        // ERC still detects a polarity reversal on the original pair.
+        docs.insert("symbols/usb-port.json".into(), native.to_string());
+        let mut s = Session::default();
+        s.apply("project.new", &json!({})).unwrap();
+        s.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": docs})).unwrap();
+        let loaded = s.libraries().symbol("usb-parts", "usb-port", reopened.revision).unwrap();
+        let digest = symbol_digest(&loaded).unwrap();
+        s.apply(
+            PLACE_SYMBOL,
+            &json!({
+                "library": "usb-parts", "definition": "usb-port", "definition_revision": reopened.revision,
+                "definition_digest": digest, "unit": "main", "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()
+            }),
+        )
+        .unwrap();
+        let at = s.project().unwrap().symbols()[0].pins()[1];
+        for (name, x, y) in [("USB_P", at.x_nm, at.y_nm), ("USB_N", 25_400_000, 0)] {
+            s.apply(crate::net_labels::ADD, &json!({"name": name, "style": "local", "x_nm": x, "y_nm": y, "expected_revision": s.revision()}))
+                .unwrap();
+        }
+        declare_pair_with_policy(&mut s, 9131, "USB", "USB_P", "USB_N", Some(crate::nets::PolarityPolicy::Required));
+        let report = run(s.project().unwrap(), s.revision());
+        let pair = report.differential_pair().unwrap();
+        assert_eq!((pair.total_findings, pair.total_errors), (1, 1));
+        assert_eq!(pair.polarity_findings[0].target.terminal, "2");
+        assert_eq!(pair.polarity_findings[0].target.pin_name.as_deref(), Some("D-"));
+
+        editor.execute(editor.revision(), Action::Undo).unwrap();
+        assert_eq!(editor.snapshot().objects, item.objects);
+        assert_eq!(editor.snapshot().export_native().unwrap(), before_export);
+    }
+
+    // Pasting a paired pin into an unmarked symbol must not copy polarity or upgrade its format.
+    let mut unmarked = authoring::Session::new(authoring::Item::new(Kind::Symbol).unwrap(), false).unwrap();
+    let original_format = unmarked.snapshot().format.clone();
+    unmarked.execute(0, Action::Paste { primitives: vec![item.objects[&1].clone()], offset }).unwrap();
+    assert_eq!(unmarked.snapshot().format, original_format);
+    assert_eq!(unmarked.snapshot().export_native().unwrap()["format"], library::SYMBOL_FORMAT_V5);
+    assert!(unmarked.snapshot().objects.values().all(|primitive| {
+        !matches!(primitive, Primitive::Pin { partner_terminal_id: Some(_), .. } | Primitive::Pin { role: Some(_), .. })
+    }));
+}
+
 /// A Project-only fork must carry both the pinned origin and the fixed-function terminal roles.
 #[test]
 fn project_only_symbol_keeps_differential_partners_after_reopen() {
