@@ -519,15 +519,21 @@ impl Project {
                 batch.item().await;
                 let before = links.len();
                 routes.visit_contacts(Point { x_nm, y_nm }, |target| links.push([end, target]));
-                // Child ports alone join one another only through a route, never a bare pin.
-                let ports_only = matches!(end, WireEndpoint::Label(_));
-                if ports_only && links.len() == before {
+                let Some(ends) = contacts.get(&(x_nm, y_nm)) else {
                     continue;
+                };
+                for &other in ends {
+                    batch.item().await;
+                    if other != end && port_contact(end, other) {
+                        links.push([end, other]);
+                    }
                 }
-                if let Some(ends) = contacts.get(&(x_nm, y_nm)) {
+                // When only child ports are present, a route or component pin bridges them.
+                // Join them once through the representative, never through a bare sheet pin.
+                if matches!(end, WireEndpoint::Label(_)) && links.len() > before {
                     for &other in ends {
                         batch.item().await;
-                        if other != end && (!ports_only || matches!(other, WireEndpoint::Label(_))) {
+                        if other != end && matches!(other, WireEndpoint::Label(_)) {
                             links.push([end, other]);
                         }
                     }

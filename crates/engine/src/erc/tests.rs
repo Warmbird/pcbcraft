@@ -840,6 +840,52 @@ fn scaled_labeled_project(sheets: usize, tiles_per_sheet: usize, with_wires_and_
     cold
 }
 
+fn add_port(s: &mut Session, name: &str, at: crate::schematic::Point) {
+    let sheet = s.project().unwrap().sheet_target();
+    s.apply(
+        crate::hierarchy::ADD_LABEL,
+        &json!({"sheet":sheet.id(),"name":name,"direction":"input","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+}
+
+/// A component pin bridges coincident ports, but bare ports do not bridge one another.
+#[test]
+fn cold_hierarchical_labels_contact_pins_without_wires() {
+    use crate::schematic::{Point, WireEndpoint};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let symbol = s.project().unwrap().symbols()[0].clone();
+    let pins = symbol.pins();
+    let bare = Point { x_nm: 25_400_000, y_nm: 0 };
+    for (name, at) in [("A", pins[0]), ("B", pins[1]), ("C", pins[1]), ("D", bare), ("E", bare)] {
+        add_port(&mut s, name, at);
+    }
+    let cold = cold_session(&s);
+    let project = cold.snapshot().unwrap();
+    assert!(project.wires().is_empty());
+    let prepared = finish(cold.prepare_erc(&json!({})).unwrap().compute());
+    assert_eq!(prepared.report.no_connect().unwrap().total_findings, 0);
+    let sync = run(&project, cold.revision());
+    assert_eq!(serde_json::to_vec(&prepared.report).unwrap(), serde_json::to_vec(&sync).unwrap());
+
+    let batched = finish(project.build_topology_batched(None, &mut Batch::default()));
+    let direct = project.build_net_topology(None);
+    for graph in [&batched, &direct] {
+        let port_net = |name: &str| {
+            let label = project.hierarchical_labels().iter().find(|label| label.name == name).unwrap();
+            graph.net_index_for_endpoint(WireEndpoint::Label(label.id)).unwrap()
+        };
+        assert_eq!(graph.net_index_for(symbol.terminals()[0]), Some(port_net("A")));
+        assert_eq!(graph.net_index_for(symbol.terminals()[1]), Some(port_net("B")));
+        assert_eq!(port_net("B"), port_net("C"));
+        assert_ne!(port_net("D"), port_net("E"));
+        assert_eq!(graph.nets.len(), 4);
+    }
+}
+
 /// A full sheet of coincident markers needs one contact star, not a clique.
 #[test]
 fn cold_coincident_labels_match_sync_topology_in_linear_batches() {
@@ -1623,10 +1669,7 @@ fn multi_unit_batched_compute_yields_and_matches_sync_run() {
     assert_eq!(s.revision(), revision);
 }
 
-/// Cold multi-unit shared-pin analysis builds its unaliased connectivity graph in cancellable
-/// batches without populating the snapshot's cached `named_graph`, matching synchronous `run`.
-#[test]
-fn multi_unit_shared_pin_cold_unaliased_graph_batches_without_touching_cache() {
+fn dual_amplifier_on_one_sheet() -> Session {
     let mut s = Session::default();
     s.apply("project.new", &json!({})).unwrap();
     s.execute(
@@ -1648,6 +1691,40 @@ fn multi_unit_shared_pin_cold_unaliased_graph_batches_without_touching_cache() {
     let part_id = s.project().unwrap().components().next().unwrap().id();
     s.apply(PLACE_UNIT, &json!({"sheet":sheet.id(),"component":part_id,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()}))
         .unwrap();
+    s
+}
+
+/// The independent shared-pin graph must see port contacts even when no wires are drawn.
+#[test]
+fn cold_hierarchical_labels_expose_shared_pin_conflicts() {
+    let mut s = dual_amplifier_on_one_sheet();
+    let symbols = s.project().unwrap().symbols().to_vec();
+    for (symbol, name) in symbols.iter().zip(["VCC", "GND"]) {
+        let at = s.project().unwrap().terminal_position(pin_by_number(symbol, "3")).unwrap();
+        add_port(&mut s, name, at);
+    }
+    let cold = cold_session(&s);
+    let project = cold.snapshot().unwrap();
+    assert!(project.wires().is_empty());
+    let prepared = finish(cold.prepare_erc(&json!({})).unwrap().compute());
+    let sync = run(&project, cold.revision());
+    assert_eq!(serde_json::to_vec(&prepared.report).unwrap(), serde_json::to_vec(&sync).unwrap());
+    let mu = prepared.report.multi_unit_consistency().unwrap();
+    assert_eq!(mu.total_findings, 1);
+    let finding = &mu.findings[0];
+    assert_eq!(finding.rule, multi_unit::SHARED_PIN_NET_CONFLICT);
+    assert_eq!(finding.terminal.as_deref(), Some("3"));
+    assert_eq!(finding.nets, ["GND", "VCC"]);
+    assert_eq!(finding.parts, [symbols[0].component_id()]);
+    assert_eq!(finding.appearances.len(), 2);
+}
+
+/// Cold multi-unit shared-pin analysis builds its unaliased connectivity graph in cancellable
+/// batches without populating the snapshot's cached `named_graph`, matching synchronous `run`.
+#[test]
+fn multi_unit_shared_pin_cold_unaliased_graph_batches_without_touching_cache() {
+    let mut s = dual_amplifier_on_one_sheet();
+    let sheet = s.project().unwrap().sheet_target();
     let symbols = s.project().unwrap().symbols().to_vec();
     label_terminal(&mut s, sheet, pin_by_number(&symbols[0], "3"), "VCC", "global");
     label_terminal(&mut s, sheet, pin_by_number(&symbols[1], "3"), "GND", "global");
