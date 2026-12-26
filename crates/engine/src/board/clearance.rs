@@ -229,6 +229,14 @@ pub struct Object {
     pub(crate) piece: LandPiece,
 }
 
+impl Object {
+    /// Contact exemptions follow the actual conductor. Only barrel-connected lands can share
+    /// the pad address; the suffix is private to the query and not a legal pin spelling.
+    pub(crate) fn contact_key(&self) -> std::borrow::Cow<'_, str> {
+        if self.piece.detached { format!("{}#{}", self.name, self.piece.ordinal).into() } else { self.name.as_str().into() }
+    }
+}
+
 /// Exact represented-contour decision after candidate enumeration. Contact is independent of
 /// the strict clearance comparison, so conflicting-net tangency is reported even at zero rule.
 #[derive(Clone, Debug, PartialEq)]

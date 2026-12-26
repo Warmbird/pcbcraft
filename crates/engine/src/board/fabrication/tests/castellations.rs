@@ -1638,6 +1638,22 @@ fn castellated_loose_piece_does_not_lend_its_net_to_the_hole() {
 
 /// A proposal may route a split pad's plated part and its loose pieces, which carry no net to protect.
 #[test]
+fn castellated_corner_cannot_drop_its_only_contact_with_a_loose_face() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (mut s, module) = split_castellation(true);
+    let front = copper_layers(&s)[0];
+    add_tracks(&mut s, front, &[p(3_650_000, 22_000_000), p(1_650_000, 22_000_000), p(1_650_000, 20_000_000)]);
+    let query = s.clearance_query(view(&s).target, 200_000).unwrap();
+    let name = format!("{module}:10");
+    let keys: std::collections::BTreeSet<_> = query.objects().iter().filter(|o| o.name == name).map(|o| o.contact_key()).collect();
+    assert_eq!(keys.len(), 3, "the barrel and each loose face have distinct contact exemptions");
+    let tracks: Vec<_> = view(&s).tracks().iter().map(|t| t.id).collect();
+    let params = json!({"tracks":tracks,"radius_nm":1_000_000,"expected_revision":s.revision()});
+    let error = s.apply(crate::board::round_corners::ROUND_CORNERS, &params).unwrap_err();
+    assert!(matches!(error, CommandError::InvalidValue { reason: "corner_disconnects", .. }), "{error}");
+}
+
+#[test]
 fn castellated_live_route_reaches_the_island_of_one_loose_face() {
     use crate::board::ratsnest::RoutePreview;
     let p = |x_nm, y_nm| Point { x_nm, y_nm };

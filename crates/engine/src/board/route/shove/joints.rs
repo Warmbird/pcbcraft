@@ -604,7 +604,7 @@ async fn walk_drag(
             super::super::search::yield_unit().await;
             let other = &query.objects()[index];
             if old.contour.touches(&other.contour) {
-                contacts.insert(other.name.clone());
+                contacts.insert(other.contact_key().into_owned());
             }
         }
         let intended = row.points();

@@ -85,7 +85,7 @@ impl Walker<'_> {
             let object = &self.query[index];
             let exempt = self.displacement_contacts.as_ref().map_or_else(
                 || self.own_islands.contains(&object.island) || (self.route_nets.len() == 1 && object.intended_nets == self.route_nets),
-                |contacts| contacts.contains(&object.name),
+                |contacts| contacts.contains(object.contact_key().as_ref()),
             );
             if exempt {
                 continue;

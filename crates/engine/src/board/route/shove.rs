@@ -268,7 +268,7 @@ impl Propagation<'_> {
                         .is_some_and(|first| nets.iter().chain(&object.intended_nets).any(|net| net != first));
                 let exempt = self.contact_exemptions.map_or_else(
                     || islands.contains(&object.island) || (nets.len() == 1 && object.intended_nets == nets),
-                    |contacts| contacts.contains(&object.name),
+                    |contacts| contacts.contains(object.contact_key().as_ref()),
                 );
                 if exempt && !conflicting {
                     continue;

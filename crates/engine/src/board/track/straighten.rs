@@ -283,13 +283,13 @@ impl Scene<'_> {
             let object = &self.query.objects()[decision.second];
             // Copper without a net is never exempt from clearance, not even to the copper it
             // already joins; that contact may stay.
-            let joined = decision.touches && contacts.contains(&object.name);
+            let joined = decision.touches && contacts.contains(object.contact_key().as_ref());
             if decision.conflicting_nets || (decision.clearance_violation && !joined) {
                 return Ok(false);
             }
             let keeps = match is_track {
                 Some(other) => joined && joins_openly(route, leg, [other.start, other.end]),
-                None => object.kind != ObjectKind::Track && contacts.contains(&object.name),
+                None => object.kind != ObjectKind::Track && joined,
             };
             if decision.touches && !keeps {
                 return Ok(false);

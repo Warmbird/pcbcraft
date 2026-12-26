@@ -378,7 +378,7 @@ async fn contacts(
                 return Ok(None);
             }
             contact_nodes.insert(candidate);
-            contacts.insert(other.name.clone());
+            contacts.insert(other.contact_key().into_owned());
             let held_by_end = ends.iter().any(|&end| other.contour.touches(&Contour::capsule(end, end, object.contour.radius)));
             let on_source = |t: f64| (t, Point { x_nm: (a.x_nm as f64 + t * dx).round() as i64, y_nm: (a.y_nm as f64 + t * dy).round() as i64 });
             let touches = |(_, p): &(f64, Point)| other.contour.touches(&Contour::capsule(*p, *p, object.contour.radius));

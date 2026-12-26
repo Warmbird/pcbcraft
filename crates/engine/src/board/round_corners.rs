@@ -1237,7 +1237,11 @@ fn check_candidate(
     let context = super::class_rules::NetRules::new(after, effective)?.map(|rules| rules.capture(after, &geometry)).transpose()?;
     let reach = context.as_ref().map_or(clearance, |context| context.max_clearance(clearance));
     let reach = geometry.items.iter().map(|item| item.local_clearance_nm).fold(reach, i64::max);
-    let index_of = |items: &[super::clearance::Object]| items.iter().enumerate().map(|(i, item)| (item.name.clone(), i)).collect::<BTreeMap<_, _>>();
+    // The legs change, not the pad projections. Compare each gap with that same piece,
+    // not the last piece sharing the label (which can even be on the other face).
+    let index_of = |items: &[super::clearance::Object]| {
+        items.iter().enumerate().map(|(i, item)| ((item.name.clone(), item.piece), i)).collect::<BTreeMap<_, _>>()
+    };
     let (after_index, before_index) = (index_of(geometry.items.as_slice()), index_of(source.items.as_slice()));
     let origins: BTreeMap<String, Vec<String>> =
         arcs.iter().map(|(id, _, tracks)| (id.to_string(), tracks.iter().map(Uuid::to_string).collect())).collect();
@@ -1259,11 +1263,12 @@ fn check_candidate(
         }
     }
     for (name, corner, subject) in &changed {
-        let Some(&i) = after_index.get(name) else { continue };
+        let Some(&i) = after_index.get(&(name.clone(), Default::default())) else { continue };
         let item = &geometry.items[i];
         let required = context.as_ref().map_or(limits, |context| context.limits_for(&item.name, limits)).edge_clearance_nm;
         if !outline.allows_copper(&item.contour, required) {
-            let sources: Vec<usize> = origin(&item.name).iter().filter_map(|name| before_index.get(name).copied()).collect();
+            let sources: Vec<usize> =
+                origin(&item.name).iter().filter_map(|name| before_index.get(&(name.clone(), Default::default())).copied()).collect();
             // Compare each edge with itself, so a leg that already crosses one edge does not
             // excuse an arc that crosses another.
             let worst = outline
@@ -1309,7 +1314,7 @@ fn check_candidate(
             let earlier = origin(item.name.as_str())
                 .iter()
                 .flat_map(|a| origin(obstacle.as_str()).into_iter().map(move |b| (a.clone(), b)))
-                .filter_map(|(a, b)| Some((*before_index.get(&a)?, *before_index.get(&b)?)))
+                .filter_map(|(a, b)| Some((*before_index.get(&(a, Default::default()))?, *before_index.get(&(b, geometry.items[j].piece))?)))
                 .filter_map(|(a, b)| source.evaluate(a, b, decision.clearance_nm))
                 .map(|old| old.gap_nm)
                 .fold(f64::INFINITY, f64::min);
@@ -1358,6 +1363,12 @@ fn check_candidate(
     for (key, &was) in &old.copper.pads {
         if let Some(&now) = new.copper.pads.get(key) {
             keep(format!("pad {} of {}", key.1, key.0), was, now)?;
+        }
+    }
+    for (key, &was) in &old.copper.loose {
+        if let Some(&now) = new.copper.loose.get(key) {
+            let ((footprint, pad), layer, _) = key;
+            keep(format!("loose copper of pad {pad} of {footprint} on layer {layer}"), was, now)?;
         }
     }
     let objects =

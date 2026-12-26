@@ -534,7 +534,7 @@ impl<'a> Walker<'a> {
             let permitted_contact = self
                 .displacement_contacts
                 .as_ref()
-                .map_or_else(|| self.own_islands.contains(&object.island), |contacts| contacts.contains(&object.name));
+                .map_or_else(|| self.own_islands.contains(&object.island), |contacts| contacts.contains(object.contact_key().as_ref()));
             if !object.mechanical && !decision.conflicting_nets && permitted_contact {
                 continue;
             }
