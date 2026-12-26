@@ -502,7 +502,9 @@ impl Surface {
         if points.len() < 3 {
             return None;
         }
-        let area: f64 = points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| cross(*a, *b)).sum();
+        // Keep a small disjoint piece's area independent of its distance from the origin.
+        let origin = points[0];
+        let area: f64 = points.windows(2).map(|edge| determinant(sub(edge[0], origin), sub(edge[1], origin))).sum();
         if area == 0.0 {
             return None;
         }
@@ -510,7 +512,7 @@ impl Surface {
         let reflex = (0..count)
             .filter(|&i| {
                 let (previous, here, next) = (points[(i + count - 1) % count], points[i], points[(i + 1) % count]);
-                cross(sub(here, previous), sub(next, here)) * area.signum() < 0.0
+                determinant(sub(here, previous), sub(next, here)) * area.signum() < 0.0
             })
             .collect();
         let bounds = points.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, p| {
@@ -1180,10 +1182,11 @@ fn surfaces(view: BoardView<'_>, budget: &mut Budget) -> Result<(Vec<Surface>, u
         |old, new, extra| budget.spend((work(new) - work(old)).saturating_add(extra)),
         CommandError::Unavailable,
     )?;
-    let outer: Vec<Surface> = flattened.into_iter().filter_map(|points| Surface::new(points.into_iter().map(xy).collect())).collect();
-    if outer.is_empty() {
-        return Err(CommandError::Unavailable("Draw a closed Board Outline before measuring surface paths.".into()));
-    }
+    let outer = flattened
+        .into_iter()
+        .map(|points| Surface::new(points.into_iter().map(xy).collect()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| CommandError::Unavailable("An outer Board Outline contour collapsed during surface path measurement.".into()))?;
     Ok((outer, inner))
 }
 

@@ -1239,13 +1239,13 @@ fn command_arc_with_blocked_nearest_end_reports_below_limit_finding() {
 
 /// Disjoint outer contours near an inward-bowing curved edge stay separate outer surfaces:
 /// Piece 0's arc bows left to x = -80 nm (single chord on x = 0 within 98 nm sagitta) while
-/// Piece 1's vertex 0 sits at (-40 nm, 0). Both groups 3 mm apart on Piece 1 yield a 3 mm of
-/// 4 mm finding (`cut_outs_ignored: 0`); groups split across Piece 0 and Piece 1 (with copper
-/// reaching x = -20 nm inside Piece 1's tip) yield `no_surface_path` with zero findings rather
+/// Piece 1's tip at x = -40 or 0 nm makes its sides cross or touch the chord. Both groups 3 mm apart on
+/// Piece 1 yield a 3 mm of 4 mm finding (`cut_outs_ignored: 0`); groups split across Piece 0 and
+/// Piece 1 (with copper reaching 20 nm inside its tip) yield `no_surface_path` with zero findings rather
 /// than clipping into Piece 0's unrefined chord.
 #[test]
 fn curved_disjoint_outer_pieces_keep_nesting_and_prevent_chord_bridging() {
-    let add_pieces = |session: &mut Session, reverse: bool| {
+    let add_pieces = |session: &mut Session, reverse: bool, tip: i64| {
         let layer = view(session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
         let mut piece0 =
             [at(-20_000_000, -10_000_000), at(0, -10_000_000), at(0, -100_000), at(0, 100_000), at(0, 10_000_000), at(-20_000_000, 10_000_000)];
@@ -1256,7 +1256,7 @@ fn curved_disjoint_outer_pieces_keep_nesting_and_prevent_chord_bridging() {
             (2, "counterclockwise")
         };
         let arcs = json!([{"edge":edge,"center":at(62_500_000, 0),"direction":direction}]);
-        let mut piece1 = [at(-40, 0), at(100_000, -100_000), at(25_000_000, -10_000_000), at(25_000_000, 10_000_000), at(100_000, 100_000)];
+        let mut piece1 = [at(tip, 0), at(100_000, -100_000), at(25_000_000, -10_000_000), at(25_000_000, 10_000_000), at(100_000, 100_000)];
         if reverse {
             piece1[1..].reverse();
         }
@@ -1264,22 +1264,23 @@ fn curved_disjoint_outer_pieces_keep_nesting_and_prevent_chord_bridging() {
         apply(session, ADD_DRAWING, json!({"layer":layer,"closed":true,"points":piece1}));
     };
 
-    for reverse in [false, true] {
+    for (tip, reverse) in [(-40, false), (-40, true), (0, false), (0, true)] {
         // Case 1: both groups 3 mm apart on Piece 1 against a 4 mm required creepage limit.
         let (mut session, mains, selv) =
             classified_pair([at(15_000_000, -3_000_000), at(20_000_000, -3_000_000), at(15_000_000, 3_000_000), at(20_000_000, 3_000_000)]);
         let front = copper_layers(&session)[0];
         let mains_pad = pad(&session, 0, "1");
         let selv_pad = pad(&session, 2, "1");
-        route(&mut session, front, &[mains_pad, at(18_000_000, mains_pad.y_nm), at(18_000_000, -1_625_000)]).unwrap();
-        route(&mut session, front, &[selv_pad, at(18_000_000, selv_pad.y_nm), at(18_000_000, 1_625_000)]).unwrap();
-        add_pieces(&mut session, reverse);
+        route(&mut session, front, &[mains_pad, at(12_000_000, mains_pad.y_nm), at(12_000_000, -1_625_000)]).unwrap();
+        route(&mut session, front, &[selv_pad, at(12_000_000, selv_pad.y_nm), at(12_000_000, 1_625_000)]).unwrap();
+        add_pieces(&mut session, reverse, tip);
 
         let (boards, cut_outs) = surfaces(view(&session), &mut budget()).unwrap();
         assert_eq!(boards.len(), 2);
         assert_eq!(cut_outs, 0);
-        assert!(!boards[0].contains((-20.0, 0.0), &mut budget()).unwrap());
-        assert!(!boards[0].contains((-40.0, 0.0), &mut budget()).unwrap());
+        let left = boards.iter().find(|board| board.bounds[0] < -1_000_000.0).unwrap();
+        assert!(!left.contains((-20.0, 0.0), &mut budget()).unwrap());
+        assert!(!left.contains((-40.0, 0.0), &mut budget()).unwrap());
         // Tight budget covers nesting + first pass (11 subdivisions) but not the cross-contour retry.
         assert!(matches!(surfaces(view(&session), &mut Budget::new(95)), Err(CommandError::CapExceeded(_))));
 
@@ -1296,13 +1297,13 @@ fn curved_disjoint_outer_pieces_keep_nesting_and_prevent_chord_bridging() {
         assert!(findings[0]["message"].as_str().unwrap().contains("surface path 3 mm of 4 mm required creepage"), "{report}");
         assert_eq!(session.project().unwrap().measure_surface_paths(&json!({"layer":front,"limits":limits})).unwrap(), report);
 
-        // Case 2: Mains on Piece 0, SELV on Piece 1 with a 10 um track reaching x = -20 nm
-        // (past Piece 0's unrefined chord at x = 0, but 60 nm clear of its refined arc at -80 nm).
+        // Case 2: Mains on Piece 0, SELV on Piece 1. The round cap reaches x = -20 nm
+        // in the crossing case, past the initial chord but 60 nm clear of the refined arc.
         let (mut session, mains, selv) = classified_pair([at(-10_000_000, 0), at(-14_000_000, 0), at(15_000_000, 0), at(20_000_000, 0)]);
         let front = copper_layers(&session)[0];
         let selv_pad = pad(&session, 2, "1");
-        apply(&mut session, ADD_TRACKS, json!({"layer":front,"width_nm":10_000,"points":[selv_pad, at(5_000_000, 0), at(4_980, 0)]}));
-        add_pieces(&mut session, reverse);
+        route(&mut session, front, &[selv_pad, at(5_000_000, 0), at(tip + 125_020, 0)]).unwrap();
+        add_pieces(&mut session, reverse, tip);
 
         let limits = json!([{"class_a":mains,"class_b":selv,"required_creepage_nm":4_000_000}]);
         let report = measure_command(&mut session, json!({"layer":front,"limits":limits})).unwrap();
@@ -1327,8 +1328,8 @@ fn curved_outer_contour_classifies_cutout_inside_arc_sagitta_as_inner() {
         let front = copper_layers(&session)[0];
         let mains_pad = pad(&session, 0, "1");
         let selv_pad = pad(&session, 2, "1");
-        route(&mut session, front, &[mains_pad, at(-12_000_000, mains_pad.y_nm), at(-12_000_000, -1_625_000)]).unwrap();
-        route(&mut session, front, &[selv_pad, at(-12_000_000, selv_pad.y_nm), at(-12_000_000, 1_625_000)]).unwrap();
+        route(&mut session, front, &[mains_pad, at(-16_500_000, mains_pad.y_nm), at(-16_500_000, -1_625_000)]).unwrap();
+        route(&mut session, front, &[selv_pad, at(-16_500_000, selv_pad.y_nm), at(-16_500_000, 1_625_000)]).unwrap();
 
         let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
         let mut outer =
@@ -1363,6 +1364,16 @@ fn curved_outer_contour_classifies_cutout_inside_arc_sagitta_as_inner() {
     }
 }
 
+/// Products of absolute coordinates at this offset round away the small piece's entire area.
+#[test]
+fn tiny_outer_piece_keeps_its_area_far_from_the_origin() {
+    let start = 900_000_000.0;
+    let end = start + 5.0;
+    let piece = Surface::new(vec![(start, start), (end, start), (end, end), (start, end)]).unwrap();
+    assert!(piece.contains((start + 2.0, start + 2.0), &mut budget()).unwrap());
+    assert!(piece.reflex.is_empty());
+}
+
 /// A tiny disjoint outer piece lying wholly inside the circular segment between another piece's
 /// inward-bowing arc (at x = -80 nm) and its initial chord (at x = 0) has no chord crossing on
 /// pass 1, yet cross-contour refinement detects the flattened enclosure and refines the arc so
@@ -1380,7 +1391,8 @@ fn disjoint_outer_piece_wholly_inside_chord_sagitta_refines_arc() {
     let (boards, cut_outs) = surfaces(view(&session), &mut budget()).unwrap();
     assert_eq!(boards.len(), 2);
     assert_eq!(cut_outs, 0);
-    assert!(!boards[0].contains((-60.0, 0.0), &mut budget()).unwrap());
+    let left = boards.iter().find(|board| board.bounds[0] < -1_000_000.0).unwrap();
+    assert!(!left.contains((-60.0, 0.0), &mut budget()).unwrap());
     let report = measure_command(&mut session, json!({"class_a":mains,"class_b":selv})).unwrap();
     assert_eq!(report["cut_outs_ignored"], 0, "{report}");
 }
@@ -1394,7 +1406,7 @@ fn facing_curved_disjoint_pieces_refine_chord_crossing_true_arc() {
     let front = copper_layers(&session)[0];
     let mains_pad = pad(&session, 0, "1");
     // Mains track stays strictly inside Piece 0's true outward arc (x = +80 nm), reaching x = +65 nm.
-    apply(&mut session, ADD_TRACKS, json!({"layer":front,"width_nm":10_000,"points":[mains_pad, at(-5_000_000, 0), at(-4_935, 0)]}));
+    route(&mut session, front, &[mains_pad, at(mains_pad.x_nm, -2_000_000), at(-5_000_000, -2_000_000), at(-5_000_000, 0), at(-124_935, 0)]).unwrap();
     let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     // Piece 0: outward-bowing arc from (0, -100_000) to (0, 100_000) peaking at x = +80 nm (chord at x = 0).
     let piece0 = [at(-20_000_000, -10_000_000), at(0, -10_000_000), at(0, -100_000), at(0, 100_000), at(0, 10_000_000), at(-20_000_000, 10_000_000)];
@@ -1409,7 +1421,8 @@ fn facing_curved_disjoint_pieces_refine_chord_crossing_true_arc() {
     let (boards, cut_outs) = surfaces(view(&session), &mut budget()).unwrap();
     assert_eq!(boards.len(), 2);
     assert_eq!(cut_outs, 0);
-    assert!(!boards[1].contains((65.0, 0.0), &mut budget()).unwrap());
+    let right = boards.iter().find(|board| board.bounds[2] > 1_000_000.0).unwrap();
+    assert!(!right.contains((65.0, 0.0), &mut budget()).unwrap());
     let limits = json!([{"class_a":mains,"class_b":selv,"required_creepage_nm":4_000_000}]);
     let report = measure_command(&mut session, json!({"layer":front,"limits":limits})).unwrap();
     assert_eq!(report["cut_outs_ignored"], 0, "{report}");
