@@ -28,7 +28,7 @@ fn python_component_contract_and_snapshot_answers() {
             assert_eq!((usage.fuel_limit, usage.memory_limit_bytes, usage.deadline_ms), (1_000_000_000, 64 << 20, 5000));
             assert!(usage.fuel_consumed > 0);
             assert_eq!(outcome.logs, [(LogLevel::Info, "π".repeat(512)), (LogLevel::Debug, format!("fuel_consumed={}", usage.fuel_consumed))]);
-            assert!(outcome.result[0].is_i64());
+            assert_eq!(outcome.result[0], 1_150_814_519_629_043_506_i64); // wasm32, PYTHONHASHSEED=42
             assert_eq!(outcome.result[1], input["args"]);
             assert_eq!(outcome.result[2], input["args"]);
             assert!(outcome.result[3].is_object());
