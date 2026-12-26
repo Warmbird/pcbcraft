@@ -337,7 +337,12 @@ impl Session {
         let mut candidate = project.clone();
         candidate.prepare_storage_metadata().map_err(CommandError::InvalidParams)?;
         candidate.routing_layers = policies.into();
-        self.change(candidate)
+        let prepared = self.prepare_change(candidate)?;
+        // Policies grow project.json, not the board document checked during preparation.
+        // Use Save's entry and folder limits, including its compact membership retry.
+        crate::persistence::check_documents_size(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+        self.publish(prepared);
+        Ok(())
     }
 
     pub(crate) fn inspect_layers(&self, params: &Value) -> Result<Value, CommandError> {

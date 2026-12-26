@@ -32,7 +32,7 @@ const OMITTED_WHEN_EMPTY: &[&str] = &[
     ROUTING_LAYERS,
     TIES,
 ];
-/// The project's allowed routing layers, one policy per board, owner kind and owner.
+/// One policy per owner. Only a region's identity includes its board.
 const ROUTING_LAYERS: &str = "routing_layers_v1";
 /// The project's decoupling record, which is omitted while it holds no tie and no default distance.
 const DECOUPLING: &str = "decoupling";
@@ -146,7 +146,11 @@ impl Merger {
                 let before = base.and_then(Value::as_array).unwrap_or(&empty);
                 match (records(key, before), records(key, left), records(key, right)) {
                     (Some(before), Some(left), Some(right)) => {
-                        let merged = self.list(key, &before, &left, &right);
+                        let mut merged = self.list(key, &before, &left, &right);
+                        if key == ROUTING_LAYERS {
+                            // Mapping changes a policy's storage position, not its identity.
+                            merged.sort_unstable_by(|a, b| policy_order(a).cmp(&policy_order(b)));
+                        }
                         // Both sides deleted the last records between them: omit the list as
                         // the writer does.
                         (!merged.is_empty() || !OMITTED_WHEN_EMPTY.contains(&key)).then_some(Value::Array(merged))
@@ -305,8 +309,7 @@ impl Merger {
 enum Key {
     Number(u64),
     Text(String),
-    /// A membership row, by part instance and then group, or a routing layer policy, by board and
-    /// owner kind and then owner: the order in which they are saved.
+    /// A membership row by part instance and group, or a routing policy by scope and owner.
     Pair(Box<Key>, Box<Key>),
 }
 
@@ -320,10 +323,15 @@ impl std::fmt::Display for Key {
     }
 }
 
+/// Native order: unmapped first, then board UUID, kind (net, net_class, region) and owner UUID.
+fn policy_order(row: &Value) -> (Option<&str>, Option<&str>, Option<&str>) {
+    (row["board"].as_str(), row["kind"].as_str(), row["owner"].as_str())
+}
+
 /// Every record of a list with its identity, or `None` when the list is not a set of identified
 /// records: a path's points, for example, are one shape. A record is identified by its `id` or
 /// `component`, a decoupling tie by its `capacitor`, a part-group membership row by its
-/// `part_instance` and `group` together, a routing layer policy by its board, owner kind and owner,
+/// `part_instance` and `group` together, a routing policy by kind and owner (also board for regions),
 /// and an item of a list in [`SELF_IDENTIFIED`] by itself.
 fn records<'v>(list: &str, items: &'v [Value]) -> Option<Vec<(Key, &'v Value)>> {
     let scalar = |id: &Value| match id {
@@ -334,10 +342,12 @@ fn records<'v>(list: &str, items: &'v [Value]) -> Option<Vec<(Key, &'v Value)>> 
     let identity = |item: &Value| match item {
         Value::Object(fields) if list == TIES => scalar(fields.get("capacitor")?),
         Value::Object(fields) if list == ROUTING_LAYERS => {
-            // Policies without a board are saved first, and kinds in this order.
-            let board = fields.get("board").map_or(Some(Key::Text(String::new())), scalar)?;
-            let kind = ["net", "net_class", "region"].iter().position(|kind| fields.get("kind").and_then(Value::as_str) == Some(*kind))?;
-            let scope = Key::Pair(Box::new(board), Box::new(Key::Number(kind as u64)));
+            let kind = fields.get("kind")?;
+            let scope = match kind.as_str()? {
+                "net" | "net_class" => scalar(kind)?,
+                "region" => Key::Pair(Box::new(scalar(kind)?), Box::new(scalar(fields.get("board")?)?)),
+                _ => return None,
+            };
             Some(Key::Pair(Box::new(scope), Box::new(scalar(fields.get("owner")?)?)))
         }
         Value::Object(fields) => match (fields.get("id").or_else(|| fields.get("component")), fields.get("part_instance"), fields.get("group")) {

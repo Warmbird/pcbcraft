@@ -1153,9 +1153,8 @@ fn routing_layer_policies_survive_colliding_additions() {
     assert_eq!(save(&open(&merged.documents)), merged.documents);
 }
 
-/// Policies merge by board, owner kind and owner, in the order in which they are saved. Two
-/// different policies for one owner are a conflict that names it, and removals that leave none
-/// omit the list.
+/// Policies merge by owner even when mapping changes their storage order. Two different policies
+/// for one owner are a conflict that names it, and removals that leave none omit the list.
 #[test]
 fn routing_layer_policies_merge_one_by_one() {
     let mut session = open(&base());
@@ -1174,7 +1173,7 @@ fn routing_layer_policies_merge_one_by_one() {
     };
 
     // The policy without a board comes first, whichever copy added it.
-    let (first, second) = (set(&empty, 0, mapped), set(&empty, 1, json!({"logical_layers":["outer"]})));
+    let (first, second) = (set(&empty, 0, mapped.clone()), set(&empty, 1, json!({"logical_layers":["outer"]})));
     for (ours, theirs) in [(&first, &second), (&second, &first)] {
         let both = merge(&empty, ours, theirs, None).unwrap().documents;
         assert_eq!(owners(&both), [classes[1].clone(), classes[0].clone()]);
@@ -1189,6 +1188,25 @@ fn routing_layer_policies_merge_one_by_one() {
     assert_eq!(parse(&settled).unwrap()[ENTRY_POINT]["routing_layers_v1"][0]["logical_layers"], json!(["inner"]));
 
     let both = merge(&empty, &first, &second, None).unwrap().documents;
+    // Class 1 is added independently. The choice for class 0 must take the entire policy,
+    // including a carried logical name on promotion, or remove it entirely on clear.
+    let logical = set(&second, 0, json!({"logical_layers":["outer"]}));
+    let cleared = set(&ours, 0, json!({"logical_layers":[]}));
+    let promoted = set(&logical, 0, mapped);
+    let clear_vs_map = (&ours, &cleared, &promoted, &second, &promoted);
+    let add_different_forms = (&empty, &first, &logical, &both, &logical);
+    let clear_vs_unmap = (&first, &empty, &logical, &second, &logical);
+    for (base, left, right, want_left, want_right) in [clear_vs_map, add_different_forms, clear_vs_unmap] {
+        let found = conflicts(merge(base, left, right, None));
+        assert!(found.len() == 1 && found[0].contains(&name), "{found:?}");
+        for (side, expected) in [(Side::Ours, want_left), (Side::Theirs, want_right)] {
+            let resolved = merge(base, left, right, Some(side)).unwrap();
+            assert_eq!(resolved.settled.len(), 1);
+            assert_eq!(decode_documents(&resolved.documents).unwrap().routing_layers, decode_documents(expected).unwrap().routing_layers);
+            assert_eq!(save(&open(&resolved.documents)), resolved.documents);
+        }
+    }
+
     let without = |class: usize, layers: Value| set(&both, class, layers);
     let (no_first, no_second) = (without(0, json!({"board":board,"layers":[]})), without(1, json!({"logical_layers":[]})));
     let none = merge(&both, &no_first, &no_second, None).unwrap().documents;

@@ -705,19 +705,16 @@ fn project_rule(id: u128) -> Arc<Rule> {
     Arc::new(Rule::from_draft(Uuid::from_u128(id), 1, draft))
 }
 
-/// The writer retries an expanded membership encoding once with compact memberships when a byte
-/// limit is exceeded, and geometry checks give the omitted rule bytes the same retry. In a
-/// schematic project whose expanded `project.json` is one byte under the limit, the most rules
-/// that fit beside compact memberships are accepted, as Save accepts them; one more is refused.
-/// When the encoder has already restarted with compact memberships on its own, no second encoding runs.
-#[test]
-fn geometry_checks_retry_compact_memberships_with_the_saved_rule_bytes() {
+/// A schematic whose expanded project.json has one byte left, with room for small edits only
+/// if the native writer retries with compact memberships.
+fn near_limit_project() -> (Project, Uuid) {
     use crate::{
-        persistence::{DocumentsEncoder, MAX_DOCUMENT_BYTES, design_rules_entry},
+        persistence::MAX_DOCUMENT_BYTES,
         schematic::{GRID_NM, fields::Field},
     };
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":false})).unwrap();
+    let owner = class(&mut session, "Outer policy");
     let spacing = 12 * GRID_NM;
     for index in 0..MAX_DOCUMENT_BYTES.div_ceil(64 * 2048) {
         edit(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":(index % 64) as i64 * spacing,"y_nm":(index / 64) as i64 * spacing})).unwrap();
@@ -750,7 +747,43 @@ fn geometry_checks_retry_compact_memberships_with_the_saved_rule_bytes() {
     }
     assert_eq!(remaining, 0);
     assert_eq!(entry_len(&project), MAX_DOCUMENT_BYTES - 1);
-    let compact = entry_len(&Project { prefer_compact_part_groups: true, ..project.clone() });
+    (project, owner)
+}
+
+#[test]
+fn routing_layers_retry_compact_memberships_and_refuse_overflow_before_publication() {
+    let (project, owner) = near_limit_project();
+    let id = project.id();
+    let policy = |names: Value| json!({"project":id,"kind":"net_class","owner":owner,"logical_layers":names});
+    let mut session = Session::default();
+    session.open_snapshot(Arc::new(project));
+    edit(&mut session, layers::SET, policy(json!(["outer"]))).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(String::from_utf8_lossy(&saved[ENTRY_POINT]).contains("\"compact_part_group_memberships\""));
+    // Leave a real redo entry so publishing even a temporary edit would drop history.
+    edit(&mut session, layers::SET, policy(json!([]))).unwrap();
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let before = session.snapshot().unwrap();
+    let history = (session.revision(), session.undo.len(), session.redo.len());
+    let names: Vec<_> = (0..64).map(|i| format!("{}{i:02}", "🟢".repeat(62))).collect();
+    let error = edit(&mut session, layers::SET, policy(json!(names))).unwrap_err();
+    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), history);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    assert_eq!(decode_documents(&saved).unwrap().routing_layers, before.routing_layers);
+}
+
+/// The writer retries an expanded membership encoding once with compact memberships when a byte
+/// limit is exceeded, and geometry checks give the omitted rule bytes the same retry. In a
+/// schematic project whose expanded `project.json` is one byte under the limit, the most rules
+/// that fit beside compact memberships are accepted, as Save accepts them; one more is refused.
+/// When the encoder has already restarted with compact memberships on its own, no second encoding runs.
+#[test]
+fn geometry_checks_retry_compact_memberships_with_the_saved_rule_bytes() {
+    use crate::persistence::{DocumentsEncoder, MAX_DOCUMENT_BYTES, design_rules_entry};
+    let (project, _) = near_limit_project();
+    let compact = encode_documents(Arc::new(Project { prefer_compact_part_groups: true, ..project.clone() })).unwrap()[ENTRY_POINT].len();
     // Compact memberships free `saved` bytes, so rules of up to `saved + 1` bytes fit beside them.
     let saved = MAX_DOCUMENT_BYTES - 1 - compact;
     let rule_list = |count: usize| -> Arc<Vec<Arc<Rule>>> { Arc::new((1..=count as u128).map(project_rule).collect()) };
