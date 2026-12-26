@@ -1630,6 +1630,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.measure_routes",
             "pcb.merge_tracks",
             "pcb.place_near_pad",
+            "pcb.placement_forces",
             "pcb.placement_report",
             "pcb.preview_relation",
             "pcb.refill_zones",
