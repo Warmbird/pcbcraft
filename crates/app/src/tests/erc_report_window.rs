@@ -270,6 +270,60 @@ fn erc_report_stays_open_while_findings_on_two_sheets_are_inspected() {
     assert_eq!(h.state().views.active.schematic.selection, selection);
 }
 
+/// A merged project can have two C8s. Showing the second unchecked capacitor must not put
+/// the current row and its highlight on the first one, even after refreshing the report.
+#[test]
+fn unchecked_parts_with_duplicate_references_keep_their_own_highlight() {
+    use pcbcraft_engine::persistence::{ENTRY_POINT, decode_documents, encode_documents};
+
+    let mut app = plain_app(false);
+    app.run(CREATE_SHEET, &json!({"name":"Power","expected_revision":app.session.revision()}));
+    let sheets: Vec<_> = app.session.project().unwrap().sheets().map(|sheet| sheet.target).collect();
+    for sheet in sheets {
+        let revision = app.session.revision();
+        app.run(PLACE_SYMBOL, &json!({"sheet":sheet.id(),"definition":"capacitor-polarized","x_nm":50800000,"y_nm":0,"expected_revision":revision}));
+    }
+    let mut docs = encode_documents(app.session.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    for part in entry["components"].as_array_mut().unwrap() {
+        part["reference"] = json!("C8");
+    }
+    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    app.session.open_snapshot(decode_documents(&docs).unwrap());
+    app.views.sync(&app.session);
+    let mut h = show(app);
+    click(&mut h, "Analyze");
+    click(&mut h, "Run electrical rules check");
+    settle_erc(&mut h);
+    let (report, _) = h.state().session.erc_report().unwrap();
+    let parts = &report.capacitor_polarity().unwrap().not_checked;
+    assert_eq!(parts.len(), 2);
+    let second = &parts[1].appearances[0];
+    assert_ne!(parts[0].appearances[0].sheet, second.sheet);
+    let warnings = report.total_findings - report.total_errors();
+    let heading = reach(&mut h, &format!("Warnings ({warnings})")).center();
+    same_frame_click(&mut h, heading);
+    let button = h.query_all_by_label("Show C8").nth(1).unwrap().rect();
+    same_frame_click(&mut h, button.center());
+    let sheet = sheet_name(h.state().session.project().unwrap(), second.sheet);
+    let check = |h: &Harness<'_, PcbApp>| {
+        assert_eq!(current_row(h).1, format!("Component C8 · Sheet {sheet}"));
+        let view = &h.state().views.active;
+        assert_eq!(view.target(), Some(DocumentTarget::Sheet(second.sheet)));
+        assert_eq!(view.schematic.selection.single_symbol(), Some(second.symbol.as_str()));
+        let canvas = h.get_by_label("Schematic canvas").rect();
+        let center = view.camera.screen(second.at, canvas);
+        assert!(canvas.contains(center) && !window(h).contains(center));
+        assert!(h.output().shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Circle(ring) if ring.stroke.width == 2.5 && ring.center.distance(center) < 1.)
+        }));
+    };
+    check(&h);
+    click(&mut h, "Run again");
+    settle_erc(&mut h);
+    check(&h);
+}
+
 /// Wiring two outputs together marks both on the canvas without a command or an open report,
 /// and Undo removes the marks.
 #[test]

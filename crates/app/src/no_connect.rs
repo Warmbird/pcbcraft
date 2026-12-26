@@ -798,9 +798,10 @@ impl<'a> Rows<'a> {
     }
 
     /// A part whose rating or polarity could not be compared.
-    fn unchecked(rule: &str, reference: &str, message: &str, appearances: &[Appearance]) -> Row {
+    fn unchecked(rule: &str, part: &str, reference: &str, message: &str, appearances: &[Appearance]) -> Row {
         Row {
-            key: format!("unchecked:{rule}/{reference}"),
+            // References can repeat before annotation or after merging two schematics.
+            key: format!("unchecked:{rule}/{part}"),
             section: Section::NotChecked,
             target: None,
             label: reference.to_owned(),
@@ -972,11 +973,11 @@ impl<'a> Rows<'a> {
         }
         if let Some(ratings) = report.voltage_rating() {
             rows.extend(ratings.findings.iter().map(|found| self.open(&found.key, None, &Finding::VoltageRating(found.clone()))));
-            rows.extend(ratings.not_checked.iter().map(|part| Self::unchecked("rating", &part.reference, &part.message, &part.appearances)));
+            rows.extend(ratings.not_checked.iter().map(|p| Self::unchecked("rating", &p.part, &p.reference, &p.message, &p.appearances)));
         }
         if let Some(polarity) = report.capacitor_polarity() {
             rows.extend(polarity.findings.iter().map(|found| self.open(&found.key, None, &Finding::CapacitorPolarity(found.clone()))));
-            rows.extend(polarity.not_checked.iter().map(|part| Self::unchecked("polarity", &part.reference, &part.message, &part.appearances)));
+            rows.extend(polarity.not_checked.iter().map(|p| Self::unchecked("polarity", &p.part, &p.reference, &p.message, &p.appearances)));
         }
         rows.extend(report.waived.iter().map(|waived| self.waived(waived)));
         rows.extend(report.stale_waivers.iter().map(|stale| self.stale(stale)));
