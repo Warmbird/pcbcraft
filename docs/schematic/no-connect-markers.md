@@ -79,8 +79,8 @@ check implementation. The check is also the first rule of the ERC rule registry:
 The second rule, `bus`, checks bus names and bus entries; see
 [bus wires and entries](net-labels.md#bus-wires-and-entries).
 The remaining rules are `hierarchy_pairing`, `undriven_input`, `multiply_driven`, `pin_conflict`,
-`voltage_rating`, `no_connect_pin_connected` (reporting an error when a pin whose effective type
-is `no_connect` is connected to any net, which a marker never suppresses), `net_names`, and
+`voltage_rating`, `capacitor_polarity`, `no_connect_pin_connected` (reporting an error when a pin
+whose effective type is `no_connect` is connected to any net, which a marker never suppresses), `net_names`, and
 `label_names`. Both `no_connect` and `no_connect_pin_connected` use
 the selected alternate pin function's electrical type when one is selected and
 the primary library type otherwise.

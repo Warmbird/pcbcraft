@@ -93,7 +93,8 @@ impl ErcJob {
         ErcProgress { revision: self.source.revision, stage, completed, total: 3 + RULES.len() }
     }
     /// Allow `budget.max(1)` metered visits. Fingerprint checks for waived rules, voltage
-    /// ratings and final reply sizing are synchronous stages, not per-record or time bounds.
+    /// ratings, capacitor polarity evaluation and final reply sizing are synchronous stages,
+    /// not per-record or time bounds.
     pub fn step(&mut self, budget: usize) -> bool {
         let Some(future) = self.evaluation.as_mut() else { return true };
         self.meter.left.store(budget.max(1), Ordering::Relaxed);
@@ -458,15 +459,16 @@ fn needs_screen(kind: RuleKind, project: &Project) -> bool {
             RuleKind::UndrivenInput => prefix == undriven_input::RULE_ID,
             RuleKind::MultiplyDriven => prefix == multiply_driven::RULE_ID,
             RuleKind::PinConflict => prefix == pin_conflict::RULE_ID,
-            RuleKind::CapacitorPolarity => prefix == capacitor_polarity::RULE_ID,
-            RuleKind::VoltageRating | RuleKind::ConnectedPin | RuleKind::NetNames | RuleKind::LabelNames => false,
+            // Ratings and polarity always screen when applicable. Without eligible parts a
+            // polarity waiver stays open and Screen::finish reports it as stale.
+            RuleKind::VoltageRating | RuleKind::CapacitorPolarity | RuleKind::ConnectedPin | RuleKind::NetNames | RuleKind::LabelNames => false,
         }
     })
 }
 
 /// Build the shared contact index, then run every registered rule cooperatively in registry
 /// order, pushing one result per rule into `rules`. `severities` reaches only the label-name
-/// rule. Every project-sized loop yields through `meter.visit()`.
+/// rule. Meter project walks here and isolate synchronous registry calls in their own polls.
 #[allow(clippy::too_many_arguments)]
 async fn collect<'a>(
     project: &'a Project,
@@ -479,17 +481,21 @@ async fn collect<'a>(
     conflicts: &mut pin_conflict::cooperative::Work,
 ) {
     scratch.contacts.build(project, &mut scratch.index, meter).await;
+    // Both paths through the first rule already visit each component to index its pins.
+    // Detect polarity there so the later rule needs no project scan to decide whether to run.
+    let mut has_polarized = false;
     for (i, rule) in RULES.iter().enumerate() {
         meter.stage.store(2 + i, Ordering::Relaxed);
         let result = match rule.kind {
             kind if needs_screen(kind, project)
                 || (matches!(kind, RuleKind::VoltageRating) && !project.rating_rules.is_empty())
-                || (matches!(kind, RuleKind::CapacitorPolarity) && capacitor_polarity::has_polarized_capacitors(project)) =>
+                || (matches!(kind, RuleKind::CapacitorPolarity) && has_polarized) =>
             {
                 if matches!(kind, RuleKind::NoConnect) {
                     // The usual no-connect pass also prepares the driver index.
                     for part in project.components.values() {
                         meter.visit().await;
+                        has_polarized |= capacitor_polarity::is_polarized(part);
                         for (order, pin) in part.definition.pins().iter().enumerate() {
                             meter.pin().await;
                             scratch.drivers.index(part.ordinal, order, &pin.number, project.effective_pin(part, pin).1);
@@ -502,7 +508,8 @@ async fn collect<'a>(
                 meter.left.store(0, Ordering::Relaxed);
                 result
             }
-            RuleKind::VoltageRating | RuleKind::CapacitorPolarity => rule.screened(project, revision, screen),
+            RuleKind::VoltageRating => rule.screened(project, revision, screen),
+            RuleKind::CapacitorPolarity => RuleResult::CapacitorPolarity(capacitor_polarity::empty_report(project, revision)),
             RuleKind::PinConflict => {
                 let mut hierarchy = false;
                 for sheet in project.sheets.iter() {
@@ -522,6 +529,7 @@ async fn collect<'a>(
                 let mut report = project.empty_no_connect_report(revision);
                 for part in project.components.values() {
                     meter.visit().await;
+                    has_polarized |= capacitor_polarity::is_polarized(part);
                     if !part.no_connects.is_empty() {
                         for pin in part.definition.pins() {
                             meter.pin().await;
