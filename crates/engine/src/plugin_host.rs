@@ -26,7 +26,18 @@ use crate::{CommandError, PLACE_SYMBOL, Project, Session, annotation, command, i
 
 /// Review additions for effects outside the open project, not just session scope.
 /// In particular, an editable session could replace the entire project or load a library.
-pub const COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW, annotation::APPLY];
+pub const COMMANDS: &[&str] = &[
+    INSPECT_SHEET,
+    "project.rename",
+    PLACE_SYMBOL,
+    annotation::PREVIEW,
+    annotation::APPLY,
+    crate::board::net_branches::CREATE,
+    crate::board::net_branches::UPDATE,
+    crate::board::net_branches::REMOVE,
+    crate::board::net_branches::INSPECT,
+    crate::board::net_branches::APPLY,
+];
 
 /// Notifications delivered synchronously to the caller, not stored in the project.
 #[derive(Debug, PartialEq)]
@@ -147,7 +158,8 @@ impl Transaction {
             return Err(HostError::PermissionDenied { permission: format!("command {name} is not exposed to plugins") });
         }
         let rev_before = self.scratch.revision();
-        let result = if inspect_edits || is_read_command(name) || crate::is_document_preview(name, args) {
+        let result = if inspect_edits || is_read_command(name) || crate::board::net_branches::is_edit(name) || crate::is_document_preview(name, args)
+        {
             self.scratch.execute(name, args)
         } else {
             self.scratch.execute_without_inspection(name, args)

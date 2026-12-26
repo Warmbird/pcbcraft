@@ -37,9 +37,12 @@ fn fixture() -> (Session, Vec<Value>) {
         );
         run(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":part,"x_nm":i*8_000_000,"y_nm":2_000_000}));
     }
-    for pair in symbols.chunks_exact(2) {
+    for pair in symbols.as_chunks::<2>().0 {
         run(&mut s, CONNECT_PINS, json!({"from":{"symbol":pair[0].0,"terminal":"2"},"to":{"symbol":pair[1].0,"terminal":"1"}}));
     }
+    let pin = crate::Terminal::parse(&json!({"symbol":symbols[0].0,"terminal":"2"})).unwrap();
+    let at = s.project().unwrap().terminal_position(pin).unwrap();
+    run(&mut s, crate::net_labels::ADD, json!({"name":"SUPPLY","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
     run(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
     run(&mut s, INITIALIZE_BASELINE, json!({}));
     let info = s.execute(INSPECT, &json!({"include_uncovered_pads":true})).unwrap();
@@ -58,6 +61,93 @@ fn fixture() -> (Session, Vec<Value>) {
 
 fn save(s: &Session) -> Documents {
     encode_documents(s.snapshot().unwrap()).unwrap()
+}
+
+/// Exercise actual Update PCB preview and acceptance, not an edited snapshot.
+fn accept(s: &mut Session) {
+    let plan = run(s, crate::PREVIEW_UPDATE, json!({}));
+    run(s, crate::APPLY_UPDATE, json!({"plan_token":plan["board_update_preview"]["plan_token"]}));
+}
+
+/// Read the one branch and make sure inspection never writes back its diagnostics.
+fn only(s: &mut Session) -> Value {
+    let before = s.snapshot().unwrap();
+    let rows = s.execute(INSPECT, &json!({})).unwrap()["net_branches"].clone();
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    rows[0].clone()
+}
+
+#[test]
+fn names_pose_and_side_are_not_identity_but_deletion_needs_review() {
+    let (mut s, rows) = fixture();
+    let first = s.project().unwrap().symbols[0].id();
+    let pin = crate::Terminal::parse(&json!({"symbol":first,"terminal":"2"})).unwrap();
+    let at = s.project().unwrap().terminal_position(pin).unwrap();
+    let footprint = format!("footprint-{}", s.project().unwrap().pad_for_terminal(pin).unwrap().footprint);
+    let row = rows.iter().find(|row| row["pads"][0]["footprint"] == footprint).unwrap();
+    let created = run(&mut s, CREATE, row.clone());
+    let label = s.project().unwrap().net_labels()[0].object_id();
+    run(&mut s, crate::net_labels::SET, json!({"id":label,"name":"POWER","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    run(&mut s, crate::SET_SYMBOL_FIELDS, json!({"symbol":first,"reference":"R99","value":"R"}));
+    accept(&mut s);
+    for (rotation, side) in [(0, "front"), (90, "front"), (90, "back")] {
+        run(
+            &mut s,
+            crate::SET_FOOTPRINT_TRANSFORM,
+            json!({"footprint":footprint,"x_nm":-10_000_000,"y_nm":3_000_000,"rotation":rotation,"side":side}),
+        );
+        let info = only(&mut s);
+        assert_eq!(info["health"], "active", "{info}");
+        assert_eq!(info["net_name"], "POWER");
+        assert_eq!(info["pads"][0]["reference"], "R99");
+        assert_eq!(info["id"], created["id"]);
+    }
+    run(&mut s, crate::DELETE_FOOTPRINTS, json!({"footprints":[footprint]}));
+    let info = only(&mut s);
+    assert_eq!(info["health"], "needs_review");
+    assert!(info["review_reasons"].as_array().unwrap().iter().any(|r| r["kind"] == "PadMissing"));
+    assert_eq!(encode_documents(decode_documents(&save(&s)).unwrap()).unwrap(), save(&s));
+}
+
+#[test]
+fn split_and_rewire_keep_authored_addresses_until_confirmed() {
+    let (mut s, rows) = fixture();
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|p| p.id()).collect();
+    let pin = crate::Terminal::parse(&json!({"symbol":symbols[2],"terminal":"2"})).unwrap();
+    let at = s.project().unwrap().terminal_position(pin).unwrap();
+    run(&mut s, crate::net_labels::ADD, json!({"name":"SUPPLY","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    accept(&mut s);
+    let pads = s.execute(INSPECT, &json!({"include_uncovered_pads":true})).unwrap()["uncovered_pads"].clone();
+    assert_eq!(pads.as_array().unwrap().len(), 4);
+    let mut input = rows[0].clone();
+    input["net"] = pads[0]["actual_net"].clone();
+    input["pads"] = json!([rows[0]["pads"][0], rows[0]["pads"][1], rows[1]["pads"][0], rows[1]["pads"][1]]);
+    let created = run(&mut s, CREATE, input.clone());
+    let label = s.project().unwrap().net_labels()[1].object_id();
+    run(&mut s, crate::net_labels::SET, json!({"id":label,"name":"SENSE","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    accept(&mut s);
+    let info = only(&mut s);
+    assert_eq!(info["net"], input["net"]);
+    assert_eq!(info["pads"].as_array().unwrap().len(), 4);
+    let reasons = info["review_reasons"].as_array().unwrap();
+    assert!(reasons.iter().any(|r| r["kind"] == "NetSplit"), "{info}");
+    assert_eq!(reasons.iter().filter(|r| r["kind"] == "PadNetChanged" && r["actual_net"].is_string()).count(), 2, "{info}");
+    let reopened = decode_documents(&save(&s)).unwrap();
+    s.open_snapshot(reopened);
+    assert_eq!(only(&mut s), info);
+    input["id"] = created["id"].clone();
+    input["pads"] = info["pads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["actual_net"] == info["net"])
+        .map(|p| json!({"footprint":p["footprint"],"pad":p["pad"]}))
+        .collect();
+    run(&mut s, UPDATE, input);
+    let confirmed = only(&mut s);
+    assert_eq!(confirmed["health"], "active");
+    assert!(confirmed["net_splits_seen"].as_u64().unwrap() > 0);
 }
 
 #[test]
@@ -94,6 +184,23 @@ fn wrong_net_preview_and_atomic_multi_net_history() {
     assert_eq!(result["uncovered_pads"], json!([]));
     assert_eq!(result["net_branches"].as_array().unwrap().len(), 1);
     assert_eq!(result["net_branches"][0]["health"], "active");
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn ordered_host_batch_previews_and_commits_branch_commands() {
+    let (mut s, rows) = fixture();
+    let mut batch = json!({"dry_run":true,"steps":[{"command":CREATE,"args":rows[0]},{"command":INSPECT}]});
+    let before = s.snapshot().unwrap();
+    let preview = crate::plugin_host::execute_batch(&mut s, &batch).unwrap();
+    assert_eq!(preview.to_json()["changes"]["net_branch"]["created"], 1);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    batch["dry_run"] = json!(false);
+    let result = crate::plugin_host::execute_batch(&mut s, &batch).unwrap();
+    assert!(result.committed);
+    assert_eq!(result.steps[0]["result"]["id"], only(&mut s)["id"]);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(s.project().unwrap().board.net_branches.is_empty());
 }
 
 #[test]

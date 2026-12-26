@@ -47,7 +47,7 @@ enum Origin {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NetBranch {
-    id: Uuid,
+    pub(crate) id: Uuid,
     revision: u32,
     name: String,
     net: Uuid,
