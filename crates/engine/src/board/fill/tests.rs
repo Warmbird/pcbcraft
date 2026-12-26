@@ -13,6 +13,22 @@ use crate::{
 use serde_json::json;
 
 #[test]
+fn castellated_loose_copper_is_a_fill_obstacle_not_a_thermal_pad() {
+    let (s, module) = crate::board::definition::tests::split_castellation(true);
+    let board = view(&s);
+    let name = format!("{module}:10");
+    let pieces: Vec<_> = obstacles(board, &BoardGeometry::new(board)).unwrap().into_iter().filter(|o| o.object.name == name).collect();
+    assert_eq!(pieces.len(), 3);
+    assert_eq!(pieces.iter().filter(|o| o.pad).count(), 1);
+    for piece in pieces {
+        assert_eq!(piece.pad, !piece.object.piece.detached);
+        if !piece.pad {
+            assert!(!piece.through_hole);
+        }
+    }
+}
+
+#[test]
 fn pour_center_avoids_concavities_holes_and_removed_copper() {
     let session = fixture(Connection::Solid, 0);
     let mut zone = view(&session).zones()[0].clone();

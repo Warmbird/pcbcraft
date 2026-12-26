@@ -316,10 +316,12 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
                 [index] => membership.get(index).copied().flatten(),
                 _ => None,
             };
-            let pad = object.kind == ObjectKind::Pad;
+            // A loose lobe can inherit a net from a track, but not the pad's thermal
+            // settings, through-hole collar or disconnected-pad diagnostics.
+            let pad = object.kind == ObjectKind::Pad && !object.piece.detached;
             let spacing_nets = geometry.spacing_memberships(node);
             let clearance_nm = class_rules.as_ref().map_or(default_clearance, |rules| rules.clearance(spacing_nets)).max(object.local_clearance_nm);
-            let (process, through_hole) = process.get(&object.name).copied().unwrap_or_default();
+            let (process, through_hole) = if pad { process.get(&object.name).copied().unwrap_or_default() } else { Default::default() };
             let classes = class_rules.as_ref().map_or_else(Vec::new, |rules| rules.classes(spacing_nets));
             Obstacle { object, net, pad, process, through_hole, classes, clearance_nm }
         })
@@ -582,9 +584,7 @@ fn zone_fill(
             Some(setting) => {
                 let own: Vec<_> = objects
                     .iter()
-                    .filter(|o| {
-                        o.net == Some(zone.net) && o.object.layers.contains(&layer) && matches!(o.object.kind, ObjectKind::Pad | ObjectKind::Via)
-                    })
+                    .filter(|o| o.net == Some(zone.net) && o.object.layers.contains(&layer) && (o.pad || o.object.kind == ObjectKind::Via))
                     .map(|o| &o.object.contour)
                     .collect();
                 let hatched = hatch::cut(&island, setting, &own, canceled)?;
@@ -603,7 +603,7 @@ fn zone_fill(
             check_cancel(canceled)?;
             // A pad or via keeps a solid collar, so it touches the hatched copper exactly when it
             // touches the solid island, which is far quicker to test. A track may end in an opening.
-            let collared = matches!(object.object.kind, ObjectKind::Pad | ObjectKind::Via);
+            let collared = object.pad || object.object.kind == ObjectKind::Via;
             let copper = uncut.as_ref().filter(|_| collared).unwrap_or(&island);
             if island_contacts_copper(copper, &object.object)? {
                 contacts.push(index);

@@ -1254,20 +1254,19 @@ fn add_tracks(s: &mut Session, layer: Uuid, points: &[Point]) {
 }
 
 /// Place a via assigned to the module's terminal 2 (pad 10) on a branch to its loose arm.
-fn assigned_on_branch(s: &mut Session, at: Point) -> String {
-    let symbol = s.project().unwrap().symbols[0].id();
-    let target = json!({"kind":"derived","anchor":{"symbol":symbol,"terminal":"2"}});
+fn assigned_on_branch(s: &mut Session, module: &str, at: Point) -> String {
+    let target = view(s).net_class_target_for_copper(&format!("{module}:10")).unwrap().unwrap();
     s.apply(crate::ADD_VIA, &json!({"at":at,"target":target,"expected_revision":s.revision()})).unwrap();
     view(s).vias()[0].id.to_string()
 }
 
 #[test]
 fn castellated_loose_arm_is_not_a_pad_for_an_assigned_via() {
-    let (mut s, _) = split_castellation(true);
+    let (mut s, module) = split_castellation(true);
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     let front = copper_layers(&s)[0];
     let at = p(1_200_000, 21_000_000);
-    let via = assigned_on_branch(&mut s, at);
+    let via = assigned_on_branch(&mut s, &module, at);
     add_tracks(&mut s, front, &[at, p(1_200_000, 22_000_000)]);
     let unconnected = |s: &Session| {
         check_in_steps(s);
@@ -1313,7 +1312,7 @@ fn castellated_unroute_drops_a_spur_to_loose_copper_unless_a_via_anchors_it() {
         let (mut s, module) = split_castellation(true);
         let front = copper_layers(&s)[0];
         if assigned {
-            assigned_on_branch(&mut s, p(1_200_000, 21_000_000));
+            assigned_on_branch(&mut s, &module, p(1_200_000, 21_000_000));
         }
         let peer = route_barrel(&mut s);
         add_tracks(&mut s, front, &[p(1_200_000, 19_000_000), p(1_200_000, 22_000_000)]);

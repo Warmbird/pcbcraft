@@ -287,7 +287,7 @@ impl BoardView<'_> {
         let index = geometry
             .items
             .iter()
-            .position(|item| item.name == object)
+            .position(|item| item.name == object && !item.piece.detached)
             .ok_or_else(|| CommandError::NotFound("Unknown selected copper object.".into()))?;
         let memberships: Vec<_> = geometry
             .members
