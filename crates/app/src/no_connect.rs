@@ -125,10 +125,16 @@ impl Inspection {
         self.cached = None;
         let Some(report) = report.filter(|_| current) else { return };
         let rows = Rows::new(snapshot.as_deref()).of(report);
+        // The report budget can drop even the last waived row, but never drops stale waivers.
+        // Each waiver on this same snapshot is either stale or covers one finding.
+        let waived = match &snapshot {
+            Some(project) if report.waived_truncated => project.erc_waivers().len().saturating_sub(report.stale_waivers.len()),
+            _ => report.waived.len(),
+        };
         let mut cached = CachedRows {
             report: Arc::clone(report),
-            groups: Section::groups(report, &rows),
-            lines: summary_lines(report),
+            groups: Section::groups(report, &rows, waived),
+            lines: summary_lines(report, waived),
             project: snapshot,
             rows,
             current: None,
@@ -141,6 +147,33 @@ impl Inspection {
             self.row_builds += 1;
         }
     }
+}
+
+/// Simulate the reply budget dropping the only waived row, without needing a huge schematic.
+#[test]
+fn erc_report_keeps_the_waived_count_when_no_detail_fits() {
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    app.run(erc::RUN, &json!({}));
+    let (report, _) = app.session.erc_report().unwrap();
+    let key = &report.no_connect().unwrap().findings[0].key;
+    app.run(erc::waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Fixture","expected_revision":app.session.revision()}));
+    app.run(erc::RUN, &json!({}));
+    let (mut report, _) = app.session.erc_report().unwrap();
+    assert_eq!(report.waived.len(), 1);
+    let shortened = Arc::make_mut(&mut report);
+    shortened.waived.clear();
+    shortened.waived_truncated = true;
+    app.views.sync(&app.session);
+    let source = app.views.active.input(&app.session).unwrap();
+    let mut inspection = Inspection::new(source, Some(report.project));
+    inspection.refresh(Some(&report), true, app.session.snapshot());
+    let cached = inspection.cached.unwrap();
+    let group = cached.groups.iter().find(|group| group.key == "waived").unwrap();
+    assert_eq!(group.total, 1);
+    assert_eq!(group.note.as_deref(), Some("Showing 0 of 1."));
+    assert!(cached.lines.iter().any(|line| line.starts_with("Waived: 1 (detail shortened)")));
 }
 
 /// What the person asked of the report window in one frame.
@@ -227,7 +260,7 @@ impl Section {
     }
 
     /// Group the rows under exact totals, saying so where the report lists fewer.
-    fn groups(report: &erc::Report, rows: &[Row]) -> Vec<Group> {
+    fn groups(report: &erc::Report, rows: &[Row], waived: usize) -> Vec<Group> {
         let errors = report.total_errors();
         Self::ALL
             .into_iter()
@@ -249,7 +282,7 @@ impl Section {
                         }
                         _ => (shown, None),
                     },
-                    Self::Waived => (shown, report.waived_truncated.then(|| "This list is shortened.".to_owned())),
+                    Self::Waived => (waived, (report.waived_truncated && shown == waived).then(|| "Some locations are omitted.".to_owned())),
                     Self::Stale => (shown, None),
                 };
                 let note = note.or_else(|| (shown < total).then(|| format!("Showing {shown} of {total}.")));
@@ -991,7 +1024,7 @@ fn row_key(group: &str, FindingId { key, sheet }: &FindingId) -> String {
 }
 
 /// The counts above the groups: what ran, what it found and what the lists leave out.
-fn summary_lines(ran: &erc::Report) -> Vec<String> {
+fn summary_lines(ran: &erc::Report, waived: usize) -> Vec<String> {
     let (no_connect, conflicts, polarity) = (ran.no_connect(), ran.pin_conflict(), ran.capacitor_polarity());
     // Without a part to compare, the report does not claim that ratings were checked.
     let ratings = ran.voltage_rating().filter(|report| report.total_within_limit + report.total_findings + report.total_not_checked > 0);
@@ -1017,9 +1050,9 @@ fn summary_lines(ran: &erc::Report) -> Vec<String> {
         lines.push(format!("Capacitor polarity: {reversed} reversed · {unchecked_polarity} not checked ({shown} shown)"));
     }
     // Accepted findings and waivers that no longer apply are not "no problems".
-    let (waived, stale) = (ran.waived.len(), ran.stale_waivers.len());
+    let stale = ran.stale_waivers.len();
     if waived + stale > 0 {
-        let shortened = if ran.waived_truncated { " (list shortened)" } else { "" };
+        let shortened = if ran.waived_truncated { " (detail shortened)" } else { "" };
         lines.push(format!("Waived: {waived}{shortened} · Stale waivers: {stale}"));
     }
     if ran.total_findings + total_markers + not_checked + unchecked_polarity + waived + stale == 0 {
