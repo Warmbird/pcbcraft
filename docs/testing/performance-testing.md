@@ -35,6 +35,7 @@ routine feature verification.
 | Changed path or question | Tool and instructions |
 | --- | --- |
 | Geometry queries, connectivity, DRC or validated engine commands | `board_perf` with the [CPU collection and comparison commands](#record-native-evidence); the CPU example also has a [browser runner](#record-browser-evidence) |
+| Sequential MCP, ordered batches, Rust/WASM or direct engine edits | [Matched plugin benchmarks](plugin-host-benchmarks.md) with `board_perf plugin_bench` |
 | Editor input, routing interaction, painting or live MCP edits | `board_perf_window` and browser `rendered.html`, with [rendered replay and comparison](#rendered-native-and-browser-replay) |
 | Memory/allocation costs, including a new index or worker implementation | Add [process-resource collection](#extended-workloads-and-process-resources) to the affected workload; keep profiler timings separate |
 | Native idle/exposure behavior or the recorded Wayland stall | Use the [idle and presentation diagnostics](#idle-and-presentation-diagnostics) and preserve failed instances for investigation |
