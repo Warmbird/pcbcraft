@@ -268,12 +268,11 @@ impl PcbApp {
                     step_delta = -1;
                 }
             }
-            ui.horizontal(|ui| {
-                properties::named_choice(ui, "Mode", "schematic_search_mode", &mut mode_key, &mode_options, "dialog:schematic_search:mode");
-                if search.mode != Mode::Query {
-                    controls::named_checkbox(ui, &mut search.case_sensitive, "Match case", "dialog:schematic_search:case_sensitive");
-                }
-            });
+            // The shared choice fills its row. Keep Match case visible even in a narrow dialog.
+            properties::named_choice(ui, "Mode", "schematic_search_mode", &mut mode_key, &mode_options, "dialog:schematic_search:mode");
+            if search.mode != Mode::Query {
+                controls::named_checkbox(ui, &mut search.case_sensitive, "Match case", "dialog:schematic_search:case_sensitive");
+            }
             if let Some(error) = search.error() {
                 ui.label(shell::error(error));
             } else if let Some(summary) = &report_summary {
