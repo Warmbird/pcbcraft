@@ -69,6 +69,7 @@ Other implicit checks have no numeric pair:
 | `zone_net_unavailable`, `zone_disconnected`, `zone_fill_unavailable`, `zone_fabrication` | `zone_net_resolution`, `zone_pad_connectivity`, `zone_fill_completion`, `zone_fabrication` |
 | `net_class_conflict`, `via_net_unresolved`, `unsupported_net_classes`, `unsupported_geometry` | `class_consistency`, `via_net_resolution`, `class_resolution`, `geometry_support` |
 | `short`, `unconnected`, `unconnected_unavailable` | `island_net_consistency`, `net_connectivity`, `connectivity_availability` |
+| `edge_clearance` (missing or invalid castellated pad binding) | `castellation_binding` |
 | `no_outline`, `ambiguous_outline`, `outside_board`, `courtyard_overlap` | `outline_presence`, `outline_nesting`, `board_containment`, `courtyard_separation` |
 | `silkscreen_unavailable`, `solder_mask_bridge`, `mask_sliver_unavailable` | `silkscreen_availability`, `mask_net_separation`, `sliver_availability` |
 | `decoupling_unavailable`, `rule_area`, `jumper_nets` | `decoupling_availability`, `rule_area_restriction`, `jumper_net_consistency` |

@@ -355,6 +355,15 @@
         {
           "properties": {
             "kind": {"const": "edge_clearance"},
+            "rule_id": {"const": "castellation_binding"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "edge_clearance"},
             "rule_id": {"const": "edge_clearance_nm"},
             "rule_source": {"const": "zone_region"},
             "measure": false,

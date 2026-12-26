@@ -370,6 +370,16 @@ pub(super) fn validate_report(report: &Value) {
 }
 
 #[test]
+fn castellated_binding_is_not_a_zone_clearance_measurement() {
+    use crate::board::definition::tests::{castellated_module_item, place_castellated_board};
+    let session = place_castellated_board(&castellated_module_item(true), 0);
+    let report = session.check_design(&json!({})).unwrap();
+    validate_report(&report);
+    let bindings = report["violations"].as_array().unwrap().iter().filter(|v| v["rule_id"] == "castellation_binding");
+    assert_eq!(bindings.filter(|v| v["rule_source"] == "implicit" && v.get("measure").is_none()).count(), 10);
+}
+
+#[test]
 fn every_kind_has_a_valid_serialized_fixture() {
     let mut covered = BTreeSet::new();
     let mut via_rules = BTreeSet::new();

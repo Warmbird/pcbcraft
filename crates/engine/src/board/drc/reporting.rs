@@ -10,6 +10,7 @@ pub(crate) enum Origin {
     Standard,
     Class,
     Pad,
+    Castellation,
     Parallel(usize),
     Project,
     Tie,
@@ -58,6 +59,7 @@ impl Violation {
         use Kind::*;
         let implicit = |id| (id, "implicit");
         Some(match self.kind {
+            EdgeClearance if self.origin == Origin::Castellation => implicit("castellation_binding"),
             Clearance | EdgeClearance | TrackWidth | AnnularRing | ViaDiameter | ViaDrill | PlatedDrill | PlatedSlotWidth => {
                 let source = match self.origin {
                     Origin::Pad => "pad",

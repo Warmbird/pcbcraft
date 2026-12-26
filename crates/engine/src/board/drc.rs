@@ -526,7 +526,7 @@ impl Findings {
         for pad in footprint.pads.iter().filter(|pad| pad.castellated && pad.contact.is_none()) {
             let name = format!("{}:{}", footprint.id, pad.number);
             self.push(Violation {
-                origin: Origin::Standard,
+                origin: Origin::Castellation,
                 kind: Kind::EdgeClearance,
                 message: format!("Unresolved castellated pad {name}: bind one straight exterior edge"),
                 at: pad.center,
@@ -1106,6 +1106,13 @@ impl BoardView<'_> {
             Ok(geometry) => geometry,
             Err(message) => return (self.unsupported_geometry(&effective, page, message), None),
         };
+        // Match the job's projection order: missing intent and ordinary edge crossings
+        // can share the same kind, position and item, leaving discovery order decisive.
+        let mut silk = silkscreen::Capture::new(self);
+        for footprint in self.footprints() {
+            found.check_bindings(&footprint);
+            silk.footprint(self, &footprint);
+        }
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let holes = holes::board_holes(self);
         let items = &geometry.items;
@@ -1136,11 +1143,6 @@ impl BoardView<'_> {
         Self::check_outline(&self.outline_edges(), items, &geometry.lands, rules, class_rules.as_ref(), &mut found);
         found.flush_pending_crossing();
         self.check_courtyards(keepouts.as_ref().ok(), &mut found);
-        let mut silk = silkscreen::Capture::new(self);
-        for footprint in self.footprints() {
-            found.check_bindings(&footprint);
-            silk.footprint(self, &footprint);
-        }
         let mut silk = silk.finish(self, self.silkscreen().pad_clearance_nm, &mut found);
         while !silk.step(4096, &mut found) {}
         let mut mask_bridge = mask_bridge::Check::new(self, silk.into_openings(), &geometry, fill.as_deref(), &mut found);
