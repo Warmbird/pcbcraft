@@ -28,6 +28,7 @@ fn profile() -> Json {
     json!({"format":"pcbcraft-fabrication-profile/1","id":Uuid::from_u128(109),"revision":1,"name":"Six-layer test process",
         "version_date":"2026-12-19","provenance":{"document":"Synthetic test constraints"},"units":{"length":"nm","ratio":"1"},
         "constraints":{"via_capabilities":{"blind_buried":{"supported":true,"staggered":"allowed","stacked":"prohibited",
+            "min_finished_hole_nm":200000,"min_land_diameter_nm":400000,
             "permitted_spans":[{"start_copper_index":1,"end_copper_index":2},{"start_copper_index":2,"end_copper_index":3}]}}}})
 }
 
