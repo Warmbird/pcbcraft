@@ -1172,7 +1172,31 @@ pub(crate) fn castellated_board_geometry<'a>(joined: bool, split: bool) -> Harne
         .unwrap();
     let revision = h.state().session.revision();
     h.state_mut().run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision}));
-    if joined {
+    let component = h.state().session.project().unwrap().components().next().unwrap().id();
+    if split {
+        // Unwired pins have no accepted membership. Give the two faces distinct real nets
+        // without adding another placed part to the mesh under test.
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":10_000_000,"y_nm":0,"expected_revision":revision}));
+        let project = h.state().session.project().unwrap();
+        let peer = project.symbols().last().unwrap().id();
+        let other = project.components().find(|part| part.id() != component).unwrap().id();
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::ASSIGN_FOOTPRINT,
+            &json!({"component":other,"library":def.library,"definition":def.id,"definition_revision":def.revision,"mapping":{"1":"1","2":"2"},"expected_revision":revision}),
+        );
+        assert_eq!(h.state().message, None);
+        for pin in ["1", "2"] {
+            let revision = h.state().session.revision();
+            h.state_mut().run(
+                pcbcraft_engine::CONNECT_PINS,
+                &json!({"from":{"symbol":symbol,"terminal":pin},"to":{"symbol":peer,"terminal":pin},"expected_revision":revision}),
+            );
+            assert_eq!(h.state().message, None);
+        }
+    } else if joined {
         let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
         let revision = h.state().session.revision();
         h.state_mut().run(
@@ -1181,7 +1205,6 @@ pub(crate) fn castellated_board_geometry<'a>(joined: bool, split: bool) -> Harne
         );
         assert_eq!(h.state().message, None);
     }
-    let component = h.state().session.project().unwrap().components().next().unwrap().id();
     let revision = h.state().session.revision();
     h.state_mut().run(
         pcbcraft_engine::ASSIGN_FOOTPRINT,
