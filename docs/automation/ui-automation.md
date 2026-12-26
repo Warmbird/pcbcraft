@@ -167,7 +167,8 @@ electrical identities. Discover the exact handles with `ui.handles` after
 opening each chooser. From the standalone Rules modal, `net_classes:VIEW_ID:pairs`
 opens Differential pairs, which exposes `differential_pairs:VIEW_ID:filter`,
 `pair`, `new`, `remove`, `mark_reviewed`, `name`, `positive`, `negative`,
-`inversion` (rows `inversion:error`, `inversion:allowed` and `inversion:waived`), and
+`polarity_policy` (rows `polarity_policy:unspecified`, `polarity_policy:required`
+and `polarity_policy:inversion_allowed`), and
 `discard`, with chooser rows keyed by pair or persistent net UUID.
 
 Matching groups opens from `toolbar:Checks:Matching Groups` on the PCB Analyze

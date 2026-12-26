@@ -242,7 +242,9 @@ pair, including sheet-local interface conflicts, with navigable endpoints. ERC c
 [part voltage ratings](../schematic/voltage-ratings.md) with declared net voltages. `schematic.waive_erc_finding` accepts
 [one finding with a reason](../schematic/erc-waivers.md) until what that finding depends on changes.
 An explicit differential pair with a missing positive or negative net produces an error
-for each missing member. ERC never infers pairs from net-name suffixes.
+for each missing member. For explicitly paired fixed-function terminals, ERC reports
+reversed roles according to the [pair policy](../pcb/net-class-editor.md#differential-pairs)
+and known non-partners as errors. ERC never infers pairs from net-name suffixes.
 Independent parent sheet-pin mismatch checks, missing power drivers,
 boundary direction checks, duplicate child sheet-name checks, project storage, GUI grid editing
 and incremental scheduling remain follow-up work (#47/#245/#243).
