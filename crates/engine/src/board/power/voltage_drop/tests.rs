@@ -270,6 +270,69 @@ fn invalid_resistance_is_not_a_parallel_copper_loop() {
     }
 }
 
+/// Two tracks touch different pieces of one profiled pad only along their interiors.
+/// Their splits belong on the two strokes, not at a shared drill coordinate.
+#[test]
+fn castellated_interior_contacts_keep_their_own_lengths_and_components() {
+    use crate::board::track::tests::{copper_layers, view};
+    use serde_json::json;
+    let p = |x_nm, y_nm| crate::schematic::Point { x_nm, y_nm };
+    for (x, circular) in [(1_200_000, false), (1_700_000, false), (1_200_000, true)] {
+        let (mut s, module) = crate::board::definition::tests::split_castellation(true);
+        let peer = view(&s).footprints().find(|f| f.position == p(5_000_000, 22_000_000)).unwrap();
+        let pad = peer.pads.iter().find(|pad| pad.number == "1").unwrap();
+        let (at, net) = (pad.center, pad.net_membership.unwrap());
+        let (source, target) = (format!("{module}:10"), format!("{}:1", peer.id));
+        let layer = copper_layers(&s)[0];
+        let add = |s: &mut crate::Session, points: &[_]| {
+            let params = json!({"layer":layer,"width_nm":150_000,"points":points,"expected_revision":s.revision()});
+            s.apply(crate::ADD_TRACKS, &params).unwrap();
+        };
+        add(&mut s, &[p(600_000, 18_100_000), p(600_000, 19_900_000)]);
+        let barrel = view(&s).tracks()[0].id;
+        let end_x = if circular { x + 1_000_000 } else { x };
+        let (start, end) = (p(end_x, 21_000_000), p(end_x, 23_000_000));
+        let (finger, half) = if circular {
+            let id = uuid::Uuid::from_u128(0x726c656e_0000_4000_8000_000000000001);
+            let arc =
+                json!({"id":id,"layer":layer,"width_nm":150_000,"center":p(end_x,22_000_000),"start":start,"end":end,"direction":"counterclockwise"});
+            let params = json!({"board":view(&s).target.board,"arcs":[arc],"expected_revision":s.revision()});
+            s.apply(crate::board::arc::SET_ARCS, &params).unwrap();
+            (id, std::f64::consts::FRAC_PI_2 * 1_000_000.)
+        } else {
+            add(&mut s, &[start, end]);
+            (view(&s).tracks().iter().find(|t| t.id != barrel).unwrap().id, 1_000_000.)
+        };
+        add(&mut s, &[end, p(at.x_nm, end.y_nm), at]);
+        let board = view(&s);
+        let copper = board.copper().unwrap();
+        let other = if circular { copper.arcs[&finger] } else { copper.tracks[&finger] };
+        assert_eq!(copper.tracks[&barrel], copper.pads[&(module, "10".into())]);
+        assert_ne!(other, copper.tracks[&barrel]);
+        assert_eq!(copper.loose.values().filter(|&&i| i == other).count(), 1);
+        for mode in [graph::ZoneCopper::Ignore, graph::ZoneCopper::JoinFilled] {
+            let mut topology = graph::topology(board, net, None, mode).unwrap();
+            assert!(topology.refusals().is_empty(), "{:?}", topology.refusals());
+            for (id, expected) in [(barrel, 900_000.), (finger, half)] {
+                let lengths: Vec<_> = topology.edges.iter().filter(|e| e.object == id).map(|e| e.length_nm).collect();
+                assert_eq!(lengths.len(), 2, "{lengths:?}");
+                assert!(lengths.iter().all(|d| (d - expected).abs() < 1.), "{lengths:?}");
+            }
+            let edges = topology.edges.iter().map(|e| (e.from, e.to, e.length_nm)).collect();
+            let (count, spans, pads) = topology.compact(edges);
+            let network: Vec<_> = spans.iter().map(|&(a, b, length)| net_edge(a, b, length, false)).collect();
+            let result = solve_network(count, &network, pads[&source], &[load(pads[&target], 1.)]);
+            assert_eq!(result.unwrap_err(), FlowError::UnreachableLoad);
+            let groups = serde_json::to_value(topology.disconnected(&source)).unwrap();
+            assert_eq!(groups.as_array().unwrap().len(), 2, "{groups}");
+            assert_eq!(groups[0]["pins"], json!([source]));
+            assert_eq!(groups[0]["objects"], json!([barrel]));
+            assert_eq!(groups[1]["pins"], json!([target]));
+            assert!(groups[1]["objects"].as_array().unwrap().contains(&json!(finger)));
+        }
+    }
+}
+
 /// Copper that profiling cut off a castellated pad carries no current from that pad.
 #[test]
 fn castellated_loose_piece_is_not_part_of_the_pad_island() {

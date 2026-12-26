@@ -445,9 +445,49 @@ async fn contacts(
     Ok(Some((Chain { members, anchors, contacts, protected_spans }, contact_nodes)))
 }
 
+/// Resolved pieces have no polygon edges to project. Bisect the contacting stroke
+/// on its exact lattice, keeping a whole one-step span if neither cap reaches the
+/// piece. Unlike a loop split, a chain must never round a station off its line.
+fn retained_contact_stations(a: Point, b: Point, piece: &Contour, radius: f64) -> Option<[(f64, Point); 2]> {
+    let steps = lattice_steps(a, b);
+    let station = |i: i64| {
+        let x_nm = a.x_nm + (b.x_nm - a.x_nm) / steps * i;
+        let y_nm = a.y_nm + (b.y_nm - a.y_nm) / steps * i;
+        (i as f64 / steps as f64, Point { x_nm, y_nm })
+    };
+    let touches = |start, end| piece.touches(&Contour::capsule(start, end, radius));
+    if touches(a, a) {
+        return Some([(0., a); 2]);
+    }
+    if touches(b, b) {
+        return Some([(1., b); 2]);
+    }
+    if steps == 0 {
+        return None;
+    }
+    let (mut lo, mut hi) = (0_i64, steps);
+    while hi - lo > 1 {
+        let mid = lo.midpoint(hi);
+        let hit = station(mid);
+        if touches(hit.1, hit.1) {
+            return Some([hit; 2]);
+        }
+        if touches(station(lo).1, hit.1) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let bracket = [station(lo), station(hi)];
+    touches(bracket[0].1, bracket[1].1).then_some(bracket)
+}
+
 /// Use a touching lattice station when available. If the contact falls between two stations,
 /// keep the intervening span so the exact pad contact survives a proposed route edit.
 fn polygon_contact_stations(a: Point, b: Point, at: Point, polygon: &Contour, radius: f64) -> Option<[(f64, Point); 2]> {
+    if polygon.resolved_regions().is_some() {
+        return retained_contact_stations(a, b, polygon, radius);
+    }
     let dx = i128::from(b.x_nm - a.x_nm);
     let dy = i128::from(b.y_nm - a.y_nm);
     let span = dx * dx + dy * dy;
@@ -486,14 +526,20 @@ fn interior_crossing(a: Point, b: Point, c: Point, d: Point) -> Option<(i128, i1
     (0 < t && t < total && 0 < s && s < total).then_some((t, total))
 }
 
+/// Number of primitive lattice intervals on the segment.
+fn lattice_steps(a: Point, b: Point) -> i64 {
+    let (mut steps, mut rest) = ((b.x_nm - a.x_nm).abs(), (b.y_nm - a.y_nm).abs());
+    while rest != 0 {
+        (steps, rest) = (rest, steps % rest);
+    }
+    steps
+}
+
 /// Convert an exact crossing to the consecutive integer stations on its source
 /// line. A fractional crossing protects their entire span, not a rounded point.
 fn bracket_crossing(a: Point, b: Point, numerator: i128, denominator: i128) -> [(f64, Point); 2] {
     let (dx, dy) = (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
-    let (mut steps, mut rest) = (dx.abs(), dy.abs());
-    while rest != 0 {
-        (steps, rest) = (rest, steps % rest);
-    }
+    let steps = lattice_steps(a, b);
     let scaled = numerator * i128::from(steps);
     let low = scaled / denominator;
     let high = low + i128::from(scaled % denominator != 0);
@@ -781,6 +827,33 @@ impl Validation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn castellated_chain_protects_the_loose_finger_not_the_barrel() {
+        use crate::board::track::tests::{copper_layers, view};
+        use serde_json::json;
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        for x in [1_200_000, 1_700_000] {
+            let (mut s, module) = crate::board::definition::tests::split_castellation(true);
+            let points = [p(x, 21_000_000), p(x, 23_000_000)];
+            let params = json!({"layer":copper_layers(&s)[0],"points":points,"width_nm":150_000,"expected_revision":s.revision()});
+            s.apply(crate::ADD_TRACKS, &params).unwrap();
+            let id = view(&s).tracks()[0].id;
+            let query = s.clearance_query_with_rules(view(&s).target, &json!({})).unwrap();
+            let chains = Cache::default().step(&query, 1024).unwrap().unwrap();
+            let chain = chains.units.values().next().unwrap();
+            assert!(chain.anchors.iter().any(|a| a.protected && a.point == p(x, 22_000_000)));
+            assert!(chain.contacts.iter().any(|key| key.starts_with(&format!("{module}:10#"))));
+            assert!(!chain.contacts.contains(&format!("{module}:10")));
+            let params = json!({"tracks":[id],"expected_revision":s.revision()});
+            let report = s.execute(crate::STRAIGHTEN_TRACKS, &params).unwrap();
+            assert_eq!(report["straighten_tracks"]["skipped"], json!([]), "{report}");
+            let copper = view(&s).copper().unwrap();
+            let island = copper.tracks[&id];
+            assert_ne!(island, copper.pads[&(module, "10".into())]);
+            assert_eq!(copper.loose.values().filter(|&&i| i == island).count(), 1);
+        }
+    }
+
     /// Coalesced/canceled waiters preserve bounded preparation, warm requests reuse
     /// one result, contended locks never wait, and source/overlay lifetimes stay separate.
     #[test]
@@ -872,6 +945,10 @@ mod polygon_contact_tests {
         let stations = polygon_contact_stations(a, b, p(51, 23), &pad, 1.).unwrap();
         assert_eq!(stations, [(0., a), (1., b)]);
         assert!(stations.iter().all(|(_, station)| on_leg(*station, a, b)));
+
+        let material = pad.planar_region(|p| [p.x_nm, p.y_nm], 0).unwrap();
+        let resolved = Contour::from_regions(Arc::new(material), p(-1000, -1000));
+        assert_eq!(retained_contact_stations(a, b, &resolved, 1.).unwrap(), stations);
 
         let (a, b) = (p(0, 0), p(100, 50));
         let stations = polygon_contact_stations(a, b, p(51, 23), &pad, 1.).unwrap();

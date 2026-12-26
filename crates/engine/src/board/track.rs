@@ -173,6 +173,7 @@ pub(crate) fn dragged_span(track: &Track, points: &[Point]) -> usize {
 
 pub(crate) use locks::protect_locked;
 pub use loops::LoopRemovalReport;
+pub(super) use loops::Strand;
 #[cfg(test)]
 pub(crate) mod capacity_tests;
 #[cfg(test)]

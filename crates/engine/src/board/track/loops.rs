@@ -603,7 +603,7 @@ struct IslandOutcome {
 
 /// One routed segment on a copper layer: a straight track, or a circular one with its sweep.
 /// Strands are numbered as every track of the board followed by every arc.
-pub(super) enum Strand<'a> {
+pub(in crate::board) enum Strand<'a> {
     Straight(&'a Track),
     Circular(&'a ArcTrack, Box<ArcGeometry>),
 }
@@ -693,24 +693,33 @@ impl<'a> Strand<'a> {
 
     /// A cut land can touch well away from the drill. Locate a station on this strand
     /// whose full-width cap meets the actual piece, checking the rounded point that a
-    /// straight split would write. Arcs are indivisible and need only the graph station.
-    fn retained_station(&self, piece: &Regions, contour: &PadContour) -> Option<f64> {
+    /// straight split would write. Return the fraction along the strand and its grid point;
+    /// the fraction, not the rounded point's angle, also locates a split on an arc.
+    pub(in crate::board) fn retained_station(&self, piece: &Regions, contour: &PadContour) -> Option<(f64, Point)> {
         let radius = self.width_nm() as f64 / 2.;
         let signed_sweep = |arc: &ArcGeometry| if arc.direction() == Direction::Clockwise { arc.sweep() } else { -arc.sweep() };
-        let touches = |s: f64| match self {
-            Self::Straight(line) => {
-                let at = point_on_track(line, s);
-                contour.touches(&PadContour::capsule(at, at, radius))
-            }
-            Self::Circular(_, arc) => {
-                let (x, y) = arc.point_at_angle(arc.start_angle() + s * signed_sweep(arc));
-                piece.signed_point_margin_nm([x, y]).is_ok_and(|gap| gap.is_some_and(|d| d <= radius))
-            }
+        let station = |s: f64| {
+            let (xy, at) = match self {
+                Self::Straight(line) => {
+                    let x = line.start.x_nm as f64 + (line.end.x_nm - line.start.x_nm) as f64 * s;
+                    let y = line.start.y_nm as f64 + (line.end.y_nm - line.start.y_nm) as f64 * s;
+                    ([x, y], point_on_track(line, s))
+                }
+                Self::Circular(_, arc) => {
+                    let (x, y) = arc.point_at_angle(arc.start_angle() + s * signed_sweep(arc));
+                    ([x, y], Point { x_nm: x.round() as i64, y_nm: y.round() as i64 })
+                }
+            };
+            let gap = piece.signed_point_margin_nm(xy).ok()??;
+            (gap <= radius && contour.touches(&PadContour::capsule(at, at, radius))).then_some((s, at))
         };
         let [left, top, right, bottom] = contour.bounds();
         let center = self.project((left.midpoint(right), top.midpoint(bottom)));
-        if center > 0. && center < 1. && touches(center) {
-            return Some(center);
+        if center > 0.
+            && center < 1.
+            && let Some(hit) = station(center)
+        {
+            return Some(hit);
         }
         // A concave piece need not cover its box centre. Bisect towards the nearer
         // half using distances to whole sub-strands, not samples that can skip a tip.
@@ -733,8 +742,8 @@ impl<'a> Strand<'a> {
         let (mut lo, mut hi) = (0_f64, 1_f64);
         for _ in 0..f64::MANTISSA_DIGITS {
             let mid = lo.midpoint(hi);
-            if touches(mid) {
-                return Some(mid);
+            if let Some(hit) = station(mid) {
+                return Some(hit);
             }
             if gap(lo, mid).ok()?? <= gap(mid, hi).ok()?? {
                 hi = mid;
@@ -996,6 +1005,7 @@ impl ContactGraph {
                     let station = if let Some((_, _, piece)) = cut {
                         track
                             .retained_station(&piece.regions, c_item)
+                            .map(|(fraction, _)| fraction)
                             .ok_or_else(|| CommandError::InvalidParams("Cannot locate a loop split on retained castellated copper.".into()))?
                     } else {
                         track.project(as_f64(item_center(lo, lands, vias, island_lands, island_vias)))

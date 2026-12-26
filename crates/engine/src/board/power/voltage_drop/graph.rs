@@ -17,7 +17,7 @@ use crate::{
         arc::{ArcTrack, Direction},
         clearance::{BoardGeometry, Object, ObjectKind},
         fill::{self, ZoneFill},
-        track::{Track, Via},
+        track::{Strand, Track, Via},
         view::BoardView,
         zones::Zone,
     },
@@ -145,8 +145,8 @@ struct LandContact {
     /// The track's ends inside the land as (endpoint node, depth inside the land's boundary).
     /// Two entries mean the track lies wholly inside the land.
     ends: Vec<(usize, f64)>,
-    /// The land's centre, the middle of its bounds, where a pass-through route joins it.
-    centre: (f64, f64),
+    /// The land's centre for pass-through projections. A cut piece requires a proven contact instead.
+    centre: Option<(f64, f64)>,
     /// The track's drawn copper, where a pass-through join is placed.
     copper: PieceCopper,
 }
@@ -185,6 +185,7 @@ struct LandPiece {
 struct LandGroup {
     pieces: BTreeMap<usize, LandPiece>,
     centres: Vec<(f64, f64)>,
+    retained: bool,
 }
 
 /// The point of a track's copper nearest any of `centres`, as (squared distance, parameter
@@ -389,8 +390,12 @@ impl Builder {
         for contact in &contacts {
             let land = self.root(contact.land);
             let group = by_land.entry(land).or_default();
-            if !group.centres.contains(&contact.centre) {
-                group.centres.push(contact.centre);
+            if let Some(centre) = contact.centre {
+                if !group.centres.contains(&centre) {
+                    group.centres.push(centre);
+                }
+            } else {
+                group.retained = true;
             }
             let piece = group.pieces.entry(contact.track).or_insert_with(|| LandPiece {
                 start: contact.start,
@@ -481,7 +486,9 @@ impl Builder {
                 let reached = component.iter().any(|node| arriving.contains_key(node) || (degree(node) == 2 && tapped.contains(node)));
                 if free.len() > 1 && reached {
                     joins.extend(free.into_iter().map(|node| (land, node)));
-                } else if free.is_empty() && reached {
+                } else if free.is_empty() && reached && !group.retained {
+                    // For a cut land even the bounds centre can miss copper. Such groups
+                    // use a confirmed endpoint from `depth` below instead of projecting it.
                     // Copper passes through the land: join at the point of its copper
                     // nearest the land's centre, which no split of the drawn copper moves.
                     let members: BTreeSet<usize> = component.iter().copied().collect();
@@ -1659,6 +1666,35 @@ fn join_pair(
         builder.refusal("two arcs overlap along the same circle, forming parallel copper paths");
         return Ok(());
     }
+    // Prefer actual end-cap contacts. Resolve a cut land before the generic junction
+    // calculation: neither its display anchor nor its bounds centre proves contact.
+    for (track, land) in [(a, b), (b, a)] {
+        if let Some(contact) = land_contact(builder, geometry, track, land, tracks, arcs)? {
+            builder.land_contacts.push(contact);
+            return Ok(());
+        }
+        let (item, pad) = (&geometry.items[track], &geometry.items[land]);
+        if item.kind == ObjectKind::Track
+            && pad.kind == ObjectKind::Pad
+            && let Some(piece) = pad.contour.resolved_regions()
+        {
+            let id = item.name.parse::<Uuid>().map_err(|_| CommandError::InvalidParams("copper identity".into()))?;
+            let (strand, scale) = match (tracks.get(&id), arcs.get(&id), item.contour.arc_geometry()) {
+                (Some(line), _, _) => (Strand::Straight(line), 1.),
+                (_, Some(arc), Some(sweep)) => (Strand::Circular(arc, Box::new(*sweep)), sweep.sweep()),
+                _ => return Err(CommandError::InvalidParams("unknown copper geometry".into())),
+            };
+            let Some((fraction, at)) = strand.retained_station(piece, &pad.contour) else {
+                builder.refusal("cannot locate a track contact on retained pad copper");
+                return Ok(());
+            };
+            let node = builder.node(NodeKey::Point { layer: item.layers[0], x: at.x_nm, y: at.y_nm });
+            builder.splits.entry(track).or_default().push(Split { parameter: fraction * scale, node });
+            let terminal = builder.node(NodeKey::pad(pad));
+            builder.join(node, terminal);
+            return Ok(());
+        }
+    }
     let ((left_point, right_point), witness_gap, parallel_pair) = junction(left, right, tracks, arcs);
     if parallel_pair {
         builder.refusal("a pair of copper objects crosses at two junctions, forming parallel copper paths");
@@ -1674,16 +1710,6 @@ fn join_pair(
             builder.join(first, second);
         }
         return Ok(());
-    }
-    // A track end inside a pad or via joins there, wherever in the land it ends: the
-    // land's copper carries the connection, so the track's own length starts at its end,
-    // never at a split near the land's center. The join waits for every track-to-track
-    // contact, so pieces drawn wholly inside the land can stay on the route.
-    for (track, land) in [(a, b), (b, a)] {
-        if let Some(contact) = land_contact(builder, geometry, track, land, tracks, arcs)? {
-            builder.land_contacts.push(contact);
-            return Ok(());
-        }
     }
     // Two straight tracks touching only through their width wait until every centreline
     // contact is known; see [`join_width_contacts`].
@@ -1838,8 +1864,10 @@ fn land_contact(
         item.contour.arc_geometry().map_or(CopperShape::EndsOnly, |arc| CopperShape::Arc(*arc))
     };
     let copper = PieceCopper { layer, from: start, to: end, shape };
-    let bounds = other.contour.bounds();
-    let centre = ((bounds[0] + bounds[2]) / 2., (bounds[1] + bounds[3]) / 2.);
+    let centre = other.contour.resolved_regions().is_none().then(|| {
+        let bounds = other.contour.bounds();
+        ((bounds[0] + bounds[2]) / 2., (bounds[1] + bounds[3]) / 2.)
+    });
     let start = builder.node(NodeKey::Point { layer, x: start.x_nm, y: start.y_nm });
     let end = builder.node(NodeKey::Point { layer, x: end.x_nm, y: end.y_nm });
     Ok(Some(LandContact { land, track, start, end, ends, centre, copper }))
