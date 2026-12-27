@@ -799,7 +799,15 @@ fn live_mcp_large_search_replies_stay_within_frame_limit() {
         let rev = app_fields.session.revision();
         app_fields
             .session
-            .apply(PLACE_RESISTOR, &json!({"sheet": sheet.id(), "x_nm": idx as i64 * 12_700_000, "y_nm": 0, "expected_revision": rev}))
+            .apply(
+                PLACE_RESISTOR,
+                &json!({
+                    "sheet": sheet.id(),
+                    "x_nm": (idx % 10) as i64 * 12_700_000,
+                    "y_nm": (idx / 10) as i64 * 12_700_000,
+                    "expected_revision": rev
+                }),
+            )
             .unwrap();
     }
     let big_value = format!("A{}", "\"".repeat(2_047));
