@@ -286,12 +286,12 @@ impl DetailBudget {
         true
     }
 
-    fn evict_all_active(&mut self, report: &mut Report, mut pending_active: Option<&mut Vec<Vec<u64>>>) {
+    fn evict_all_active(&mut self, report: &mut Report, pending_active: Option<&mut Vec<Vec<u64>>>) {
         if !report.findings.is_empty() {
             report.findings.clear();
             report.truncated = true;
         }
-        if let Some(pending) = pending_active.as_deref_mut() {
+        if let Some(pending) = pending_active {
             pending.clear();
         }
         self.active_sizes.clear();
@@ -317,7 +317,7 @@ impl DetailBudget {
         while self.waived_bytes.saturating_add(self.active_bytes).saturating_add(bytes) > self.limit {
             let Some(size) = self.active_sizes.pop() else { break };
             report.findings.pop();
-            if let Some(pending) = pending_active.as_deref_mut() {
+            if let Some(pending) = &mut pending_active {
                 pending.pop();
             }
             self.active_bytes = self.active_bytes.saturating_sub(size);

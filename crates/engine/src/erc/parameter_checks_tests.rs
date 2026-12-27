@@ -461,7 +461,7 @@ fn parameter_detail_budget_avoids_materializing_doomed_findings_and_prioritizes_
     let built_active = BUILT_TYPE_FINDINGS.with(|count| count.get());
     assert_eq!(capped.total_findings, 8);
     assert!(capped.truncated);
-    assert!(capped.findings.len() >= 1 && capped.findings.len() < 8, "expected strict prefix, got {}", capped.findings.len());
+    assert!(!capped.findings.is_empty() && capped.findings.len() < 8, "expected strict prefix, got {}", capped.findings.len());
     assert_eq!(capped.findings, full.findings[..capped.findings.len()]);
     assert_eq!(built_active, capped.findings.len(), "doomed overflow findings must not be built");
     let serialized_capped = serde_json::to_vec(&capped.findings).unwrap().len();
