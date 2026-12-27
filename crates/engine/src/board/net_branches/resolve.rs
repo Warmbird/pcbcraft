@@ -26,7 +26,7 @@ use crate::{
         track,
         view::BoardView,
     },
-    design_rules::{self, Level, Mode, Rule},
+    design_rules::{Level, Mode, Rule},
     net_classes::{self, Property},
     nets::{State, intent::ExactDecimal},
 };
@@ -277,10 +277,8 @@ fn collect_layer_facts(view: BoardView<'_>, layer_filter: Option<Uuid>) -> Vec<L
     let first = stack.first().map(|c| c.layer);
     let last = stack.last().map(|c| c.layer);
     for stratum in stack {
-        if let Some(target) = layer_filter {
-            if stratum.layer != target {
-                continue;
-            }
+        if let Some(target) = layer_filter && stratum.layer != target {
+            continue;
         }
         let class = if Some(stratum.layer) == first || Some(stratum.layer) == last {
             CopperClass::Outer
@@ -494,8 +492,8 @@ fn inherited_preference(
     };
 
     // Level::Net design rule beats NetClass and Board.
-    if dr_level == Some(Level::Net) {
-        return match dr_agreed.take().unwrap() {
+    if dr_level == Some(Level::Net) && let Some(res) = dr_agreed.take() {
+        return match res {
             Ok(prov) => InheritedPreference::Resolved(prov),
             Err(msg) => InheritedPreference::Conflict(msg),
         };
@@ -531,8 +529,8 @@ fn inherited_preference(
                 });
             }
         }
-        if dr_level == Some(Level::Class) {
-            match dr_agreed.take().unwrap() {
+        if dr_level == Some(Level::Class) && let Some(res) = dr_agreed.take() {
+            match res {
                 Err(msg) => return InheritedPreference::Conflict(msg),
                 Ok(prov) => {
                     if let Some(prev) = &agreed_val {
@@ -550,8 +548,8 @@ fn inherited_preference(
         }
     }
 
-    if dr_level == Some(Level::Board) {
-        return match dr_agreed.take().unwrap() {
+    if dr_level == Some(Level::Board) && let Some(res) = dr_agreed.take() {
+        return match res {
             Ok(prov) => InheritedPreference::Resolved(prov),
             Err(msg) => InheritedPreference::Conflict(msg),
         };
@@ -568,8 +566,8 @@ fn inherited_preference(
             value_nm: baseline_value,
         });
     }
-    if dr_level == Some(Level::Project) {
-        return match dr_agreed.take().unwrap() {
+    if dr_level == Some(Level::Project) && let Some(res) = dr_agreed.take() {
+        return match res {
             Ok(prov) => InheritedPreference::Resolved(prov),
             Err(msg) => InheritedPreference::Conflict(msg),
         };
@@ -673,16 +671,14 @@ fn resolve_branch_inner(
         revision: None,
         value_nm: track::MAX_WIDTH_NM,
     };
-    if let Some(branch_max) = branch.max_width_nm {
-        if branch_max < base_max_width.value_nm || branch_max == base_max_width.value_nm {
-            base_max_width = DimensionProvenance {
-                level: Level::Branch,
-                source: "net_branch".into(),
-                rule_id: Some(branch.id),
-                revision: Some(branch.revision),
-                value_nm: branch_max,
-            };
-        }
+    if let Some(branch_max) = branch.max_width_nm && branch_max <= base_max_width.value_nm {
+        base_max_width = DimensionProvenance {
+            level: Level::Branch,
+            source: "net_branch".into(),
+            rule_id: Some(branch.id),
+            revision: Some(branch.revision),
+            value_nm: branch_max,
+        };
     }
     let inherited_width_pref = inherited_preference(
         Property::PreferredTrackWidthNm,
@@ -701,16 +697,16 @@ fn resolve_branch_inner(
 
     if layer_facts.is_empty() {
         let mut eff_min = base_min_width.clone();
-        if let Some(branch_min) = branch.min_width_nm {
-            if branch_min > eff_min.value_nm || (branch_min == eff_min.value_nm && Level::Branch >= eff_min.level) {
-                eff_min = DimensionProvenance {
-                    level: Level::Branch,
-                    source: "net_branch".into(),
-                    rule_id: Some(branch.id),
-                    revision: Some(branch.revision),
-                    value_nm: branch_min,
-                };
-            }
+        if let Some(branch_min) = branch.min_width_nm
+            && (branch_min > eff_min.value_nm || (branch_min == eff_min.value_nm && Level::Branch >= eff_min.level))
+        {
+            eff_min = DimensionProvenance {
+                level: Level::Branch,
+                source: "net_branch".into(),
+                rule_id: Some(branch.id),
+                revision: Some(branch.revision),
+                value_nm: branch_min,
+            };
         }
         if eff_min.value_nm > base_max_width.value_nm {
             conflicts.push(BranchConflict {
@@ -722,22 +718,22 @@ fn resolve_branch_inner(
                     eff_min.value_nm, base_max_width.value_nm
                 ),
             });
-        } else if let Some(branch_pref) = branch.preferred_width_nm {
-            if branch_pref < eff_min.value_nm || branch_pref > base_max_width.value_nm {
-                conflicts.push(BranchConflict {
-                    code: "incompatible_width_preference".into(),
-                    properties: vec![
-                        "preferred_track_width_nm".into(),
-                        "min_track_width_nm".into(),
-                        "max_track_width_nm".into(),
-                    ],
-                    layer: None,
-                    message: format!(
-                        "Branch preferred width ({branch_pref} nm) lies outside effective [{}, {}] nm.",
-                        eff_min.value_nm, base_max_width.value_nm
-                    ),
-                });
-            }
+        } else if let Some(branch_pref) = branch.preferred_width_nm
+            && (branch_pref < eff_min.value_nm || branch_pref > base_max_width.value_nm)
+        {
+            conflicts.push(BranchConflict {
+                code: "incompatible_width_preference".into(),
+                properties: vec![
+                    "preferred_track_width_nm".into(),
+                    "min_track_width_nm".into(),
+                    "max_track_width_nm".into(),
+                ],
+                layer: None,
+                message: format!(
+                    "Branch preferred width ({branch_pref} nm) lies outside effective [{}, {}] nm.",
+                    eff_min.value_nm, base_max_width.value_nm
+                ),
+            });
         }
         if branch.current_a.is_some() {
             warnings.push(BranchWarning {
@@ -753,16 +749,16 @@ fn resolve_branch_inner(
 
     for fact in &layer_facts {
         let mut eff_min = base_min_width.clone();
-        if let Some(branch_min) = branch.min_width_nm {
-            if branch_min > eff_min.value_nm || (branch_min == eff_min.value_nm && Level::Branch >= eff_min.level) {
-                eff_min = DimensionProvenance {
-                    level: Level::Branch,
-                    source: "net_branch".into(),
-                    rule_id: Some(branch.id),
-                    revision: Some(branch.revision),
-                    value_nm: branch_min,
-                };
-            }
+        if let Some(branch_min) = branch.min_width_nm
+            && (branch_min > eff_min.value_nm || (branch_min == eff_min.value_nm && Level::Branch >= eff_min.level))
+        {
+            eff_min = DimensionProvenance {
+                level: Level::Branch,
+                source: "net_branch".into(),
+                rule_id: Some(branch.id),
+                revision: Some(branch.revision),
+                value_nm: branch_min,
+            };
         }
 
         let class_label = match fact.class {
@@ -816,16 +812,16 @@ fn resolve_branch_inner(
                     reasons: missing.iter().map(|m| json!({"missing": m})).collect(),
                 });
             }
-            if let Some(derived_nm) = derived {
-                if derived_nm > eff_min.value_nm || (derived_nm == eff_min.value_nm && Level::Branch >= eff_min.level) {
-                    eff_min = DimensionProvenance {
-                        level: Level::Branch,
-                        source: "net_branch_ipc2221".into(),
-                        rule_id: Some(branch.id),
-                        revision: Some(branch.revision),
-                        value_nm: derived_nm,
-                    };
-                }
+            if let Some(derived_nm) = derived
+                && (derived_nm > eff_min.value_nm || (derived_nm == eff_min.value_nm && Level::Branch >= eff_min.level))
+            {
+                eff_min = DimensionProvenance {
+                    level: Level::Branch,
+                    source: "net_branch_ipc2221".into(),
+                    rule_id: Some(branch.id),
+                    revision: Some(branch.revision),
+                    value_nm: derived_nm,
+                };
             }
             LayerWidthDerivation {
                 formula: IPC2221_FORMULA,
@@ -967,16 +963,16 @@ fn resolve_branch_inner(
         &class_res,
         &dr,
     );
-    if let Some(d) = branch.min_via_diameter_nm {
-        if d > min_via_dia.value_nm || (d == min_via_dia.value_nm && Level::Branch >= min_via_dia.level) {
-            min_via_dia = DimensionProvenance {
-                level: Level::Branch,
-                source: "net_branch".into(),
-                rule_id: Some(branch.id),
-                revision: Some(branch.revision),
-                value_nm: d,
-            };
-        }
+    if let Some(d) = branch.min_via_diameter_nm
+        && (d > min_via_dia.value_nm || (d == min_via_dia.value_nm && Level::Branch >= min_via_dia.level))
+    {
+        min_via_dia = DimensionProvenance {
+            level: Level::Branch,
+            source: "net_branch".into(),
+            rule_id: Some(branch.id),
+            revision: Some(branch.revision),
+            value_nm: d,
+        };
     }
     let max_via_dia = strictest_max(
         Property::MaxViaDiameterNm,
@@ -994,16 +990,16 @@ fn resolve_branch_inner(
         &class_res,
         &dr,
     );
-    if let Some(h) = branch.min_via_drill_nm {
-        if h > min_via_drill.value_nm || (h == min_via_drill.value_nm && Level::Branch >= min_via_drill.level) {
-            min_via_drill = DimensionProvenance {
-                level: Level::Branch,
-                source: "net_branch".into(),
-                rule_id: Some(branch.id),
-                revision: Some(branch.revision),
-                value_nm: h,
-            };
-        }
+    if let Some(h) = branch.min_via_drill_nm
+        && (h > min_via_drill.value_nm || (h == min_via_drill.value_nm && Level::Branch >= min_via_drill.level))
+    {
+        min_via_drill = DimensionProvenance {
+            level: Level::Branch,
+            source: "net_branch".into(),
+            rule_id: Some(branch.id),
+            revision: Some(branch.revision),
+            value_nm: h,
+        };
     }
     let max_via_drill = strictest_max(
         Property::MaxViaDrillNm,
@@ -1201,26 +1197,24 @@ fn resolve_branch_inner(
     };
 
     // Check annular ring consistency on resolved preferred via pair.
-    if let (Some(d), Some(h)) = (pref_via_dia, pref_via_drill) {
-        if d - h < ring_gap {
-            conflicts.push(BranchConflict {
-                code: "incompatible_via_annular_ring".into(),
-                properties: vec![
-                    "preferred_via_diameter_nm".into(),
-                    "preferred_via_drill_nm".into(),
-                    "min_annular_ring_nm".into(),
-                ],
-                layer: None,
-                message: format!(
-                    "Preferred via diameter ({d} nm) and drill ({h} nm) leave less than {} nm annular ring.",
-                    min_annular_ring.value_nm
-                ),
-            });
-            pref_via_dia = None;
-            pref_via_dia_prov = None;
-            pref_via_drill = None;
-            pref_via_drill_prov = None;
-        }
+    if let (Some(d), Some(h)) = (pref_via_dia, pref_via_drill) && d - h < ring_gap {
+        conflicts.push(BranchConflict {
+            code: "incompatible_via_annular_ring".into(),
+            properties: vec![
+                "preferred_via_diameter_nm".into(),
+                "preferred_via_drill_nm".into(),
+                "min_annular_ring_nm".into(),
+            ],
+            layer: None,
+            message: format!(
+                "Preferred via diameter ({d} nm) and drill ({h} nm) leave less than {} nm annular ring.",
+                min_annular_ring.value_nm
+            ),
+        });
+        pref_via_dia = None;
+        pref_via_dia_prov = None;
+        pref_via_drill = None;
+        pref_via_drill_prov = None;
     }
 
     // Conservative parallel via count from pessimistic 20 um barrel capacity,
@@ -1426,10 +1420,8 @@ fn validate_layer(view: BoardView<'_>, layer: Option<Uuid>) -> Result<(), Comman
 /// Representative (preferred, min) widths for candidate sorting.
 /// Uses the requested layer when present, otherwise the most demanding copper layer.
 fn candidate_sort_widths(resolution: &BranchResolution, layer: Option<Uuid>) -> (Option<i64>, i64) {
-    if let Some(layer_id) = layer {
-        if let Some(row) = resolution.layers.iter().find(|r| r.layer == layer_id) {
-            return (row.preferred_width_nm, row.min_width_nm);
-        }
+    if let Some(layer_id) = layer && let Some(row) = resolution.layers.iter().find(|r| r.layer == layer_id) {
+        return (row.preferred_width_nm, row.min_width_nm);
     }
     let min_w = resolution.layers.iter().map(|r| r.min_width_nm).max().unwrap_or(track::MIN_WIDTH_NM);
     let pref_w = resolution.layers.iter().filter_map(|r| r.preferred_width_nm).max();
@@ -1674,35 +1666,30 @@ fn shares_layer(a: &[Uuid], b: &[Uuid]) -> bool {
 fn find_copper_seed(view: BoardView<'_>, copper_id: Uuid, layer: Option<Uuid>) -> Result<CopperSeed, CommandError> {
     if let Ok(index) = view.tracks().binary_search_by_key(&copper_id, |t| t.id) {
         let t = &view.tracks()[index];
-        if let Some(req) = layer {
-            if req != t.layer {
-                return Err(CommandError::InvalidParams("Requested layer does not match the addressed track.".into()));
-            }
+        if let Some(req) = layer && req != t.layer {
+            return Err(CommandError::InvalidParams("Requested layer does not match the addressed track.".into()));
         }
         return Ok(CopperSeed::Track { index, layer: t.layer, width_nm: t.width_nm });
     }
     if let Ok(index) = view.arc_tracks().binary_search_by_key(&copper_id, |a| a.id) {
         let a = &view.arc_tracks()[index];
-        if let Some(req) = layer {
-            if req != a.layer {
-                return Err(CommandError::InvalidParams("Requested layer does not match the addressed arc track.".into()));
-            }
+        if let Some(req) = layer && req != a.layer {
+            return Err(CommandError::InvalidParams("Requested layer does not match the addressed arc track.".into()));
         }
         return Ok(CopperSeed::Arc { index, layer: a.layer, width_nm: a.width_nm });
     }
     if let Ok(index) = view.vias().binary_search_by_key(&copper_id, |v| v.id) {
         let v = &view.vias()[index];
-        if let Some(req) = layer {
-            if let Some(span) = &v.span {
-                if !span.layers().contains(&req) {
-                    return Err(CommandError::InvalidParams("Requested layer is outside the addressed via span.".into()));
-                }
-            }
+        if let Some(req) = layer && let Some(span) = &v.span && !span.layers().contains(&req) {
+            return Err(CommandError::InvalidParams("Requested layer is outside the addressed via span.".into()));
         }
         return Ok(CopperSeed::Via { index });
     }
     Err(CommandError::NotFound("Unknown copper object.".into()))
 }
+
+type PadLandEntry = (Uuid, Contour, [f64; 4]);
+type PadCopperCache = BTreeMap<PadRef, (Vec<PadLandEntry>, Option<Uuid>)>;
 
 /// Bounded local BFS starting from `copper_id`, touching only copper spatially overlapping
 /// the expanding connected component. Returns all pads and persistent nets in that component.
@@ -1780,7 +1767,7 @@ fn collect_connected_component(
     };
 
     // Cached pad copper per encountered PadRef: (layers+contours, persistent net).
-    let mut pad_cache: BTreeMap<PadRef, (Vec<(Uuid, Contour, [f64; 4])>, Option<Uuid>)> = BTreeMap::new();
+    let mut pad_cache: PadCopperCache = BTreeMap::new();
     let mut visited_fps: BTreeSet<String> = BTreeSet::new();
 
     let mut visited: BTreeSet<BfsNode> = BTreeSet::new();
@@ -2000,7 +1987,16 @@ pub fn branches_for_copper(
         });
     }
 
-    let net_id = *component_nets.iter().next().unwrap();
+    let Some(&net_id) = component_nets.iter().next() else {
+        return Ok(BranchQueryResult {
+            net: None,
+            selected_source: SelectedSource::NetDefault,
+            selected: None,
+            candidates: Vec::new(),
+            warnings: Vec::new(),
+            fast_path: false,
+        });
+    };
     let splits = split_counts(project);
 
     let (contact_layer, contact_width_nm, is_via) = match seed {
@@ -2142,20 +2138,14 @@ pub(crate) fn branches_for_point(
         if layer.is_some_and(|l| l != a.layer) {
             continue;
         }
-        if let Ok(contour) = Contour::circular(a) {
-            if contour.touches(&contact) {
-                return branches_for_copper(view, a.id, Some(a.layer));
-            }
+        if let Ok(contour) = Contour::circular(a) && contour.touches(&contact) {
+            return branches_for_copper(view, a.id, Some(a.layer));
         }
     }
     // 4. Check vias touching `at`.
     for v in view.vias() {
-        if let Some(l) = layer {
-            if let Some(span) = &v.span {
-                if !span.layers().contains(&l) {
-                    continue;
-                }
-            }
+        if let Some(l) = layer && let Some(span) = &v.span && !span.layers().contains(&l) {
+            continue;
         }
         if Contour::capsule(v.at, v.at, v.diameter_nm as f64 / 2.0).touches(&contact) {
             return branches_for_copper(view, v.id, layer);

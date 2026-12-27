@@ -83,16 +83,6 @@ impl Membership {
         Ok(())
     }
 
-    /// Persistent net UUID currently assigned to `address`, if any.
-    pub(super) fn pad_net(&self, address: PadRef) -> Option<Uuid> {
-        self.pads.get(&address).and_then(|live| live.actual)
-    }
-
-    /// Whether `address` exists on the current board snapshot.
-    pub(super) fn pad_exists(&self, address: PadRef) -> bool {
-        self.pads.contains_key(&address)
-    }
-
     /// Current review reasons for one stored branch without building JSON pad descriptions.
     pub(super) fn review_reasons(&self, project: &Project, row: &NetBranch) -> Vec<Value> {
         let mut reasons = Vec::new();

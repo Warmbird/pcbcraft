@@ -160,10 +160,8 @@ impl Project {
             .binary_search_by_key(&branch_id, |row| row.id)
             .map_err(|_| CommandError::NotFound(format!("Unknown net branch {branch_id}.")))?;
         let branch = &rows[idx];
-        if let Some(req_net) = net {
-            if req_net != branch.net {
-                return Err(CommandError::InvalidParams("Requested net does not match the addressed net branch.".into()));
-            }
+        if let Some(req_net) = net && req_net != branch.net {
+            return Err(CommandError::InvalidParams("Requested net does not match the addressed net branch.".into()));
         }
         let registry_net = self
             .net_registry
@@ -232,28 +230,26 @@ impl Project {
             return Ok(base);
         }
 
-        if let Some((prov, eff_layer)) = branch_prov {
-            if prov.level == Level::Branch {
-                base.level = Some(Level::Branch);
-                base.winner = None;
-                base.branch_winner = Some(BranchRuleWinner {
-                    branch_id: branch.id,
-                    revision: branch.revision,
-                    name: branch.name.clone(),
-                    kind,
-                    value_nm: prov.value_nm,
-                    source: prov.source.clone(),
-                    layer: eff_layer,
-                });
-                base.contributors.push(Contributor {
-                    id: branch.id,
-                    revision: branch.revision,
-                    kind,
-                    value_nm: prov.value_nm,
-                    level: Some(Level::Branch),
-                    source: Some(prov.source),
-                });
-            }
+        if let Some((prov, eff_layer)) = branch_prov && prov.level == Level::Branch {
+            base.level = Some(Level::Branch);
+            base.winner = None;
+            base.branch_winner = Some(BranchRuleWinner {
+                branch_id: branch.id,
+                revision: branch.revision,
+                name: branch.name.clone(),
+                kind,
+                value_nm: prov.value_nm,
+                source: prov.source.clone(),
+                layer: eff_layer,
+            });
+            base.contributors.push(Contributor {
+                id: branch.id,
+                revision: branch.revision,
+                kind,
+                value_nm: prov.value_nm,
+                level: Some(Level::Branch),
+                source: Some(prov.source),
+            });
         }
         if !branch_res.warnings.is_empty() {
             base.warnings = Some(branch_res.warnings);
