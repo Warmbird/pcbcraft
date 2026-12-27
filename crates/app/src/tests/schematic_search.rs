@@ -303,7 +303,7 @@ fn compact_search_returns_keyboard_focus_and_keeps_other_panes_independent() {
         assert_eq!(h.state().views.view(peer).unwrap().camera.saved_state(), untouched);
         assert!(h.state().views.view(peer).unwrap().schematic.selection.is_empty());
         let host = h.state_mut().views.detach_view(opened).unwrap();
-        h.state_mut().jump_to_search_hit(&ctx, opened, &hit).unwrap();
+        h.state_mut().jump_to_search_hit(&ctx, opened, &hit, true).unwrap();
         let app = h.state();
         let focused = app.views.hosts[&host].focused;
         assert_eq!(app.views.view(focused).unwrap().target(), Some(DocumentTarget::Sheet(sheets[1])));
@@ -973,7 +973,7 @@ fn detached_find_previews_keep_modal_focus_until_activation() {
     let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     let peer = Rc::new(RefCell::new(DetachedPeer::default()));
     let peer_cb = Rc::clone(&peer);
-    egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+    egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
         let mut input = egui::RawInput {
             viewport_id: viewport.ids.this,
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 760.0))),
