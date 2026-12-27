@@ -498,7 +498,7 @@ mod tests {
     fn legacy_sizing_project_upgrades_saves_reopens_and_converts() {
         use pcbcraft_engine::{
             PLACE_SYMBOL,
-            persistence::{CURRENT_PROJECT_FORMAT, document_format, encode_packed, project_owns_comments},
+            persistence::{CURRENT_PROJECT_FORMAT, document_format, encode_packed, prepare_opened, project_owns_comments},
         };
         use serde_json::{Value, json};
         let dir = tempfile::tempdir().unwrap();
@@ -541,8 +541,10 @@ mod tests {
         fs::write(root.join("comments/README.md"), b"user notes").unwrap();
         let before = tree(&root);
 
-        let (opened_a, baseline_a) = in_place::open(&root).unwrap();
-        let (opened_b, baseline_b) = in_place::open(&root).unwrap();
+        let (raw_a, baseline_a) = in_place::open(&root).unwrap();
+        let (raw_b, baseline_b) = in_place::open(&root).unwrap();
+        let opened_a = prepare_opened(raw_a.clone()).unwrap();
+        let opened_b = prepare_opened(raw_b).unwrap();
         assert!(baseline_a.needs_upgrade());
         assert!(baseline_b.needs_upgrade());
         assert_eq!(tree(&root), before, "opening a legacy project/86 folder must not write to disk");
@@ -553,7 +555,7 @@ mod tests {
         assert!(!project_owns_comments(&docs_a[ENTRY_POINT]));
 
         // First save without edits upgrades to project/91 and persists stable IDs + sizing targets.
-        let (saved_project, next_baseline) = baseline_a.save(opened_a.clone(), Some(&opened_a), &mut |_| Ok(())).unwrap();
+        let (saved_project, next_baseline) = baseline_a.save(opened_a, Some(&raw_a), &mut |_| Ok(())).unwrap();
         assert!(!next_baseline.needs_upgrade());
         assert_eq!(fs::read(root.join("comments/README.md")).unwrap(), b"user notes");
         let (reopened, reopened_baseline) = in_place::open(&root).unwrap();
@@ -580,14 +582,17 @@ mod tests {
         // Packed legacy /86 archive opens without touching disk and upgrades cleanly on save.
         let legacy_archive = dir.path().join("legacy-sizing.pc");
         fs::write(&legacy_archive, &legacy_packed_bytes).unwrap();
-        let (opened_archive, archive_baseline) = in_place::open(&legacy_archive).unwrap();
+        let (raw_archive, archive_baseline) = in_place::open(&legacy_archive).unwrap();
+        let opened_archive = prepare_opened(raw_archive.clone()).unwrap();
         assert!(archive_baseline.needs_upgrade());
         assert_eq!(fs::read(&legacy_archive).unwrap(), legacy_packed_bytes);
-        let (saved_archive, after_archive) = archive_baseline.save(opened_archive.clone(), Some(&opened_archive), &mut |_| Ok(())).unwrap();
+        let (saved_archive, after_archive) = archive_baseline.save(opened_archive, Some(&raw_archive), &mut |_| Ok(())).unwrap();
         assert!(!after_archive.needs_upgrade());
         let (reopened_archive, reopened_archive_baseline) = in_place::open(&legacy_archive).unwrap();
         assert!(!reopened_archive_baseline.needs_upgrade());
-        assert_eq!(encode_documents(reopened_archive).unwrap(), encode_documents(saved_archive).unwrap());
+        let reopened_archive_docs = encode_documents(reopened_archive).unwrap();
+        assert_eq!(document_format(&reopened_archive_docs[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
+        assert_eq!(reopened_archive_docs, encode_documents(saved_archive).unwrap());
 
         // Reserved formats /87-/90 are refused without touching files on disk.
         for reserved in ["pcbcraft-project/87", "pcbcraft-project/88", "pcbcraft-project/89", "pcbcraft-project/90"] {

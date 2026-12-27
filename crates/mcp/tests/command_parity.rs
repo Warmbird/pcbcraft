@@ -140,10 +140,13 @@ enum Mode {
     /// Same as [`Self::Allocate`], for a creating command whose revision reply also returns the
     /// first allocated identity under the named field.
     AllocateWith(&'static str, &'static [&'static [&'static str]]),
+    /// An authored edit that returns full project inspection plus extra top-level report fields
+    /// and allocates fresh schematic object UUIDs.
+    AllocateEditWith(&'static [&'static str], &'static [&'static [&'static str]]),
 }
 use Mode::{
-    Allocate, AllocateWith, CaptureEdit, CaptureRevision, Cut, Edit, EditReport, EditWith, ParameterEdit, Payload, PreparedClipboard, Read, Revision,
-    VariantEdit, WaiverEdit,
+    Allocate, AllocateEditWith, AllocateWith, CaptureEdit, CaptureRevision, Cut, Edit, EditReport, EditWith, ParameterEdit, Payload,
+    PreparedClipboard, Read, Revision, VariantEdit, WaiverEdit,
 };
 
 /// Paths within a group are aliases of one fresh UUID. Different groups may not alias.
@@ -334,8 +337,10 @@ impl Coverage {
             let variants_before = matches!(mode, VariantEdit).then(|| list_variants(&mut pair));
             let waivers_before = matches!(mode, WaiverEdit).then(|| list_waivers(&mut pair));
             let parameters_before = matches!(mode, ParameterEdit).then(|| list_parameters(&mut pair));
-            let inspect =
-                matches!(mode, Read | Edit | EditWith(_) | ParameterEdit | VariantEdit | WaiverEdit | CaptureEdit | PreparedClipboard { .. });
+            let inspect = matches!(
+                mode,
+                Read | Edit | EditWith(_) | AllocateEditWith(_, _) | ParameterEdit | VariantEdit | WaiverEdit | CaptureEdit | PreparedClipboard { .. }
+            );
             let request = json!({"command":id,"params":params,"inspect":inspect});
             let (mut reply, captured_after) = match mode {
                 Payload("draft") if id == "library.generate_symbol_from_pin_table" => {
@@ -421,6 +426,30 @@ impl Coverage {
                     assert_eq!(headless_after, live_after, "state after {id}");
                     (headless_reply, Some(headless_after))
                 }
+                AllocateEditWith(fields, paths) => {
+                    let (mut headless_reply, mut live_reply) = pair.replies("engine.execute", &request);
+                    let (mut headless_after, mut live_after) = pair.replies("project.inspect", &json!({}));
+                    let canonicalize = |reply: &mut Value, after: &mut Value| {
+                        let mut reply_without_extras = reply.clone();
+                        for field in fields {
+                            let extra = reply_without_extras.as_object_mut().and_then(|object| object.remove(*field));
+                            assert!(extra.is_some_and(|value| !value.is_null()), "{id} did not return {field}");
+                        }
+                        assert_eq!(reply_without_extras, *after, "{id} did not return project inspection");
+                        let project_paths: Vec<Vec<&str>> = paths
+                            .iter()
+                            .map(|group| group.iter().copied().filter(|path| path.starts_with("/project/")).collect())
+                            .collect();
+                        let project_slices: Vec<&[&str]> = project_paths.iter().map(Vec::as_slice).collect();
+                        match_allocations(reply, &before, paths);
+                        match_allocations(after, &before, &project_slices);
+                    };
+                    canonicalize(&mut headless_reply, &mut headless_after);
+                    canonicalize(&mut live_reply, &mut live_after);
+                    assert_eq!(headless_reply, live_reply, "{id} reply");
+                    assert_eq!(headless_after, live_after, "state after {id}");
+                    (headless_reply, Some(headless_after))
+                }
                 _ => (pair.same_reply("engine.execute", request), None),
             };
             let after = captured_after.unwrap_or_else(|| pair.inspect());
@@ -431,6 +460,7 @@ impl Coverage {
                 Edit
                 | EditReport(_)
                 | EditWith(_)
+                | AllocateEditWith(_, _)
                 | ParameterEdit
                 | VariantEdit
                 | WaiverEdit
@@ -470,7 +500,7 @@ impl Coverage {
             }
             match mode {
                 Edit | ParameterEdit | VariantEdit | WaiverEdit | CaptureEdit => assert_eq!(reply, after, "{id} did not return project inspection"),
-                EditWith(fields) => {
+                EditWith(fields) | AllocateEditWith(fields, _) => {
                     for field in fields {
                         let extra = reply.as_object_mut().and_then(|object| object.remove(*field));
                         assert!(extra.is_some_and(|value| !value.is_null()), "{id} did not return {field}");
@@ -1290,7 +1320,48 @@ fn placement_cases(coverage: &mut Coverage) {
         "anchor":"top_left",
         "expected_revision":null
     });
-    coverage.run(&s, &[("pcb.place_footprint_array", EditWith(&["courtyard_overlaps", "placement"]), array)]);
+    coverage.run(
+        &s,
+        &[(
+            "pcb.place_footprint_array",
+            AllocateEditWith(
+                &["courtyard_overlaps", "placement"],
+                &[
+                    &[
+                        "/project/schematic/symbols/2/uuid",
+                        "/project/sheets/0/schematic/symbols/2/uuid",
+                        "/placement/schematic_additions/0/symbols/0/uuid",
+                    ],
+                    &[
+                        "/project/schematic/symbols/3/uuid",
+                        "/project/sheets/0/schematic/symbols/3/uuid",
+                        "/placement/schematic_additions/0/symbols/1/uuid",
+                    ],
+                    &[
+                        "/project/schematic/symbols/4/uuid",
+                        "/project/sheets/0/schematic/symbols/4/uuid",
+                        "/placement/schematic_additions/0/symbols/2/uuid",
+                    ],
+                    &[
+                        "/project/schematic/symbols/5/uuid",
+                        "/project/sheets/0/schematic/symbols/5/uuid",
+                        "/placement/schematic_additions/0/symbols/3/uuid",
+                    ],
+                    &[
+                        "/project/schematic/symbols/6/uuid",
+                        "/project/sheets/0/schematic/symbols/6/uuid",
+                        "/placement/schematic_additions/0/symbols/4/uuid",
+                    ],
+                    &["/project/components/2/uuid"],
+                    &["/project/components/3/uuid"],
+                    &["/project/components/4/uuid"],
+                    &["/project/components/5/uuid"],
+                    &["/project/components/6/uuid"],
+                ],
+            ),
+            array,
+        )],
+    );
 
     // Two footprints stacked at one point put each reference over the other's pads and
     // reference, so tidying them moves at least one reference.

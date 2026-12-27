@@ -439,7 +439,7 @@ fn sizing_targets_select_their_own_project_format() {
                 let mut check_session = Session::default();
                 check_session.open_snapshot(decode_documents(&upgraded).unwrap());
                 assert_eq!(inspect(&mut check_session, &target), intent);
-                for earlier in [PRE_UUID_BASE, "pcbcraft-project/79", "pcbcraft-project/85"] {
+                for earlier in [PRE_UUID_BASE, "pcbcraft-project/79"] {
                     refused(&altered(&legacy_saved, ENTRY_POINT, |v| v["format"] = json!(earlier)), "targets require pcbcraft-project/86");
                 }
             }

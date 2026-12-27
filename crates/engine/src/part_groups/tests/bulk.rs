@@ -59,7 +59,7 @@ fn bulk_part_group_sets_preview_apply_and_undo_atomically() {
             after.part_group_memberships.shared_set(untouched).unwrap()
         ));
         assert!(after.groups_of_part_instance(part_instance_key(&addresses[1]).unwrap()).next().is_none());
-        let saved = round_trip(&s);
+        let saved = round_trip_project(s.snapshot().unwrap());
         apply(&mut s, "edit.undo", json!({}));
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
         apply(&mut s, "edit.redo", json!({}));
@@ -130,7 +130,7 @@ fn bulk_thousand_placed_parts_have_exact_memberships_and_history() {
     }
     let a = create(&mut s, "Signal");
     let b = create(&mut s, "Power");
-    let before = round_trip(&s);
+    let before = round_trip_project(s.snapshot().unwrap());
     let source = decode_documents(&before).unwrap();
     assert!(source.part_group_memberships().is_empty());
     let addresses: Vec<_> = source.part_instance_addresses().collect();
@@ -152,7 +152,7 @@ fn bulk_thousand_placed_parts_have_exact_memberships_and_history() {
     let memberships = s.project().unwrap().part_group_memberships();
     assert_eq!(memberships.len(), COUNT);
     assert_eq!(memberships.iter().map(|m| (m.part_instance, m.group)).collect::<BTreeSet<_>>(), expected);
-    let after = round_trip(&s);
+    let after = round_trip_project(s.snapshot().unwrap());
     apply(&mut s, "edit.undo", json!({}));
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
     apply(&mut s, "edit.redo", json!({}));

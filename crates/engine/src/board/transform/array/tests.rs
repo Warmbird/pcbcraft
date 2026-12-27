@@ -41,6 +41,26 @@ fn with(mut base: Value, extra: Value) -> Value {
     base
 }
 
+/// Validate that every new schematic record in `placement.schematic_additions` carries a unique
+/// non-nil canonical UUID and normalize those fresh UUIDs so dry-run preview and committed apply
+/// (which mint independent UUIDs) can be compared identically across all other fields.
+fn without_addition_uuids(placement: &Value) -> Value {
+    let mut normalized = placement.clone();
+    let mut seen = BTreeSet::new();
+    for sheet in normalized["schematic_additions"].as_array_mut().into_iter().flatten() {
+        for kind in ["symbols", "wires", "junctions", "net_labels"] {
+            for record in sheet[kind].as_array_mut().into_iter().flatten() {
+                let uuid = record["uuid"].as_str().expect("schematic addition uuid");
+                let parsed = uuid::Uuid::parse_str(uuid).expect("valid schematic addition uuid");
+                assert!(!parsed.is_nil(), "nil schematic addition uuid");
+                assert!(seen.insert(parsed), "duplicate schematic addition uuid {uuid}");
+                record["uuid"] = json!("<uuid>");
+            }
+        }
+    }
+    normalized
+}
+
 /// Core proof test: one unlocked footprint, a 2 x 3 array at 5.08 mm x 2.54 mm from a chosen
 /// anchor, adds 5 footprints at exact 1 nm positions, each with a new stable identity and its own
 /// schematic counterpart; dry_run matches apply without editing; one undo removes all five;
@@ -72,9 +92,9 @@ fn proof_grid_2x3_exact_positions_identities_counterparts_undo_and_save_reopen()
     assert_eq!(s.project().unwrap().components.len(), 1);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_docs);
 
-    // Apply matches preview identically and adds 5 footprints in one undo step.
+    // Apply matches preview identically (apart from fresh schematic UUIDs) and adds 5 footprints in one undo step.
     let applied = run(&mut s, PLACE_FOOTPRINT_ARRAY, params).unwrap();
-    assert_eq!(applied["placement"], preview["placement"]);
+    assert_eq!(without_addition_uuids(&applied["placement"]), without_addition_uuids(&preview["placement"]));
     assert_eq!(applied["courtyard_overlaps"], preview["courtyard_overlaps"]);
     assert!(s.revision() > before_rev);
     assert_eq!(applied["placement"]["added_count"], json!(5));
@@ -225,12 +245,12 @@ fn grid_anchors_and_multi_footprint_wired_selection() {
     assert_eq!(s.revision(), revision);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
     let reply = run(&mut s, PLACE_FOOTPRINT_ARRAY, params).unwrap();
-    assert_eq!(preview["placement"], reply["placement"]);
+    assert_eq!(without_addition_uuids(&preview["placement"]), without_addition_uuids(&reply["placement"]));
     let project = s.project().unwrap();
     let schematic = project.inspect_schematic();
     assert_eq!(project.symbols().len(), 4);
     assert_eq!(
-        preview["placement"]["schematic_additions"],
+        reply["placement"]["schematic_additions"],
         json!([{
             "sheet": project.sheet_id,
             "symbols": &schematic["symbols"].as_array().unwrap()[2..],
@@ -575,7 +595,7 @@ fn accepted_board_baseline_and_execute_without_inspection() {
     assert_eq!(dry["placement"]["added_count"], json!(3));
 
     let applied = s.execute_without_inspection(PLACE_FOOTPRINT_ARRAY, &params).unwrap();
-    assert_eq!(applied["placement"], dry["placement"]);
+    assert_eq!(without_addition_uuids(&applied["placement"]), without_addition_uuids(&dry["placement"]));
     assert_eq!(s.project().unwrap().board.footprints.len(), 4);
 
     // Accepted baseline stays cleanly in sync (no pending PCB update).

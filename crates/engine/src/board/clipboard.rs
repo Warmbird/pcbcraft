@@ -1166,6 +1166,9 @@ impl BoardFragment {
 
         if let Some(accepted) = destination.board.baseline.as_ref() {
             next.reconcile_nets(Some(destination))?;
+            // The source capture encodes the candidate, so its new schematic objects
+            // need their UUIDs first; publication keeps these same IDs.
+            next.assign_object_ids(Some(destination))?;
             let source = super::update::capture_source(&next)?;
             let proposed = super::update::Baseline::proposed(&next, &super::update::Baseline::current_choices(&next), source).map_err(invalid)?;
             next = super::update::apply_candidate(&next, accepted, &proposed).map_err(invalid)?.0;

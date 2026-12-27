@@ -2272,11 +2272,13 @@ fn adoption_review_virtualizes_large_candidate_and_change_lists() {
         next_id += 2;
         let mut comp = template_component.clone();
         comp["id"] = json!(comp_id);
+        comp["uuid"] = json!(format!("00000000-0000-4000-8000-{comp_id:012x}"));
         comp["reference_number"] = json!(ordinal);
         comp["reference"] = json!(format!("{prefix}{ordinal}"));
         components.push(comp);
         let mut sym = template_symbol.clone();
         sym["id"] = json!(sym_id);
+        sym["uuid"] = json!(format!("00000000-0000-4000-8000-{sym_id:012x}"));
         sym["component"] = json!(comp_id);
         sym["x_nm"] = json!(((ordinal % 64) as i64) * 10_000_000);
         sym["y_nm"] = json!(((ordinal / 64) as i64) * 10_000_000);

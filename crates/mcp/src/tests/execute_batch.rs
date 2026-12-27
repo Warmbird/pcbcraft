@@ -846,7 +846,42 @@ fn batch_timing_is_byte_identical_records_phases_and_steps_and_parses_legacy_rec
     let mut timed = Vec::new();
     Server::new(Box::new(Headless::with_project(project))).with_timing(sink).serve(Cursor::new(&input), &mut timed).unwrap();
 
-    assert_eq!(timed, untimed, "enabling timing must not alter any byte of batch output");
+    // Line 2 (id 3, step 0 `schematic.inspect_sheet`) reports the newly placed resistor's fresh
+    // symbol UUID. Validate it is canonical and non-nil, verify it appears nowhere else, and
+    // compare every other byte across all five JSON-RPC replies identically.
+    let normalize_placed_symbol_uuid = |output: &[u8]| -> String {
+        let text = std::str::from_utf8(output).unwrap();
+        assert!(text.ends_with('\n'));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), transcript.len());
+        let reply: Value = serde_json::from_str(lines[2]).unwrap();
+        let uuid = reply["result"]["structuredContent"]["error"]["details"]["steps"][0]["result"]["items"][0]["symbol"]["uuid"].as_str().unwrap();
+        assert_eq!(uuid.len(), 36, "invalid symbol uuid: {uuid}");
+        for (index, byte) in uuid.bytes().enumerate() {
+            if [8, 13, 18, 23].contains(&index) {
+                assert_eq!(byte, b'-', "non-canonical symbol uuid: {uuid}");
+            } else {
+                assert!(byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte), "non-canonical symbol uuid: {uuid}");
+            }
+        }
+        assert_ne!(uuid, "00000000-0000-0000-0000-000000000000");
+        let mut normalized = String::with_capacity(text.len());
+        for (index, &line) in lines.iter().enumerate() {
+            if index == 2 {
+                normalized.push_str(&line.replace(uuid, "00000000-0000-4000-8000-000000000001"));
+            } else {
+                assert!(!line.contains(uuid), "unexpected allocated symbol UUID in line {index}");
+                normalized.push_str(line);
+            }
+            normalized.push('\n');
+        }
+        normalized
+    };
+    assert_eq!(
+        normalize_placed_symbol_uuid(&timed),
+        normalize_placed_symbol_uuid(&untimed),
+        "enabling timing must not alter any byte of batch output apart from allocated object UUIDs"
+    );
 
     let records = captured.lock().unwrap().clone();
     assert_eq!(records.len(), transcript.len());

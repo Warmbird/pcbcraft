@@ -378,6 +378,8 @@ fn prepared_adoption_handles_max_selection_in_a_large_project() {
     }
     project.components = Arc::new(components);
     project.sheet_mut().symbols = Arc::new(placements);
+    project.object_ids = Default::default();
+    project.initialize_object_ids().unwrap();
     session.open_snapshot(Arc::new(project));
     let state = AdoptionState::capture(&session);
     let ids: Vec<_> = state.project.components().take(selected).map(|c| c.id()).collect();
@@ -1497,6 +1499,8 @@ fn append_filler_symbols(project: &mut Project, template: &crate::SymbolDefiniti
     project.units = Arc::new(units);
     project.numeric_id_high_water = Some(next_id);
     project.named_graph = Arc::default();
+    project.object_ids = Default::default();
+    project.initialize_object_ids().unwrap();
 }
 
 /// Preview and Apply both enforce the 4,096-document native save cap, while full adoption
