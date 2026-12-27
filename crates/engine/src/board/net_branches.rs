@@ -2,6 +2,9 @@
 
 mod commands;
 mod membership;
+pub mod resolve;
+#[cfg(test)]
+mod resolve_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -12,6 +15,10 @@ use crate::{
     nets::intent::{ExactDecimal, named_rows},
 };
 pub(crate) use commands::{COMMANDS, field_schema, plan, validate_field};
+pub use resolve::{
+    BranchCandidate, BranchConflict, BranchHealth, BranchQueryResult, BranchResolution, BranchWarning, CandidateStatus, LayerWidthDerivation,
+    LayerWidthResolution, SelectedSource, ViaCountDerivation, ViaResolution,
+};
 use serde::{Deserialize, Serialize, de};
 use uuid::Uuid;
 
@@ -61,33 +68,33 @@ impl<'de> Deserialize<'de> for Origin {
 #[serde(deny_unknown_fields)]
 pub(crate) struct NetBranch {
     pub(crate) id: Uuid,
-    revision: u32,
-    name: String,
-    net: Uuid,
+    pub(crate) revision: u32,
+    pub(crate) name: String,
+    pub(crate) net: Uuid,
     #[serde(default, skip_serializing_if = "zero")]
-    net_splits_seen: u32,
+    pub(super) net_splits_seen: u32,
     #[serde(deserialize_with = "named_rows")]
-    pads: Vec<PadRef>,
+    pub(crate) pads: Vec<PadRef>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    preferred_width_nm: Option<i64>,
+    pub(super) preferred_width_nm: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    min_width_nm: Option<i64>,
+    pub(super) min_width_nm: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    max_width_nm: Option<i64>,
+    pub(super) max_width_nm: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    preferred_via_diameter_nm: Option<i64>,
+    pub(super) preferred_via_diameter_nm: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    preferred_via_drill_nm: Option<i64>,
+    pub(super) preferred_via_drill_nm: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    min_via_diameter_nm: Option<i64>,
+    pub(super) min_via_diameter_nm: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    min_via_drill_nm: Option<i64>,
+    pub(super) min_via_drill_nm: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    min_via_count: Option<u16>,
+    pub(super) min_via_count: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    current_a: Option<ExactDecimal>,
+    pub(super) current_a: Option<ExactDecimal>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    temp_rise_k: Option<ExactDecimal>,
+    pub(super) temp_rise_k: Option<ExactDecimal>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]

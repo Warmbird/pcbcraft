@@ -27,13 +27,30 @@ pub struct Contributor {
     pub revision: u32,
     pub kind: Property,
     pub value_nm: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<Level>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// Winning branch-level sizing contribution when a Net Branch supplies or tightens the result.
+#[derive(Debug, Serialize)]
+pub struct BranchRuleWinner {
+    pub branch_id: Uuid,
+    pub revision: u32,
+    pub name: String,
+    pub kind: Property,
+    pub value_nm: i64,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layer: Option<Uuid>,
 }
 
 /// Incompatible dimensions or equally ranked preferences that disagree.
 #[derive(Debug, Serialize)]
 pub struct Conflict {
     pub properties: Vec<Property>,
-    pub message: &'static str,
+    pub message: String,
 }
 
 /// One requested dimension and the sources of its value or conflicts.
@@ -42,8 +59,12 @@ pub struct Resolution<'a> {
     pub level: Option<Level>,
     /// Representative of the tightest bound or agreed preference; absent if unresolved.
     pub winner: Option<&'a Rule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_winner: Option<BranchRuleWinner>,
     pub contributors: Vec<Contributor>,
     pub conflicts: Vec<Conflict>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warnings: Option<Vec<crate::board::net_branches::BranchWarning>>,
 }
 
 /// Keep the tightest bound, or require agreement for preferences. Rules arrive in UUID
@@ -105,6 +126,140 @@ impl Project {
         }
         Ok(resolve_groups(&groups, kind))
     }
+
+    /// Resolve one rule dimension incorporating a board-owned Net Branch at `Level::Branch`
+    /// along the unified ladder `Project < Board < Class < Net < Branch`.
+    /// Clearances stay net-scoped and `needs_review` branches are excluded with warnings.
+    pub fn resolve_design_rule_with_branch(
+        &self,
+        board: Uuid,
+        net: Option<Uuid>,
+        branch_id: Uuid,
+        layer: Option<Uuid>,
+        kind: Property,
+        mode: Mode,
+    ) -> Result<Resolution<'_>, CommandError> {
+        use crate::board::net_branches::{BranchHealth, resolve::resolve_branch_with_mode};
+
+        super::validate_kind(kind).map_err(CommandError::InvalidParams)?;
+        let view = self
+            .boards()
+            .find(|view| view.target.board == board)
+            .ok_or_else(|| CommandError::NotFound(format!("Unknown board {board}.")))?;
+        if let Some(layer_id) = layer {
+            let is_copper = view
+                .layers()
+                .into_iter()
+                .any(|record| record.purpose == crate::board::setup::LayerPurpose::Copper && record.id == layer_id);
+            if !is_copper {
+                return Err(CommandError::InvalidParams("Resolve layer must be a copper layer of the addressed board.".into()));
+            }
+        }
+        let rows = &self.board.net_branches;
+        let idx = rows
+            .binary_search_by_key(&branch_id, |row| row.id)
+            .map_err(|_| CommandError::NotFound(format!("Unknown net branch {branch_id}.")))?;
+        let branch = &rows[idx];
+        if let Some(req_net) = net {
+            if req_net != branch.net {
+                return Err(CommandError::InvalidParams("Requested net does not match the addressed net branch.".into()));
+            }
+        }
+        let registry_net = self
+            .net_registry
+            .canonical_record(branch.net)
+            .filter(|r| matches!(r.state, crate::nets::State::Active {}))
+            .map(|_| branch.net);
+        let mut base = self.resolve_design_rule(board, registry_net, kind, mode)?;
+        let branch_res = resolve_branch_with_mode(view, branch, layer, mode);
+
+        // Clearances remain strictly net-scoped; branches never override clearances.
+        if matches!(kind, Property::ClearanceNm | Property::EdgeClearanceNm) {
+            if !branch_res.warnings.is_empty() {
+                base.warnings = Some(branch_res.warnings);
+            }
+            return Ok(base);
+        }
+
+        // Exclude needs_review branches from automatic selection and return warnings with reasons.
+        if branch_res.health == BranchHealth::NeedsReview {
+            base.warnings = Some(branch_res.warnings);
+            return Ok(base);
+        }
+
+        let target_layer = layer.and_then(|id| branch_res.layers.iter().find(|row| row.layer == id)).or_else(|| {
+            branch_res
+                .layers
+                .iter()
+                .max_by_key(|row| (row.min_width_nm, row.preferred_width_nm.unwrap_or(0)))
+        });
+
+        let branch_prov = match kind {
+            Property::MinTrackWidthNm => target_layer.map(|row| (row.min_provenance.clone(), Some(row.layer))),
+            Property::PreferredTrackWidthNm => target_layer.and_then(|row| row.preferred_provenance.clone().map(|p| (p, Some(row.layer)))),
+            Property::MinViaDiameterNm => Some((branch_res.via.min_diameter_provenance.clone(), None)),
+            Property::MaxViaDiameterNm => Some((branch_res.via.max_diameter_provenance.clone(), None)),
+            Property::MinViaDrillNm => Some((branch_res.via.min_drill_provenance.clone(), None)),
+            Property::MaxViaDrillNm => Some((branch_res.via.max_drill_provenance.clone(), None)),
+            Property::MinAnnularRingNm => Some((branch_res.via.min_annular_ring_provenance.clone(), None)),
+            Property::PreferredViaDiameterNm => branch_res.via.preferred_diameter_provenance.clone().map(|p| (p, None)),
+            Property::PreferredViaDrillNm => branch_res.via.preferred_drill_provenance.clone().map(|p| (p, None)),
+            _ => None,
+        };
+
+        let kind_name = kind.as_str();
+        let relevant_conflicts: Vec<_> = branch_res
+            .conflicts
+            .iter()
+            .filter(|c| c.properties.iter().any(|p| p == kind_name) && (layer.is_none() || c.layer.is_none() || c.layer == layer))
+            .collect();
+
+        if !relevant_conflicts.is_empty() {
+            base.winner = None;
+            base.branch_winner = None;
+            base.level = Some(Level::Branch);
+            for c in relevant_conflicts {
+                let props: Vec<Property> = c
+                    .properties
+                    .iter()
+                    .filter_map(|name| Property::ALL.into_iter().find(|p| p.as_str() == name))
+                    .collect();
+                base.conflicts.push(Conflict { properties: props, message: c.message.clone() });
+            }
+            if !branch_res.warnings.is_empty() {
+                base.warnings = Some(branch_res.warnings);
+            }
+            return Ok(base);
+        }
+
+        if let Some((prov, eff_layer)) = branch_prov {
+            if prov.level == Level::Branch {
+                base.level = Some(Level::Branch);
+                base.winner = None;
+                base.branch_winner = Some(BranchRuleWinner {
+                    branch_id: branch.id,
+                    revision: branch.revision,
+                    name: branch.name.clone(),
+                    kind,
+                    value_nm: prov.value_nm,
+                    source: prov.source.clone(),
+                    layer: eff_layer,
+                });
+                base.contributors.push(Contributor {
+                    id: branch.id,
+                    revision: branch.revision,
+                    kind,
+                    value_nm: prov.value_nm,
+                    level: Some(Level::Branch),
+                    source: Some(prov.source),
+                });
+            }
+        }
+        if !branch_res.warnings.is_empty() {
+            base.warnings = Some(branch_res.warnings);
+        }
+        Ok(base)
+    }
 }
 
 /// Check the same dimensional relationships as net classes, but only report conflicts
@@ -117,7 +272,7 @@ fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<&'a Rule>>, kind: Property
     let mut conflicts = Vec::new();
     let mut sources = BTreeSet::from([kind]);
     if winner.is_none() {
-        conflicts.push(Conflict { properties: vec![kind], message: "Equally ranked preferences disagree." });
+        conflicts.push(Conflict { properties: vec![kind], message: "Equally ranked preferences disagree.".into() });
     } else {
         let values = groups.iter().filter_map(|(&property, rules)| combine(rules).map(|rule| (property, rule.value_nm))).collect();
         for (properties, message) in crate::net_classes::relationships(&values) {
@@ -126,7 +281,7 @@ fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<&'a Rule>>, kind: Property
                     winner = None;
                 }
                 sources.extend(properties.iter().copied());
-                conflicts.push(Conflict { properties, message });
+                conflicts.push(Conflict { properties, message: message.into() });
             }
         }
     }
@@ -134,14 +289,16 @@ fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<&'a Rule>>, kind: Property
         .iter()
         .filter_map(|property| groups.get(property))
         .flatten()
-        .map(|rule| Contributor { id: rule.id, revision: rule.revision, kind: rule.kind, value_nm: rule.value_nm })
+        .map(|rule| Contributor { id: rule.id, revision: rule.revision, kind: rule.kind, value_nm: rule.value_nm, level: None, source: None })
         .collect();
-    Resolution { level: Some(requested[0].scope.level()), winner, contributors, conflicts }
+    Resolution { level: Some(requested[0].scope.level()), winner, branch_winner: None, contributors, conflicts, warnings: None }
 }
 
 pub(crate) struct Query {
     pub(super) board: Uuid,
     pub(super) net: Option<Uuid>,
+    pub(super) branch: Option<Uuid>,
+    pub(super) layer: Option<Uuid>,
     pub(super) kind: Property,
     pub(super) mode: Mode,
 }
@@ -153,17 +310,21 @@ pub(crate) fn parse_query(value: &Value) -> Result<Query, String> {
         board: Uuid,
         #[serde(default, deserialize_with = "crate::persistence::present")]
         net: Option<Uuid>,
+        #[serde(default, deserialize_with = "crate::persistence::present")]
+        branch: Option<Uuid>,
+        #[serde(default, deserialize_with = "crate::persistence::present")]
+        layer: Option<Uuid>,
         #[serde(deserialize_with = "super::rule_kind")]
         kind: Property,
         mode: String,
     }
-    let Raw { board, net, kind, mode } = super::object(value).map_err(|error| error.to_string())?;
+    let Raw { board, net, branch, layer, kind, mode } = super::object(value).map_err(|error| error.to_string())?;
     let mode = match mode.as_str() {
         "live" => Mode::Live,
         "full" => Mode::Full,
         _ => return Err("Expected live or full.".into()),
     };
-    Ok(Query { board, net, kind, mode })
+    Ok(Query { board, net, branch, layer, kind, mode })
 }
 
 pub(crate) fn query_schema() -> Value {
@@ -171,6 +332,7 @@ pub(crate) fn query_schema() -> Value {
     let kind = super::draft_schema()["properties"]["kind"].take();
     json!({"type":"object","additionalProperties":false,"required":["board","kind","mode"],"properties":{
         "board":{"type":"string","format":"uuid"},"net":{"type":"string","format":"uuid"},
+        "branch":{"type":"string","format":"uuid"},"layer":{"type":"string","format":"uuid"},
         "kind":kind,"mode":{"type":"string","enum":["live","full"]}
     }})
 }

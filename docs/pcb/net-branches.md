@@ -6,9 +6,10 @@ can stay outside the branch. To describe a separate sense connection, make a
 second branch from C1.1 to R14.1. Sharing C1.1 is allowed. This does not split
 +24V, create a jumper or net tie, or label particular tracks or vias.
 
-These commands record intent only. They do not select routes, enforce a width,
-check current capacity, change connectivity or affect schematic synchronization,
-ERC, DRC, netlists, BOM, pours or ratsnest. There is no branch form yet.
+These commands record and resolve sizing intent from a board snapshot without
+changing electrical connectivity or storing branch IDs on tracks or vias.
+Branches never override net-scoped clearances and do not change ERC, DRC,
+netlists, BOM, pours or ratsnest. There is no branch UI yet.
 
 ## Find the pads and preview an edit
 
@@ -72,7 +73,10 @@ fields rather than writing `null`.
 
 `net_branches.inspect` is read-only. Its `net_branches` rows include `net_name`,
 `health`, `review_reasons` and the live `reference`, `pin_name` and `actual_net`
-for each address (null if unavailable). Moving, rotating, flipping or renaming
+for each address (null if unavailable). Pass `resolve: true` to include each
+branch's snapshot `resolution` (per-layer effective widths, IPC-2221A
+derivations, via bounds, conservative parallel via count, provenance, conflicts
+and warnings). Moving, rotating, flipping or renaming
 a footprint does not change its ID. Update PCB does not repair or delete a
 branch. Look for `needs_review` and check **all** reasons: `NetInactive`,
 `NetSplit` (even if the UUID survived), `PadMissing`, `PadUnassigned` or
@@ -93,10 +97,53 @@ For multiple nets use `net_branches.apply`, with the same envelope and an
 `operations` array of 1–256 objects in order. Each has `op` (`create`, `update`
 or `remove`) plus that command's fields, without the envelope. The reply lists
 `operations` with zero-based `index`, `op`, `id`, branch `revision` and the
-canonical `net_branch` (the former record for removal). A refusal such as
+canonical `net_branch` (the former record for removal). When `dry_run: true`,
+each non-removed operation preview also includes `resolution` evaluated against
+the candidate snapshot. A refusal such as
 `details.reason: "pad_wrong_net"` identifies the failing operation in
 `details.index`. A stale revision, refusal or dry run publishes nothing; a
 successful change is one project revision and one Undo step. All five commands
 also work as [headless batch steps](../automation/headless-mcp.md#ordered-batches).
+
+## Resolving branch widths and via requirements
+
+Branch sizing resolves purely from a board snapshot along one specificity
+ladder: `Project < Board < NetClass < Net < Branch`.
+
+- **Hard limits only tighten.** Effective minimums take the greatest applicable
+  floor across fabrication bounds, board rules, net classes, design rules,
+  branch minimums and IPC-2221A derived minimums; effective maximums take the
+  least applicable ceiling. Infeasible intervals (`min > max`), annular-ring
+  violations and incompatible preferences are reported explicitly in
+  `conflicts`.
+- **Preferences.** A legal branch preference overrides inherited preferences.
+  When a branch sets `current_a` or `min_width_nm` without `preferred_width_nm`,
+  the resolver chooses `max(inherited_preferred, effective_layer_minimum)`,
+  subject to the effective ceiling.
+- **Clearances remain net-scoped.** Branches never override clearances,
+  including voltage, insulation, class pairs, local areas or keepouts.
+- **IPC-2221A derivation.** When `current_a` is set, minimum width per copper
+  layer inverts IPC-2221A Figure 6-4 (`I = k * temp_rise_k^0.44 * area_mil2^0.725`,
+  `k = 0.048` outer, `k = 0.024` inner) using finished copper thickness first,
+  else stated base foil thickness (`base_copper.thickness_nm`), rounded up to
+  integer nanometres without rounding below the requirement. Missing
+  `temp_rise_k` or unknown copper thickness reports `incomplete_intent` instead
+  of assuming 10 K or unknown copper. Conservative parallel via count uses
+  `ceil(current_a / pessimistic_barrel_capacity_a)` at 20 um barrel plating
+  wall and takes the greater of that derived count and explicit `min_via_count`.
+- **Stale exclusions and fast path.** Membership and split history are
+  rechecked before applying any branch; `needs_review` branches are excluded
+  from automatic choices with warnings and reasons. Boards without branches
+  take the existing fast path (`fast_path: true`).
+- **Contact-aware queries (`pcb.route_rules`).** Query by `at` (point),
+  `pad` (`{footprint, pad}`), `copper` (track, arc or via UUID), or `branch`
+  (branch UUID), with optional `layer`. At a shared pad, active candidates
+  order by descending effective preferred width, descending minimum width,
+  ascending name, then ascending UUID. For `copper`, work stays bounded to the
+  contacted net and connected component: unfinished compatible branches
+  (members both on and off the component, with a track at least the candidate
+  minimum width, or a via) outrank completed compatible branches; a track below
+  every candidate minimum stays at Net Default while keeping offered candidates
+  for deliberate promotion.
 
 See [native storage and compatibility](../formats/native-project-storage.md#net-branches).

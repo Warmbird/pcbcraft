@@ -1235,6 +1235,7 @@ export interface CommandSignatures {
     "board"?: string;
     "include_uncovered_pads"?: boolean;
     "net"?: string;
+    "resolve"?: boolean;
   }): unknown;
   "net_branches.remove"(options: {
     "board"?: string;
@@ -4796,14 +4797,40 @@ export interface CommandSignatures {
     };
     "width_nm": number;
   }): unknown;
-  "pcb.route_rules"(options: {
-    "at": {
+  "pcb.route_rules"(options: ({
+    "at"?: {
       "x_nm": number;
       "y_nm": number;
     };
     "board"?: string;
+    "branch"?: string;
+    "copper"?: string;
     "layer"?: string;
-  }): unknown;
+    "pad"?: {
+      "footprint": string;
+      "pad": string;
+    };
+  } & ({
+    "at": unknown;
+    "branch"?: never;
+    "copper"?: never;
+    "pad"?: never;
+  } | {
+    "at"?: never;
+    "branch"?: never;
+    "copper"?: never;
+    "pad": unknown;
+  } | {
+    "at"?: never;
+    "branch"?: never;
+    "copper": unknown;
+    "pad"?: never;
+  } | {
+    "at"?: never;
+    "branch": unknown;
+    "copper"?: never;
+    "pad"?: never;
+  }))): unknown;
   "pcb.set_arc_tracks"(options: {
     "arcs": Array<{
       "center": {
@@ -5923,7 +5950,9 @@ export interface CommandSignatures {
   "rules.inspect"(options: {
     "resolve"?: {
       "board": string;
+      "branch"?: string;
       "kind": ("clearance_nm" | "min_track_width_nm" | "edge_clearance_nm" | "min_annular_ring_nm" | "min_via_diameter_nm" | "max_via_diameter_nm" | "min_via_drill_nm" | "max_via_drill_nm" | "preferred_track_width_nm" | "preferred_via_diameter_nm" | "preferred_via_drill_nm");
+      "layer"?: string;
       "mode": ("live" | "full");
       "net"?: string;
     };

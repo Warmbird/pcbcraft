@@ -2836,6 +2836,14 @@ impl Command {
             schema["if"] = review_comments::add_needs_at();
             schema["then"] = json!({"required": ["at"]});
         }
+        if self.id == board::class_rules::ROUTE_RULES {
+            schema["oneOf"] = json!([
+                {"required":["at"]},
+                {"required":["pad"]},
+                {"required":["copper"]},
+                {"required":["branch"]}
+            ]);
+        }
         if self.id == STRAIGHTEN_TRACKS {
             schema["oneOf"] = json!([{"required": ["tracks"]}, {"required": ["target"]}]);
         }
@@ -6837,10 +6845,13 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::class_rules::ROUTE_RULES,
         title: "Inspect Routing Rules",
-        summary: "Inspect scoped net-class routing defaults, hard limits, origins and conflicts at a current copper contact.",
+        summary: "Inspect routing defaults, limits, branches and conflicts. Query by point, pad, copper UUID or branch UUID.",
         params: &[
             BOARD,
-            Param { name: "at", required: true, summary: "Current copper contact point in integer nanometres", kind: ParamKind::Point },
+            Param { name: "at", required: false, summary: "Current copper contact point in integer nanometres", kind: ParamKind::Point },
+            Param { name: "pad", required: false, summary: "Placed footprint and pad address on the board", kind: ParamKind::PadAddress },
+            Param { name: "copper", required: false, summary: "Routed track, arc track or via UUID on the board", kind: ParamKind::ClassId },
+            Param { name: "branch", required: false, summary: "Net branch UUID on the board", kind: ParamKind::ClassId },
             Param { name: "layer", required: false, summary: "Copper layer UUID; omit for a through-via contact", kind: ParamKind::DrawingId },
         ],
     },

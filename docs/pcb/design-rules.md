@@ -81,8 +81,12 @@ the scope; the rule does not silently transfer to its successors.
 Use `live` or `full` to choose the enable flag. The board must exist. If you
 supply a net it must be active; the lookup reads its current class bindings.
 Omit `net` for an object without a persistent net: only project and board
-rules can match. Of the enabled matches of the requested kind, the highest
-level wins: net beats class, class beats board, and board beats project.
+rules can match. Optionally pass `branch` (a board-owned [Net Branch](net-branches.md)
+UUID) and `layer` (copper layer UUID) to evaluate the full ladder
+`project < board < class < net < branch`. Clearances stay net-scoped and
+`needs_review` branches are excluded with warnings. Of the enabled matches of the requested kind, the highest
+level wins: branch beats net (for branch-sized dimensions without weakening
+hard limits), net beats class, class beats board, and board beats project.
 The most specific term determines the level, regardless of list length or
 additional terms. Within a level, the highest priority wins. For each kind,
 combine the rules tied at that level and priority:

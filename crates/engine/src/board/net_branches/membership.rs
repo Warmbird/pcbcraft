@@ -72,7 +72,7 @@ impl Membership {
     }
 
     /// Distinguish a vanished pad, a pad with no assignment and an assignment to a different net.
-    fn check(&self, address: PadRef, net: Uuid) -> Result<(), Refusal> {
+    pub(super) fn check(&self, address: PadRef, net: Uuid) -> Result<(), Refusal> {
         let pad = self.pads.get(&address).ok_or(Refusal::PadMissing)?;
         if !pad.assigned {
             return Err(Refusal::PadUnassigned);
@@ -81,6 +81,40 @@ impl Membership {
             return Err(Refusal::PadWrongNet);
         }
         Ok(())
+    }
+
+    /// Persistent net UUID currently assigned to `address`, if any.
+    pub(super) fn pad_net(&self, address: PadRef) -> Option<Uuid> {
+        self.pads.get(&address).and_then(|live| live.actual)
+    }
+
+    /// Whether `address` exists on the current board snapshot.
+    pub(super) fn pad_exists(&self, address: PadRef) -> bool {
+        self.pads.contains_key(&address)
+    }
+
+    /// Current review reasons for one stored branch without building JSON pad descriptions.
+    pub(super) fn review_reasons(&self, project: &Project, row: &NetBranch) -> Vec<Value> {
+        let mut reasons = Vec::new();
+        if self.status(project, row.net).is_err() {
+            reasons.push(json!({"kind":"NetInactive"}));
+        }
+        let splits = self.splits.get(&row.net).copied().unwrap_or_default();
+        if row.net_splits_seen != splits {
+            reasons.push(json!({"kind":"NetSplit","net_splits":splits}));
+        }
+        for &pad in &row.pads {
+            if let Err(error) = self.check(pad, row.net) {
+                let kind = match error {
+                    Refusal::PadMissing => "PadMissing",
+                    Refusal::PadUnassigned => "PadUnassigned",
+                    _ => "PadNetChanged",
+                };
+                let actual_net = self.pads.get(&pad).and_then(|live| live.actual);
+                reasons.push(json!({"kind":kind,"pad":pad,"actual_net":actual_net}));
+            }
+        }
+        reasons
     }
 
     /// Only an explicit create/update may confirm the current lineage, after checking all pads.
@@ -115,35 +149,17 @@ impl Membership {
     }
 
     /// Report independent net and pad failures together, in canonical pad order.
-    fn inspect(&self, project: &Project, row: &NetBranch) -> Value {
+    fn inspect(&self, view: BoardView<'_>, row: &NetBranch, include_resolution: bool) -> Value {
+        let project = view.project();
         let mut result = json!(row);
         result["net_name"] = json!(self.names.get(&row.net));
-        let mut reasons = Vec::new();
-        if self.status(project, row.net).is_err() {
-            reasons.push(json!({"kind":"NetInactive"}));
-        }
-        let splits = self.splits.get(&row.net).copied().unwrap_or_default();
-        if row.net_splits_seen != splits {
-            reasons.push(json!({"kind":"NetSplit","net_splits":splits}));
-        }
-        result["pads"] = row
-            .pads
-            .iter()
-            .map(|&pad| {
-                let info = self.describe(project, pad);
-                if let Err(error) = self.check(pad, row.net) {
-                    let kind = match error {
-                        Refusal::PadMissing => "PadMissing",
-                        Refusal::PadUnassigned => "PadUnassigned",
-                        _ => "PadNetChanged",
-                    };
-                    reasons.push(json!({"kind":kind,"pad":pad,"actual_net":info["actual_net"]}));
-                }
-                info
-            })
-            .collect();
+        let reasons = self.review_reasons(project, row);
+        result["pads"] = row.pads.iter().map(|&pad| self.describe(project, pad)).collect();
         result["health"] = json!(if reasons.is_empty() { "active" } else { "needs_review" });
         result["review_reasons"] = json!(reasons);
+        if include_resolution {
+            result["resolution"] = json!(super::resolve::resolve_branch_with_reasons(view, row, reasons, None));
+        }
         result
     }
 }
@@ -155,13 +171,14 @@ impl Session {
         let target = project.resolve_board(params["board"].as_str())?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let filter = params["net"].as_str().and_then(|text| Uuid::parse_str(text).ok());
+        let include_resolution = params["resolve"] == true;
         let membership = Membership::new(view);
         let rows = project.board.net_branches.iter().filter(|row| filter.is_none_or(|net| net == row.net));
         let mut covered = BTreeSet::new();
         let branches: Vec<_> = rows
             .map(|row| {
                 covered.extend(row.pads.iter().map(|&pad| (row.net, pad)));
-                membership.inspect(project, row)
+                membership.inspect(view, row, include_resolution)
             })
             .collect();
         let mut reply = json!({"revision":self.revision(),"board":target.board});

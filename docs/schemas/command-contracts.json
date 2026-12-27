@@ -3653,6 +3653,9 @@
           "net": {
             "format": "uuid",
             "type": "string"
+          },
+          "resolve": {
+            "type": "boolean"
           }
         },
         "required": [],
@@ -28725,6 +28728,28 @@
     "pcb.route_rules": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "at"
+            ]
+          },
+          {
+            "required": [
+              "pad"
+            ]
+          },
+          {
+            "required": [
+              "copper"
+            ]
+          },
+          {
+            "required": [
+              "branch"
+            ]
+          }
+        ],
         "properties": {
           "at": {
             "additionalProperties": false,
@@ -28750,14 +28775,38 @@
             "format": "uuid",
             "type": "string"
           },
+          "branch": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "copper": {
+            "format": "uuid",
+            "type": "string"
+          },
           "layer": {
             "format": "uuid",
             "type": "string"
+          },
+          "pad": {
+            "additionalProperties": false,
+            "properties": {
+              "footprint": {
+                "pattern": "^footprint-[1-9][0-9]*$",
+                "type": "string"
+              },
+              "pad": {
+                "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "footprint",
+              "pad"
+            ],
+            "type": "object"
           }
         },
-        "required": [
-          "at"
-        ],
+        "required": [],
         "type": "object"
       }
     },
@@ -35084,6 +35133,10 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "branch": {
+                "format": "uuid",
+                "type": "string"
+              },
               "kind": {
                 "enum": [
                   "clearance_nm",
@@ -35098,6 +35151,10 @@
                   "preferred_via_diameter_nm",
                   "preferred_via_drill_nm"
                 ],
+                "type": "string"
+              },
+              "layer": {
+                "format": "uuid",
                 "type": "string"
               },
               "mode": {

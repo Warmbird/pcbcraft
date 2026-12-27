@@ -100,6 +100,12 @@ pub(crate) const COMMANDS: [Command; 5] = [
                 kind: ParamKind::Flag,
                 summary: "Also list pads on persistent nets outside their branches",
             },
+            Param {
+                name: "resolve",
+                required: false,
+                kind: ParamKind::Flag,
+                summary: "Also compute effective per-layer widths, via sizes, derivations and conflicts",
+            },
         ],
     },
     Command {
@@ -219,6 +225,7 @@ pub(crate) fn plan(project: &Project, target: BoardTarget, command: &str, params
     let live = Membership::new(view);
     let mut rows = (*project.board.net_branches).clone();
     let mut previews = Vec::new();
+    let mut resolved_rows: Vec<(usize, Option<NetBranch>)> = Vec::new();
     let operations = if command == APPLY {
         params["operations"].as_array().ok_or_else(|| CommandError::InvalidParams("Expected operations".into()))?.as_slice()
     } else {
@@ -243,7 +250,24 @@ pub(crate) fn plan(project: &Project, target: BoardTarget, command: &str, params
         let fresh = (op == "create").then(crate::fresh_id).transpose()?;
         let branch =
             edit(view, &live, &mut rows, op, fields, fresh).map_err(|reason| CommandError::BranchRefused { index, reason: reason.code() })?;
+        resolved_rows.push((index, (op != "remove").then(|| branch.clone())));
         previews.push(json!({"index":index,"op":op,"id":branch.id,"revision":branch.revision,"net_branch":branch}));
+    }
+    let candidate = (rows != *project.board.net_branches).then(|| {
+        let mut next = project.clone();
+        Arc::make_mut(&mut next.board).net_branches = Arc::new(rows);
+        next
+    });
+    if command == APPLY && params["dry_run"] == true {
+        let preview_project = candidate.as_ref().unwrap_or(project);
+        if let Some(preview_view) = preview_project.board_view(target) {
+            for (index, branch) in resolved_rows {
+                if let Some(branch) = branch {
+                    let resolution = super::resolve::resolve_branch_with_reasons(preview_view, &branch, Vec::new(), None);
+                    previews[index]["resolution"] = json!(resolution);
+                }
+            }
+        }
     }
     let result = if command == APPLY {
         Value::Object(Map::from_iter([("operations".into(), Value::Array(previews))]))
@@ -251,10 +275,5 @@ pub(crate) fn plan(project: &Project, target: BoardTarget, command: &str, params
         let preview = &previews[0];
         json!({"id":preview["id"],"branch_revision":preview["revision"],"net_branch":preview["net_branch"]})
     };
-    let candidate = (rows != *project.board.net_branches).then(|| {
-        let mut next = project.clone();
-        Arc::make_mut(&mut next.board).net_branches = Arc::new(rows);
-        next
-    });
     Ok((candidate, result))
 }

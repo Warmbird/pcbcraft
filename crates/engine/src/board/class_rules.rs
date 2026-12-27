@@ -368,23 +368,119 @@ impl BoardView<'_> {
     }
 }
 
+/// Resolve the net-class `Applied` policy for a single persistent net, if it has class bindings.
+fn applied_for_persistent_net(view: BoardView<'_>, net: Uuid) -> Result<Option<Applied>, CommandError> {
+    let project = view.project();
+    let Some(record) = project.net_registry.record(net) else {
+        return Ok(None);
+    };
+    let classes = view.net_class_ids(net);
+    if classes.is_empty() {
+        return Ok(None);
+    }
+    let baseline = view.effective_rules();
+    let resolution = project.resolve_net_classes_with_rules(&classes, Some(view.target), Some(&baseline))?;
+    Ok(Some(Applied {
+        nets: vec![NetAddress { project: project.id, scope: project.net_scope(), net }],
+        bindings: record.class_bindings.clone(),
+        resolution,
+    }))
+}
+
 impl crate::Session {
     /// Read a scoped, current routing contact without changing revision, history or saved bytes.
     /// Query results remain available when MCP suppresses ordinary project inspection.
     pub(crate) fn route_rule_query(&self, params: &serde_json::Value) -> Result<serde_json::Value, CommandError> {
+        use super::{
+            matching_groups::PadRef,
+            net_branches::resolve::{
+                BranchQueryResult, SelectedSource, branches_for_copper, branches_for_pad, branches_for_point, query_for_branch,
+            },
+        };
+
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(serde_json::Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-        let at = serde_json::from_value(params["at"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
-        let layer = params
+        let layer: Option<Uuid> = params
             .get("layer")
             .map(|layer| serde_json::from_value(layer.clone()))
             .transpose()
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
-        let applied = view.route_rules_at(at, layer)?;
-        Ok(
-            serde_json::json!({"revision":self.revision(),"route_rules":{"board":target,"at":at,"layer":layer,"baseline":view.effective_rules(),"applied":applied}}),
-        )
+
+        let has_at = params.get("at").is_some();
+        let has_pad = params.get("pad").is_some();
+        let has_copper = params.get("copper").is_some();
+        let has_branch = params.get("branch").is_some();
+        let selector_count = usize::from(has_at) + usize::from(has_pad) + usize::from(has_copper) + usize::from(has_branch);
+        if selector_count != 1 {
+            return Err(CommandError::InvalidParams("Specify exactly one of `at`, `pad`, `copper` or `branch`.".into()));
+        }
+
+        let baseline = view.effective_rules();
+        let mut payload = serde_json::Map::new();
+        payload.insert("board".into(), serde_json::json!(target));
+        payload.insert("layer".into(), serde_json::json!(layer));
+        payload.insert("baseline".into(), serde_json::json!(baseline));
+
+        let (applied, branch_query): (Option<Applied>, BranchQueryResult) = if has_at {
+            let at = serde_json::from_value(params["at"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+            payload.insert("at".into(), serde_json::json!(at));
+            let applied = view.route_rules_at(at, layer)?;
+            let query = if project.board.net_branches.is_empty() {
+                BranchQueryResult {
+                    net: applied.as_ref().and_then(|a| a.nets.first().map(|n| n.net)),
+                    selected_source: SelectedSource::NetDefault,
+                    selected: None,
+                    candidates: Vec::new(),
+                    warnings: Vec::new(),
+                    fast_path: true,
+                }
+            } else {
+                branches_for_point(view, at, layer)?
+            };
+            (applied, query)
+        } else if has_pad {
+            let pad: PadRef = serde_json::from_value(params["pad"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+            payload.insert("pad".into(), serde_json::json!(pad));
+            let query = branches_for_pad(view, pad, layer)?;
+            let applied = match query.net {
+                Some(net_id) => applied_for_persistent_net(view, net_id)?,
+                None => None,
+            };
+            (applied, query)
+        } else if has_copper {
+            let copper: Uuid = serde_json::from_value(params["copper"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+            payload.insert("copper".into(), serde_json::json!(copper));
+            let query = branches_for_copper(view, copper, layer)?;
+            let applied = match query.net {
+                Some(net_id) => applied_for_persistent_net(view, net_id)?,
+                None => None,
+            };
+            (applied, query)
+        } else {
+            let branch: Uuid = serde_json::from_value(params["branch"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+            payload.insert("branch".into(), serde_json::json!(branch));
+            let query = query_for_branch(view, branch, layer)?;
+            let applied = match query.net {
+                Some(net_id) => applied_for_persistent_net(view, net_id)?,
+                None => None,
+            };
+            (applied, query)
+        };
+
+        payload.insert("applied".into(), serde_json::json!(applied));
+        if let Some(net) = branch_query.net {
+            payload.insert("net".into(), serde_json::json!(net));
+        }
+        payload.insert("selected_source".into(), serde_json::json!(branch_query.selected_source));
+        if let Some(selected) = branch_query.selected {
+            payload.insert("selected".into(), serde_json::json!(selected));
+        }
+        payload.insert("candidates".into(), serde_json::json!(branch_query.candidates));
+        payload.insert("warnings".into(), serde_json::json!(branch_query.warnings));
+        payload.insert("fast_path".into(), serde_json::json!(branch_query.fast_path));
+
+        Ok(serde_json::json!({"revision":self.revision(),"route_rules":serde_json::Value::Object(payload)}))
     }
 }
 

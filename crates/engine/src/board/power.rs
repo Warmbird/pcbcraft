@@ -142,6 +142,68 @@ pub(crate) fn ipc2221_capacity_a(width_nm: i64, thickness_nm: i64, rise_k: f64, 
     k * rise_k.powf(RISE_EXPONENT) * area_mil_sq.powf(AREA_EXPONENT)
 }
 
+/// Invert the published IPC-2221A Figure 6-4 relationship `I = k · ΔT^0.44 · A^0.725`
+/// (area `A` in square mils, `k = 0.048` outer or `0.024` inner) for one rectangular copper
+/// layer thickness, rounding up to integer nanometres so the returned width never rounds
+/// below the current requirement.
+///
+/// Returns `None` when any input is non-positive/non-finite or the inverted width overflows `i64`.
+pub(crate) fn ipc2221_min_width_nm(current_a: f64, thickness_nm: i64, rise_k: f64, class: CopperClass) -> Option<i64> {
+    if !current_a.is_finite() || current_a <= 0.0 || thickness_nm <= 0 || !rise_k.is_finite() || rise_k <= 0.0 {
+        return None;
+    }
+    let k = match class {
+        CopperClass::Outer => IPC2221_K_OUTER,
+        CopperClass::Inner => IPC2221_K_INNER,
+    };
+    let denom = k * rise_k.powf(RISE_EXPONENT);
+    if !denom.is_finite() || denom <= 0.0 {
+        return None;
+    }
+    let area_mil_sq = (current_a / denom).powf(1.0 / AREA_EXPONENT);
+    let mils = pcbcraft_units::NM_PER_MIL as f64;
+    let thickness_mil = thickness_nm as f64 / mils;
+    let width_nm_exact = (area_mil_sq / thickness_mil) * mils;
+    if !width_nm_exact.is_finite() || width_nm_exact <= 0.0 || width_nm_exact > i64::MAX as f64 {
+        return None;
+    }
+    let mut width_nm = (width_nm_exact.ceil() as i64).max(1);
+    while width_nm < i64::MAX && ipc2221_capacity_a(width_nm, thickness_nm, rise_k, class) < current_a {
+        width_nm += 1;
+    }
+    if ipc2221_capacity_a(width_nm, thickness_nm, rise_k, class) < current_a {
+        return None;
+    }
+    Some(width_nm)
+}
+
+/// Minimum parallel via count required to carry `current_a` at `rise_k` using the conservative
+/// pessimistic barrel capacity (`20 µm` wall plating) from [`voltage_drop::via_barrel_capacity_bounds_a`].
+/// Returns `(min_via_count, pessimistic_capacity_a)` or `None` when inputs are unsupported or overflow.
+pub(crate) fn ipc2221_min_via_count(current_a: f64, drill_nm: i64, rise_k: f64) -> Option<(u32, f64)> {
+    if !current_a.is_finite() || current_a <= 0.0 {
+        return None;
+    }
+    let voltage_drop::BarrelCapacity::Range { pessimistic_a, .. } = voltage_drop::via_barrel_capacity_bounds_a(drill_nm, rise_k) else {
+        return None;
+    };
+    if !pessimistic_a.is_finite() || pessimistic_a <= 0.0 {
+        return None;
+    }
+    let ratio = current_a / pessimistic_a;
+    if !ratio.is_finite() || ratio <= 0.0 || ratio > u32::MAX as f64 {
+        return None;
+    }
+    let mut count = (ratio.ceil() as u32).max(1);
+    while count < u32::MAX && (count as f64) * pessimistic_a < current_a {
+        count += 1;
+    }
+    if (count as f64) * pessimistic_a < current_a {
+        return None;
+    }
+    Some((count, pessimistic_a))
+}
+
 /// Evaluate one routed track segment against a requested current.
 ///
 /// A layer whose finished copper thickness is unspecified evaluates to

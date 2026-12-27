@@ -135,6 +135,8 @@ pub enum Level {
     Class,
     /// Objects selected by persistent net identity.
     Net,
+    /// Board-owned Net Branch sizing intent on one persistent net.
+    Branch,
 }
 
 impl Scope {
@@ -548,7 +550,22 @@ impl Session {
         let project = self.open_project()?;
         if let Some(value) = params.get("resolve") {
             let query = parse_query(value).map_err(CommandError::InvalidParams)?;
-            let mut result = json!(project.resolve_design_rule(query.board, query.net, query.kind, query.mode)?);
+            let mut result = if let Some(branch) = query.branch {
+                json!(project.resolve_design_rule_with_branch(query.board, query.net, branch, query.layer, query.kind, query.mode)?)
+            } else {
+                if let Some(layer) = query.layer {
+                    let target = project.resolve_board(Some(&query.board.to_string()))?;
+                    let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+                    let is_copper = view
+                        .layers()
+                        .into_iter()
+                        .any(|record| record.purpose == crate::board::setup::LayerPurpose::Copper && record.id == layer);
+                    if !is_copper {
+                        return Err(CommandError::InvalidParams("Resolve layer must be a copper layer of the addressed board.".into()));
+                    }
+                }
+                json!(project.resolve_design_rule(query.board, query.net, query.kind, query.mode)?)
+            };
             result["revision"] = json!(self.revision());
             return Ok(result);
         }
