@@ -65,6 +65,12 @@ pub struct Resolution<'a> {
     pub conflicts: Vec<Conflict>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<crate::board::net_branches::BranchWarning>>,
+    /// Effective value after current sizing; unknown if requested sizing was inconclusive.
+    #[serde(skip)]
+    pub value_nm: Option<i64>,
+    /// Calculation inputs and provenance, or the reason sizing was inconclusive.
+    #[serde(skip)]
+    pub derived: Option<Value>,
 }
 
 /// Keep the tightest bound, or require agreement for preferences. Rules arrive in UUID
@@ -92,10 +98,29 @@ impl Project {
     /// combining ties and checking related dimensions. A kind outside [`super::RULE_KINDS`]
     /// returns `InvalidParams`; a supported kind with no matching rule gives an empty result.
     pub fn resolve_design_rule(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<Resolution<'_>, CommandError> {
+        self.resolve_design_rule_on_layer(board, net, kind, mode, None)
+    }
+
+    /// Resolve the authored winner and any layer-specific minimum width together.
+    pub fn resolve_design_rule_on_layer(
+        &self,
+        board: Uuid,
+        net: Option<Uuid>,
+        kind: Property,
+        mode: Mode,
+        layer: Option<Uuid>,
+    ) -> Result<Resolution<'_>, CommandError> {
         super::validate_kind(kind).map_err(CommandError::InvalidParams)?;
-        if !self.boards().any(|view| view.target.board == board) {
-            return Err(CommandError::NotFound(format!("Unknown board {board}.")));
+        let view = self.boards().find(|view| view.target.board == board).ok_or_else(|| CommandError::NotFound(format!("Unknown board {board}.")))?;
+        if let Some(layer) = layer {
+            if kind != Property::MinTrackWidthNm || net.is_none() {
+                return Err(CommandError::InvalidParams("A copper layer requires a net and min_track_width_nm.".into()));
+            }
+            if view.setup().and_then(|setup| setup.copper(layer)).is_none() {
+                return Err(CommandError::NotFound(format!("Unknown copper layer {layer} on board {board}.")));
+            }
         }
+        let mut sizing = None;
         let mut classes = BTreeSet::new();
         if let Some(id) = net {
             let record = self.net_registry.canonical_record(id).ok_or_else(|| CommandError::NotFound(format!("Unknown net {id}.")))?;
@@ -103,6 +128,9 @@ impl Project {
                 return Err(CommandError::Unavailable("Design rule resolution needs an active net.".into()));
             }
             classes.extend(record.class_bindings.iter().map(|binding| binding.class));
+            if kind == Property::MinTrackWidthNm {
+                sizing = self.width_target(record, &classes, view.setup(), layer);
+            }
         }
         let mut groups: BTreeMap<Property, Vec<&Rule>> = BTreeMap::new();
         let rank = |rule: &Rule| (rule.scope.level(), rule.priority);
@@ -124,7 +152,49 @@ impl Project {
             }
             group.push(rule);
         }
-        Ok(resolve_groups(&groups, kind))
+        let mut result = resolve_groups(&groups, kind, sizing.as_ref().and_then(|(width, _)| *width));
+        let authored = result.winner.map(|rule| rule.value_nm);
+        result.value_nm = match &sizing {
+            Some((width, _)) => width.map(|w| authored.map_or(w, |a| a.max(w))),
+            None => authored,
+        };
+        result.derived = sizing.map(|(_, report)| report);
+        Ok(result)
+    }
+
+    /// Select one coherent owner's inputs. Equal class targets agree; conflicting
+    /// targets need an explicit net declaration, not an arbitrary class tie-break.
+    fn width_target(
+        &self,
+        record: &crate::nets::Record,
+        classes: &BTreeSet<Uuid>,
+        setup: Option<&crate::board::setup::BoardSetup>,
+        layer: Option<Uuid>,
+    ) -> Option<(Option<i64>, Value)> {
+        let (source, inputs) = if let Some(inputs) = record.authored_intent.width_inputs() {
+            let source = json!({"net":record.id});
+            if record.authored_intent.needs_width_review(self, record.id) {
+                return Some((None, json!({"source":source,"status":"needs_review"})));
+            }
+            (source, inputs)
+        } else {
+            let targets: Vec<_> = classes.iter().filter_map(|id| Some((*id, self.net_classes().get(*id)?.authored_intent.width_inputs()?))).collect();
+            let inputs = targets.first()?.1;
+            let source = json!({"net_classes":targets.iter().map(|t| t.0).collect::<Vec<_>>()});
+            if targets.iter().any(|t| t.1 != inputs) {
+                return Some((None, json!({"source":source,"status":"conflicting_classes"})));
+            }
+            (source, inputs)
+        };
+        let (Some(current), Some(rise)) = inputs else {
+            return Some((None, json!({"source":source,"status":"incomplete_intent","current_a":inputs.0,"rise_k":inputs.1})));
+        };
+        let Some(layer) = layer else {
+            return Some((None, json!({"source":source,"status":"layer_required","current_a":current,"rise_k":rise})));
+        };
+        let (width, mut report) = crate::board::power::width_estimate(setup, layer, current, rise);
+        report["source"] = source;
+        Some((width, report))
     }
 
     /// Resolve one rule dimension incorporating a board-owned Net Branch at `Level::Branch`
@@ -166,7 +236,8 @@ impl Project {
 
         // Exclude needs_review branches from automatic selection and return warnings with reasons.
         if branch_res.health == BranchHealth::NeedsReview {
-            let mut base = self.resolve_design_rule(board, registry_net, kind, mode)?;
+            let base_layer = (kind == Property::MinTrackWidthNm && registry_net.is_some()).then_some(layer).flatten();
+            let mut base = self.resolve_design_rule_on_layer(board, registry_net, kind, mode, base_layer)?;
             base.warnings = warnings;
             return Ok(base);
         }
@@ -219,6 +290,12 @@ impl Project {
         let invalidates_winner =
             !conflicts.is_empty() && (kind.is_preference() || conflicts.iter().any(|c| !c.properties.iter().any(|p| p.is_preference())));
 
+        let derived = if kind == Property::MinTrackWidthNm {
+            target_layer.and_then(|row| row.derivation.as_ref()).and_then(|d| serde_json::to_value(d).ok())
+        } else {
+            None
+        };
+
         if invalidates_winner {
             let level = effective_prov.as_ref().map(|(p, _)| p.level).or(Some(Level::Branch));
             let contributors = effective_prov
@@ -232,11 +309,11 @@ impl Project {
                     source: Some(prov.source),
                 })
                 .collect();
-            return Ok(Resolution { level, winner: None, branch_winner: None, contributors, conflicts, warnings });
+            return Ok(Resolution { level, winner: None, branch_winner: None, contributors, conflicts, warnings, value_nm: None, derived });
         }
 
         let Some((prov, eff_layer)) = effective_prov else {
-            return Ok(Resolution { level: None, winner: None, branch_winner: None, contributors: Vec::new(), conflicts, warnings });
+            return Ok(Resolution { level: None, winner: None, branch_winner: None, contributors: Vec::new(), conflicts, warnings, value_nm: None, derived });
         };
 
         let (winner, branch_winner) = if prov.level == Level::Branch {
@@ -259,6 +336,7 @@ impl Project {
             (None, None)
         };
 
+        let value_nm = Some(prov.value_nm);
         let contributors = vec![Contributor {
             id: prov.rule_id.unwrap_or(Uuid::nil()),
             revision: prov.revision.unwrap_or(0),
@@ -268,23 +346,28 @@ impl Project {
             source: Some(prov.source),
         }];
 
-        Ok(Resolution { level: Some(prov.level), winner, branch_winner, contributors, conflicts, warnings })
+        Ok(Resolution { level: Some(prov.level), winner, branch_winner, contributors, conflicts, warnings, value_nm, derived })
     }
 }
 
 /// Check the same dimensional relationships as net classes, but only report conflicts
 /// involving the requested property. A bad preference cannot invalidate a hard limit.
-fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<&'a Rule>>, kind: Property) -> Resolution<'a> {
-    let Some(requested) = groups.get(&kind) else {
+fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<&'a Rule>>, kind: Property, floor: Option<i64>) -> Resolution<'a> {
+    let requested = groups.get(&kind).map_or(&[][..], Vec::as_slice);
+    if requested.is_empty() && floor.is_none() {
         return Resolution::default();
-    };
+    }
     let mut winner = combine(requested);
     let mut conflicts = Vec::new();
     let mut sources = BTreeSet::from([kind]);
-    if winner.is_none() {
+    if winner.is_none() && !requested.is_empty() {
         conflicts.push(Conflict { properties: vec![kind], message: "Equally ranked preferences disagree.".into() });
     } else {
-        let values = groups.iter().filter_map(|(&property, rules)| combine(rules).map(|rule| (property, rule.value_nm))).collect();
+        let mut values: BTreeMap<_, _> =
+            groups.iter().filter_map(|(&property, rules)| combine(rules).map(|rule| (property, rule.value_nm))).collect();
+        if let Some(width) = floor {
+            values.entry(Property::MinTrackWidthNm).and_modify(|min| *min = (*min).max(width)).or_insert(width);
+        }
         for (properties, message) in crate::net_classes::relationships(&values) {
             if properties.contains(&kind) {
                 if kind.is_preference() || !properties.iter().any(|property| property.is_preference()) {
@@ -301,7 +384,7 @@ fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<&'a Rule>>, kind: Property
         .flatten()
         .map(|rule| Contributor { id: rule.id, revision: rule.revision, kind: rule.kind, value_nm: rule.value_nm, level: None, source: None })
         .collect();
-    Resolution { level: Some(requested[0].scope.level()), winner, branch_winner: None, contributors, conflicts, warnings: None }
+    Resolution { level: requested.first().map(|rule| rule.scope.level()), winner, contributors, conflicts, ..Resolution::default() }
 }
 
 pub(crate) struct Query {

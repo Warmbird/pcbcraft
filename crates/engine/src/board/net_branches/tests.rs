@@ -305,7 +305,7 @@ fn folder_packed_stepped_and_last_removal_restore_bytes() {
     let saved = save(&s);
     let path = test_board_path(&saved);
     let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
-    assert_eq!(board["format"], "pcbcraft-board/101");
+    assert_eq!(board["format"], "pcbcraft-board/102");
     assert!(board["net_branches"][0].get("net_splits_seen").is_none());
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     let packed = encode_packed(s.snapshot().unwrap()).unwrap();
@@ -318,6 +318,7 @@ fn folder_packed_stepped_and_last_removal_restore_bytes() {
         }
     }
     for (pointer, value) in [
+        ("/format", json!("pcbcraft-board/101")),
         ("/format", json!("pcbcraft-board/100")),
         ("/net_branches", json!([])),
         ("/net_branches/0", json!([])),

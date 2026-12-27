@@ -129,9 +129,12 @@ ladder: `Project < Board < NetClass < Net < Branch`.
   layer inverts IPC-2221A Figure 6-4 (`I = k * temp_rise_k^0.44 * area_mil2^0.725`,
   `k = 0.048` outer, `k = 0.024` inner) using finished copper thickness first,
   else stated base foil thickness (`base_copper.thickness_nm`), rounded up to
-  integer nanometres without rounding below the requirement. Missing
-  `temp_rise_k` or unknown copper thickness reports `incomplete_intent` instead
-  of assuming 10 K or unknown copper. Conservative parallel via count uses
+  integer nanometres without rounding below the requirement. When `temp_rise_k`
+  is omitted on the branch, the resolver falls back only to authored net or
+  agreeing net-class `allowed_temperature_rise` (skipping a net rise awaiting
+  post-split review). Missing or conflicting `temp_rise_k` or unknown copper
+  thickness reports `incomplete_intent` instead of assuming 10 K or unknown
+  copper. Conservative parallel via count uses
   `ceil(current_a / pessimistic_barrel_capacity_a)` at 20 um barrel plating
   wall and takes the greater of that derived count and explicit `min_via_count`.
 - **Stale exclusions and fast path.** Membership and split history are

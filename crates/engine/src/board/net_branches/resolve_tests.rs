@@ -730,11 +730,9 @@ fn contact_aware_copper_half_routed_completed_tap_and_connectivity_recompute() {
 /// pin 2 of resistors 2 & 3 wired into a second net (persistent `NET_B` when `label_second` is
 /// true, or an assigned unpromoted derived net lacking a persistent mapping when false), plus
 /// `extra_unrelated` distant footprints placed before baseline initialization.
-fn two_net_fixture(
-    copper_layers: u64,
-    label_second: bool,
-    extra_unrelated: usize,
-) -> (Session, Uuid, Vec<(PadRef, Value, Point)>, Option<Uuid>, Vec<(PadRef, Value, Point)>) {
+type TwoNetFixture = (Session, Uuid, Vec<(PadRef, Value, Point)>, Option<Uuid>, Vec<(PadRef, Value, Point)>);
+
+fn two_net_fixture(copper_layers: u64, label_second: bool, extra_unrelated: usize) -> TwoNetFixture {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board": true})).unwrap();
     let total = 4 + extra_unrelated;
@@ -1576,4 +1574,84 @@ fn f10_copper_selector_refuses_boards_with_teardrops() {
     run(&mut s, CREATE, json!({"name": "PostTeardrop", "net": net, "pads": [pads[0].1, pads[1].1], "min_width_nm": 200_000}));
     let ok = s.execute(ROUTE_RULES, &json!({"board": board, "copper": track_id, "layer": layer})).unwrap();
     assert_eq!(ok["route_rules"]["selected_source"]["kind"], "branch");
+}
+
+#[test]
+fn temp_rise_falls_back_to_authored_net_then_net_class_without_guessing_conflicts() {
+    let (mut s, net, pads) = four_pad_net_fixture(2);
+    configure_copper_strata(&mut s, |_, stratum| {
+        stratum["thickness_nm"] = json!(35_000);
+        stratum["thickness_basis"] = json!("nominal");
+    });
+    let project_id = s.project().unwrap().id();
+    let net_scope = s.project().unwrap().net_scope();
+
+    let class_a: Uuid =
+        serde_json::from_value(run(&mut s, net_classes::CREATE, json!({"name": "PowerA", "rules": {}}))["net_class"]["id"].clone()).unwrap();
+    let class_b: Uuid =
+        serde_json::from_value(run(&mut s, net_classes::CREATE, json!({"name": "PowerB", "rules": {}}))["net_class"]["id"].clone()).unwrap();
+    run(
+        &mut s,
+        crate::nets::SET_CLASSES,
+        json!({"target":{"kind":"persistent","project":project_id,"scope":net_scope,"net":net},"classes":[class_a, class_b]}),
+    );
+
+    let set_intent = |s: &mut Session, target: Value, intent: Value| {
+        run(s, crate::nets::intent::SET, json!({"version": 1, "target": target, "intent": intent}));
+    };
+    let net_target = json!({"kind":"net","address":{"project":project_id,"scope":net_scope,"net":net}});
+    let class_target = |class: Uuid| json!({"kind":"net_class","project":project_id,"class":class});
+
+    // Branch with current_a = 5 A and no temp_rise_k.
+    let branch_no_rise: Uuid = serde_json::from_value(
+        run(&mut s, CREATE, json!({"name": "InheritRise", "net": net, "pads": [pads[0].1, pads[1].1], "current_a": "5"}))["id"].clone(),
+    )
+    .unwrap();
+    // Branch with explicit temp_rise_k = 20 K.
+    let branch_own_rise: Uuid = serde_json::from_value(
+        run(&mut s, CREATE, json!({"name": "OwnRise", "net": net, "pads": [pads[2].1, pads[3].1], "current_a": "5", "temp_rise_k": "20"}))["id"]
+            .clone(),
+    )
+    .unwrap();
+
+    // 1. Neither net nor classes declare rise -> incomplete_intent.
+    let res0 = resolve_branch(view(&s), branch_no_rise, None).unwrap();
+    let d0 = res0.layers[0].derivation.as_ref().unwrap();
+    assert!(d0.incomplete_intent);
+    assert_eq!(d0.temp_rise_k, None);
+    assert_eq!(d0.temp_rise_source, None);
+
+    // 2. Single declaring class (10 K) -> inherited as NetClass.
+    set_intent(&mut s, class_target(class_a), json!({"allowed_temperature_rise":{"value":"10","unit":"K"}}));
+    let res_cls = resolve_branch(view(&s), branch_no_rise, None).unwrap();
+    let d_cls = res_cls.layers[0].derivation.as_ref().unwrap();
+    assert!(!d_cls.incomplete_intent);
+    assert_eq!(d_cls.temp_rise_k.as_deref(), Some("10"));
+    assert_eq!(d_cls.temp_rise_source, Some(TempRiseSource::NetClass));
+    assert_eq!(d_cls.derived_min_width_nm, Some(2_765_522));
+
+    // 3. Conflicting class rises (10 K vs 15 K) -> never guess, reports incomplete_intent.
+    set_intent(&mut s, class_target(class_b), json!({"allowed_temperature_rise":{"value":"15","unit":"K"}}));
+    let res_conflict = resolve_branch(view(&s), branch_no_rise, None).unwrap();
+    let d_conflict = res_conflict.layers[0].derivation.as_ref().unwrap();
+    assert!(d_conflict.incomplete_intent);
+    assert_eq!(d_conflict.temp_rise_k, None);
+    assert_eq!(d_conflict.temp_rise_source, None);
+
+    // 4. Authored net rise (10 K) overrides conflicting classes -> Net source.
+    set_intent(&mut s, net_target, json!({"allowed_temperature_rise":{"value":"10","unit":"K"}}));
+    let res_net = resolve_branch(view(&s), branch_no_rise, None).unwrap();
+    let d_net = res_net.layers[0].derivation.as_ref().unwrap();
+    assert!(!d_net.incomplete_intent);
+    assert_eq!(d_net.temp_rise_k.as_deref(), Some("10"));
+    assert_eq!(d_net.temp_rise_source, Some(TempRiseSource::Net));
+    assert_eq!(d_net.derived_min_width_nm, Some(2_765_522));
+
+    // 5. Explicit branch temp_rise_k (20 K) overrides both net (10 K) and class rises -> Branch source.
+    let res_branch = resolve_branch(view(&s), branch_own_rise, None).unwrap();
+    let d_branch = res_branch.layers[0].derivation.as_ref().unwrap();
+    assert!(!d_branch.incomplete_intent);
+    assert_eq!(d_branch.temp_rise_k.as_deref(), Some("20"));
+    assert_eq!(d_branch.temp_rise_source, Some(TempRiseSource::Branch));
+    assert!(d_branch.derived_min_width_nm.unwrap() < d_net.derived_min_width_nm.unwrap());
 }

@@ -27,7 +27,7 @@ use crate::{
     },
     design_rules::{Level, Mode, Rule},
     net_classes::{self, Property},
-    nets::{State, intent::ExactDecimal},
+    nets::State,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -561,14 +561,28 @@ fn collect_layer_facts(view: BoardView<'_>, layer_filter: Option<Uuid>) -> Vec<L
 }
 
 /// Resolve authored temperature rise from branch, falling back to authored net or net-class rise only.
-/// Never assumes a default temperature rise such as 10 K.
-fn resolve_temp_rise(project: &Project, branch: &NetBranch) -> Option<(ExactDecimal, TempRiseSource)> {
-    if let Some(rise) = branch.temp_rise_k.clone() {
-        return Some((rise, TempRiseSource::Branch));
+/// Never assumes a default temperature rise such as 10 K, never uses a stale net rise awaiting
+/// post-split review, and never guesses between disagreeing net-class rises.
+fn resolve_temp_rise(project: &Project, branch: &NetBranch, classes: &BTreeSet<Uuid>) -> Option<(String, TempRiseSource)> {
+    if let Some(rise) = &branch.temp_rise_k {
+        return Some((rise.as_str().to_owned(), TempRiseSource::Branch));
     }
-    // Current-intent rise on net or net class is not yet authored in IntentV1;
-    // return None rather than inventing a fallback constant.
-    let _ = project;
+    if let Some(record) = project.net_registry.canonical_record(branch.net).filter(|r| matches!(r.state, crate::nets::State::Active {}))
+        && let Some((_, Some(rise))) = record.authored_intent.width_inputs()
+    {
+        if record.authored_intent.needs_width_review(project, record.id) {
+            return None;
+        }
+        return Some((rise.to_owned(), TempRiseSource::Net));
+    }
+    let class_rises: BTreeSet<&str> = classes
+        .iter()
+        .filter_map(|id| project.net_classes().get(*id)?.authored_intent.width_inputs().and_then(|(_, rise)| rise))
+        .collect();
+    if class_rises.len() == 1 {
+        let rise = *class_rises.iter().next()?;
+        return Some((rise.to_owned(), TempRiseSource::NetClass));
+    }
     None
 }
 
@@ -1052,7 +1066,7 @@ fn resolve_branch_inner(
         &dr,
     );
 
-    let temp_rise = resolve_temp_rise(project, branch);
+    let temp_rise = resolve_temp_rise(project, branch, &classes_set);
 
     let layer_facts = collect_layer_facts(view, layer_filter);
     let mut layers = Vec::with_capacity(layer_facts.len());
@@ -1171,7 +1185,7 @@ fn resolve_branch_inner(
             LayerWidthDerivation {
                 formula: IPC2221_FORMULA,
                 current_a: current_dec.as_str().to_owned(),
-                temp_rise_k: temp_rise.as_ref().map(|(d, _)| d.as_str().to_owned()),
+                temp_rise_k: temp_rise.as_ref().map(|(d, _)| d.clone()),
                 temp_rise_source: temp_rise.as_ref().map(|(_, s)| *s),
                 copper_class: class_label,
                 ipc2221_k: k_val,
@@ -1485,7 +1499,7 @@ fn resolve_branch_inner(
         }
         ViaCountDerivation {
             current_a: current_dec.as_str().to_owned(),
-            temp_rise_k: temp_rise.as_ref().map(|(d, _)| d.as_str().to_owned()),
+            temp_rise_k: temp_rise.as_ref().map(|(d, _)| d.clone()),
             temp_rise_source: temp_rise.as_ref().map(|(_, s)| *s),
             drill_nm: effective_drill_for_count,
             barrel_wall_nm: VIA_PLATING_RANGE_NM.0,

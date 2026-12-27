@@ -540,31 +540,31 @@ impl Session {
     /// Read the project's rules without changing history.
     ///
     /// Without `resolve`, return `{revision, rules}` with the rules in ascending id order.
-    /// With `resolve` (`board`, optional `net`, `kind` and `mode`), return
-    /// `{revision, winner, level, contributors, conflicts}` from [`Project::resolve_design_rule`].
+    /// With `resolve` (`board`, `kind`, `mode`, optional `net` and `layer`), return
+    /// `{revision, winner, level, contributors, conflicts}` from [`Project::resolve_design_rule_on_layer`].
+    /// Net minimum-width queries also include `value_nm` (null if unresolved) and `derived`
+    /// (sizing inputs and status, or null without sizing targets).
     /// No match gives null winner and level; an unresolved match retains its level and conflicts.
     ///
     /// Errors: `Unavailable` when no project is open or the net is not active; `InvalidParams`
-    /// for a malformed `resolve` object; `NotFound` for an unknown board or net.
+    /// for malformed `resolve` or a layer without a net and minimum-width kind; `NotFound`
+    /// for an unknown board, net or copper layer.
     pub(crate) fn design_rule_query(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         if let Some(value) = params.get("resolve") {
             let query = parse_query(value).map_err(CommandError::InvalidParams)?;
-            let mut result = if let Some(branch) = query.branch {
-                json!(project.resolve_design_rule_with_branch(query.board, query.net, branch, query.layer, query.kind, query.mode)?)
+            let resolution = if let Some(branch) = query.branch {
+                project.resolve_design_rule_with_branch(query.board, query.net, branch, query.layer, query.kind, query.mode)?
             } else {
-                if let Some(layer) = query.layer {
-                    let target = project.resolve_board(Some(&query.board.to_string()))?;
-                    let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-                    let is_copper =
-                        view.layers().into_iter().any(|record| record.purpose == crate::board::setup::LayerPurpose::Copper && record.id == layer);
-                    if !is_copper {
-                        return Err(CommandError::InvalidParams("Resolve layer must be a copper layer of the addressed board.".into()));
-                    }
-                }
-                json!(project.resolve_design_rule(query.board, query.net, query.kind, query.mode)?)
+                project.resolve_design_rule_on_layer(query.board, query.net, query.kind, query.mode, query.layer)?
             };
+            let mut result = json!(resolution);
             result["revision"] = json!(self.revision());
+            // Preserve the existing response for objects without a net or for unrelated dimensions.
+            if query.kind == Property::MinTrackWidthNm && query.net.is_some() {
+                result["value_nm"] = json!(resolution.value_nm);
+                result["derived"] = json!(resolution.derived);
+            }
             return Ok(result);
         }
         Ok(json!({"revision":self.revision(),"rules":project.design_rules()}))
