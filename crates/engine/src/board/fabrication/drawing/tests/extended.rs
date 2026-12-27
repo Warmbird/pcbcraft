@@ -200,3 +200,170 @@ fn four_layer_export_is_repeatable_and_prints_authored_requirements() {
         assert!(text.contains(expected), "{expected}: {text}");
     }
 }
+
+/// Measure effective copper and mask contours in their local land axes rather than nominal
+/// dimensions or rotated board-axis boxes: chamfered offset, trapezoid taper, polygon stroke,
+/// compound pad and pad-owned copper extension on a circular pad.
+#[test]
+fn fiducial_openings_measure_physical_contours_in_local_axes() {
+    use crate::{
+        board::{
+            compound_pad::{Anchor, CompoundPad, Primitive},
+            user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    outline(&mut s);
+
+    let mut snapshot = s.snapshot().unwrap();
+    let project = Arc::make_mut(&mut snapshot);
+    let board = Arc::make_mut(&mut project.board);
+    let make = |id: u64, shape: PadShape, width_nm: i64, height_nm: i64, pad_rotation: u16, margin: i32| {
+        let mut def = (*definition::basic_components("resistor-0402").unwrap()).clone();
+        def.format = definition::USER_ARTWORK_FORMAT.into();
+        def.library = "registration".into();
+        def.id = format!("shaped-fid-{id}");
+        def.fields = vec![Field {
+            id: "role".into(),
+            name: "pcbcraft:role".into(),
+            value: "fiducial".into(),
+            role: FieldRole::Custom,
+            visible: false,
+            layer: None,
+            at: None,
+            style: None,
+        }];
+        def.pads.truncate(1);
+        let pad = &mut def.pads[0];
+        pad.center = Point { x_nm: 0, y_nm: 0 };
+        pad.shape = shape;
+        pad.width_nm = width_nm;
+        pad.height_nm = height_nm;
+        pad.rotation = pad_rotation;
+        pad.corner_radius_nm = 0;
+        pad.process = Some(Process { mask_margin_nm: Some(margin), ..Process::default() });
+        def
+    };
+
+    // 1. Chamfered rectangle from fabrication/tests.rs with +0.1 mm mask margin, non-cardinal rotation.
+    let chamfered = make(
+        201,
+        PadShape::ChamferedRectangle { rounding_ppm: 200_000, chamfer_ppm: 250_000, chamfered: [true, false, false, false], offset_nm: 0 },
+        1_200_000,
+        800_000,
+        15,
+        100_000,
+    );
+    // 2. Trapezoid with nonzero delta (physical 1.1 x 1 mm vs nominal 1 x 0.8 mm), non-cardinal rotation.
+    let trapezoid = make(202, PadShape::Trapezoid { delta_nm: [200_000, 100_000], offset_nm: 0 }, 1_000_000, 800_000, 0, 100_000);
+    // 3. Asymmetric polygon with stroke_nm = 0.1 mm and +0.05 mm mask margin (stroke becomes 0.2 mm).
+    let polygon = make(
+        203,
+        PadShape::Polygon {
+            points: Arc::from([
+                Point { x_nm: -200_000, y_nm: -150_000 },
+                Point { x_nm: 400_000, y_nm: -150_000 },
+                Point { x_nm: 400_000, y_nm: 250_000 },
+                Point { x_nm: -200_000, y_nm: 250_000 },
+            ]),
+            stroke_nm: 100_000,
+        },
+        1_000_000,
+        1_000_000,
+        0,
+        50_000,
+    );
+    // 4. Circular pad extended by pad-owned copper: copper is 1.1 x 0.8 mm (not Dia), mask stays Dia 1.
+    let mut extended_circle = make(204, PadShape::Circle, 800_000, 800_000, 0, 100_000);
+    extended_circle.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: Point { x_nm: 0, y_nm: -200_000 }, max: Point { x_nm: 700_000, y_nm: 200_000 } },
+            stroke_nm: 0,
+            fill: Fill::Solid,
+        },
+    });
+    // 5. Compound pad with non-circular lobe on bottom face at non-cardinal rotation.
+    let compound_lobe = make(
+        205,
+        PadShape::Compound {
+            geometry: Arc::new(CompoundPad {
+                anchor: Anchor::Circle,
+                primitives: vec![Primitive::Line { start: Point { x_nm: 0, y_nm: 0 }, end: Point { x_nm: 500_000, y_nm: 0 }, stroke_nm: 200_000 }],
+            }),
+            offset_nm: 0,
+            paste_anchor_height_nm: None,
+        },
+        400_000,
+        400_000,
+        0,
+        50_000,
+    );
+    // 6. Compound pad forming an actual concentric circle retains Dia formatting.
+    let compound_circle = make(
+        206,
+        PadShape::Compound {
+            geometry: Arc::new(CompoundPad {
+                anchor: Anchor::Circle,
+                primitives: vec![Primitive::Circle {
+                    center: Point { x_nm: 0, y_nm: 0 },
+                    end: Point { x_nm: 500_000, y_nm: 0 },
+                    stroke_nm: 0,
+                    filled: true,
+                }],
+            }),
+            offset_nm: 0,
+            paste_anchor_height_nm: None,
+        },
+        400_000,
+        400_000,
+        0,
+        100_000,
+    );
+
+    for (id, reference, x, bottom, rotation, def) in [
+        (201, "FC", 5_000_000, false, 37, chamfered),
+        (202, "FT", 9_000_000, false, 45, trapezoid),
+        (203, "FP", 13_000_000, false, 90, polygon),
+        (204, "FE", 17_000_000, false, 30, extended_circle),
+        (205, "FL", 21_000_000, true, 33, compound_lobe),
+        (206, "FO", 25_000_000, true, 22, compound_circle),
+    ] {
+        def.validate().unwrap();
+        let placement = serde_json::from_value(json!({"id":id, "board_reference":reference, "library":def.library, "definition":def.id,
+            "definition_revision":def.revision, "mapping":{}, "unconnected_pads":["1"], "x_nm":x, "y_nm":10_000_000, "bottom":bottom, "rotation":rotation})).unwrap();
+        board.definitions.insert(def.key(), Arc::new(def));
+        board.append(placement).unwrap();
+    }
+    project.numeric_id_high_water = Some(206);
+    s.open_snapshot(snapshot);
+
+    let table = details::fiducials(view(&s));
+    let rows: Vec<Vec<_>> = table
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| match cell {
+                    Cell::Text(text) => text.as_str(),
+                    _ => panic!("expected text"),
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ["FC", "Top", "5", "10", "1.2 × 0.8", "1.4 × 1"],
+            ["FE", "Top", "17", "10", "1.1 × 0.8", "Dia 1"],
+            ["FP", "Top", "13", "10", "0.7 × 0.5", "0.8 × 0.6"],
+            ["FT", "Top", "9", "10", "1.1 × 1", "1.3 × 1.2"],
+            ["FL", "Bottom", "21", "10", "0.8 × 0.4", "0.9 × 0.5"],
+            ["FO", "Bottom", "25", "10", "Dia 1", "Dia 1.2"],
+        ]
+    );
+}

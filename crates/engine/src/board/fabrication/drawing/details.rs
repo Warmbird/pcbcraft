@@ -1,12 +1,160 @@
 //! Registration marks and cross-sections from placed geometry, not library previews.
 use super::*;
 use crate::board::{definition::PadShape, user_artwork::FieldRole, view::PadLand};
+use pcbcraft_geometry::planar::{Boundary, Edge};
+use std::f64::consts::{PI, TAU};
 
-/// Diameter for a circle, otherwise width and height along the land's own axes.
+/// Orthonormal local `(u, v)` axes of `land` in board coordinates, derived from its projected
+/// nominal corners and snapped to the exact integer degree when within 0.25 degrees.
+fn local_axes(land: &PadLand) -> ([f64; 2], [f64; 2]) {
+    let [c0, c1, c2, c3] = land.corners;
+    let ux = ((c1.x_nm - c0.x_nm) + (c2.x_nm - c3.x_nm)) as f64;
+    let uy = ((c1.y_nm - c0.y_nm) + (c2.y_nm - c3.y_nm)) as f64;
+    let vx = ((c3.x_nm - c0.x_nm) + (c2.x_nm - c1.x_nm)) as f64;
+    let vy = ((c3.y_nm - c0.y_nm) + (c2.y_nm - c1.y_nm)) as f64;
+    let (u_len, v_len) = (ux.hypot(uy), vx.hypot(vy));
+    let unit = |x: f64, y: f64, len: f64| {
+        let deg = y.atan2(x).to_degrees();
+        let rounded = deg.round();
+        if (deg - rounded).abs() < 0.25 {
+            let angle = (rounded as i32).rem_euclid(360);
+            let (sin, cos) = match angle {
+                0 => (0.0, 1.0),
+                90 => (1.0, 0.0),
+                180 => (0.0, -1.0),
+                270 => (-1.0, 0.0),
+                _ => f64::from(angle).to_radians().sin_cos(),
+            };
+            [cos, sin]
+        } else {
+            [x / len, y / len]
+        }
+    };
+    if u_len == 0.0 && v_len == 0.0 {
+        ([1.0, 0.0], [0.0, 1.0])
+    } else if u_len >= v_len {
+        let u = unit(ux, uy, u_len);
+        (u, [-u[1], u[0]])
+    } else {
+        let v = unit(vx, vy, v_len);
+        ([v[1], -v[0]], v)
+    }
+}
+
+/// Diameter in nanometres if `boundaries` is one solid circular disk with no holes.
+fn circle_diameter_nm(boundaries: &[Boundary]) -> Option<i64> {
+    let [boundary] = boundaries else { return None };
+    if !boundary.holes.is_empty() || boundary.outer.is_empty() {
+        return None;
+    }
+    let Edge::Arc { center_nm: center, radius_nm: radius, sweep_rad: first_sweep, .. } = *boundary.outer.first()? else {
+        return None;
+    };
+    if !radius.is_finite() || radius <= 0.0 || !first_sweep.is_finite() || first_sweep == 0.0 {
+        return None;
+    }
+    let sign = first_sweep.signum();
+    let mut total_sweep = 0.0;
+    for edge in &boundary.outer {
+        let Edge::Arc { center_nm, radius_nm, sweep_rad, .. } = *edge else { return None };
+        if !radius_nm.is_finite()
+            || !sweep_rad.is_finite()
+            || sweep_rad == 0.0
+            || sweep_rad.signum() != sign
+            || (radius_nm - radius).abs() > 1e-3
+            || (center_nm[0] - center[0]).hypot(center_nm[1] - center[1]) > 1e-3
+        {
+            return None;
+        }
+        total_sweep += sweep_rad;
+    }
+    let diameter = (2.0 * radius).round();
+    ((total_sweep.abs() - TAU).abs() < 1e-5 && diameter.is_finite() && diameter > 0.0 && diameter <= i64::MAX as f64).then_some(diameter as i64)
+}
+
+/// Span of exact line/arc outer boundaries along one unit axis, in nanometres.
+fn boundaries_span(boundaries: &[Boundary], axis: [f64; 2]) -> Option<i64> {
+    let axis_angle = axis[1].atan2(axis[0]);
+    let dot = |p: [f64; 2]| p[0] * axis[0] + p[1] * axis[1];
+    let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut include = |v: f64| {
+        min = min.min(v);
+        max = max.max(v);
+    };
+    for boundary in boundaries {
+        for edge in &boundary.outer {
+            match *edge {
+                Edge::Line { start_nm } => include(dot(start_nm)),
+                Edge::Arc { start_nm, center_nm, radius_nm, sweep_rad } => {
+                    include(dot(start_nm));
+                    let start = (start_nm[1] - center_nm[1]).atan2(start_nm[0] - center_nm[0]);
+                    let end = start + sweep_rad;
+                    include(dot([center_nm[0] + radius_nm * end.cos(), center_nm[1] + radius_nm * end.sin()]));
+                    let on_arc = |angle: f64| {
+                        if sweep_rad.abs() >= TAU - 1e-12 {
+                            return true;
+                        }
+                        let delta = ((angle - start) * sweep_rad.signum()).rem_euclid(TAU);
+                        delta <= sweep_rad.abs() + 1e-12 || delta >= TAU - 1e-12
+                    };
+                    let center = dot(center_nm);
+                    if on_arc(axis_angle) {
+                        include(center + radius_nm);
+                    }
+                    if on_arc(axis_angle + PI) {
+                        include(center - radius_nm);
+                    }
+                }
+            }
+        }
+    }
+    let span = (max - min).round();
+    (span.is_finite() && span > 0.0 && span <= i64::MAX as f64).then_some(span as i64)
+}
+
+/// Diameter for an actual circle, otherwise physical width and height along the land's own axes.
 fn opening(land: Option<PadLand>) -> String {
     let Some(land) = land else { return "None".into() };
-    let (width, height) = land.size_nm;
-    if land.shape == PadShape::Circle { format!("Dia {}", length(width)) } else { format!("{} × {}", length(width), length(height)) }
+    let dims = |width: i64, height: i64| format!("{} × {}", length(width), length(height));
+    if let Some(regions) = land.analytic_material() {
+        if regions.is_empty() {
+            return "None".into();
+        }
+        let Ok(boundaries) = regions.boundaries() else { return UNKNOWN.into() };
+        if let Some(diameter) = circle_diameter_nm(&boundaries) {
+            return format!("Dia {}", length(diameter));
+        }
+        let (u, v) = local_axes(&land);
+        return match (boundaries_span(&boundaries, u), boundaries_span(&boundaries, v)) {
+            (Some(width), Some(height)) => dims(width, height),
+            _ => UNKNOWN.into(),
+        };
+    }
+    match &land.shape {
+        PadShape::Circle if land.size_nm.0 == land.size_nm.1 => format!("Dia {}", length(land.size_nm.0)),
+        PadShape::Circle | PadShape::Rectangle | PadShape::RoundedRectangle | PadShape::Oval => dims(land.size_nm.0, land.size_nm.1),
+        PadShape::Polygon { points, stroke_nm } => {
+            if points.is_empty() {
+                return UNKNOWN.into();
+            }
+            let (u, v) = local_axes(&land);
+            let span = |axis: [f64; 2]| {
+                let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
+                for point in points.iter() {
+                    let value = point.x_nm as f64 * axis[0] + point.y_nm as f64 * axis[1];
+                    min = min.min(value);
+                    max = max.max(value);
+                }
+                let total = (max - min + *stroke_nm as f64).round();
+                (total.is_finite() && total > 0.0 && total <= i64::MAX as f64).then_some(total as i64)
+            };
+            match (span(u), span(v)) {
+                (Some(width), Some(height)) => dims(width, height),
+                _ => UNKNOWN.into(),
+            }
+        }
+        PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => UNKNOWN.into(),
+    }
 }
 
 /// Only literal custom metadata on the pinned definition opts a placement in. Project just
