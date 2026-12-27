@@ -1134,6 +1134,39 @@ impl Item {
         })
     }
 
+    /// Inherit shared terminal metadata from another unit when adding an appearance of an existing
+    /// symbol terminal, refusing explicit conflicting differential partner metadata so an added
+    /// appearance cannot overwrite or erase an existing terminal's relationship across units.
+    fn inherit_existing_terminal_metadata(&self, primitive: &mut Primitive) -> Result<(), String> {
+        if self.kind != Kind::Symbol {
+            return Ok(());
+        }
+        let Primitive::Pin { number, name, electrical_type, partner_terminal_id, role, alternates, .. } = primitive else {
+            return Ok(());
+        };
+        let Some((existing_name, existing_type, existing_partner, existing_role, existing_alternates)) =
+            self.other_units.values().flat_map(BTreeMap::values).find_map(|object| match object {
+                Primitive::Pin { number: other_number, name, electrical_type, partner_terminal_id, role, alternates, .. }
+                    if other_number == number =>
+                {
+                    Some((name.clone(), *electrical_type, partner_terminal_id.clone(), *role, alternates.clone()))
+                }
+                _ => None,
+            })
+        else {
+            return Ok(());
+        };
+        if (partner_terminal_id.is_some() || role.is_some()) && (*partner_terminal_id != existing_partner || *role != existing_role) {
+            return Err(format!("Shared terminal {number} already has different differential partner metadata in another unit."));
+        }
+        *name = existing_name;
+        *electrical_type = existing_type;
+        *partner_terminal_id = existing_partner;
+        *role = existing_role;
+        *alternates = existing_alternates;
+        Ok(())
+    }
+
     /// The native symbol format a polarity draft writes once no pin declares a polarity: the
     /// narrowest one its other optional records need, including any remaining swap groups.
     fn polarity_free_symbol_format(&self) -> &'static str {
@@ -1851,12 +1884,16 @@ impl Session {
                         next.unit_order.push(unit.clone());
                         next.other_units.insert(std::mem::replace(&mut next.unit, unit), std::mem::take(&mut next.objects));
                     }
-                    Action::Insert { primitive } => {
+                    Action::Insert { mut primitive } => {
+                        self.item.inherit_existing_terminal_metadata(&mut primitive)?;
                         next.objects.insert(cursor, primitive);
                         cursor = cursor.checked_add(1).ok_or("Primitive ID limit reached.")?;
                     }
-                    Action::Replace { object, primitive } => {
+                    Action::Replace { object, mut primitive } => {
                         let slot = next.objects.get_mut(&object).ok_or("Unknown primitive ID.")?;
+                        if !matches!(&*slot, Primitive::Pin { .. }) {
+                            self.item.inherit_existing_terminal_metadata(&mut primitive)?;
+                        }
                         if let (
                             Primitive::Pin { number: old_number, .. },
                             Primitive::Pin { number: new_number, partner_terminal_id: new_partner, role: new_role, .. },
@@ -1871,16 +1908,19 @@ impl Session {
                         }
                         *slot = primitive;
                     }
-                    Action::ReplaceMany { primitives } => {
+                    Action::ReplaceMany { mut primitives } => {
                         let limit = next.max_objects();
                         if primitives.is_empty() || primitives.len() > limit || primitives.keys().any(|id| !next.objects.contains_key(id)) {
                             return Err("Unknown or empty primitive replacement batch.".into());
                         }
-                        for (id, primitive) in &primitives {
+                        for (id, primitive) in &mut primitives {
+                            if !matches!(self.item.objects.get(id), Some(Primitive::Pin { .. })) {
+                                self.item.inherit_existing_terminal_metadata(primitive)?;
+                            }
                             if let (
                                 Some(Primitive::Pin { number: old_number, .. }),
                                 Primitive::Pin { number: new_number, partner_terminal_id: new_partner, role: new_role, .. },
-                            ) = (self.item.objects.get(id), primitive)
+                            ) = (self.item.objects.get(id), &*primitive)
                                 && old_number != new_number
                                 && (self.item.has_differential_link(old_number)
                                     || self.item.has_differential_link(new_number)

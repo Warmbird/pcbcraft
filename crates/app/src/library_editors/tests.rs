@@ -5231,3 +5231,185 @@ fn pin_properties_apply_refuses_renumbering_differential_pair_and_preserves_expo
     assert_eq!(dp.polarity_findings[0].target.terminal, "2");
     assert_eq!(dp.polarity_findings[0].target.pin_name.as_deref(), Some("D-"));
 }
+
+/// Adding second-unit pin appearances through the public `app.library_edit` `insert` route
+/// inherits existing differential partner metadata, refuses conflicting explicit metadata,
+/// preserves export/reopen and reversed USB ERC, and unwinds cleanly via Undo.
+#[test]
+fn library_edit_insert_preserves_differential_pair_across_units_and_erc() {
+    use pcbcraft_engine::{
+        authoring::Primitive,
+        library,
+        library::sources::{Documents, LOAD as LOAD_LIBRARY_SOURCE, symbol_digest},
+        nets::PolarityPolicy,
+        schematic::DifferentialPolarity,
+    };
+
+    let manifest = json!({
+        "format": "pcbcraft-library/1",
+        "id": "usb-parts",
+        "name": "USB Parts",
+        "license": "MIT OR Apache-2.0",
+    });
+    let symbol = json!({
+        "format": library::SYMBOL_FORMAT_V14,
+        "id": "usb-port",
+        "revision": 1,
+        "name": "USB Port",
+        "reference_prefix": "U",
+        "default_value": "USB",
+        "terminals": [
+            {"id": "1", "name": "D+", "electrical_type": "bidirectional", "partner_terminal_id": "2", "role": "positive"},
+            {"id": "2", "name": "D-", "electrical_type": "bidirectional", "partner_terminal_id": "1", "role": "negative"}
+        ],
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "rect", "min_nm": [-2_540_000, -2_540_000], "max_nm": [2_540_000, 2_540_000]}],
+            "pins": [
+                {"terminal": "1", "at_nm": [-5_080_000, -1_270_000]},
+                {"terminal": "2", "at_nm": [-5_080_000, 1_270_000]}
+            ]
+        }]
+    });
+    let mut docs = Documents::from([("library.json".into(), manifest.to_string()), ("symbols/usb-port.json".into(), symbol.to_string())]);
+    let mut seed = pcbcraft_engine::Session::default();
+    seed.apply("project.new", &json!({})).unwrap();
+    seed.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": docs})).unwrap();
+    let definition = seed.libraries().symbol("usb-parts", "usb-port", 1).unwrap();
+    let item = Item::edit_symbol(&definition).unwrap();
+    let before_export = item.export_native().unwrap();
+
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    let id = app.library_editors.open(item, true).unwrap();
+    app.library_editors.edit(id, 0, Action::AddUnit { unit: "second".into() }).unwrap();
+
+    let unmarked_pin1 = json!({
+        "type": "pin", "number": "1", "name": "D+", "electrical_type": "bidirectional",
+        "at": {"x_nm": -5_080_000, "y_nm": -1_270_000}
+    });
+    let unmarked_pin2 = json!({
+        "type": "pin", "number": "2", "name": "D-", "electrical_type": "bidirectional",
+        "at": {"x_nm": -5_080_000, "y_nm": 1_270_000}
+    });
+
+    // Preview via app.library_edit dry_run succeeds without changing revision or snapshot.
+    let before_preview = app.library_editors.documents[&id].session.snapshot();
+    app.run_window_command(
+        &ctx,
+        "app.library_edit",
+        &json!({"document": id, "expected_revision": 1, "dry_run": true, "action": {"operation": "insert", "primitive": unmarked_pin1}}),
+    )
+    .unwrap();
+    assert_eq!(app.library_editors.documents[&id].session.revision(), 1);
+    assert!(Arc::ptr_eq(&app.library_editors.documents[&id].session.snapshot(), &before_preview));
+
+    // Apply unmarked pin 1 then unmarked pin 2 via app.library_edit insert.
+    app.run_window_command(
+        &ctx,
+        "app.library_edit",
+        &json!({"document": id, "expected_revision": 1, "action": {"operation": "insert", "primitive": unmarked_pin1}}),
+    )
+    .unwrap();
+    app.run_window_command(
+        &ctx,
+        "app.library_edit",
+        &json!({"document": id, "expected_revision": 2, "action": {"operation": "insert", "primitive": unmarked_pin2}}),
+    )
+    .unwrap();
+
+    let snapshot = app.library_editors.documents[&id].session.snapshot();
+    for pin in snapshot.objects.values() {
+        match pin {
+            Primitive::Pin { number, partner_terminal_id, role, .. } if number == "1" => {
+                assert_eq!(partner_terminal_id.as_deref(), Some("2"));
+                assert_eq!(*role, Some(DifferentialPolarity::Positive));
+            }
+            Primitive::Pin { number, partner_terminal_id, role, .. } if number == "2" => {
+                assert_eq!(partner_terminal_id.as_deref(), Some("1"));
+                assert_eq!(*role, Some(DifferentialPolarity::Negative));
+            }
+            other => panic!("unexpected primitive: {other:?}"),
+        }
+    }
+
+    // Export, reopen and verify reversed USB ERC still flags USB_P on pin 2 (D-).
+    let exported = snapshot.export_native().unwrap();
+    docs.insert("symbols/usb-port.json".into(), exported.to_string());
+    let mut check = pcbcraft_engine::Session::default();
+    check.apply("project.new", &json!({})).unwrap();
+    check.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": docs})).unwrap();
+    let loaded = check.libraries().symbol("usb-parts", "usb-port", snapshot.revision).unwrap();
+    let digest = symbol_digest(&loaded).unwrap();
+    check
+        .apply(
+            pcbcraft_engine::PLACE_SYMBOL,
+            &json!({
+                "library": "usb-parts", "definition": "usb-port", "definition_revision": snapshot.revision,
+                "definition_digest": digest, "unit": "main", "x_nm": 0, "y_nm": 0, "expected_revision": check.revision()
+            }),
+        )
+        .unwrap();
+    let pin2 = check.project().unwrap().symbols()[0].pins()[1];
+    for (name, x, y) in [("USB_P", pin2.x_nm, pin2.y_nm), ("USB_N", 25_400_000, 0)] {
+        check
+            .apply(
+                pcbcraft_engine::net_labels::ADD,
+                &json!({"name": name, "style": "local", "x_nm": x, "y_nm": y, "expected_revision": check.revision()}),
+            )
+            .unwrap();
+    }
+    let inspected = check.project().unwrap().inspect_net_registry().unwrap();
+    let net_id = |target: &str| {
+        inspected["nets"].as_array().unwrap().iter().find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(target))).unwrap()
+            ["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let pair = pcbcraft_engine::nets::new_pair_id().unwrap().to_string();
+    let rev = check.revision();
+    check
+        .apply(
+            pcbcraft_engine::nets::CREATE_PAIR,
+            &json!({
+                "pair": pair, "name": "USB", "positive": net_id("USB_P"), "negative": net_id("USB_N"),
+                "polarity_policy": PolarityPolicy::Required.as_str(), "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let report = pcbcraft_engine::erc::run(check.project().unwrap(), check.revision());
+    let dp = report.differential_pair().unwrap();
+    assert_eq!((dp.total_findings, dp.total_errors), (1, 1));
+    assert_eq!(dp.polarity_findings[0].target.terminal, "2");
+    assert_eq!(dp.polarity_findings[0].target.pin_name.as_deref(), Some("D-"));
+
+    // Undo through app.library_edit unwinds both inserts and AddUnit back to the original export.
+    let conflicting_pin1 = json!({
+        "type": "pin", "number": "1", "name": "D+", "electrical_type": "bidirectional",
+        "partner_terminal_id": "3", "role": "negative",
+        "at": {"x_nm": -5_080_000, "y_nm": -1_270_000}
+    });
+    app.library_editors.edit(id, 3, Action::AddUnit { unit: "third".into() }).unwrap();
+    let before_conflict = app.library_editors.documents[&id].session.snapshot();
+    let err = app
+        .run_window_command(
+            &ctx,
+            "app.library_edit",
+            &json!({"document": id, "expected_revision": 4, "action": {"operation": "insert", "primitive": conflicting_pin1}}),
+        )
+        .unwrap_err();
+    assert!(err.contains("different differential partner metadata"), "{err}");
+    assert_eq!(app.library_editors.documents[&id].session.revision(), 4);
+    assert!(Arc::ptr_eq(&app.library_editors.documents[&id].session.snapshot(), &before_conflict));
+
+    for expected in [4, 5, 6, 7] {
+        app.run_window_command(
+            &ctx,
+            "app.library_edit",
+            &json!({"document": id, "expected_revision": expected, "action": {"operation": "undo"}}),
+        )
+        .unwrap();
+    }
+    assert_eq!(app.library_editors.documents[&id].session.snapshot().export_native().unwrap(), before_export);
+}

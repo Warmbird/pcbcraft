@@ -1763,6 +1763,254 @@ fn replace_and_replace_many_refuse_renumbering_differential_partners() {
     assert_eq!(after_export["terminals"][2]["id"], "4");
 }
 
+/// Adding another unit appearance of an existing differential pin via `Action::Insert` inherits
+/// the logical terminal's partner and role instead of wiping them across units, refuses explicit
+/// conflicting differential metadata atomically, keeps genuinely new IDs as authored, and round-
+/// trips through export, reopen, reversed USB ERC and Undo.
+#[test]
+fn insert_shared_terminal_appearance_preserves_differential_partners_and_erc() {
+    use authoring::{Action, Primitive};
+
+    let mut docs = usb_library_documents(true);
+    let mut original = Session::default();
+    original.apply("project.new", &json!({})).unwrap();
+    original.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": docs})).unwrap();
+    let definition = original.libraries().symbol("usb-parts", "usb-port", 1).unwrap();
+    let item = authoring::Item::edit_symbol(&definition).unwrap();
+    let before_export = item.export_native().unwrap();
+    let mut editor = authoring::Session::new(item, true).unwrap();
+
+    let mut unmarked_pin1 = editor.snapshot().objects[&1].clone();
+    if let Primitive::Pin { partner_terminal_id, role, .. } = &mut unmarked_pin1 {
+        *partner_terminal_id = None;
+        *role = None;
+    }
+    let mut unmarked_pin2 = editor.snapshot().objects[&2].clone();
+    if let Primitive::Pin { partner_terminal_id, role, .. } = &mut unmarked_pin2 {
+        *partner_terminal_id = None;
+        *role = None;
+    }
+
+    editor.execute(editor.revision(), Action::AddUnit { unit: "second".into() }).unwrap();
+
+    // Preview inserting an unmarked appearance of pin 1: succeeds without mutating state.
+    let before_insert_rev = editor.revision();
+    let before_insert = editor.snapshot();
+    let preview = editor.preview(before_insert_rev, Action::Insert { primitive: unmarked_pin1.clone() }).unwrap();
+    assert!(preview.dry_run);
+    assert!(preview.changed);
+    assert_eq!(editor.revision(), before_insert_rev);
+    assert!(Arc::ptr_eq(&editor.snapshot(), &before_insert));
+
+    // Apply inserting unmarked pin 1: both units keep 1+ <-> 2- and export stays valid.
+    editor.execute(before_insert_rev, Action::Insert { primitive: unmarked_pin1 }).unwrap();
+    let after_one = editor.snapshot();
+    for pin in [after_one.objects.values().next().unwrap(), &after_one.other_units["main"][&1]] {
+        assert!(matches!(
+            pin,
+            Primitive::Pin { number, name, partner_terminal_id, role, .. }
+                if number == "1"
+                    && name.as_deref() == Some("D+")
+                    && partner_terminal_id.as_deref() == Some("2")
+                    && *role == Some(DifferentialPolarity::Positive)
+        ));
+    }
+    assert!(matches!(
+        &after_one.other_units["main"][&2],
+        Primitive::Pin { number, partner_terminal_id, role, .. }
+            if number == "2" && partner_terminal_id.as_deref() == Some("1") && *role == Some(DifferentialPolarity::Negative)
+    ));
+    let one_export = after_one.export_native().unwrap();
+    assert_eq!(one_export["terminals"][0]["partner_terminal_id"], "2");
+    assert_eq!(one_export["terminals"][0]["role"], "positive");
+    assert_eq!(one_export["terminals"][1]["partner_terminal_id"], "1");
+    assert_eq!(one_export["terminals"][1]["role"], "negative");
+
+    // Apply inserting unmarked pin 2 as well: both appearances inherit their original pair.
+    editor.execute(editor.revision(), Action::Insert { primitive: unmarked_pin2 }).unwrap();
+    let after_both = editor.snapshot();
+    let second_pins: std::collections::BTreeMap<_, _> = after_both
+        .objects
+        .values()
+        .filter_map(|p| match p {
+            Primitive::Pin { number, .. } => Some((number.as_str(), p)),
+            _ => None,
+        })
+        .collect();
+    assert!(matches!(
+        second_pins["1"],
+        Primitive::Pin { partner_terminal_id, role, .. }
+            if partner_terminal_id.as_deref() == Some("2") && *role == Some(DifferentialPolarity::Positive)
+    ));
+    assert!(matches!(
+        second_pins["2"],
+        Primitive::Pin { partner_terminal_id, role, .. }
+            if partner_terminal_id.as_deref() == Some("1") && *role == Some(DifferentialPolarity::Negative)
+    ));
+
+    // Draft encode/decode and exported symbol reopen preserve both units and reciprocal links.
+    let reopened_draft = authoring::Item::decode(&after_both.encode().unwrap()).unwrap();
+    assert_eq!(reopened_draft, *after_both);
+    let exported = after_both.export_native().unwrap();
+    let parsed = library::parse_symbol(&exported.to_string()).unwrap();
+    assert_eq!(parsed.units().len(), 2);
+    assert_eq!(parsed.pins()[0].partner_terminal_id.as_deref(), Some("2"));
+    assert_eq!(parsed.pins()[0].role, Some(DifferentialPolarity::Positive));
+    assert_eq!(parsed.pins()[1].partner_terminal_id.as_deref(), Some("1"));
+    assert_eq!(parsed.pins()[1].role, Some(DifferentialPolarity::Negative));
+
+    // Reversed USB ERC still flags USB_P on D- (pin 2); swapped back gives no finding.
+    docs.insert("symbols/usb-port.json".into(), exported.to_string());
+    let mut check = Session::default();
+    check.apply("project.new", &json!({})).unwrap();
+    check.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": docs})).unwrap();
+    let loaded = check.libraries().symbol("usb-parts", "usb-port", after_both.revision).unwrap();
+    let digest = symbol_digest(&loaded).unwrap();
+    check
+        .apply(
+            PLACE_SYMBOL,
+            &json!({
+                "library": "usb-parts", "definition": "usb-port", "definition_revision": after_both.revision,
+                "definition_digest": digest, "unit": "main", "x_nm": 0, "y_nm": 0, "expected_revision": check.revision()
+            }),
+        )
+        .unwrap();
+    let pin2 = check.project().unwrap().symbols()[0].pins()[1];
+    for (name, x, y) in [("USB_P", pin2.x_nm, pin2.y_nm), ("USB_N", 25_400_000, 0)] {
+        check
+            .apply(
+                crate::net_labels::ADD,
+                &json!({"name": name, "style": "local", "x_nm": x, "y_nm": y, "expected_revision": check.revision()}),
+            )
+            .unwrap();
+    }
+    declare_pair_with_policy(&mut check, 9135, "USB", "USB_P", "USB_N", Some(crate::nets::PolarityPolicy::Required));
+    let report = run(check.project().unwrap(), check.revision());
+    let dp = report.differential_pair().unwrap();
+    assert_eq!((dp.total_findings, dp.total_errors), (1, 1));
+    assert_eq!(dp.polarity_findings[0].target.terminal, "2");
+    assert_eq!(dp.polarity_findings[0].target.pin_name.as_deref(), Some("D-"));
+
+    // Genuinely new terminal IDs stay unmarked unless explicitly authored.
+    let new_unmarked = Primitive::Pin {
+        number: "3".into(),
+        name: Some("GND".into()),
+        electrical_type: crate::schematic::ElectricalType::PowerIn,
+        partner_terminal_id: None,
+        role: None,
+        alternates: Vec::new(),
+        at: Point { x_nm: -5_080_000, y_nm: 3_810_000 },
+        appearance: None,
+    };
+    editor.execute(editor.revision(), Action::Insert { primitive: new_unmarked }).unwrap();
+    let pin3 = editor
+        .snapshot()
+        .objects
+        .values()
+        .find(|p| matches!(p, Primitive::Pin { number, .. } if number == "3"))
+        .unwrap()
+        .clone();
+    assert!(matches!(pin3, Primitive::Pin { partner_terminal_id: None, role: None, .. }));
+
+    let new_authored = Primitive::Pin {
+        number: "4".into(),
+        name: Some("AUX_P".into()),
+        electrical_type: crate::schematic::ElectricalType::Bidirectional,
+        partner_terminal_id: Some("5".into()),
+        role: Some(DifferentialPolarity::Positive),
+        alternates: Vec::new(),
+        at: Point { x_nm: -5_080_000, y_nm: 5_080_000 },
+        appearance: None,
+    };
+    editor.execute(editor.revision(), Action::Insert { primitive: new_authored }).unwrap();
+    let pin4 = editor
+        .snapshot()
+        .objects
+        .values()
+        .find(|p| matches!(p, Primitive::Pin { number, .. } if number == "4"))
+        .unwrap()
+        .clone();
+    assert!(matches!(
+        pin4,
+        Primitive::Pin { partner_terminal_id, role, .. }
+            if partner_terminal_id.as_deref() == Some("5") && role == Some(DifferentialPolarity::Positive)
+    ));
+
+    // Conflicting explicit differential metadata for an existing terminal in another unit is refused
+    // atomically in both preview and apply, for both marked and unmarked existing terminals.
+    editor.execute(editor.revision(), Action::AddUnit { unit: "third".into() }).unwrap();
+    let before_refusal_rev = editor.revision();
+    let before_refusal = editor.snapshot();
+    let conflicting_marked = Primitive::Pin {
+        number: "1".into(),
+        name: Some("D+".into()),
+        electrical_type: crate::schematic::ElectricalType::Bidirectional,
+        partner_terminal_id: Some("3".into()),
+        role: Some(DifferentialPolarity::Negative),
+        alternates: Vec::new(),
+        at: Point { x_nm: -5_080_000, y_nm: -1_270_000 },
+        appearance: None,
+    };
+    assert!(
+        editor
+            .preview(before_refusal_rev, Action::Insert { primitive: conflicting_marked.clone() })
+            .unwrap_err()
+            .contains("different differential partner metadata")
+    );
+    assert!(
+        editor
+            .execute(before_refusal_rev, Action::Insert { primitive: conflicting_marked })
+            .unwrap_err()
+            .contains("different differential partner metadata")
+    );
+    let conflicting_unmarked = Primitive::Pin {
+        number: "3".into(),
+        name: Some("GND".into()),
+        electrical_type: crate::schematic::ElectricalType::PowerIn,
+        partner_terminal_id: Some("4".into()),
+        role: Some(DifferentialPolarity::Positive),
+        alternates: Vec::new(),
+        at: Point { x_nm: -5_080_000, y_nm: 3_810_000 },
+        appearance: None,
+    };
+    assert!(
+        editor
+            .execute(before_refusal_rev, Action::Insert { primitive: conflicting_unmarked })
+            .unwrap_err()
+            .contains("different differential partner metadata")
+    );
+    assert_eq!(editor.revision(), before_refusal_rev);
+    assert!(Arc::ptr_eq(&editor.snapshot(), &before_refusal));
+
+    // Replacing a non-pin primitive in another unit with a shared pin follows the same rule:
+    // unmarked inherits existing metadata, while conflicting explicit metadata is refused.
+    let line = Primitive::Line { from: Point { x_nm: 0, y_nm: 0 }, to: Point { x_nm: 1_270_000, y_nm: 0 } };
+    editor.execute(editor.revision(), Action::Insert { primitive: line }).unwrap();
+    let line_id = *editor.snapshot().objects.keys().next().unwrap();
+    let unmarked_replace_pin1 = Primitive::Pin {
+        number: "1".into(),
+        name: Some("D+".into()),
+        electrical_type: crate::schematic::ElectricalType::Bidirectional,
+        partner_terminal_id: None,
+        role: None,
+        alternates: Vec::new(),
+        at: Point { x_nm: -5_080_000, y_nm: -1_270_000 },
+        appearance: None,
+    };
+    editor.execute(editor.revision(), Action::Replace { object: line_id, primitive: unmarked_replace_pin1 }).unwrap();
+    assert!(matches!(
+        &editor.snapshot().objects[&line_id],
+        Primitive::Pin { partner_terminal_id, role, .. }
+            if partner_terminal_id.as_deref() == Some("2") && *role == Some(DifferentialPolarity::Positive)
+    ));
+
+    // Undo steps unwind cleanly back to the original single-unit reciprocal pair.
+    for _ in 0..8 {
+        editor.execute(editor.revision(), Action::Undo).unwrap();
+    }
+    assert_eq!(editor.snapshot().export_native().unwrap(), before_export);
+}
+
 /// Duplicating, arraying or pasting pins from a paired symbol gives the new terminals fresh
 /// numbers with no differential partner metadata, keeping the original pair valid for export,
 /// publication, ERC and single-step Undo.
