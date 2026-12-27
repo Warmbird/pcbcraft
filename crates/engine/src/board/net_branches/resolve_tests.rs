@@ -726,36 +726,102 @@ fn contact_aware_copper_half_routed_completed_tap_and_connectivity_recompute() {
     }
 }
 
+/// Multi-purpose fixture: 4 resistors with pin 1 wired into persistent `PWR_MAIN` (`net_a`),
+/// pin 2 of resistors 2 & 3 wired into a second net (persistent `NET_B` when `label_second` is
+/// true, or an assigned unpromoted derived net lacking a persistent mapping when false), plus
+/// `extra_unrelated` distant footprints placed before baseline initialization.
+fn two_net_fixture(
+    copper_layers: u64,
+    label_second: bool,
+    extra_unrelated: usize,
+) -> (Session, Uuid, Vec<(PadRef, Value, Point)>, Option<Uuid>, Vec<(PadRef, Value, Point)>) {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    let total = 4 + extra_unrelated;
+    for i in 0..total {
+        let (x, y) = if i < 4 { (i as i64 * 10_000_000, 0) } else { (200_000_000 + (i as i64) * 5_000_000, 200_000_000) };
+        run(&mut s, PLACE_RESISTOR, json!({"x_nm": x, "y_nm": y}));
+    }
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|sym| (sym.id(), sym.component)).collect();
+    let def = crate::board::definition::basic_components("resistor-0402").unwrap();
+    for (i, (_, component)) in symbols.iter().enumerate() {
+        let part = format!("component-{component}");
+        run(
+            &mut s,
+            ASSIGN_FOOTPRINT,
+            json!({
+                "component": part,
+                "library": def.library,
+                "definition": def.id,
+                "definition_revision": def.revision,
+                "mapping": {"1": "1", "2": "2"}
+            }),
+        );
+        let (x, y) = if i < 4 { (i as i64 * 10_000_000, 5_000_000) } else { (500_000_000 + (i as i64) * 5_000_000, 500_000_000) };
+        run(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component": part, "x_nm": x, "y_nm": y}));
+    }
+    for pair in symbols[..4].windows(2) {
+        run(&mut s, CONNECT_PINS, json!({"from": {"symbol": pair[0].0, "terminal": "1"}, "to": {"symbol": pair[1].0, "terminal": "1"}}));
+    }
+    let pin0 = crate::Terminal::parse(&json!({"symbol": symbols[0].0, "terminal": "1"})).unwrap();
+    let at0 = s.project().unwrap().terminal_position(pin0).unwrap();
+    run(&mut s, crate::net_labels::ADD, json!({"name": "PWR_MAIN", "style": "local", "x_nm": at0.x_nm, "y_nm": at0.y_nm}));
+
+    run(&mut s, CONNECT_PINS, json!({"from": {"symbol": symbols[2].0, "terminal": "2"}, "to": {"symbol": symbols[3].0, "terminal": "2"}}));
+    if label_second {
+        let pin_b = crate::Terminal::parse(&json!({"symbol": symbols[2].0, "terminal": "2"})).unwrap();
+        let at_b = s.project().unwrap().terminal_position(pin_b).unwrap();
+        run(&mut s, crate::net_labels::ADD, json!({"name": "NET_B", "style": "local", "x_nm": at_b.x_nm, "y_nm": at_b.y_nm}));
+    }
+
+    run(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers": copper_layers, "resolve_existing_footprints": true}));
+    run(&mut s, INITIALIZE_BASELINE, json!({}));
+
+    let info = s.execute(INSPECT, &json!({"include_uncovered_pads": true})).unwrap();
+    let mut by_net = std::collections::BTreeMap::<Uuid, Vec<Value>>::new();
+    for pad in info["uncovered_pads"].as_array().unwrap() {
+        let net: Uuid = serde_json::from_value(pad["actual_net"].clone()).unwrap();
+        by_net.entry(net).or_default().push(json!({"footprint": pad["footprint"], "pad": pad["pad"]}));
+    }
+    let to_pads = |jsons: Vec<Value>| {
+        let v = view(&s);
+        let mut out = Vec::new();
+        for pj in jsons {
+            let pr: PadRef = serde_json::from_value(pj.clone()).unwrap();
+            let fp = v.footprint(pj["footprint"].as_str().unwrap()).unwrap();
+            let center = fp.pads.iter().find(|p| p.number == pj["pad"].as_str().unwrap()).unwrap().center;
+            out.push((pr, pj, center));
+        }
+        out.sort_by_key(|(pr, _, _)| *pr);
+        out
+    };
+    let (net_a, pads_a_json) = by_net.iter().find(|(_, p)| p.len() == 4).map(|(&n, p)| (n, p.clone())).expect("4-pad persistent net");
+    let pads_a = to_pads(pads_a_json);
+    let (net_b, pads_b) = if let Some((&nb, pb)) = by_net.iter().find(|(&n, _)| n != net_a) {
+        (Some(nb), to_pads(pb.clone()))
+    } else {
+        // Derived unmapped net on pin 2 of footprints 2 and 3.
+        let v = view(&s);
+        let derived = [pads_a[2].1["footprint"].as_str().unwrap(), pads_a[3].1["footprint"].as_str().unwrap()]
+            .into_iter()
+            .map(|fp_id| {
+                let pj = json!({"footprint": fp_id, "pad": "2"});
+                let pr: PadRef = serde_json::from_value(pj.clone()).unwrap();
+                let fp = v.footprint(fp_id).unwrap();
+                let pad2 = fp.pads.iter().find(|p| p.number == "2").unwrap();
+                assert!(pad2.net_membership.is_some(), "derived pad must have an assigned board membership");
+                (pr, pj, pad2.center)
+            })
+            .collect();
+        (None, derived)
+    };
+    (s, net_a, pads_a, net_b, pads_b)
+}
+
 #[test]
 fn f1_locality_reuses_snapshot_index_and_bounds_copper_query_work() {
     use super::resolve::{COPPER_QUERY_BRANCHES_CHECKED, COPPER_QUERY_CANDIDATE_SHAPES, SNAPSHOT_INDEX_BUILDS};
     use crate::board::view::FOOTPRINT_GEOMETRY_RESOLUTIONS;
-
-    let (mut s, net, pads) = four_pad_net_fixture(2);
-    let board = view(&s).target.board;
-    let layer = copper_layer_ids(&s)[0];
-
-    let trunk_id: Uuid = serde_json::from_value(
-        run(
-            &mut s,
-            CREATE,
-            json!({
-                "name": "LocalTrunk",
-                "net": net,
-                "pads": [pads[0].1, pads[1].1],
-                "min_width_nm": 1_000_000,
-                "preferred_width_nm": 1_500_000
-            }),
-        )["id"]
-            .clone(),
-    )
-    .unwrap();
-
-    let p0 = pads[0].2;
-    let p1 = pads[1].2;
-    let mid = Point { x_nm: (p0.x_nm + p1.x_nm) / 2, y_nm: p0.y_nm };
-    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": layer, "points": [p0, mid], "width_nm": 1_500_000}));
-    let trunk_track_id = view(&s).tracks()[0].id;
 
     let reset = || {
         SNAPSHOT_INDEX_BUILDS.with(|c| c.set(0));
@@ -772,113 +838,125 @@ fn f1_locality_reuses_snapshot_index_and_bounds_copper_query_work() {
         )
     };
 
-    // First query on this snapshot builds the reusable index once; second query reuses it.
+    // Baseline small board: 4 footprints, 1 branch on PWR_MAIN, 1 track leaving pads[0].
+    let (mut small, net_small, pads_small, _, _) = two_net_fixture(2, true, 0);
+    let board_small = view(&small).target.board;
+    let layer_small = copper_layer_ids(&small)[0];
+    let trunk_small: Uuid = serde_json::from_value(
+        run(
+            &mut small,
+            CREATE,
+            json!({
+                "name": "LocalTrunk",
+                "net": net_small,
+                "pads": [pads_small[0].1, pads_small[1].1],
+                "min_width_nm": 1_000_000,
+                "preferred_width_nm": 1_500_000
+            }),
+        )["id"]
+            .clone(),
+    )
+    .unwrap();
+    let mid_small = Point { x_nm: (pads_small[0].2.x_nm + pads_small[1].2.x_nm) / 2, y_nm: pads_small[0].2.y_nm };
+    run(&mut small, ADD_TRACKS, json!({"board": board_small, "layer": layer_small, "points": [pads_small[0].2, mid_small], "width_nm": 1_500_000}));
+    let track_small = view(&small).tracks()[0].id;
+
     reset();
-    let first = branches_for_copper(view(&s), trunk_track_id, Some(layer)).unwrap();
-    assert_eq!(first.selected_source, SelectedSource::Branch { branch_id: trunk_id, revision: 1, name: "LocalTrunk".into() });
+    let first = branches_for_copper(view(&small), track_small, Some(layer_small)).unwrap();
+    assert_eq!(first.selected_source, SelectedSource::Branch { branch_id: trunk_small, revision: 1, name: "LocalTrunk".into() });
     assert_eq!(SNAPSHOT_INDEX_BUILDS.with(|c| c.get()), 1);
 
     reset();
-    let warm = branches_for_copper(view(&s), trunk_track_id, Some(layer)).unwrap();
+    let warm = branches_for_copper(view(&small), track_small, Some(layer_small)).unwrap();
     assert_eq!(warm.selected_source, first.selected_source);
     let (base_builds, base_shapes, base_branches, base_fps) = read_counts();
     assert_eq!(base_builds, 0, "repeat query on same snapshot must reuse BranchSnapshotIndex");
     assert_eq!(base_branches, 1);
 
-    // Add 100 unrelated footprints, 100 unrelated tracks, and an unrelated persistent net with
-    // 10 unrelated branches placed far from the contacted island.
-    let def = crate::board::definition::basic_components("resistor-0402").unwrap();
-    let mut unrelated_symbols = Vec::new();
-    for i in 0..100i64 {
-        run(&mut s, PLACE_RESISTOR, json!({"x_nm": 200_000_000 + i * 5_000_000, "y_nm": 200_000_000}));
-        let sym = s.project().unwrap().symbols.last().unwrap();
-        let sym_id = sym.id();
-        let comp = sym.component;
-        if i < 2 {
-            unrelated_symbols.push(sym_id);
-        }
-        let part = format!("component-{comp}");
+    // Large board: identical contacted island + 100 distant footprints, 100 distant tracks, and
+    // 10 unrelated branches on NET_B.
+    let (mut big, net_big, pads_big, net_b, pads_b) = two_net_fixture(2, true, 100);
+    let board_big = view(&big).target.board;
+    let layer_big = copper_layer_ids(&big)[0];
+    let trunk_big: Uuid = serde_json::from_value(
         run(
-            &mut s,
-            ASSIGN_FOOTPRINT,
+            &mut big,
+            CREATE,
             json!({
-                "component": part,
-                "library": def.library,
-                "definition": def.id,
-                "definition_revision": def.revision,
-                "mapping": {"1": "1", "2": "2"}
+                "name": "LocalTrunk",
+                "net": net_big,
+                "pads": [pads_big[0].1, pads_big[1].1],
+                "min_width_nm": 1_000_000,
+                "preferred_width_nm": 1_500_000
             }),
-        );
-        run(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component": part, "x_nm": 500_000_000 + i * 5_000_000, "y_nm": 500_000_000}));
+        )["id"]
+            .clone(),
+    )
+    .unwrap();
+    let mid_big = Point { x_nm: (pads_big[0].2.x_nm + pads_big[1].2.x_nm) / 2, y_nm: pads_big[0].2.y_nm };
+    run(&mut big, ADD_TRACKS, json!({"board": board_big, "layer": layer_big, "points": [pads_big[0].2, mid_big], "width_nm": 1_500_000}));
+    let track_big = view(&big).tracks()[0].id;
+
+    for i in 0..100i64 {
         let x = 500_000_000 + i * 5_000_000;
         run(
-            &mut s,
+            &mut big,
             ADD_TRACKS,
             json!({
-                "board": board,
-                "layer": layer,
+                "board": board_big,
+                "layer": layer_big,
                 "points": [Point { x_nm: x, y_nm: 600_000_000 }, Point { x_nm: x + 2_000_000, y_nm: 600_000_000 }],
                 "width_nm": 250_000
             }),
         );
     }
-    run(
-        &mut s,
-        CONNECT_PINS,
-        json!({"from": {"symbol": unrelated_symbols[0], "terminal": "1"}, "to": {"symbol": unrelated_symbols[1], "terminal": "1"}}),
-    );
-    let pin_u = crate::Terminal::parse(&json!({"symbol": unrelated_symbols[0], "terminal": "1"})).unwrap();
-    let at_u = s.project().unwrap().terminal_position(pin_u).unwrap();
-    run(&mut s, crate::net_labels::ADD, json!({"name": "UNRELATED_NET", "style": "local", "x_nm": at_u.x_nm, "y_nm": at_u.y_nm}));
-    run(&mut s, INITIALIZE_BASELINE, json!({}));
-
-    let info = s.execute(INSPECT, &json!({"include_uncovered_pads": true})).unwrap();
-    let mut unrelated_net = None;
-    let mut unrelated_pads = Vec::new();
-    for pad in info["uncovered_pads"].as_array().unwrap() {
-        let candidate_net: Uuid = serde_json::from_value(pad["actual_net"].clone()).unwrap();
-        if candidate_net != net {
-            unrelated_net = Some(candidate_net);
-            unrelated_pads.push(json!({"footprint": pad["footprint"], "pad": pad["pad"]}));
-        }
-    }
-    let unrelated_net = unrelated_net.expect("unrelated persistent net");
-    assert!(unrelated_pads.len() >= 2);
+    let net_b = net_b.expect("unrelated persistent net");
     for i in 0..10 {
         run(
-            &mut s,
+            &mut big,
             CREATE,
             json!({
                 "name": format!("Unrelated-{i}"),
-                "net": unrelated_net,
-                "pads": [unrelated_pads[0], unrelated_pads[1]],
+                "net": net_b,
+                "pads": [pads_b[0].1, pads_b[1].1],
                 "min_width_nm": 300_000
             }),
         );
     }
 
-    // First query on mutated snapshot rebuilds the index once; steady-state query stays strictly
-    // bounded to the contacted component and contacted net regardless of unrelated board size.
     reset();
-    let after_first = branches_for_copper(view(&s), trunk_track_id, Some(layer)).unwrap();
-    assert_eq!(after_first.selected_source, first.selected_source);
+    let after_first = branches_for_copper(view(&big), track_big, Some(layer_big)).unwrap();
+    assert_eq!(after_first.selected_source, SelectedSource::Branch { branch_id: trunk_big, revision: 1, name: "LocalTrunk".into() });
     assert_eq!(SNAPSHOT_INDEX_BUILDS.with(|c| c.get()), 1);
 
     reset();
-    let after_warm = branches_for_copper(view(&s), trunk_track_id, Some(layer)).unwrap();
-    assert_eq!(after_warm.selected_source, first.selected_source);
+    let after_warm = branches_for_copper(view(&big), track_big, Some(layer_big)).unwrap();
+    assert_eq!(after_warm.selected_source, after_first.selected_source);
     let (big_builds, big_shapes, big_branches, big_fps) = read_counts();
     assert_eq!(big_builds, 0);
     assert_eq!(big_branches, base_branches, "unrelated-net branches must not be checked");
     assert_eq!(big_fps, base_fps, "unrelated footprints must not be resolved");
     assert_eq!(big_shapes, base_shapes, "unrelated copper shapes must not be touched");
+
+    // Mutating the board invalidates the snapshot index (rebuilds once, then reuses again).
+    run(
+        &mut big,
+        ADD_TRACKS,
+        json!({"board": board_big, "layer": layer_big, "points": [Point { x_nm: 900_000_000, y_nm: 900_000_000 }, Point { x_nm: 902_000_000, y_nm: 900_000_000 }], "width_nm": 250_000}),
+    );
+    reset();
+    branches_for_copper(view(&big), track_big, Some(layer_big)).unwrap();
+    assert_eq!(SNAPSHOT_INDEX_BUILDS.with(|c| c.get()), 1);
+    reset();
+    branches_for_copper(view(&big), track_big, Some(layer_big)).unwrap();
+    assert_eq!(SNAPSHOT_INDEX_BUILDS.with(|c| c.get()), 0);
 }
 
 #[test]
 fn f2_intrinsic_local_copper_and_unmapped_pad_conflict_detection() {
     use crate::board::local_nets::{LocalNets, Row as LocalRow};
 
-    let (mut s, net, pads) = four_pad_net_fixture(2);
+    let (mut s, net, pads, _, derived_pads) = two_net_fixture(2, false, 0);
     let board = view(&s).target.board;
     let layer = copper_layer_ids(&s)[0];
 
@@ -888,7 +966,7 @@ fn f2_intrinsic_local_copper_and_unmapped_pad_conflict_detection() {
         json!({
             "name": "PowerBranch",
             "net": net,
-            "pads": [pads[0].1, pads[1].1],
+            "pads": [pads[0].1, pads[2].1],
             "min_width_nm": 500_000,
             "preferred_width_nm": 800_000
         }),
@@ -899,7 +977,7 @@ fn f2_intrinsic_local_copper_and_unmapped_pad_conflict_detection() {
     run(&mut s, ADD_TRACKS, json!({"board": board, "layer": layer, "points": [p0, stub_end], "width_nm": 800_000}));
     let stub_id = view(&s).tracks()[0].id;
 
-    // Assign imported local net LOCAL_A to the track touching branch pad on PWR_MAIN.
+    // 1. Imported local net LOCAL_A assigned to a track touching branch pad on PWR_MAIN.
     let mut proj = (*s.snapshot().unwrap()).clone();
     let local_table = LocalNets::from_rows(
         vec![LocalRow::Net { id: 1, name: "LOCAL_A".into() }, LocalRow::Copper { object: stub_id, net: 1 }],
@@ -916,14 +994,9 @@ fn f2_intrinsic_local_copper_and_unmapped_pad_conflict_detection() {
     assert!(conflict.candidates.is_empty());
     assert!(conflict.warnings.iter().any(|w| w.code == "conflicting_nets"), "{:?}", conflict.warnings);
 
-    // Connect pin 2 of resistors 0 and 1 on the schematic WITHOUT updating PCB baseline so
-    // pad 2 has an assigned board membership lacking a persistent mapping (PendingUpdate).
-    let syms: Vec<String> = s.project().unwrap().symbols.iter().map(|sym| sym.id()).collect();
-    run(&mut s, CONNECT_PINS, json!({"from": {"symbol": syms[0], "terminal": "2"}, "to": {"symbol": syms[1], "terminal": "2"}}));
-    let fp0 = view(&s).footprint(pads[0].1["footprint"].as_str().unwrap()).unwrap();
-    let pad2_center = fp0.pads.iter().find(|p| p.number == "2").unwrap().center;
-
-    // Track touching ONLY the unmapped assigned pad 2 fails closed with unresolved_net.
+    // 2. Track touching ONLY an assigned derived pad lacking a persistent mapping fails closed
+    //    with `unresolved_net`.
+    let pad2_center = derived_pads[0].2;
     let pad2_stub = Point { x_nm: pad2_center.x_nm, y_nm: pad2_center.y_nm + 2_000_000 };
     run(&mut s, ADD_TRACKS, json!({"board": board, "layer": layer, "points": [pad2_center, pad2_stub], "width_nm": 800_000}));
     let pad2_track = view(&s).tracks().iter().find(|t| t.start == pad2_center || t.end == pad2_center).unwrap().id;
@@ -932,10 +1005,10 @@ fn f2_intrinsic_local_copper_and_unmapped_pad_conflict_detection() {
     assert_eq!(unresolved.net, None);
     assert!(unresolved.warnings.iter().any(|w| w.code == "unresolved_net"), "{:?}", unresolved.warnings);
 
-    // Shorting pad 2 (unmapped membership) onto pad 1 (PWR_MAIN) detects distinct memberships
-    // before persistent mapping and refuses to choose PowerBranch.
-    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": layer, "points": [p0, pad2_center], "width_nm": 800_000}));
-    let short_conflict = branches_for_copper(view(&s), stub_id, Some(layer)).unwrap();
+    // 3. Shorting the derived unmapped pad onto branch pad 2 (PWR_MAIN) compares distinct
+    //    memberships BEFORE persistent mapping and refuses to select PowerBranch.
+    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": layer, "points": [pads[2].2, pad2_center], "width_nm": 800_000}));
+    let short_conflict = branches_for_copper(view(&s), pad2_track, Some(layer)).unwrap();
     assert_eq!(short_conflict.selected_source, SelectedSource::NetDefault);
     assert_eq!(short_conflict.net, None);
     assert!(short_conflict.candidates.is_empty());
@@ -944,7 +1017,7 @@ fn f2_intrinsic_local_copper_and_unmapped_pad_conflict_detection() {
 
 #[test]
 fn f3_no_branch_fast_path_preserves_class_policy_for_copper_and_at() {
-    let (mut s, net, pads) = four_pad_net_fixture(2);
+    let (mut s, net, pads, other_net, other_pads) = two_net_fixture(2, true, 0);
     let board = view(&s).target.board;
     let layer = copper_layer_ids(&s)[0];
 
@@ -977,24 +1050,11 @@ fn f3_no_branch_fast_path_preserves_class_policy_for_copper_and_at() {
 
     // Adding an unrelated branch on another persistent net must not change the contacted net's
     // applied class policy.
-    let syms: Vec<String> = s.project().unwrap().symbols.iter().map(|sym| sym.id()).collect();
-    run(&mut s, CONNECT_PINS, json!({"from": {"symbol": syms[2], "terminal": "2"}, "to": {"symbol": syms[3], "terminal": "2"}}));
-    let pin_other = crate::Terminal::parse(&json!({"symbol": syms[2], "terminal": "2"})).unwrap();
-    let at_other = s.project().unwrap().terminal_position(pin_other).unwrap();
-    run(&mut s, crate::net_labels::ADD, json!({"name": "OTHER_NET", "style": "local", "x_nm": at_other.x_nm, "y_nm": at_other.y_nm}));
-    run(&mut s, INITIALIZE_BASELINE, json!({}));
-
-    let info = s.execute(INSPECT, &json!({"include_uncovered_pads": true})).unwrap();
-    let mut other_net = None;
-    let mut other_pads = Vec::new();
-    for pad in info["uncovered_pads"].as_array().unwrap() {
-        let n: Uuid = serde_json::from_value(pad["actual_net"].clone()).unwrap();
-        if n != net {
-            other_net = Some(n);
-            other_pads.push(json!({"footprint": pad["footprint"], "pad": pad["pad"]}));
-        }
-    }
-    run(&mut s, CREATE, json!({"name": "OtherBranch", "net": other_net.unwrap(), "pads": [other_pads[0], other_pads[1]], "min_width_nm": 300_000}));
+    run(
+        &mut s,
+        CREATE,
+        json!({"name": "OtherBranch", "net": other_net.unwrap(), "pads": [other_pads[0].1, other_pads[1].1], "min_width_nm": 300_000}),
+    );
 
     let after_track = s.execute(ROUTE_RULES, &json!({"board": board, "copper": track_id, "layer": layer})).unwrap();
     let after_via = s.execute(ROUTE_RULES, &json!({"board": board, "copper": via_id, "layer": layer})).unwrap();
@@ -1011,29 +1071,23 @@ fn f4_rules_inspect_matches_effective_branch_resolution_at_every_level() {
     let layer = copper_layer_ids(&s)[0];
 
     // Project floor 600 um > Net floor 300 um; Project clearance 900 um > Net clearance 500 um.
-    let proj_min_id: Uuid = serde_json::from_value(
-        run(
-            &mut s,
-            design_rules::CREATE,
-            json!({"definition":{"name":"ProjMin","kind":"min_track_width_nm","value_nm":600_000,"scope":{},"priority":1,"enabled":{"live":true,"full":true}}}),
-        )["id"]
-            .clone(),
-    )
-    .unwrap();
+    run(
+        &mut s,
+        design_rules::CREATE,
+        json!({"definition":{"name":"ProjMin","kind":"min_track_width_nm","value_nm":600_000,"scope":{},"priority":1,"enabled":{"live":true,"full":true}}}),
+    );
+    let proj_min_id = s.project().unwrap().design_rules().iter().find(|r| r.name == "ProjMin").unwrap().id;
     run(
         &mut s,
         design_rules::CREATE,
         json!({"definition":{"name":"NetMin","kind":"min_track_width_nm","value_nm":300_000,"scope":{"nets":[net]},"priority":1,"enabled":{"live":true,"full":true}}}),
     );
-    let proj_clr_id: Uuid = serde_json::from_value(
-        run(
-            &mut s,
-            design_rules::CREATE,
-            json!({"definition":{"name":"ProjClr","kind":"clearance_nm","value_nm":900_000,"scope":{},"priority":1,"enabled":{"live":true,"full":true}}}),
-        )["id"]
-            .clone(),
-    )
-    .unwrap();
+    run(
+        &mut s,
+        design_rules::CREATE,
+        json!({"definition":{"name":"ProjClr","kind":"clearance_nm","value_nm":900_000,"scope":{},"priority":1,"enabled":{"live":true,"full":true}}}),
+    );
+    let proj_clr_id = s.project().unwrap().design_rules().iter().find(|r| r.name == "ProjClr").unwrap().id;
     run(
         &mut s,
         design_rules::CREATE,
@@ -1347,31 +1401,10 @@ fn f7_layerless_board_preserves_width_bounds_and_candidate_ordering() {
 
 #[test]
 fn f8_point_query_reports_multi_layer_and_shorted_island_conflicts() {
-    let (mut s, net_a, pads_a) = four_pad_net_fixture(2);
+    let (mut s, net_a, pads_a, net_b, pads_b) = two_net_fixture(2, true, 0);
     let board = view(&s).target.board;
     let layers = copper_layer_ids(&s);
     let (top, bottom) = (layers[0], layers[1]);
-
-    // Add a second persistent net NET_B on pin 2 of resistors 2 & 3.
-    let syms: Vec<String> = s.project().unwrap().symbols.iter().map(|sym| sym.id()).collect();
-    run(&mut s, CONNECT_PINS, json!({"from": {"symbol": syms[2], "terminal": "2"}, "to": {"symbol": syms[3], "terminal": "2"}}));
-    let pin_b = crate::Terminal::parse(&json!({"symbol": syms[2], "terminal": "2"})).unwrap();
-    let at_b = s.project().unwrap().terminal_position(pin_b).unwrap();
-    run(&mut s, crate::net_labels::ADD, json!({"name": "NET_B", "style": "local", "x_nm": at_b.x_nm, "y_nm": at_b.y_nm}));
-    run(&mut s, INITIALIZE_BASELINE, json!({}));
-
-    let info = s.execute(INSPECT, &json!({"include_uncovered_pads": true})).unwrap();
-    let mut net_b = None;
-    let mut pads_b = Vec::new();
-    for pad in info["uncovered_pads"].as_array().unwrap() {
-        let n: Uuid = serde_json::from_value(pad["actual_net"].clone()).unwrap();
-        if n != net_a {
-            net_b = Some(n);
-            let fp = view(&s).footprint(pad["footprint"].as_str().unwrap()).unwrap();
-            let center = fp.pads.iter().find(|p| p.number == pad["pad"].as_str().unwrap()).unwrap().center;
-            pads_b.push((json!({"footprint": pad["footprint"], "pad": pad["pad"]}), center));
-        }
-    }
     let net_b = net_b.expect("second persistent net");
 
     let branch_a: Uuid = serde_json::from_value(
@@ -1381,7 +1414,7 @@ fn f8_point_query_reports_multi_layer_and_shorted_island_conflicts() {
     )
     .unwrap();
     let branch_b: Uuid = serde_json::from_value(
-        run(&mut s, CREATE, json!({"name":"BranchB","net":net_b,"pads":[pads_b[0].0,pads_b[1].0],"min_width_nm":500_000,"preferred_width_nm":900_000}))
+        run(&mut s, CREATE, json!({"name":"BranchB","net":net_b,"pads":[pads_b[0].1,pads_b[1].1],"min_width_nm":500_000,"preferred_width_nm":900_000}))
             ["id"]
             .clone(),
     )
@@ -1390,8 +1423,8 @@ fn f8_point_query_reports_multi_layer_and_shorted_island_conflicts() {
     // Route NET_A on top and NET_B on bottom crossing at `cross` (via on NET_B bridges to bottom).
     let cross = Point { x_nm: pads_a[0].2.x_nm, y_nm: pads_a[0].2.y_nm + 4_000_000 };
     run(&mut s, ADD_TRACKS, json!({"board": board, "layer": top, "points": [pads_a[0].2, cross], "width_nm": 800_000}));
-    let b_via_at = Point { x_nm: pads_b[0].1.x_nm, y_nm: pads_b[0].1.y_nm + 4_000_000 };
-    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": top, "points": [pads_b[0].1, b_via_at], "width_nm": 900_000}));
+    let b_via_at = Point { x_nm: pads_b[0].2.x_nm, y_nm: pads_b[0].2.y_nm + 4_000_000 };
+    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": top, "points": [pads_b[0].2, b_via_at], "width_nm": 900_000}));
     run(&mut s, ADD_VIA, json!({"board": board, "at": b_via_at, "via_diameter_nm": 900_000, "via_drill_nm": 400_000}));
     run(&mut s, ADD_TRACKS, json!({"board": board, "layer": bottom, "points": [b_via_at, cross], "width_nm": 900_000}));
 
@@ -1409,7 +1442,7 @@ fn f8_point_query_reports_multi_layer_and_shorted_island_conflicts() {
 
     // Short NET_A pad directly to NET_B pad on top: querying at pads_a[0].2 must NOT bypass
     // the island conflict check by hitting the pad first.
-    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": top, "points": [pads_a[0].2, pads_b[0].1], "width_nm": 800_000}));
+    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": top, "points": [pads_a[0].2, pads_b[0].2], "width_nm": 800_000}));
     let shorted_pad = s.execute(ROUTE_RULES, &json!({"board": board, "at": pads_a[0].2, "layer": top})).unwrap();
     assert_eq!(shorted_pad["route_rules"]["selected_source"]["kind"], "net_default");
     assert!(shorted_pad["route_rules"].get("net").is_none());
@@ -1461,10 +1494,20 @@ fn f9_exact_decimal_ipc2221_boundaries_never_round_below_requirement() {
 
 #[test]
 fn f10_copper_selector_refuses_boards_with_teardrops() {
-    use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record, UNSUPPORTED};
+    use crate::{
+        ADD_DRAWING,
+        board::{
+            setup::LayerPurpose,
+            teardrop::{EDIT_TEARDROPS, Length, Parameters, Record, UNSUPPORTED},
+        },
+    };
 
     let (mut s, net, pads) = four_pad_net_fixture(2);
     let board = view(&s).target.board;
+    let outline = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let corners = [(-10_000_000, -10_000_000), (60_000_000, -10_000_000), (60_000_000, 60_000_000), (-10_000_000, 60_000_000)]
+        .map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    run(&mut s, ADD_DRAWING, json!({"board": board, "layer": outline, "points": corners, "closed": true}));
     let layer = copper_layer_ids(&s)[0];
 
     let p0 = pads[0].2;
