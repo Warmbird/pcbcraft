@@ -11,8 +11,9 @@ use std::{
 };
 
 mod bound;
-pub use bound::{ExternalOutput, PreviewFolder, output_filename};
+pub use bound::{ExternalOutput, PreviewFolder, SessionFolder, output_filename};
 pub mod conversion;
+pub mod easyeda;
 mod folder;
 pub mod history;
 pub mod in_place;
@@ -222,8 +223,14 @@ pub fn open(path: &Path) -> Result<Arc<Project>, String> {
 /// Read a disposable preview without creating locks, recovering interrupted saves, or writing
 /// project data. Busy, invalid or recovery-pending projects return an error for a placeholder.
 pub fn preview(path: &Path) -> Result<Arc<Project>, String> {
+    pcbcraft_engine::persistence::prepare_opened(preview_saved(path)?)
+}
+
+/// Read with the same nonrecovering policy as [`preview`], retaining saved library
+/// addresses before editor migrations for exact revision comparisons.
+pub fn preview_saved(path: &Path) -> Result<Arc<Project>, String> {
     let (project, _) = read_project_with(path, |root| Ok((folder::preview(root)?, ())))?;
-    pcbcraft_engine::persistence::prepare_opened(project)
+    Ok(project)
 }
 
 /// Read a disposable preview and its split folder root without running opening upgrades
@@ -481,6 +488,117 @@ mod tests {
         let malformed = tree(&root);
         assert!(open(&root).unwrap_err().contains("component uuids require"));
         assert_eq!(malformed, tree(&root));
+    }
+
+    /// A legacy project/86 sizing project opens without writing to disk, allocates fresh
+    /// independent UUIDs per open, upgrades cleanly to project/91 on first save while preserving
+    /// sizing targets and an unrelated unowned comments folder, reopens with stable UUIDs,
+    /// round-trips across folder and packed archive conversions, and refuses reserved /87-/90.
+    #[test]
+    fn legacy_sizing_project_upgrades_saves_reopens_and_converts() {
+        use pcbcraft_engine::{
+            PLACE_SYMBOL,
+            persistence::{CURRENT_PROJECT_FORMAT, document_format, encode_packed, project_owns_comments},
+        };
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Sized legacy"})).unwrap();
+        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        session.apply(pcbcraft_engine::net_classes::CREATE, &json!({"name":"Power","rules":{},"expected_revision":session.revision()})).unwrap();
+        let class_id = session.project().unwrap().net_classes().definitions[0].id;
+        let project_id = session.project().unwrap().id();
+        let target = json!({"kind":"net_class","project":project_id,"class":class_id});
+        let intent = json!({"maximum_continuous_current":{"value":"2.5","unit":"A"},"allowed_temperature_rise":{"value":"15","unit":"K"}});
+        session
+            .apply(pcbcraft_engine::nets::intent::SET, &json!({"version":1,"target":target,"intent":intent,"expected_revision":session.revision()}))
+            .unwrap();
+
+        let mut legacy = encode_documents(session.snapshot().unwrap()).unwrap();
+        for (path, bytes) in &mut legacy {
+            if path != ENTRY_POINT && !path.starts_with("sheets/") {
+                continue;
+            }
+            let mut value: Value = serde_json::from_slice(bytes).unwrap();
+            let records = if path == ENTRY_POINT {
+                value["format"] = json!("pcbcraft-project/86");
+                "components"
+            } else {
+                "symbols"
+            };
+            for record in value[records].as_array_mut().unwrap() {
+                record.as_object_mut().unwrap().remove("uuid").unwrap();
+            }
+            *bytes = serde_json::to_vec(&value).unwrap();
+        }
+        let legacy_project = decode_documents(&legacy).unwrap();
+        let legacy_packed_bytes = encode_packed(legacy_project).unwrap();
+
+        // Folder legacy /86 with an unrelated unowned comments/ directory.
+        let root = dir.path().join("legacy-sizing-folder");
+        save(&root, None, &legacy, &mut |_| Ok(())).unwrap();
+        fs::create_dir_all(root.join("comments")).unwrap();
+        fs::write(root.join("comments/README.md"), b"user notes").unwrap();
+        let before = tree(&root);
+
+        let (opened_a, baseline_a) = in_place::open(&root).unwrap();
+        let (opened_b, baseline_b) = in_place::open(&root).unwrap();
+        assert!(baseline_a.needs_upgrade());
+        assert!(baseline_b.needs_upgrade());
+        assert_eq!(tree(&root), before, "opening a legacy project/86 folder must not write to disk");
+        let docs_a = encode_documents(opened_a.clone()).unwrap();
+        let docs_b = encode_documents(opened_b).unwrap();
+        assert_ne!(docs_a[ENTRY_POINT], docs_b[ENTRY_POINT], "separate opens allocate independent UUID sets");
+        assert_eq!(document_format(&docs_a[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
+        assert!(!project_owns_comments(&docs_a[ENTRY_POINT]));
+
+        // First save without edits upgrades to project/91 and persists stable IDs + sizing targets.
+        let (saved_project, next_baseline) = baseline_a.save(opened_a.clone(), Some(&opened_a), &mut |_| Ok(())).unwrap();
+        assert!(!next_baseline.needs_upgrade());
+        assert_eq!(fs::read(root.join("comments/README.md")).unwrap(), b"user notes");
+        let (reopened, reopened_baseline) = in_place::open(&root).unwrap();
+        assert!(!reopened_baseline.needs_upgrade());
+        assert_eq!(encode_documents(reopened.clone()).unwrap(), encode_documents(saved_project.clone()).unwrap());
+        let mut check_session = Session::default();
+        check_session.open_snapshot(reopened.clone());
+        let inspected = check_session.execute(pcbcraft_engine::nets::intent::INSPECT, &json!({"version":1,"target":target})).unwrap();
+        assert_eq!(inspected["declared"]["maximum_continuous_current"], intent["maximum_continuous_current"]);
+        assert_eq!(inspected["declared"]["allowed_temperature_rise"], intent["allowed_temperature_rise"]);
+
+        // Folder -> packed archive -> folder conversion preserves project/91, UUIDs, and sizing targets.
+        let packed_path = dir.path().join("upgraded-sizing.pc");
+        in_place::create(reopened.clone(), None, packed_path.clone(), Encoding::Zip, false).unwrap();
+        let (from_packed, packed_baseline) = in_place::open(&packed_path).unwrap();
+        assert!(!packed_baseline.needs_upgrade());
+        assert_eq!(encode_documents(from_packed.clone()).unwrap(), encode_documents(reopened.clone()).unwrap());
+        let converted_folder = dir.path().join("from-packed-folder");
+        in_place::create(from_packed, None, converted_folder.clone(), Encoding::Json, false).unwrap();
+        let (from_converted, converted_baseline) = in_place::open(&converted_folder).unwrap();
+        assert!(!converted_baseline.needs_upgrade());
+        assert_eq!(encode_documents(from_converted).unwrap(), encode_documents(reopened).unwrap());
+
+        // Packed legacy /86 archive opens without touching disk and upgrades cleanly on save.
+        let legacy_archive = dir.path().join("legacy-sizing.pc");
+        fs::write(&legacy_archive, &legacy_packed_bytes).unwrap();
+        let (opened_archive, archive_baseline) = in_place::open(&legacy_archive).unwrap();
+        assert!(archive_baseline.needs_upgrade());
+        assert_eq!(fs::read(&legacy_archive).unwrap(), legacy_packed_bytes);
+        let (saved_archive, after_archive) = archive_baseline.save(opened_archive.clone(), Some(&opened_archive), &mut |_| Ok(())).unwrap();
+        assert!(!after_archive.needs_upgrade());
+        let (reopened_archive, reopened_archive_baseline) = in_place::open(&legacy_archive).unwrap();
+        assert!(!reopened_archive_baseline.needs_upgrade());
+        assert_eq!(encode_documents(reopened_archive).unwrap(), encode_documents(saved_archive).unwrap());
+
+        // Reserved formats /87-/90 are refused without touching files on disk.
+        for reserved in ["pcbcraft-project/87", "pcbcraft-project/88", "pcbcraft-project/89", "pcbcraft-project/90"] {
+            let mut entry: Value = serde_json::from_slice(&legacy[ENTRY_POINT]).unwrap();
+            entry["format"] = json!(reserved);
+            fs::write(root.join(ENTRY_POINT), serde_json::to_vec(&entry).unwrap()).unwrap();
+            let snapshot_before = tree(&root);
+            let error = open(&root).unwrap_err();
+            assert!(error.contains(&format!("project format {reserved} is reserved")), "{reserved}: {error}");
+            assert_eq!(tree(&root), snapshot_before);
+        }
     }
 
     /// A folder save writes each review comment to its own file and removes that file, and the

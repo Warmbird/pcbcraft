@@ -749,11 +749,35 @@ fn a_format_84_project_with_class_hole_limits_is_refused_by_a_format_83_reader()
     let refused = refuse_newer_format(ENTRY_POINT, format, PLACEMENT_COLUMNS_PROJECT_FORMAT).unwrap_err();
     assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/84", "pcbcraft-project/83"));
     let upgraded = document_format(&documents(&s)[ENTRY_POINT]).unwrap();
-    assert_eq!(upgraded, "pcbcraft-project/87");
+    assert_eq!(upgraded, "pcbcraft-project/91");
     let refused = refuse_newer_format(ENTRY_POINT, &upgraded, super::documents::MATCHING_PROJECT_FORMAT).unwrap_err();
-    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/87", "pcbcraft-project/85"));
-    let refused = refuse_newer_format(ENTRY_POINT, &upgraded, super::documents::RESERVED_BOM_PARTS_PROJECT_FORMAT).unwrap_err();
-    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/87", "pcbcraft-project/86"));
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/91", "pcbcraft-project/85"));
+    let refused = refuse_newer_format(ENTRY_POINT, &upgraded, super::documents::SIZING_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/91", "pcbcraft-project/86"));
+}
+
+/// A reader up to project/85 refuses a saved legacy sizing target as a newer file, before it
+/// inspects the intent fields it does not know; a reader up to project/86 likewise refuses an
+/// upgraded project/91 file.
+#[test]
+fn a_format_86_project_with_a_sizing_target_is_refused_by_a_format_85_reader() {
+    use super::documents::{MATCHING_PROJECT_FORMAT, SIZING_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    apply(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{}}));
+    let project = s.project().unwrap();
+    let target = json!({"kind":"net_class","project":project.id(),"class":project.net_classes().definitions[0].id});
+    let intent = json!({"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":intent}));
+    let legacy = super::encode_without_object_ids(s.project().unwrap());
+    let format = document_format(&legacy[ENTRY_POINT]).unwrap();
+    assert_eq!(format, "pcbcraft-project/86");
+    let refused = refuse_newer_format(ENTRY_POINT, &format, MATCHING_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/86", "pcbcraft-project/85"));
+    let upgraded = document_format(&documents(&s)[ENTRY_POINT]).unwrap();
+    assert_eq!(upgraded, "pcbcraft-project/91");
+    let refused = refuse_newer_format(ENTRY_POINT, &upgraded, SIZING_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/91", "pcbcraft-project/86"));
 }
 
 /// Each versioned document saved by a newer release is refused as newer before any field or
@@ -772,9 +796,9 @@ fn newer_document_formats_are_refused_as_newer() {
     let newest = |path: &str| match path {
         ENTRY_POINT => CURRENT_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::JUMPER_WAIVER_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::TIED_PLANE_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
-        path if path.starts_with("library/symbols/") => crate::library::SWAP_GROUP_FORMAT,
+        path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V13,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
         path => panic!("unexpected versioned document {path}"),
     };
@@ -805,10 +829,10 @@ fn newer_document_formats_are_refused_as_newer() {
     let board = board_path(&saved);
     let mut extended = saved.clone();
     edit(&mut extended, &board, |value| {
-        value["format"] = json!("pcbcraft-board/101");
+        value["format"] = json!("pcbcraft-board/102");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/101", super::documents::JUMPER_WAIVER_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/102", super::documents::TIED_PLANE_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
@@ -820,29 +844,32 @@ fn newer_document_formats_are_refused_as_newer() {
     edit(&mut unassigned, &sheet, |value| value["format"] = json!("pcbcraft-sheet/13"));
     let refused = decode_documents(&unassigned).unwrap_err();
     assert!(refused.contains("sheet format 13 is not a PCBCraft sheet format") && !refused.contains("newer"), "{refused}");
-    // Project format 86 is reserved for BOM-only parts; this build refuses it explicitly, even when
-    // it carries unknown BOM-only fields, and never claims its optional folders or documents.
-    let expected_reserved = "project.json: project format pcbcraft-project/86 is reserved for BOM-only parts and is not supported by this version.";
-    for with_bom_parts in [false, true] {
-        let mut reserved = saved.clone();
-        edit(&mut reserved, ENTRY_POINT, |value| {
-            value["format"] = json!("pcbcraft-project/86");
-            value["comments"] = json!(true);
-            value["simulation_setup"] = json!(true);
-            value["assembly_variants"] = json!([{"id": uuid::Uuid::nil().to_string(), "name": "Lite", "file": "variants/lite.json"}]);
-            if with_bom_parts {
-                value["components"][0]["bom_parts"] = json!([{"mpn": "HEATSINK-1"}]);
-            }
-        });
-        assert_eq!(decode_documents(&reserved).unwrap_err(), expected_reserved);
-        let entry = &reserved[ENTRY_POINT];
-        assert_eq!(project_board_path(entry).unwrap_err(), expected_reserved);
-        assert_eq!(project_layout_root(entry).unwrap_err(), expected_reserved);
-        assert_eq!(project_instances_path(entry).unwrap_err(), expected_reserved);
-        assert_eq!(project_registered_board_id(entry).unwrap_err(), expected_reserved);
-        assert!(!super::project_owns_comments(entry));
-        assert!(!super::project_owns_variants(entry));
-        assert!(!super::project_owns_simulation_setup(entry));
+    // Project formats 87 through 90 are reserved for other pending features; this build refuses
+    // every one of them explicitly, even when it carries unknown fields, and never claims its
+    // optional folders or documents.
+    for reserved_format in super::documents::RESERVED_PROJECT_FORMATS {
+        let expected_reserved = format!("project.json: project format {reserved_format} is reserved and is not supported by this version.");
+        for with_unknown_fields in [false, true] {
+            let mut reserved = saved.clone();
+            edit(&mut reserved, ENTRY_POINT, |value| {
+                value["format"] = json!(reserved_format);
+                value["comments"] = json!(true);
+                value["simulation_setup"] = json!(true);
+                value["assembly_variants"] = json!([{"id": uuid::Uuid::nil().to_string(), "name": "Lite", "file": "variants/lite.json"}]);
+                if with_unknown_fields {
+                    value["components"][0]["pending_feature_field"] = json!([{"mpn": "HEATSINK-1"}]);
+                }
+            });
+            assert_eq!(decode_documents(&reserved).unwrap_err(), expected_reserved);
+            let entry = &reserved[ENTRY_POINT];
+            assert_eq!(project_board_path(entry).unwrap_err(), expected_reserved);
+            assert_eq!(project_layout_root(entry).unwrap_err(), expected_reserved);
+            assert_eq!(project_instances_path(entry).unwrap_err(), expected_reserved);
+            assert_eq!(project_registered_board_id(entry).unwrap_err(), expected_reserved);
+            assert!(!super::project_owns_comments(entry));
+            assert!(!super::project_owns_variants(entry));
+            assert!(!super::project_owns_simulation_setup(entry));
+        }
     }
 
     // A packed project from a newer release names its container format the same way, whether

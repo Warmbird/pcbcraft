@@ -802,16 +802,133 @@ fn a_first_comment_merges_with_a_first_class_drill_limit() {
     let limits = edited(&base, |session| {
         apply(session, crate::net_classes::CREATE, json!({"name":"Power","rules":{"min_plated_drill_nm":400_000}}));
     });
-    assert_eq!(parse(&comments).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/87");
+    assert_eq!(parse(&comments).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/91");
     for (ours, theirs) in [(&comments, &limits), (&limits, &comments)] {
         let merged = merge(&base, ours, theirs, None).unwrap().documents;
         let entry = &parse(&merged).unwrap()[ENTRY_POINT];
-        assert_eq!(entry["format"], "pcbcraft-project/87");
+        assert_eq!(entry["format"], "pcbcraft-project/91");
         assert_eq!(entry["comments"], true);
         assert_eq!(entry["net_classes"], parse(&limits).unwrap()[ENTRY_POINT]["net_classes"]);
         let session = open(&merged);
         assert_eq!(session.project().unwrap().review_comments().len(), 1);
         assert_eq!(save(&session), merged);
+    }
+}
+
+/// Current and rise targets stay in `pcbcraft-project/91` for identified projects (and use
+/// `pcbcraft-project/86` for legacy pre-UUID merges), beside a first comment from the other copy.
+/// When each copy clears a different target, legacy pre-UUID headers step back while project/91
+/// keeps its UUID envelope.
+#[test]
+fn sizing_targets_select_the_merged_project_format() {
+    let set = |session: &mut Session, class: usize, current: Value| {
+        let project = session.project().unwrap();
+        let target = json!({"kind":"net_class","project":project.id(),"class":project.net_classes().definitions[class].id});
+        apply(session, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":{"maximum_continuous_current":current}}));
+    };
+    let two_amps = json!({"value":"2","unit":"A"});
+    let base = edited(&base(), |session| {
+        for name in ["Power", "Signal"] {
+            apply(session, crate::net_classes::CREATE, json!({"name":name,"rules":{}}));
+        }
+    });
+    let comments = edited(&base, |session| {
+        comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    });
+    let sized = edited(&base, |session| set(session, 0, two_amps.clone()));
+    for (ours, theirs) in [(&comments, &sized), (&sized, &comments)] {
+        let merged = merge(&base, ours, theirs, None).unwrap().documents;
+        let entry = &parse(&merged).unwrap()[ENTRY_POINT];
+        assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/91"), &json!(true)));
+        let session = open(&merged);
+        assert_eq!(session.project().unwrap().review_comments().len(), 1);
+        assert_eq!(save(&session), merged);
+    }
+
+    let both = edited(&sized, |session| set(session, 1, two_amps.clone()));
+    let ours = edited(&both, |session| set(session, 0, Value::Null));
+    let theirs = edited(&both, |session| set(session, 1, Value::Null));
+    let merged = merge(&both, &ours, &theirs, None).unwrap().documents;
+    assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/91");
+    assert_eq!(save(&open(&merged)), merged);
+
+    // Pre-UUID projects still select project/86 for sizing targets and step back to project/68 when cleared.
+    let strip = |docs: &Documents| crate::persistence::encode_without_object_ids(&decode_documents(docs).unwrap());
+    let (legacy_base, legacy_comments, legacy_sized) = (strip(&base), strip(&comments), strip(&sized));
+    for (ours, theirs) in [(&legacy_comments, &legacy_sized), (&legacy_sized, &legacy_comments)] {
+        let merged = merge(&legacy_base, ours, theirs, None).unwrap().documents;
+        let entry = &parse(&merged).unwrap()[ENTRY_POINT];
+        assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/86"), &json!(true)));
+        assert_eq!(save(&open(&merged)), merged);
+    }
+    let (legacy_both, legacy_ours, legacy_theirs) = (strip(&both), strip(&ours), strip(&theirs));
+    let legacy_merged = merge(&legacy_both, &legacy_ours, &legacy_theirs, None).unwrap().documents;
+    assert_eq!(parse(&legacy_merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/68");
+    assert_eq!(save(&open(&legacy_merged)), legacy_merged);
+}
+
+/// Targets on the nets of a board are saved with its instances, so two copies that each clear a
+/// different one have the same project document. Identified project/91 stays at project/91;
+/// legacy pre-UUID projects still step back to the format the remaining records need and stay at
+/// project/86 while another target is left.
+#[test]
+fn clearing_board_net_sizing_targets_on_both_sides_steps_the_project_format_back() {
+    let current = |session: &mut Session, name: &str, value: Value| {
+        let project = session.project().unwrap();
+        let label = project.net_labels().iter().find(|label| label.name == name).unwrap().id;
+        let net = project.net_registry.records.iter().find(|record| record.primary.object == label).unwrap().id;
+        let target = json!({"kind":"net","address":{"project":project.id(),"scope":project.net_scope(),"net":net}});
+        apply(session, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":{"maximum_continuous_current":value}}));
+    };
+    let two_amps = json!({"value":"2","unit":"A"});
+    let plain = edited(&base(), |session| {
+        for (index, name) in ["FIRST", "SECOND", "THIRD"].into_iter().enumerate() {
+            let y_nm = 25_400_000 * (index as i64 + 1);
+            apply(session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":0,"y_nm":y_nm}));
+        }
+    });
+    let commented = edited(&plain, |session| {
+        comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    });
+    let strip = |docs: &Documents| crate::persistence::encode_without_object_ids(&decode_documents(docs).unwrap());
+    for (before, legacy_format) in [(&plain, "pcbcraft-project/68"), (&commented, "pcbcraft-project/79")] {
+        assert_eq!(parse(before).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/91");
+        let both = edited(before, |session| {
+            current(session, "FIRST", two_amps.clone());
+            current(session, "SECOND", two_amps.clone());
+        });
+        let first = edited(&both, |session| current(session, "FIRST", Value::Null));
+        let second = edited(&both, |session| current(session, "SECOND", Value::Null));
+        for (ours, theirs) in [(&first, &second), (&second, &first)] {
+            assert_eq!(ours[ENTRY_POINT], theirs[ENTRY_POINT]);
+            assert_eq!(parse(ours).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/91");
+            let merged = merge(&both, ours, theirs, None).unwrap().documents;
+            assert_eq!(&merged, before);
+            assert_eq!(save(&open(&merged)), merged);
+        }
+
+        let three = edited(&both, |session| current(session, "THIRD", two_amps.clone()));
+        let first_three = edited(&three, |session| current(session, "FIRST", Value::Null));
+        let second_three = edited(&three, |session| current(session, "SECOND", Value::Null));
+        let merged = merge(&three, &first_three, &second_three, None).unwrap().documents;
+        assert_eq!(merged, edited(before, |session| current(session, "THIRD", two_amps.clone())));
+        assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/91");
+
+        // Same check on legacy pre-UUID inputs: format steps back from /86 to /68 or /79.
+        let legacy_before = strip(before);
+        assert_eq!(parse(&legacy_before).unwrap()[ENTRY_POINT]["format"], legacy_format);
+        let (legacy_both, legacy_first, legacy_second) = (strip(&both), strip(&first), strip(&second));
+        for (ours, theirs) in [(&legacy_first, &legacy_second), (&legacy_second, &legacy_first)] {
+            assert_eq!(ours[ENTRY_POINT], theirs[ENTRY_POINT]);
+            assert_eq!(parse(ours).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/86");
+            let merged = merge(&legacy_both, ours, theirs, None).unwrap().documents;
+            assert_eq!(merged, legacy_before);
+            assert_eq!(save(&open(&merged)), merged);
+        }
+        let (legacy_three, legacy_first_three, legacy_second_three) = (strip(&three), strip(&first_three), strip(&second_three));
+        let legacy_merged = merge(&legacy_three, &legacy_first_three, &legacy_second_three, None).unwrap().documents;
+        assert_eq!(legacy_merged, strip(&edited(before, |session| current(session, "THIRD", two_amps.clone()))));
+        assert_eq!(parse(&legacy_merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/86");
     }
 }
 
@@ -889,14 +1006,14 @@ fn first_comment_and_custom_placement_columns_merge_in_either_order() {
     let commented = edited(&base, |session| {
         comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
     });
-    assert_eq!(parse(&commented).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/87");
+    assert_eq!(parse(&commented).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/91");
     assert!(parse(&layout).unwrap()[ENTRY_POINT].get("comments").is_none());
     let expected = decode_documents(&layout).unwrap();
     let comments = decode_documents(&commented).unwrap();
     for (ours, theirs) in [(&layout, &commented), (&commented, &layout)] {
         let merged = merge(&base, ours, theirs, None).unwrap().documents;
         let entry = &parse(&merged).unwrap()[ENTRY_POINT];
-        assert_eq!(entry["format"], "pcbcraft-project/87");
+        assert_eq!(entry["format"], "pcbcraft-project/91");
         assert_eq!(entry["comments"], true);
         let project = decode_documents(&merged).unwrap();
         assert_eq!(project.review_comments(), comments.review_comments());
