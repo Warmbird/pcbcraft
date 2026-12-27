@@ -382,19 +382,30 @@ fn queued_batch_of_257_requests_honors_cancellation_of_last_edit() {
     }
 }
 
+struct NotifyOnFlush {
+    output: SharedVecWriter,
+    flushed: mpsc::Sender<()>,
+}
+
+impl Write for NotifyOnFlush {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.output.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.output.flush()?;
+        let _ = self.flushed.send(());
+        Ok(())
+    }
+}
+
 #[test]
 fn late_cancellations_after_completed_requests_do_not_cancel_later_plugin_or_batch_runs() {
     let dir = fixture_dir("read-sheet");
     let approval = approval_hash(&std::fs::read(dir.join("manifest.json")).unwrap(), &std::fs::read(dir.join("plugin.wasm")).unwrap());
-    let mut script = String::new();
-    for id in 1..=300 {
-        script.push_str(&json!({"jsonrpc": "2.0", "id": id, "method": "ping"}).to_string());
-        script.push('\n');
-        script.push_str(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}}).to_string());
-        script.push('\n');
-    }
-    script.push_str(
-        &json!({
+    let plugin_req = format!(
+        "{}\n",
+        json!({
             "jsonrpc": "2.0",
             "id": 401,
             "method": "tools/call",
@@ -406,11 +417,10 @@ fn late_cancellations_after_completed_requests_do_not_cancel_later_plugin_or_bat
                 }
             }
         })
-        .to_string(),
     );
-    script.push('\n');
-    script.push_str(
-        &json!({
+    let batch_req = format!(
+        "{}\n",
+        json!({
             "jsonrpc": "2.0",
             "id": 402,
             "method": "tools/call",
@@ -421,18 +431,36 @@ fn late_cancellations_after_completed_requests_do_not_cancel_later_plugin_or_bat
                 }
             }
         })
-        .to_string(),
     );
-    script.push('\n');
 
     for timed in [false, true] {
         let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit)));
         if timed {
             server = server.with_timing(TimingSink::memory().0);
         }
-        let mut out = Vec::new();
-        server.serve_cancellable(BufReader::new(std::io::Cursor::new(script.as_bytes().to_vec())), &mut out, || {}).unwrap();
-        let text = String::from_utf8(out).unwrap();
+        let (input_tx, input_rx) = mpsc::channel();
+        let (flush_tx, flush_rx) = mpsc::channel();
+        let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer = NotifyOnFlush { output: SharedVecWriter(Arc::clone(&out_buf)), flushed: flush_tx };
+        let plugin_line = plugin_req.clone();
+        let batch_line = batch_req.clone();
+        let feeder = std::thread::spawn(move || {
+            for id in 1..=300 {
+                let ping = format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": "ping"}));
+                if input_tx.send(ping.into_bytes()).is_err() || flush_rx.recv().is_err() {
+                    return;
+                }
+                let cancel = format!("{}\n", json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}}));
+                if input_tx.send(cancel.into_bytes()).is_err() {
+                    return;
+                }
+            }
+            let _ = input_tx.send(plugin_line.into_bytes());
+            let _ = input_tx.send(batch_line.into_bytes());
+        });
+        server.serve_cancellable(BufReader::new(ChannelReader { rx: input_rx, buf: Vec::new(), pos: 0 }), writer, || {}).unwrap();
+        feeder.join().unwrap();
+        let text = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
         let frames: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         let plugin_reply = frames.iter().find(|f| f["id"] == 401).expect("plugin.run reply");
         assert_ne!(plugin_reply["result"]["isError"], true, "late cancels must not cancel fresh plugin.run: {plugin_reply}");
@@ -461,82 +489,67 @@ fn failed_stdout_does_not_wait_for_stdin_eof() {
 
 #[test]
 fn serve_cancellable_emits_progress_notifications_and_honors_cancelled_notification() {
-    // 1. Progress notifications on two-edits fixture.
+    // 1. Progress notifications on two-edits fixture (request 10).
     let edit_dir = fixture_dir("two-edits");
     let manifest_bytes = std::fs::read(edit_dir.join("manifest.json")).unwrap();
     let wasm_bytes = std::fs::read(edit_dir.join("plugin.wasm")).unwrap();
     let approval = approval_hash(&manifest_bytes, &wasm_bytes);
 
-    let (tx, rx) = mpsc::channel();
-    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let writer = SharedVecWriter(Arc::clone(&out_buf));
+    let req_10 = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "_meta": {"progressToken": "tok-1"},
+                "name": "execute",
+                "arguments": {
+                    "command": "plugin.run",
+                    "params": {
+                        "path": edit_dir.display().to_string(),
+                        "approval": approval,
+                        "entry": "rename-and-place",
+                        "params": {}
+                    }
+                }
+            }
+        })
+    );
+    // 2. Queued request 11 followed by notifications/cancelled while request 10 is in flight.
+    let req_11 = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "execute",
+                "arguments": {
+                    "command": "plugin.run",
+                    "params": {
+                        "path": edit_dir.display().to_string(),
+                        "approval": approval,
+                        "entry": "rename-and-place",
+                        "params": {}
+                    }
+                }
+            }
+        })
+    );
+    let cancel_11 = format!("{}\n", json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 11}}));
 
-    tx.send(
-        format!(
-            "{}\n",
-            json!({
-                "jsonrpc": "2.0",
-                "id": 10,
-                "method": "tools/call",
-                "params": {
-                    "_meta": {"progressToken": "tok-1"},
-                    "name": "execute",
-                    "arguments": {
-                        "command": "plugin.run",
-                        "params": {
-                            "path": edit_dir.display().to_string(),
-                            "approval": approval,
-                            "entry": "rename-and-place",
-                            "params": {}
-                        }
-                    }
-                }
-            })
-        )
-        .into_bytes(),
-    )
-    .unwrap();
-    // 2. Pre-cancelled request 11 -> cancelled cleanly without modifying the project.
-    tx.send(
-        format!(
-            "{}\n",
-            json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/cancelled",
-                "params": {"requestId": 11}
-            })
-        )
-        .into_bytes(),
-    )
-    .unwrap();
-    tx.send(
-        format!(
-            "{}\n",
-            json!({
-                "jsonrpc": "2.0",
-                "id": 11,
-                "method": "tools/call",
-                "params": {
-                    "name": "execute",
-                    "arguments": {
-                        "command": "plugin.run",
-                        "params": {
-                            "path": edit_dir.display().to_string(),
-                            "approval": approval,
-                            "entry": "rename-and-place",
-                            "params": {}
-                        }
-                    }
-                }
-            })
-        )
-        .into_bytes(),
-    )
-    .unwrap();
-    drop(tx);
+    let (tx, rx) = mpsc::sync_channel(0);
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer = CancelOnProgress {
+        input: Some(tx),
+        output: SharedVecWriter(Arc::clone(&out_buf)),
+        frames: vec![req_11.into_bytes(), cancel_11.into_bytes()],
+        overload: false,
+    };
 
     let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit)));
-    server.serve_cancellable(BufReader::new(ChannelReader { rx, buf: Vec::new(), pos: 0 }), writer, || {}).unwrap();
+    server.serve_cancellable(BufReader::new(ChannelReader { rx, buf: req_10.into_bytes(), pos: 0 }), writer, || {}).unwrap();
 
     let text = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
     let frames: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -554,4 +567,9 @@ fn serve_cancellable_emits_progress_notifications_and_honors_cancelled_notificat
     let reply_11 = frames.iter().find(|f| f["id"] == 11).unwrap();
     assert_eq!(reply_11["result"]["isError"], true);
     assert_eq!(reply_11["result"]["structuredContent"]["error"]["details"]["kind"], "cancelled");
+
+    // Request 11 must not have applied a second edit (only request 10's single resistor exists).
+    let after = parse_text_result(&tool_call(&mut server, 12, "inspect_project", json!({})));
+    assert_eq!(after["project"]["name"], "Plugin Renamed");
+    assert_eq!(after["project"]["schematic"]["symbols"].as_array().unwrap().len(), 1);
 }

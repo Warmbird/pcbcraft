@@ -113,7 +113,8 @@ fn plugin_run_cli_emits_typed_json_error_on_exhausted_budget_without_creating_ou
     let pkg = root.join("two-edits-budget");
     std::fs::create_dir_all(&pkg).unwrap();
     let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(src_pkg.join("manifest.json")).unwrap()).unwrap();
-    manifest["runtime"]["limits"] = serde_json::json!({"host_calls": 1});
+    manifest["id"] = serde_json::json!("two-edits-budget");
+    manifest["runtime"]["limits"]["host_calls"] = serde_json::json!(1);
     std::fs::write(pkg.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
     std::fs::copy(src_pkg.join("plugin.wasm"), pkg.join("plugin.wasm")).unwrap();
 
