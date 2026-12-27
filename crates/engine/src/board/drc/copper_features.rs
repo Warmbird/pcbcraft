@@ -1120,11 +1120,9 @@ impl Ord for SublimitInterval {
     }
 }
 
-/// Lazily erode `island` inward by `legal_radius - CORE_EROSION_MARGIN_NM` (falling back to
-/// a wider `50 nm` safety margin or raw `island` if the kernel refuses the erosion) so every
-/// legal rule-radius disk center (including exact-equality width `limit`) lies in the interior
-/// of the returned core region. Returns `None` only when an inward erosion below `legal_radius`
-/// is genuinely empty, proving no legal disk exists anywhere in `island`.
+/// Keep a small margin on the inward offset so even a disk that fits exactly has a
+/// positive-area search region. Fall back to the wider margin or the original island
+/// if the kernel refuses the offset. Test witnesses against the original copper.
 async fn legal_disk_center_core(island: &Regions, legal_radius: f64) -> Option<(Regions, i64)> {
     let mut best: Option<(Regions, i64)> = None;
     let mut prev_r = 0_i64;
@@ -1144,6 +1142,36 @@ async fn legal_disk_center_core(island: &Regions, legal_radius: f64) -> Option<(
     Some(best.unwrap_or_else(|| (island.clone(), 0)))
 }
 
+/// Positions along a unit axis where a disk is tangent to an edge's supporting line or
+/// circle, or to its start vertex (the next edge covers the end). The caller checks the
+/// range and actual clearance, so roots beyond a finite edge or arc are harmless.
+fn disk_tangencies(edge: GeomEdge, origin: [f64; 2], axis: [f64; 2], radius: f64) -> impl Iterator<Item = f64> {
+    let circle = |center, r: f64| {
+        let delta = sub(center, origin);
+        let h = cross(axis, delta).abs();
+        if h > r + 1e-6 {
+            return None;
+        }
+        let half = ((r - h) * (r + h)).max(0.0).sqrt();
+        Some([dot(axis, delta) - half, dot(axis, delta) + half])
+    };
+    let vertex = circle(edge.start(), radius);
+    let offsets = match edge {
+        GeomEdge::Line(a, b) => {
+            let v = sub(b, a);
+            let slope = cross(v, axis);
+            let tangent = (slope != 0.0).then(|| {
+                let offset = cross(v, sub(a, origin));
+                let distance = radius * hypot(v);
+                [(offset - distance) / slope, (offset + distance) / slope]
+            });
+            [vertex, tangent, None]
+        }
+        GeomEdge::Arc { center, radius: r, .. } => [vertex, circle(center, r + radius), circle(center, (r - radius).abs())],
+    };
+    offsets.into_iter().flatten().flatten()
+}
+
 /// Test whether any legal disk of radius `required` fits with its center on the open segment
 /// `origin + s * domain.u` (`s in (0, domain.len)`). If the midpoint does not fit, any feasible
 /// interval (even a single point) must start or end at a tangency to a boundary vertex, line,
@@ -1161,36 +1189,13 @@ async fn legal_disk_on_open_segment(island: &Regions, boundaries: &[Boundary], o
     if fits(len * 0.5)? {
         return Some(true);
     }
-    let circle = |center: [f64; 2], r: f64| {
-        let delta = sub(center, origin);
-        let h = cross(u, delta).abs();
-        if h > r + 1e-6 {
-            return None;
-        }
-        let half = ((r - h) * (r + h)).max(0.0).sqrt();
-        Some([dot(u, delta) - half, dot(u, delta) + half])
-    };
     for boundary in boundaries {
         yield_unit().await;
         for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
             yield_unit().await;
             for edge in GeomEdge::from_boundary_loop(edges) {
                 yield_unit().await;
-                let vertex = circle(edge.start(), legal_radius);
-                let offsets = match edge {
-                    GeomEdge::Line(a, b) => {
-                        let v = sub(b, a);
-                        let slope = cross(v, u);
-                        let tangent = (slope != 0.0).then(|| {
-                            let offset = cross(v, sub(a, origin));
-                            let distance = legal_radius * hypot(v);
-                            [(offset - distance) / slope, (offset + distance) / slope]
-                        });
-                        [vertex, tangent, None]
-                    }
-                    GeomEdge::Arc { center, radius: r, .. } => [vertex, circle(center, r + legal_radius), circle(center, (r - legal_radius).abs())],
-                };
-                for s in offsets.into_iter().flatten().flatten() {
+                for s in disk_tangencies(edge, origin, u, legal_radius) {
                     yield_unit().await;
                     if fits(s)? {
                         return Some(true);
@@ -1207,10 +1212,9 @@ async fn legal_disk_on_open_segment(island: &Regions, boundaries: &[Boundary], o
 /// (`|t| <= domain.half_width`), separating the two neck markers.
 ///
 /// Intersects the inward-eroded legal-center core with the transverse strip
-/// `{p + s*u + t*n : s in [0, len], |t| <= half_width}` and checks every component via interior
-/// sampling, the exact medial-axis site solver on the clipped core, and exact 1D tangency scans
-/// along the two transverse strip borders `t = ±half_width`. Fails closed (`true`, refusing to
-/// merge) if strip construction, boolean intersection, or clearance query fails.
+/// `{p + s*u + t*n : s in [0, len], |t| <= half_width}`. Check interior and medial-axis
+/// candidates on the clipped core, then tangencies along the strip borders `t = ±half_width`.
+/// Refuse to merge if strip construction, intersection or a witness clearance query fails.
 async fn has_intervening_legal_disk(
     island: &Regions,
     boundaries: &[Boundary],
@@ -1293,10 +1297,6 @@ async fn same_sublimit_constriction(
         return false;
     }
     let u = [d[0] / len, d[1] / len];
-    let domain = StripDomain { p, u, len, half_width: legal_radius };
-    if has_intervening_legal_disk(ctx.island, boundaries, eroded_core, domain).await {
-        return false;
-    }
     let mut intervals: BinaryHeap<SublimitInterval> = BinaryHeap::new();
     for boundary in boundaries {
         yield_unit().await;
@@ -1324,7 +1324,10 @@ async fn same_sublimit_constriction(
     while intervals.pop().is_some() {
         yield_unit().await;
     }
-    ok
+    // A gap in the coverage already separates the markers. Reserve the strip boolean
+    // and medial search for pairs the centerline test alone would merge.
+    let domain = StripDomain { p, u, len, half_width: legal_radius };
+    ok && !has_intervening_legal_disk(ctx.island, boundaries, eroded_core, domain).await
 }
 
 fn ray_disk_interval(p: [f64; 2], u: [f64; 2], len: f64, center: [f64; 2], r: f64) -> Option<(f64, f64)> {
@@ -1506,37 +1509,13 @@ async fn shoulder_fits_on_plane(island: &Regions, boundaries: &[Boundary], probe
             return Some(p);
         }
     }
-    let circle = |center, r: f64| {
-        let delta = sub(center, origin);
-        let h = cross(axis, delta).abs();
-        if h > r + 1e-6 {
-            return None;
-        }
-        let half = ((r - h) * (r + h)).max(0.0).sqrt();
-        Some([dot(axis, delta) - half, dot(axis, delta) + half])
-    };
     for boundary in boundaries {
         yield_unit().await;
         for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
             yield_unit().await;
             for edge in GeomEdge::from_boundary_loop(edges) {
                 yield_unit().await;
-                // Each vertex occurs once as the start of an edge in this closed loop.
-                let vertex = circle(edge.start(), radius);
-                let offsets = match edge {
-                    GeomEdge::Line(a, b) => {
-                        let v = sub(b, a);
-                        let slope = cross(v, axis);
-                        let tangent = (slope != 0.0).then(|| {
-                            let offset = cross(v, sub(a, origin));
-                            let distance = radius * hypot(v);
-                            [(offset - distance) / slope, (offset + distance) / slope]
-                        });
-                        [vertex, tangent, None]
-                    }
-                    GeomEdge::Arc { center, radius: r, .. } => [vertex, circle(center, r + radius), circle(center, (r - radius).abs())],
-                };
-                for t in offsets.into_iter().flatten().flatten() {
+                for t in disk_tangencies(edge, origin, axis, radius) {
                     yield_unit().await;
                     if let Some(p) = candidate(t)
                         && segment_inside_island(island, boundaries, end, p).await
@@ -4030,6 +4009,27 @@ mod medial_solver_tests {
 
     fn has_candidate(candidates: &[([f64; 2], f64)], expected_pt: [f64; 2], expected_r: f64) -> bool {
         candidates.iter().any(|&(pt, r)| dist(pt, expected_pt) <= 1e-3 && (r - expected_r).abs() <= 1e-3)
+    }
+
+    #[test]
+    fn triangular_shoulder_accepts_a_single_offset_center_at_equality() {
+        // Slopes ±8/15: (0, 25000) is 75000 nm from the base and 85000 * 15/17
+        // from both slopes. The connecting segment at y=0 has only 50000 nm clearance.
+        let edges = [[-300_000.0, -50_000.0], [300_000.0, -50_000.0], [0.0, 110_000.0]].map(|start_nm| Edge::Line { start_nm });
+        let island = Regions::line_arc_loop(&edges).unwrap();
+        let boundaries = island.boundaries().unwrap();
+        for (radius, expected) in [(75_000.0, true), (75_000.5, false)] {
+            let domain = StripDomain { p: [-100_000.0, 0.0], u: [1.0, 0.0], len: 200_000.0, half_width: radius };
+            let mut core = None;
+            let mut search = std::pin::pin!(has_intervening_legal_disk(&island, &boundaries, &mut core, domain));
+            let mut cx = Context::from_waker(Waker::noop());
+            loop {
+                if let std::task::Poll::Ready(found) = search.as_mut().poll(&mut cx) {
+                    assert_eq!(found, expected, "radius={radius}");
+                    break;
+                }
+            }
+        }
     }
 
     #[test]
