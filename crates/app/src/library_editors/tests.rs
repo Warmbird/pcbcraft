@@ -5404,12 +5404,8 @@ fn library_edit_insert_preserves_differential_pair_across_units_and_erc() {
     assert!(Arc::ptr_eq(&app.library_editors.documents[&id].session.snapshot(), &before_conflict));
 
     for expected in [4, 5, 6, 7] {
-        app.run_window_command(
-            &ctx,
-            "app.library_edit",
-            &json!({"document": id, "expected_revision": expected, "action": {"operation": "undo"}}),
-        )
-        .unwrap();
+        app.run_window_command(&ctx, "app.library_edit", &json!({"document": id, "expected_revision": expected, "action": {"operation": "undo"}}))
+            .unwrap();
     }
     assert_eq!(app.library_editors.documents[&id].session.snapshot().export_native().unwrap(), before_export);
 }

@@ -1878,10 +1878,7 @@ fn insert_shared_terminal_appearance_preserves_differential_partners_and_erc() {
     let pin2 = check.project().unwrap().symbols()[0].pins()[1];
     for (name, x, y) in [("USB_P", pin2.x_nm, pin2.y_nm), ("USB_N", 25_400_000, 0)] {
         check
-            .apply(
-                crate::net_labels::ADD,
-                &json!({"name": name, "style": "local", "x_nm": x, "y_nm": y, "expected_revision": check.revision()}),
-            )
+            .apply(crate::net_labels::ADD, &json!({"name": name, "style": "local", "x_nm": x, "y_nm": y, "expected_revision": check.revision()}))
             .unwrap();
     }
     declare_pair_with_policy(&mut check, 9135, "USB", "USB_P", "USB_N", Some(crate::nets::PolarityPolicy::Required));
@@ -1903,13 +1900,7 @@ fn insert_shared_terminal_appearance_preserves_differential_partners_and_erc() {
         appearance: None,
     };
     editor.execute(editor.revision(), Action::Insert { primitive: new_unmarked }).unwrap();
-    let pin3 = editor
-        .snapshot()
-        .objects
-        .values()
-        .find(|p| matches!(p, Primitive::Pin { number, .. } if number == "3"))
-        .unwrap()
-        .clone();
+    let pin3 = editor.snapshot().objects.values().find(|p| matches!(p, Primitive::Pin { number, .. } if number == "3")).unwrap().clone();
     assert!(matches!(pin3, Primitive::Pin { partner_terminal_id: None, role: None, .. }));
 
     let new_authored = Primitive::Pin {
@@ -1923,13 +1914,7 @@ fn insert_shared_terminal_appearance_preserves_differential_partners_and_erc() {
         appearance: None,
     };
     editor.execute(editor.revision(), Action::Insert { primitive: new_authored }).unwrap();
-    let pin4 = editor
-        .snapshot()
-        .objects
-        .values()
-        .find(|p| matches!(p, Primitive::Pin { number, .. } if number == "4"))
-        .unwrap()
-        .clone();
+    let pin4 = editor.snapshot().objects.values().find(|p| matches!(p, Primitive::Pin { number, .. } if number == "4")).unwrap().clone();
     assert!(matches!(
         pin4,
         Primitive::Pin { partner_terminal_id, role, .. }
