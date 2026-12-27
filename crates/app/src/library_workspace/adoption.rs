@@ -264,7 +264,7 @@ impl Review {
 
     /// Accumulate the chosen instance IDs, then require explicit review before Apply.
     fn show(&mut self, ui: &mut egui::Ui, app: &mut PcbApp) {
-        if let Some((kind, _)) = &self.pending {
+        if let Some((kind, _, _)) = &self.pending {
             ui.label(if *kind == PendingKind::Discover { "Loading available revisions…" } else { "Preparing library adoption…" });
             if controls::button(ui, "Cancel preparation").clicked() {
                 self.pending = None;

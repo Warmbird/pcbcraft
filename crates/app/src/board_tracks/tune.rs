@@ -679,7 +679,7 @@ pub(super) fn interact(
     }
     let tune = &mut state.tune;
     // A click not latched by the previous frame's preview is not carried into this one.
-    tune.click = false;
+    tune.click = None;
     tune.source = source.filter(|_| enabled || popup_suspended);
     if tune.target.as_ref().is_some_and(|target| stale(target, tune.source, active)) && !state.preparation.committing() {
         state.preparation.cancel();
