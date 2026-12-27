@@ -8,9 +8,10 @@
 //! - A component removed by opening that bridges two or more contacts on the opened body (or
 //!   connects an otherwise-detached pad or via to that body) is a connection narrowing. Its
 //!   exact minimum width is the shortest distance between its opposite free copper walls, and
-//!   its marker sits at the midpoint of that narrowest throat. Grazing joins and short
-//!   parallel-sided runs can survive opening intact; also check local constrictions between
-//!   opposing boundary corners and opposing straight walls.
+//!   its marker sits at the midpoint of that narrowest throat. Grazing joins, short
+//!   parallel-sided runs, and sharp notch pinches can survive opening intact; also check local
+//!   constrictions between opposing boundary corners, opposing straight walls, and receding
+//!   corners projected perpendicularly onto opposing straight edge interiors.
 //! - An isolated copper island with no part as wide as the sliver limit, or a single-contact
 //!   protruding copper wedge/finger extending further than the sliver limit beyond the opened
 //!   body, is a copper sliver. Normal rectangular (90°), chamfered (135°) and 45° corners
@@ -557,9 +558,10 @@ async fn inspect_island(
         }
 
         // Sub-nanometre shortfalls (e.g. 149999 nm under 150000 nm), cores near kernel tolerance,
-        // and short parallel-sided runs whose morphological regrowth spans across the throat
-        // cannot always be separated by opening; inspect opposing straight walls directly while
-        // requiring continuous copper into legal shoulders at both ends.
+        // short parallel-sided runs, and sharp notch pinches whose morphological regrowth spans
+        // across the throat cannot always be separated by opening; inspect opposing straight walls
+        // and receding corners opposite straight edge interiors directly while requiring continuous
+        // copper into legal shoulders at both ends.
         let ctx = StraightNeckContext { island, members, limit, layer, reported_regions: &reported_regions };
         straight_necks(&ctx, found, &mut markers).await;
     }
@@ -760,31 +762,44 @@ async fn collect_shoulder_centers(island: &Regions, boundaries: &[Boundary], lin
     shoulder_centers
 }
 
-/// Test opposing straight walls directly for sub-limit parallel-sided runs (including short
-/// bridges bridged by morphological regrowth and near-limit bridges below kernel tolerance).
-/// Each end must connect continuously through island copper to a legal shoulder disk on the
-/// outgoing side of the throat, rejecting dead-end stubs, air-gap jumps, and free tips.
+/// Test opposing straight walls and receding corners opposite straight edge interiors directly
+/// for sub-limit constrictions (including short bridges, sharp notch pinches bridged by
+/// morphological regrowth, and near-limit bridges below kernel tolerance). Each side must connect
+/// continuously through island copper to a legal shoulder disk on the outgoing side of the throat,
+/// rejecting dead-end stubs, air-gap jumps, and free tips.
 async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_>, markers: &mut Vec<[f64; 2]>) {
     yield_unit().await;
     let Ok(boundaries) = ctx.island.boundaries() else { return };
     let mut lines = Vec::new();
+    let mut corners = Vec::new();
     for boundary in &boundaries {
         yield_unit().await;
         for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
             yield_unit().await;
             let mut loop_lines: Vec<([f64; 2], [f64; 2])> = Vec::new();
-            for edge in GeomEdge::from_boundary_loop(edges) {
-                yield_unit().await;
-                if let GeomEdge::Line(a, b) = edge
-                    && dist(a, b) > 1e-9
-                {
-                    if let Some(prev) = loop_lines.last_mut()
-                        && collinear_continue(*prev, (a, b))
-                    {
-                        prev.1 = b;
-                    } else {
-                        loop_lines.push((a, b));
+            let mut iter = GeomEdge::from_boundary_loop(edges);
+            if let Some(first) = iter.next() {
+                let mut prev = first;
+                for next in iter.chain(std::iter::once(first)) {
+                    yield_unit().await;
+                    let incoming = prev.tangent(true);
+                    let outgoing = next.tangent(false);
+                    let turn = cross(incoming, outgoing);
+                    if turn < 0.0 || (turn == 0.0 && dot(incoming, outgoing) < 0.0) {
+                        corners.push(Corner { at: next.start(), incoming, outgoing });
                     }
+                    if let GeomEdge::Line(a, b) = prev
+                        && dist(a, b) > 1e-9
+                    {
+                        if let Some(last_line) = loop_lines.last_mut()
+                            && collinear_continue(*last_line, (a, b))
+                        {
+                            last_line.1 = b;
+                        } else {
+                            loop_lines.push((a, b));
+                        }
+                    }
+                    prev = next;
                 }
             }
             if matches!(loop_lines.as_slice(), [first, .., last] if collinear_continue(*last, *first))
@@ -813,15 +828,83 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
             publish(found, width_finding(Kind::ConnectionWidth, ctx.layer, width, ctx.limit, point_round(mid), items)).await;
         }
     }
+    for corner in &corners {
+        yield_unit().await;
+        for &(a, b) in &lines {
+            yield_unit().await;
+            let Some((width, mid)) = corner_edge_throat(ctx, &boundaries, &lines, &mut shoulder_centers, corner, (a, b), markers).await else {
+                continue;
+            };
+            let items = items_at(mid, ctx.members).await;
+            markers.push(mid);
+            publish(found, width_finding(Kind::ConnectionWidth, ctx.layer, width, ctx.limit, point_round(mid), items)).await;
+        }
+    }
     if let Some(mut centers) = shoulder_centers {
         while centers.pop().is_some() {
             yield_unit().await;
         }
     }
+    while corners.pop().is_some() {
+        yield_unit().await;
+    }
     while lines.pop().is_some() {
         yield_unit().await;
     }
     release_boundaries(boundaries).await;
+}
+
+async fn corner_edge_throat(
+    ctx: &StraightNeckContext<'_>,
+    boundaries: &[Boundary],
+    lines: &[([f64; 2], [f64; 2])],
+    shoulder_centers: &mut Option<Vec<[f64; 2]>>,
+    corner: &Corner,
+    (a, b): ([f64; 2], [f64; 2]),
+    markers: &[[f64; 2]],
+) -> Option<(f64, [f64; 2])> {
+    let limit = ctx.limit as f64;
+    let ab = sub(b, a);
+    let len = hypot(ab);
+    if len <= 1e-9 {
+        return None;
+    }
+    let u = [ab[0] / len, ab[1] / len];
+    let rel = sub(corner.at, a);
+    let along = dot(rel, u);
+    if along <= 1e-6 || along >= len - 1e-6 {
+        return None;
+    }
+    let width = cross(u, rel);
+    if width <= WIDTH_TOL_NM || width + WIDTH_TOL_NM >= limit {
+        return None;
+    }
+    // `u` runs with copper on its left, so the chord from `corner` to its perpendicular foot on
+    // `(a, b)` points along `[u[1], -u[0]]`.
+    if !corner.recedes_from([u[1], -u[0]]) {
+        return None;
+    }
+    let mid = [a[0] + u[0] * along - u[1] * (width * 0.5), a[1] + u[1] * along + u[0] * (width * 0.5)];
+    if is_duplicate_neck(None, mid, markers, ctx.reported_regions).await {
+        return None;
+    }
+    yield_unit().await;
+    if -ctx.island.signed_point_margin_nm(mid).ok()?? + WIDTH_TOL_NM < width * 0.5 {
+        return None;
+    }
+    let centers = match shoulder_centers {
+        Some(centers) => centers.as_slice(),
+        None => shoulder_centers.insert(collect_shoulder_centers(ctx.island, boundaries, lines, limit).await).as_slice(),
+    };
+    let radius = limit * 0.5;
+    let axis = [-u[1], u[0]];
+    for dir in [[-u[0], -u[1]], u] {
+        let probe = ShoulderProbe { end: mid, dir, axis, radius, travel: radius - width * 0.5 };
+        if !connected_shoulder_fits(ctx.island, boundaries, centers, &probe).await {
+            return None;
+        }
+    }
+    Some((width, mid))
 }
 
 async fn straight_throat(
