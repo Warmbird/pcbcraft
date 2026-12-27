@@ -2841,8 +2841,8 @@ fn erc_dialog_reports_shortened_waivers_even_with_zero_retained_rows() {
     report.waived_truncated = true;
     let serialized = serde_json::to_value(&report).unwrap();
     assert_eq!(serialized["total_findings"], json!(0));
-    assert_eq!(serialized["waived"], json!([]));
-    assert_eq!(serialized["stale_waivers"], json!([]));
+    assert_eq!(serialized.get("waived"), None);
+    assert_eq!(serialized.get("stale_waivers"), None);
     assert_eq!(serialized["waived_truncated"], json!(true));
 
     let report = Arc::new(report);
