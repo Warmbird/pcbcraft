@@ -1,300 +1,297 @@
-//! Checked JSON encoding for Python values. Rejects non-finite floats at any nesting
-//! depth instead of letting serde_json silently convert NaN and infinities to null.
+//! Checked JSON encoding for Python values. Streams directly through serde_json
+//! while rejecting non-finite floats at any nesting depth instead of converting
+//! NaN and infinities to null.
+use std::fmt;
+
 use rustpython_vm::{PyObjectRef, VirtualMachine, py_serde};
 use serde::{Serialize, ser};
-use serde_json::{Map, Number, Value};
+
+const NON_FINITE_FLOAT: &str = "non-finite float is not valid JSON";
 
 pub fn to_string(vm: &VirtualMachine, obj: &PyObjectRef) -> Result<String, serde_json::Error> {
-    let value = py_serde::PyObjectSerializer::new(vm, obj).serialize(StrictJson)?;
-    serde_json::to_string(&value)
+    let mut out = Vec::with_capacity(128);
+    let mut ser = serde_json::Serializer::new(&mut out);
+    Checked(&py_serde::PyObjectSerializer::new(vm, obj)).serialize(&mut ser)?;
+    String::from_utf8(out).map_err(ser::Error::custom)
 }
 
-struct StrictJson;
+struct Checked<'a, T: ?Sized>(&'a T);
 
-struct StrictSeq(Vec<Value>);
-
-struct StrictTupleVariant {
-    variant: &'static str,
-    items: Vec<Value>,
+impl<T: ?Sized + Serialize> Serialize for Checked<'_, T> {
+    fn serialize<S: ser::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(Strict(serializer))
+    }
 }
 
-struct StrictMap {
-    entries: Map<String, Value>,
-    key: Option<String>,
-}
+struct Strict<T>(T);
 
-struct StrictStructVariant {
-    variant: &'static str,
-    entries: Map<String, Value>,
-}
+impl<S: ser::Serializer> ser::Serializer for Strict<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+    type SerializeSeq = Strict<S::SerializeSeq>;
+    type SerializeTuple = Strict<S::SerializeTuple>;
+    type SerializeTupleStruct = Strict<S::SerializeTupleStruct>;
+    type SerializeTupleVariant = Strict<S::SerializeTupleVariant>;
+    type SerializeMap = Strict<S::SerializeMap>;
+    type SerializeStruct = Strict<S::SerializeStruct>;
+    type SerializeStructVariant = Strict<S::SerializeStructVariant>;
 
-impl ser::Serializer for StrictJson {
-    type Ok = Value;
-    type Error = serde_json::Error;
-    type SerializeSeq = StrictSeq;
-    type SerializeTuple = StrictSeq;
-    type SerializeTupleStruct = StrictSeq;
-    type SerializeTupleVariant = StrictTupleVariant;
-    type SerializeMap = StrictMap;
-    type SerializeStruct = StrictMap;
-    type SerializeStructVariant = StrictStructVariant;
-
-    fn serialize_bool(self, v: bool) -> Result<Value, Self::Error> {
-        Ok(Value::Bool(v))
+    fn serialize_bool(self, v: bool) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_bool(v)
     }
 
-    fn serialize_i8(self, v: i8) -> Result<Value, Self::Error> {
-        Ok(Value::from(v))
+    fn serialize_i8(self, v: i8) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_i8(v)
     }
 
-    fn serialize_i16(self, v: i16) -> Result<Value, Self::Error> {
-        Ok(Value::from(v))
+    fn serialize_i16(self, v: i16) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_i16(v)
     }
 
-    fn serialize_i32(self, v: i32) -> Result<Value, Self::Error> {
-        Ok(Value::from(v))
+    fn serialize_i32(self, v: i32) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_i32(v)
     }
 
-    fn serialize_i64(self, v: i64) -> Result<Value, Self::Error> {
-        Ok(Value::from(v))
+    fn serialize_i64(self, v: i64) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_i64(v)
     }
 
-    fn serialize_i128(self, v: i128) -> Result<Value, Self::Error> {
-        if let Ok(n) = i64::try_from(v) {
-            Ok(Value::from(n))
-        } else if let Ok(n) = u64::try_from(v) {
-            Ok(Value::from(n))
-        } else {
-            Err(ser::Error::custom("integer out of JSON range"))
+    fn serialize_i128(self, v: i128) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_i128(v)
+    }
+
+    fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_u8(v)
+    }
+
+    fn serialize_u16(self, v: u16) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_u16(v)
+    }
+
+    fn serialize_u32(self, v: u32) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_u32(v)
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_u64(v)
+    }
+
+    fn serialize_u128(self, v: u128) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_u128(v)
+    }
+
+    fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
+        if !v.is_finite() {
+            return Err(ser::Error::custom(NON_FINITE_FLOAT));
         }
+        self.0.serialize_f32(v)
     }
 
-    fn serialize_u8(self, v: u8) -> Result<Value, Self::Error> {
-        Ok(Value::from(v))
+    fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> {
+        if !v.is_finite() {
+            return Err(ser::Error::custom(NON_FINITE_FLOAT));
+        }
+        self.0.serialize_f64(v)
     }
 
-    fn serialize_u16(self, v: u16) -> Result<Value, Self::Error> {
-        Ok(Value::from(v))
+    fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_char(v)
     }
 
-    fn serialize_u32(self, v: u32) -> Result<Value, Self::Error> {
-        Ok(Value::from(v))
+    fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_str(v)
     }
 
-    fn serialize_u64(self, v: u64) -> Result<Value, Self::Error> {
-        Ok(Value::from(v))
+    fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_bytes(v)
     }
 
-    fn serialize_u128(self, v: u128) -> Result<Value, Self::Error> {
-        u64::try_from(v).map(Value::from).map_err(|_| ser::Error::custom("integer out of JSON range"))
+    fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_none()
     }
 
-    fn serialize_f32(self, v: f32) -> Result<Value, Self::Error> {
-        self.serialize_f64(f64::from(v))
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_some(&Checked(value))
     }
 
-    fn serialize_f64(self, v: f64) -> Result<Value, Self::Error> {
-        Number::from_f64(v).map(Value::Number).ok_or_else(|| ser::Error::custom("non-finite float is not valid JSON"))
+    fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_unit()
     }
 
-    fn serialize_char(self, v: char) -> Result<Value, Self::Error> {
-        Ok(Value::String(v.to_string()))
+    fn serialize_unit_struct(self, name: &'static str) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_unit_struct(name)
     }
 
-    fn serialize_str(self, v: &str) -> Result<Value, Self::Error> {
-        Ok(Value::String(v.to_owned()))
+    fn serialize_unit_variant(self, name: &'static str, variant_index: u32, variant: &'static str) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_unit_variant(name, variant_index, variant)
     }
 
-    fn serialize_bytes(self, v: &[u8]) -> Result<Value, Self::Error> {
-        Ok(Value::Array(v.iter().map(|&b| Value::from(b)).collect()))
-    }
-
-    fn serialize_none(self) -> Result<Value, Self::Error> {
-        Ok(Value::Null)
-    }
-
-    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<Value, Self::Error> {
-        value.serialize(self)
-    }
-
-    fn serialize_unit(self) -> Result<Value, Self::Error> {
-        Ok(Value::Null)
-    }
-
-    fn serialize_unit_struct(self, _name: &'static str) -> Result<Value, Self::Error> {
-        Ok(Value::Null)
-    }
-
-    fn serialize_unit_variant(self, _name: &'static str, _variant_index: u32, variant: &'static str) -> Result<Value, Self::Error> {
-        Ok(Value::String(variant.to_owned()))
-    }
-
-    fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _name: &'static str, value: &T) -> Result<Value, Self::Error> {
-        value.serialize(self)
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(self, name: &'static str, value: &T) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_newtype_struct(name, &Checked(value))
     }
 
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
         self,
-        _name: &'static str,
-        _variant_index: u32,
+        name: &'static str,
+        variant_index: u32,
         variant: &'static str,
         value: &T,
-    ) -> Result<Value, Self::Error> {
-        let mut entries = Map::with_capacity(1);
-        entries.insert(variant.to_owned(), value.serialize(self)?);
-        Ok(Value::Object(entries))
+    ) -> Result<Self::Ok, Self::Error> {
+        self.0.serialize_newtype_variant(name, variant_index, variant, &Checked(value))
     }
 
     fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
-        Ok(StrictSeq(Vec::with_capacity(len.unwrap_or(0).min(1024))))
+        self.0.serialize_seq(len).map(Strict)
     }
 
     fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
-        Ok(StrictSeq(Vec::with_capacity(len.min(1024))))
+        self.0.serialize_tuple(len).map(Strict)
     }
 
-    fn serialize_tuple_struct(self, _name: &'static str, len: usize) -> Result<Self::SerializeTupleStruct, Self::Error> {
-        Ok(StrictSeq(Vec::with_capacity(len.min(1024))))
+    fn serialize_tuple_struct(self, name: &'static str, len: usize) -> Result<Self::SerializeTupleStruct, Self::Error> {
+        self.0.serialize_tuple_struct(name, len).map(Strict)
     }
 
     fn serialize_tuple_variant(
         self,
-        _name: &'static str,
-        _variant_index: u32,
+        name: &'static str,
+        variant_index: u32,
         variant: &'static str,
         len: usize,
     ) -> Result<Self::SerializeTupleVariant, Self::Error> {
-        Ok(StrictTupleVariant { variant, items: Vec::with_capacity(len.min(1024)) })
+        self.0.serialize_tuple_variant(name, variant_index, variant, len).map(Strict)
     }
 
-    fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
-        Ok(StrictMap { entries: Map::new(), key: None })
+    fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        self.0.serialize_map(len).map(Strict)
     }
 
-    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeStruct, Self::Error> {
-        Ok(StrictMap { entries: Map::new(), key: None })
+    fn serialize_struct(self, name: &'static str, len: usize) -> Result<Self::SerializeStruct, Self::Error> {
+        self.0.serialize_struct(name, len).map(Strict)
     }
 
     fn serialize_struct_variant(
         self,
-        _name: &'static str,
-        _variant_index: u32,
+        name: &'static str,
+        variant_index: u32,
         variant: &'static str,
-        _len: usize,
+        len: usize,
     ) -> Result<Self::SerializeStructVariant, Self::Error> {
-        Ok(StrictStructVariant { variant, entries: Map::new() })
+        self.0.serialize_struct_variant(name, variant_index, variant, len).map(Strict)
+    }
+
+    fn collect_str<T: ?Sized + fmt::Display>(self, value: &T) -> Result<Self::Ok, Self::Error> {
+        self.0.collect_str(value)
+    }
+
+    fn is_human_readable(&self) -> bool {
+        self.0.is_human_readable()
     }
 }
 
-impl ser::SerializeSeq for StrictSeq {
-    type Ok = Value;
-    type Error = serde_json::Error;
+impl<T: ser::SerializeSeq> ser::SerializeSeq for Strict<T> {
+    type Ok = T::Ok;
+    type Error = T::Error;
 
-    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
-        self.0.push(value.serialize(StrictJson)?);
-        Ok(())
+    fn serialize_element<V: ?Sized + Serialize>(&mut self, value: &V) -> Result<(), Self::Error> {
+        self.0.serialize_element(&Checked(value))
     }
 
-    fn end(self) -> Result<Value, Self::Error> {
-        Ok(Value::Array(self.0))
-    }
-}
-
-impl ser::SerializeTuple for StrictSeq {
-    type Ok = Value;
-    type Error = serde_json::Error;
-
-    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
-        self.0.push(value.serialize(StrictJson)?);
-        Ok(())
-    }
-
-    fn end(self) -> Result<Value, Self::Error> {
-        Ok(Value::Array(self.0))
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.0.end()
     }
 }
 
-impl ser::SerializeTupleStruct for StrictSeq {
-    type Ok = Value;
-    type Error = serde_json::Error;
+impl<T: ser::SerializeTuple> ser::SerializeTuple for Strict<T> {
+    type Ok = T::Ok;
+    type Error = T::Error;
 
-    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
-        self.0.push(value.serialize(StrictJson)?);
-        Ok(())
+    fn serialize_element<V: ?Sized + Serialize>(&mut self, value: &V) -> Result<(), Self::Error> {
+        self.0.serialize_element(&Checked(value))
     }
 
-    fn end(self) -> Result<Value, Self::Error> {
-        Ok(Value::Array(self.0))
-    }
-}
-
-impl ser::SerializeTupleVariant for StrictTupleVariant {
-    type Ok = Value;
-    type Error = serde_json::Error;
-
-    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
-        self.items.push(value.serialize(StrictJson)?);
-        Ok(())
-    }
-
-    fn end(self) -> Result<Value, Self::Error> {
-        let mut entries = Map::with_capacity(1);
-        entries.insert(self.variant.to_owned(), Value::Array(self.items));
-        Ok(Value::Object(entries))
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.0.end()
     }
 }
 
-impl ser::SerializeMap for StrictMap {
-    type Ok = Value;
-    type Error = serde_json::Error;
+impl<T: ser::SerializeTupleStruct> ser::SerializeTupleStruct for Strict<T> {
+    type Ok = T::Ok;
+    type Error = T::Error;
 
-    fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), Self::Error> {
-        let name = match key.serialize(StrictJson)? {
-            Value::String(s) => s,
-            Value::Number(n) if n.is_i64() || n.is_u64() => n.to_string(),
-            _ => return Err(ser::Error::custom("key must be a string")),
-        };
-        self.key = Some(name);
-        Ok(())
+    fn serialize_field<V: ?Sized + Serialize>(&mut self, value: &V) -> Result<(), Self::Error> {
+        self.0.serialize_field(&Checked(value))
     }
 
-    fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
-        let key = self.key.take().ok_or_else(|| ser::Error::custom("map value serialized before key"))?;
-        self.entries.insert(key, value.serialize(StrictJson)?);
-        Ok(())
-    }
-
-    fn end(self) -> Result<Value, Self::Error> {
-        Ok(Value::Object(self.entries))
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.0.end()
     }
 }
 
-impl ser::SerializeStruct for StrictMap {
-    type Ok = Value;
-    type Error = serde_json::Error;
+impl<T: ser::SerializeTupleVariant> ser::SerializeTupleVariant for Strict<T> {
+    type Ok = T::Ok;
+    type Error = T::Error;
 
-    fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> Result<(), Self::Error> {
-        self.entries.insert(key.to_owned(), value.serialize(StrictJson)?);
-        Ok(())
+    fn serialize_field<V: ?Sized + Serialize>(&mut self, value: &V) -> Result<(), Self::Error> {
+        self.0.serialize_field(&Checked(value))
     }
 
-    fn end(self) -> Result<Value, Self::Error> {
-        Ok(Value::Object(self.entries))
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.0.end()
     }
 }
 
-impl ser::SerializeStructVariant for StrictStructVariant {
-    type Ok = Value;
-    type Error = serde_json::Error;
+impl<T: ser::SerializeMap> ser::SerializeMap for Strict<T> {
+    type Ok = T::Ok;
+    type Error = T::Error;
 
-    fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> Result<(), Self::Error> {
-        self.entries.insert(key.to_owned(), value.serialize(StrictJson)?);
-        Ok(())
+    fn serialize_key<K: ?Sized + Serialize>(&mut self, key: &K) -> Result<(), Self::Error> {
+        self.0.serialize_key(&Checked(key))
     }
 
-    fn end(self) -> Result<Value, Self::Error> {
-        let mut entries = Map::with_capacity(1);
-        entries.insert(self.variant.to_owned(), Value::Object(self.entries));
-        Ok(Value::Object(entries))
+    fn serialize_value<V: ?Sized + Serialize>(&mut self, value: &V) -> Result<(), Self::Error> {
+        self.0.serialize_value(&Checked(value))
+    }
+
+    fn serialize_entry<K: ?Sized + Serialize, V: ?Sized + Serialize>(&mut self, key: &K, value: &V) -> Result<(), Self::Error> {
+        self.0.serialize_entry(&Checked(key), &Checked(value))
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.0.end()
+    }
+}
+
+impl<T: ser::SerializeStruct> ser::SerializeStruct for Strict<T> {
+    type Ok = T::Ok;
+    type Error = T::Error;
+
+    fn serialize_field<V: ?Sized + Serialize>(&mut self, key: &'static str, value: &V) -> Result<(), Self::Error> {
+        self.0.serialize_field(key, &Checked(value))
+    }
+
+    fn skip_field(&mut self, key: &'static str) -> Result<(), Self::Error> {
+        self.0.skip_field(key)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.0.end()
+    }
+}
+
+impl<T: ser::SerializeStructVariant> ser::SerializeStructVariant for Strict<T> {
+    type Ok = T::Ok;
+    type Error = T::Error;
+
+    fn serialize_field<V: ?Sized + Serialize>(&mut self, key: &'static str, value: &V) -> Result<(), Self::Error> {
+        self.0.serialize_field(key, &Checked(value))
+    }
+
+    fn skip_field(&mut self, key: &'static str) -> Result<(), Self::Error> {
+        self.0.skip_field(key)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.0.end()
     }
 }

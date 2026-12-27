@@ -172,7 +172,7 @@ fn python_non_finite_floats_reject_and_rollback_while_none_succeeds() {
     });
     let outcome = run_package_on_session(&mut session, &package, &hash, "run", &caught_arg, Arc::default(), |_| {}).unwrap();
     assert!(!outcome.changed);
-    assert_eq!(outcome.result, true);
+    assert_eq!(outcome.result, json!(true));
     before.assert_unchanged(&session);
 
     let none_read = json!({"script": "{'missing': None, 'items': [None, 1.5]}"});
