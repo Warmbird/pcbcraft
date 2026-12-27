@@ -1658,18 +1658,8 @@ fn cross_probe(session: &Session, params: &Value) -> Result<Value, Failure> {
 impl Headless {
     /// Execute a command with only its deprecation warnings.
     fn execute_unwarned(&mut self, request: Value, context: &CallContext) -> Result<(Value, Vec<Value>), Failure> {
-        if !self.timing_enabled || cfg!(target_arch = "wasm32") {
-            let result = if let Some(result) = self.try_plugin_command(&request, context, None) {
-                result?
-            } else if let Some(result) = self.try_file_command(&request) {
-                result?
-            } else {
-                serve_session(&mut self.session, "engine.execute", &request, self.api_version)?
-            };
-            return Ok((result, execute_warnings(&request, self.deprecations)));
-        }
         #[cfg(not(target_arch = "wasm32"))]
-        {
+        if self.timing_enabled {
             self.last_timing = None;
             let mut details = PhaseDetails::default();
             let result = self.call_timed_with_context("engine.execute", &request, context, &mut details);
@@ -1683,11 +1673,15 @@ impl Headless {
                 Err(error) => Err(error),
             };
             self.last_timing = Some(details);
-            output
+            return output;
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            unreachable!()
-        }
+        let result = if let Some(result) = self.try_plugin_command(&request, context, None) {
+            result?
+        } else if let Some(result) = self.try_file_command(&request) {
+            result?
+        } else {
+            serve_session(&mut self.session, "engine.execute", &request, self.api_version)?
+        };
+        Ok((result, execute_warnings(&request, self.deprecations)))
     }
 }
