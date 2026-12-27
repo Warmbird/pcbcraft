@@ -656,7 +656,9 @@ async fn check_references(project: &Project, screen: &mut Screen<'_>, report: &m
             reference_index = Some(crate::parameters::ReferenceIndex::build_batched(project, batch).await);
             set_phase!(References);
         }
-        let references = reference_index.as_ref().expect("reference index initialized");
+        let Some(references) = reference_index.as_ref() else {
+            continue;
+        };
         let target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
         let page_number = order.get(&target.sheet).copied().unwrap_or(0);
         let mut resolved_texts: Vec<(Point, crate::parameters::Resolved)> = Vec::new();
