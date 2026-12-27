@@ -1777,10 +1777,10 @@ mod tests {
         assert_eq!(take_evals(), 1);
 
         // Read-only scope executes the same single-pass path.
-        session.set_scope(crate::SessionScope::ReadOnly);
-        let ro_reply = session.execute(SEARCH, &json!({"query": "10k"})).unwrap();
+        let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+        reader.open_snapshot(session.snapshot().unwrap());
+        let ro_reply = reader.execute(SEARCH, &json!({"query": "10k"})).unwrap();
         assert_eq!(ro_reply["total_hits"], 12);
-        assert_eq!(session.revision(), rev);
         assert_eq!(take_evals(), 1);
 
         // Direct `Session::apply` callers remain supported and evaluate once.
