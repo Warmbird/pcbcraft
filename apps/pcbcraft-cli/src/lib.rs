@@ -1011,6 +1011,14 @@ struct Opened {
     original: Option<SavedDesign>,
 }
 
+/// Keep upgrade notices out of the MCP stream and tolerate an unavailable stderr.
+fn warn_object_id_upgrade() {
+    let _ = writeln!(
+        io::stderr(),
+        "pcbcraft-cli: the next save will upgrade the project format to record permanent object IDs; the saved file will require a newer build."
+    );
+}
+
 /// Validate a bounded native project before serving it. Read-only startup must not recover an
 /// interrupted folder save or create a writer lock; ask the owner to open such a folder first.
 /// Edit scope opens through the desktop's reader and keeps the baseline for `file.save`. The
@@ -1024,6 +1032,9 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
         SessionScope::Edit => open_for_edit(path),
     }
     .map_err(|error| format!("could not open {}: {error}", path.display()))?;
+    if opened.saved.as_ref().is_some_and(|saved| !saved.disk.saves_object_ids()) {
+        warn_object_id_upgrade();
+    }
     let duplicates = opened.project.duplicate_references();
     if !duplicates.is_empty() {
         let listed =

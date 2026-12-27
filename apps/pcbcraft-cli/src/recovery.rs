@@ -53,6 +53,9 @@ impl Workspace {
             return Err("Recovery requires an empty session. Start a separate recovery session.".into());
         }
         let (claim, recovered) = offer::recover(&self.dir, id)?;
+        if recovered.needs_object_id_upgrade {
+            crate::warn_object_id_upgrade();
+        }
         let partial = !matches!(recovered.stop, None | Some(Stop::OtherSnapshot));
         self.headless.open_snapshot(recovered.project);
         self._source = Some(claim);
