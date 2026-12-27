@@ -178,6 +178,18 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Retire any active ERC job when the host changes the active channel scope so stale
+    /// workers cannot block a rerun or publish results from the previous scope.
+    pub(crate) fn retire_erc_for_scope_change(&mut self) {
+        let retired = self.erc_jobs.retire_current();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(request) = retired.and_then(|job| job.request) {
+            request.finish(&mut self.session, Ok(None), true, true);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = retired;
+    }
+
     /// Retire stale, dismissed or expired ERC runs immediately, collect finished worker output,
     /// and launch any queued replacement once a retiring worker exits.
     pub(crate) fn poll_erc(&mut self, ctx: &egui::Context) {

@@ -275,9 +275,12 @@ impl Session {
                 "ERC waivers require current project storage. Save the project to adopt it, then try again. A browser download does not change the open project, so open the downloaded copy before trying again.".into(),
             ));
         }
+        let records = self.erc_channels().map(Arc::as_ref);
+        let mut batch = super::Batch::default();
+        let scope = super::finish(super::occurrences::Scope::new(project, records, &mut batch));
         let mut screen = Screen { probe: Some(&finding), ..Screen::default() };
         for rule in super::rules() {
-            rule.screened(project, self.revision(), &mut screen);
+            rule.screened_in_scope(project, self.revision(), &scope, &mut screen);
         }
         let Some(circuit) = screen.circuit else {
             let hint = if finding.sheet.is_none() && finding.key.starts_with("bus_") { " A bus finding also needs its sheet." } else { "" };
@@ -310,16 +313,25 @@ impl Session {
     }
 
     /// Publish a changed list as one undo step; an unchanged list adds no history.
+    /// Revalidate and retain any active ERC channel expansion across waiver-only edits so the
+    /// rerun checks the same channels, while unrelated project edits continue to invalidate it.
     fn replace_erc_waivers(&mut self, waivers: Vec<Waiver>) -> Result<(), CommandError> {
         let project = self.open_project()?;
         if *project.erc_waivers == waivers {
             return Ok(());
         }
+        let channels = self.erc_channels().cloned();
         let mut next = project.clone();
         next.erc_waivers = Arc::new(waivers);
         let next = Arc::new(next);
         crate::persistence::encode_documents(next.clone()).map_err(CommandError::InvalidParams)?;
         self.publish_change(next, self.revision);
+        if let Some(records) = channels
+            && let Some(project) = self.project()
+            && project.validate_channel_bindings(&records, false).is_ok()
+        {
+            self.erc_instances = Some((self.revision(), records));
+        }
         Ok(())
     }
 }

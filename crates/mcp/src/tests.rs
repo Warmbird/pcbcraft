@@ -8053,24 +8053,79 @@ fn erc_reference_designators_rule_is_shared_with_mcp() {
 
 #[test]
 fn erc_channel_appearance_is_shared_with_mcp() {
-    use pcbcraft_engine::erc;
-    let mut s = Session::default();
-    s.apply("project.new", &json!({})).unwrap();
-    s.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
-    let project = s.snapshot().unwrap();
+    use pcbcraft_engine::{SessionScope, erc};
+
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({})).unwrap();
+    setup.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    let project = setup.snapshot().unwrap();
     let mut records = project.repeat_sheet(project.sheet_target(), 2).unwrap();
     let second = &mut records.component_instances[1];
     second.reference = "R?".into();
     let part = format!("component-{}", second.id);
     let occurrence = records.sheet_occurrences.iter().find(|row| row.circuit_use == second.circuit_use).unwrap().id;
-    s.set_erc_instances(Some(records)).unwrap();
-    let ran = crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::RUN,"params":{},"inspect":false})).unwrap();
-    let (report, _) = s.erc_report().unwrap();
-    assert_eq!(ran["erc_report"], json!(&*report));
+    let finding_key = format!("{}/{part}", erc::references::UNANNOTATED_REFERENCE);
+
+    let mut invalid = records.clone();
+    invalid.component_instances[0].id = invalid.component_instances[1].id;
+
+    let mut headless = Headless::with_project(project.clone());
+    let revision = headless.revision();
+    assert!(headless.set_erc_instances(Some(invalid)).is_err());
+    assert_eq!(headless.revision(), revision);
+    headless.set_erc_instances(Some(records.clone())).unwrap();
+
+    let mut ro = Headless::with_scope(SessionScope::ReadOnly, Some(project.clone()));
+    ro.set_erc_instances(Some(records)).unwrap();
+    let mut ro_server = Server::new(Box::new(ro));
+
+    let mut server = Server::new(Box::new(headless));
+    let ran = body(&call(&mut server, "execute", json!({"command":erc::RUN,"params":{},"inspect":false})));
+    let reported = body(&call(&mut server, "execute", json!({"command":erc::REPORT,"params":{},"inspect":false})));
+    let ro_ran = body(&call(&mut ro_server, "execute", json!({"command":erc::RUN,"params":{},"inspect":false})));
+    assert_eq!(reported, ran);
+    assert_eq!(ro_ran["erc_report"], ran["erc_report"]);
+    assert_eq!(ran["revision"], revision);
     let at = &ran["erc_report"]["rules"][8]["result"]["reference_designators"]["findings"][0]["appearances"][0];
     assert_eq!(at["occurrence"], occurrence.to_string());
     assert_eq!(at["part"], part);
     assert_eq!(at["symbol"], project.symbols()[0].id());
+
+    // Waive and remove the channel-only finding over the real MCP Server: scope is preserved across waiver edits.
+    let waived = call(
+        &mut server,
+        "execute",
+        json!({"command":erc::waivers::WAIVE,"params":{"finding":{"key":finding_key},"reason":"Channel 2 spare","expected_revision":revision},"inspect":false}),
+    );
+    assert_ne!(waived["isError"], true, "{waived}");
+    let after_waive = body(&call(&mut server, "execute", json!({"command":erc::RUN,"params":{},"inspect":false})));
+    assert_eq!(after_waive["erc_report"]["rules"][8]["total_findings"], 0);
+    assert_eq!(after_waive["erc_report"]["waived"][0]["id"]["key"], finding_key);
+
+    let after_waive_rev = after_waive["revision"].as_u64().unwrap();
+    let removed = call(
+        &mut server,
+        "execute",
+        json!({"command":erc::waivers::REMOVE,"params":{"finding":{"key":finding_key},"expected_revision":after_waive_rev},"inspect":false}),
+    );
+    assert_ne!(removed["isError"], true, "{removed}");
+    let after_remove = body(&call(&mut server, "execute", json!({"command":erc::RUN,"params":{},"inspect":false})));
+    assert_eq!(after_remove["erc_report"]["rules"][8]["total_findings"], 1);
+    assert_eq!(
+        after_remove["erc_report"]["rules"][8]["result"]["reference_designators"]["findings"][0]["appearances"][0]["occurrence"],
+        occurrence.to_string()
+    );
+
+    // An unrelated edit returns the headless MCP session to native single-use scope.
+    let after_remove_rev = after_remove["revision"].as_u64().unwrap();
+    let renamed = call(
+        &mut server,
+        "execute",
+        json!({"command":"project.rename","params":{"name":"Native scope","expected_revision":after_remove_rev},"inspect":false}),
+    );
+    assert_ne!(renamed["isError"], true, "{renamed}");
+    let native = body(&call(&mut server, "execute", json!({"command":erc::RUN,"params":{},"inspect":false})));
+    assert_eq!(native["erc_report"]["rules"][8]["total_findings"], 0);
 }
 
 /// MCP receives multi-unit consistency findings through the shared ERC run/report commands,

@@ -735,3 +735,59 @@ fn unit_placement_long_and_control_char_keys_stay_within_waiver_bounds() {
     assert!(ctrl_key.len() <= waivers::MAX_KEY_LEN);
     assert!(waivers::valid_finding(&json!({"key":ctrl_key})));
 }
+
+#[test]
+fn channel_unit_placement_waivers_retain_scope_isolate_channels_and_reject_reused_ids() {
+    let mut s = amplifier(&[]);
+    let part = place_part(&mut s, "a", 0);
+    set_reference(&mut s, &part, "U1");
+    let sheet = s.project().unwrap().sheet_target();
+    let records = s.project().unwrap().repeat_sheet(sheet, 3).unwrap();
+    let ch2_part = format!("component-{}", records.component_instances[1].id);
+    let ch3_part = format!("component-{}", records.component_instances[2].id);
+
+    s.set_erc_instances(Some(records.clone())).unwrap();
+    s.execute(erc::RUN, &json!({})).unwrap();
+    let (before, _) = s.erc_report().unwrap();
+    let placement = before.unit_placement().unwrap();
+    assert_eq!(placement.total_findings, 3);
+    let ch2_key = placement.findings.iter().find(|f| f.parts.as_slice() == [ch2_part.as_str()]).unwrap().key.clone();
+
+    // Waive channel 2's unplaced unit b; channels 1 and 3 remain active and scope survives the waiver edit.
+    s.apply(waivers::WAIVE, &json!({"finding":{"key":ch2_key},"reason":"Channel 2 spare unit","expected_revision":s.revision()})).unwrap();
+    s.execute(erc::RUN, &json!({})).unwrap();
+    let (after_waive, _) = s.erc_report().unwrap();
+    let after_placement = after_waive.unit_placement().unwrap();
+    assert_eq!(after_placement.total_findings, 2);
+    assert!(after_placement.findings.iter().any(|f| f.parts.as_slice() == [part.as_str()]));
+    assert!(after_placement.findings.iter().any(|f| f.parts.as_slice() == [ch3_part.as_str()]));
+    assert_eq!(after_waive.waived.len(), 1);
+    assert!(after_waive.stale_waivers.is_empty());
+
+    // A fresh expansion reusing the same numeric IDs must not match channel 2's waiver.
+    let fresh = s.project().unwrap().repeat_sheet(sheet, 3).unwrap();
+    assert_eq!(fresh.component_instances[1].id, records.component_instances[1].id);
+    assert_ne!(fresh.component_instances[1].circuit_use, records.component_instances[1].circuit_use);
+    s.set_erc_instances(Some(fresh)).unwrap();
+    s.execute(erc::RUN, &json!({})).unwrap();
+    let (after_fresh, _) = s.erc_report().unwrap();
+    assert_eq!(after_fresh.unit_placement().unwrap().total_findings, 3);
+    assert!(after_fresh.waived.is_empty());
+    assert_eq!(after_fresh.stale_waivers.len(), 1);
+    assert_eq!(after_fresh.stale_waivers[0].status, waivers::Stale::Changed);
+
+    // Restoring original records and removing the waiver retains the active channels.
+    s.set_erc_instances(Some(records)).unwrap();
+    s.apply(waivers::REMOVE, &json!({"finding":{"key":ch2_key},"expected_revision":s.revision()})).unwrap();
+    s.execute(erc::RUN, &json!({})).unwrap();
+    let (after_remove, _) = s.erc_report().unwrap();
+    assert_eq!(after_remove.unit_placement().unwrap().total_findings, 3);
+    assert!(after_remove.waived.is_empty());
+
+    // An unrelated edit returns to native single-use scope.
+    s.apply("project.rename", &json!({"name":"Back to native","expected_revision":s.revision()})).unwrap();
+    s.execute(erc::RUN, &json!({})).unwrap();
+    let (native, _) = s.erc_report().unwrap();
+    assert_eq!(native.unit_placement().unwrap().total_findings, 1);
+    assert_eq!(native.unit_placement().unwrap().findings[0].appearances[0].occurrence, None);
+}

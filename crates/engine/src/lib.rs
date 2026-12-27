@@ -9550,6 +9550,7 @@ impl Session {
         self.setup_preview = None;
         self.annotation_preview = None;
         self.erc = None;
+        self.erc_instances = None;
         self.revision = self.revision.max(highest) + 1;
         self.history_root_revision = self.revision;
         self.inspection_opening = OnceLock::new();
@@ -9591,6 +9592,7 @@ impl Session {
         self.setup_preview = None;
         self.annotation_preview = None;
         self.erc = None;
+        self.erc_instances = None;
     }
 
     /// Adopt the name, storage layout and occurrence IDs of a completed save. Advance the

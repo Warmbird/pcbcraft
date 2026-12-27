@@ -6,9 +6,14 @@ use super::{
     references,
     waivers::{self, Screen},
 };
-use crate::{PartInstance, Project, schematic::Connectivity};
+use crate::{
+    PartInstance, Project, WireEndpoint,
+    instances::ChannelNaming,
+    schematic::Connectivity,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use uuid::Uuid;
 
 /// Claimants disagree on the pinned symbol or selected part identity.
 pub const UNIT_PART_MISMATCH: &str = "unit_part_mismatch";
@@ -77,6 +82,7 @@ impl Report {
 struct SharedPinGraph {
     graph: Connectivity,
     wired_nets: HashSet<usize>,
+    global_channel_nets: HashSet<usize>,
     display_names_assigned: bool,
 }
 
@@ -88,6 +94,12 @@ impl SharedPinGraph {
             crate::nets::display::assign_batched(project, &mut self.graph, batch).await;
             self.display_names_assigned = true;
         }
+    }
+
+    /// Whether `net_index` on the repeated channel sheet is shared globally across channels
+    /// via a global label or power symbol, matching [`Project::instance_netlist`].
+    fn is_global_channel_net(&self, net_index: usize) -> bool {
+        self.global_channel_nets.contains(&net_index)
     }
 }
 
@@ -216,12 +228,29 @@ pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, s
             batch.item().await;
             wired_nets.extend(wire.terminals().into_iter().filter_map(|terminal| graph.net_index_for(terminal)));
         }
-        Some(SharedPinGraph { graph, wired_nets, display_names_assigned: false })
+        let mut global_channel_nets = HashSet::new();
+        if let Some(sheet) = scope.channel_sheet().and_then(|target| project.for_sheet(target)) {
+            for label in sheet.net_labels() {
+                batch.item().await;
+                if label.style.global()
+                    && let Some(index) = graph.overview_net_index(WireEndpoint::NetLabel(label.id))
+                {
+                    global_channel_nets.insert(index);
+                }
+            }
+            for (end, _, _) in sheet.power_terminals() {
+                batch.item().await;
+                if let Some(index) = graph.overview_net_index(end) {
+                    global_channel_nets.insert(index);
+                }
+            }
+        }
+        Some(SharedPinGraph { graph, wired_nets, global_channel_nets, display_names_assigned: false })
     } else {
         None
     };
 
-    for ((reference, _), parts) in annotated {
+    for ((reference, circuit_use), parts) in annotated {
         batch.item().await;
         if parts.len() >= 2 {
             let mut identities = BTreeSet::new();
@@ -247,7 +276,7 @@ pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, s
                 let ids: Vec<String> = parts.iter().map(|part| part.id()).collect();
                 let key = group_finding_key(rule, reference, &ids);
                 let circuit = || {
-                    let mut data = Vec::with_capacity(1 + parts.len() * 2);
+                    let mut data = Vec::with_capacity(2 + parts.len() * 2);
                     data.push(reference.to_owned());
                     match rule {
                         UNIT_PART_MISMATCH => {
@@ -268,6 +297,9 @@ pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, s
                                 data.push(footprint_label(project, part.source).map_or_else(|| "none".to_owned(), |label| format!("some:{label}")));
                             }
                         }
+                    }
+                    if let Some((channel, _)) = scope.added_channel(circuit_use) {
+                        data.push(channel.to_string());
                     }
                     data
                 };
@@ -310,7 +342,7 @@ pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, s
         if let Some(shared) = shared_graph.as_mut() {
             let group_symbols = collect_group_symbols(&parts, &by_part);
             if group_symbols.len() >= 2 {
-                check_shared_pins(project, &mut report, reference, &group_symbols, shared, screen, batch).await;
+                check_shared_pins(project, &mut report, reference, circuit_use, &group_symbols, scope, shared, screen, batch).await;
             }
         }
     }
@@ -325,7 +357,7 @@ pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, s
                 continue;
             }
             let refs: Vec<&PlacedSymbol<'_>> = symbols.iter().collect();
-            check_shared_pins(project, &mut report, part.reference, &refs, shared, screen, batch).await;
+            check_shared_pins(project, &mut report, part.reference, part.circuit, &refs, scope, shared, screen, batch).await;
         }
     }
 
@@ -402,11 +434,14 @@ fn footprint_label(project: &Project, part: &PartInstance) -> Option<String> {
 
 /// Flag any terminal number drawn on multiple units whose externally connected appearances land
 /// on two or more distinct nets in the unaliased connectivity graph.
+#[allow(clippy::too_many_arguments)]
 async fn check_shared_pins(
     project: &Project,
     report: &mut Report,
     reference: &str,
+    circuit_use: Option<Uuid>,
     symbols: &[&PlacedSymbol<'_>],
+    scope: &Scope<'_>,
     shared: &mut SharedPinGraph,
     screen: &mut Screen<'_>,
     batch: &mut Batch,
@@ -424,6 +459,8 @@ async fn check_shared_pins(
             by_terminal.entry(terminal.number().to_owned()).or_default().push((net_index, Appearance { at, ..placed.appearance() }));
         }
     }
+    let naming = scope.channel_naming(circuit_use);
+    let added = scope.added_channel(circuit_use);
     for (terminal, entries) in by_terminal {
         batch.item().await;
         let net_indices: BTreeSet<usize> = entries.iter().map(|(net_index, _)| *net_index).collect();
@@ -448,21 +485,30 @@ async fn check_shared_pins(
             let net_fps: BTreeMap<usize, String> = net_indices
                 .iter()
                 .map(|&net_index| {
-                    let mut names = shared.graph.net_names(net_index).to_vec();
+                    let is_global = shared.is_global_channel_net(net_index);
+                    let mut names: Vec<String> = match naming {
+                        Some((naming, channel)) if !is_global => {
+                            shared.graph.net_names(net_index).iter().map(|name| naming.suffixed(name, channel)).collect()
+                        }
+                        _ => shared.graph.net_names(net_index).to_vec(),
+                    };
                     names.sort();
-                    let pins = waivers::pins_on_net(project, &shared.graph, net_index);
+                    let pins = scope.pins_on_net(project, &shared.graph, net_index, circuit_use, is_global);
                     (net_index, waivers::fingerprint(&waivers::counted(&names, pins)))
                 })
                 .collect();
-            let mut per_entry: Vec<String> = Vec::with_capacity(1 + entries.len());
+            let mut per_entry: Vec<String> = Vec::with_capacity(2 + entries.len());
             per_entry.push(terminal.clone());
             for (net_index, appearance) in &entries {
                 per_entry.push(format!("{}/{}/{}", appearance.part, appearance.unit, net_fps[net_index]));
             }
+            if let Some((channel, _)) = added {
+                per_entry.push(channel.to_string());
+            }
             waivers::counted(&participants, per_entry)
         };
         let build_finding = || {
-            let nets = resolved_net_names(&net_indices, &shared.graph);
+            let nets = resolved_net_names(&net_indices, shared, naming);
             let units: Vec<String> = entries.iter().map(|(_, appearance)| appearance.unit.clone()).collect::<BTreeSet<_>>().into_iter().collect();
             let appearances = entries.iter().map(|(_, appearance)| appearance.clone()).collect();
             Finding {
@@ -491,12 +537,19 @@ async fn check_shared_pins(
     }
 }
 
-/// Produce sorted, distinct readable names for each conflicting net index.
-fn resolved_net_names(net_indices: &BTreeSet<usize>, graph: &Connectivity) -> Vec<String> {
+/// Produce sorted, distinct readable names for each conflicting net index, applying the channel
+/// suffix to local channel nets while leaving global channel nets and placeholders unsuffixed.
+fn resolved_net_names(net_indices: &BTreeSet<usize>, shared: &SharedPinGraph, naming: Option<(&ChannelNaming, usize)>) -> Vec<String> {
     let base_names: Vec<(usize, String)> = net_indices
         .iter()
         .map(|&index| {
-            let name = graph.borrowed_net_name(index).map(str::to_owned).unwrap_or_else(|| format!("net-{}", index + 1));
+            let name = match shared.graph.borrowed_net_name(index) {
+                Some(name) => match naming {
+                    Some((naming, channel)) if !shared.is_global_channel_net(index) => naming.suffixed(name, channel),
+                    _ => name.to_owned(),
+                },
+                None => format!("net-{}", index + 1),
+            };
             (index, name)
         })
         .collect();

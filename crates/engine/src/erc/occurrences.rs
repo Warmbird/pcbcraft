@@ -1,6 +1,10 @@
 //! Borrow the channel model for ERC. Never copy a sheet or rewrite a symbol's definition ID.
-use super::{Batch, references::Appearance};
-use crate::{PartInstance, Project, SheetTarget, instances::Instances, schematic::SymbolPlacement};
+use super::{Batch, references::Appearance, waivers};
+use crate::{
+    PartInstance, Project, SheetTarget,
+    instances::{ChannelNaming, Instances},
+    schematic::{Connectivity, SymbolPlacement},
+};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -45,12 +49,20 @@ pub(super) struct Scope<'a> {
     parts: BTreeMap<u64, Claimant<'a>>,
     by_definition: BTreeMap<u64, Vec<(u64, Uuid)>>,
     occurrences: BTreeMap<(Uuid, Uuid), Uuid>,
+    channel_sheet: Option<SheetTarget>,
+    channels: BTreeMap<Uuid, usize>,
+    naming: Option<&'a ChannelNaming>,
 }
 
 impl<'a> Scope<'a> {
     pub async fn new(project: &'a Project, records: Option<&'a Instances>, batch: &mut Batch) -> Self {
         let mut scope = Self::default();
         if let Some(records) = records {
+            if let Ok((sheet, channels)) = project.validate_channel_bindings(records, false) {
+                scope.channel_sheet = Some(sheet);
+                scope.channels = channels;
+                scope.naming = records.channel_naming.as_ref();
+            }
             for row in &records.component_instances {
                 batch.item().await;
                 let source = &project.components[&row.definition];
@@ -63,6 +75,45 @@ impl<'a> Scope<'a> {
             }
         }
         scope
+    }
+
+    pub fn channel_sheet(&self) -> Option<SheetTarget> {
+        self.channel_sheet
+    }
+
+    /// Return the circuit-use UUID and 1-based channel index (`>= 2`) for an added channel.
+    /// Native projects and the original channel return `None`.
+    pub fn added_channel(&self, circuit: Option<Uuid>) -> Option<(Uuid, usize)> {
+        let circuit = circuit?;
+        self.channels.get(&circuit).copied().map(|index| (circuit, index))
+    }
+
+    /// Return the naming scheme and 1-based channel index (`>= 2`) for a named added channel.
+    pub fn channel_naming(&self, circuit: Option<Uuid>) -> Option<(&'a ChannelNaming, usize)> {
+        let (_, index) = self.added_channel(circuit)?;
+        self.naming.map(|naming| (naming, index))
+    }
+
+    /// Every placed pin on `net` in the active scope, as `component-N/PIN` in a fixed order.
+    /// Local nets on a repeated channel include only that channel's effective parts; global nets
+    /// include every expanded channel and any connected non-channel parts.
+    pub fn pins_on_net(&self, project: &Project, graph: &Connectivity, net: usize, circuit: Option<Uuid>, is_global: bool) -> Vec<String> {
+        if self.parts.is_empty() {
+            return waivers::pins_on_net(project, graph, net);
+        }
+        let mut pins = Vec::new();
+        for part in self.parts.values() {
+            if !is_global && part.circuit != circuit {
+                continue;
+            }
+            for pin in part.source.definition.pins() {
+                if project.component_terminals(part.source.ordinal, &pin.number).any(|terminal| graph.net_index_for(terminal) == Some(net)) {
+                    pins.push(format!("{}/{}", part.id(), pin.number));
+                }
+            }
+        }
+        pins.sort();
+        pins
     }
 
     pub fn parts(&self, project: &'a Project) -> impl Iterator<Item = Claimant<'a>> + '_ {

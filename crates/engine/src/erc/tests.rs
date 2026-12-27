@@ -2240,3 +2240,218 @@ fn cold_compute_yields_during_display_naming_and_cancels() {
         "expected cold display naming to add >=50 batched polls (cold={cold_polls}, topo={topo_polls}, warm={warm_polls})"
     );
 }
+
+#[test]
+fn named_channel_shared_pin_conflict_reports_local_suffixes_keeps_global_and_scopes_waivers() {
+    use crate::instances::{ChannelLabel, ChannelNaming, DesignatorScheme};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"erc-ch-mu","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let definition = s.libraries.symbol("parts-demo", "dual-amplifier", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let part_id = s.project().unwrap().components().next().unwrap().id();
+    s.apply(PLACE_UNIT, &json!({"component":part_id,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let (pin3_a, pin3_b, pin4_a, pin4_b) = {
+        let project = s.project().unwrap();
+        let symbols = project.symbols();
+        let at = |sym: usize, num: &str| {
+            let terminal = symbols[sym].terminals().into_iter().find(|t| t.number() == num).unwrap();
+            project.terminal_position(terminal).unwrap()
+        };
+        (at(0, "3"), at(1, "3"), at(0, "4"), at(1, "4"))
+    };
+    s.apply(net_labels::ADD, &json!({"name":"LEFT","style":"local","x_nm":pin3_a.x_nm,"y_nm":pin3_a.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
+    s.apply(net_labels::ADD, &json!({"name":"RIGHT","style":"local","x_nm":pin3_b.x_nm,"y_nm":pin3_b.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
+    s.apply(net_labels::ADD, &json!({"name":"VCC","style":"global","x_nm":pin4_a.x_nm,"y_nm":pin4_a.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
+    s.apply(net_labels::ADD, &json!({"name":"BIAS","style":"local","x_nm":pin4_b.x_nm,"y_nm":pin4_b.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
+
+    let project = s.snapshot().unwrap();
+    let sheet = project.sheet_target();
+    let alpha = ChannelNaming { designators: DesignatorScheme::Suffix, label: ChannelLabel::Alpha, separator: "_".into() };
+    let records = project.repeat_sheet_named(sheet, 2, Some(alpha.clone())).unwrap();
+    let ch1_part = format!("component-{}", records.component_instances[0].id);
+    let ch2_part = format!("component-{}", records.component_instances[1].id);
+    let ch1_occ = records.sheet_occurrences.iter().find(|o| o.circuit_use == records.component_instances[0].circuit_use).unwrap().id;
+    let ch2_occ = records.sheet_occurrences.iter().find(|o| o.circuit_use == records.component_instances[1].circuit_use).unwrap().id;
+
+    s.set_erc_instances(Some(records.clone())).unwrap();
+    let sync = s.execute(RUN, &json!({})).unwrap();
+    let prepared = finish(s.prepare_erc(&json!({})).unwrap().compute());
+    assert_eq!(prepared.reply(), sync, "sync and prepared ERC replies must match on named channels");
+
+    let (report, _) = s.erc_report().unwrap();
+    let mu = report.multi_unit_consistency().unwrap();
+    assert_eq!(mu.total_findings, 4);
+    let find = |part: &str, terminal: &str| {
+        mu.findings
+            .iter()
+            .find(|f| f.parts.as_slice() == [part] && f.terminal.as_deref() == Some(terminal))
+            .unwrap()
+    };
+    let ch1_pin3 = find(&ch1_part, "3");
+    let ch1_pin4 = find(&ch1_part, "4");
+    let ch2_pin3 = find(&ch2_part, "3");
+    let ch2_pin4 = find(&ch2_part, "4");
+    assert_eq!(ch1_pin3.nets, ["LEFT", "RIGHT"]);
+    assert_eq!(ch1_pin4.nets, ["BIAS", "VCC"]);
+    assert_eq!(ch2_pin3.nets, ["LEFT_B", "RIGHT_B"]);
+    assert_eq!(ch2_pin4.nets, ["BIAS_B", "VCC"]);
+    assert!(ch1_pin3.appearances.iter().all(|at| at.occurrence == Some(ch1_occ)));
+    assert!(ch2_pin3.appearances.iter().all(|at| at.occurrence == Some(ch2_occ)));
+
+    // Waive channel 2's pin-3 conflict: probe uses active scope and retains channels across the waiver edit.
+    let ch2_pin3_key = ch2_pin3.key.clone();
+    s.apply(waivers::WAIVE, &json!({"finding":{"key":ch2_pin3_key},"reason":"Intentional channel-2 split","expected_revision":s.revision()}))
+        .unwrap();
+    s.execute(RUN, &json!({})).unwrap();
+    let (after_waive, _) = s.erc_report().unwrap();
+    assert_eq!(after_waive.multi_unit_consistency().unwrap().total_findings, 3);
+    assert!(
+        after_waive
+            .multi_unit_consistency()
+            .unwrap()
+            .findings
+            .iter()
+            .any(|f| f.parts.as_slice() == [ch1_part.as_str()] && f.terminal.as_deref() == Some("3")),
+        "waiving channel 2 must not hide channel 1"
+    );
+    assert_eq!(after_waive.waived.len(), 1);
+    assert!(after_waive.stale_waivers.is_empty());
+    let waivers::Finding::MultiUnitConsistency(ref waived_finding) = after_waive.waived[0].finding else {
+        panic!("expected waived multi-unit finding");
+    };
+    assert_eq!(waived_finding.nets, ["LEFT_B", "RIGHT_B"]);
+
+    // Renaming local nets on the same channel IDs stales the waiver as Changed.
+    let numeric = ChannelNaming { designators: DesignatorScheme::Suffix, label: ChannelLabel::Numeric, separator: "_".into() };
+    let renamed = s.project().unwrap().rename_channels(&records, Some(numeric)).unwrap().records;
+    s.set_erc_instances(Some(renamed)).unwrap();
+    s.execute(RUN, &json!({})).unwrap();
+    let (after_rename, _) = s.erc_report().unwrap();
+    assert_eq!(after_rename.multi_unit_consistency().unwrap().total_findings, 4);
+    assert!(after_rename.waived.is_empty());
+    assert_eq!(after_rename.stale_waivers.len(), 1);
+    assert_eq!(after_rename.stale_waivers[0].status, waivers::Stale::Changed);
+    assert!(
+        after_rename
+            .multi_unit_consistency()
+            .unwrap()
+            .findings
+            .iter()
+            .any(|f| f.parts.as_slice() == [ch2_part.as_str()] && f.nets == ["LEFT_2", "RIGHT_2"])
+    );
+
+    // A fresh expansion that reuses the same numeric component IDs must NOT inherit the waiver.
+    let fresh = s.project().unwrap().repeat_sheet_named(sheet, 2, Some(alpha)).unwrap();
+    assert_eq!(fresh.component_instances[1].id, records.component_instances[1].id);
+    assert_ne!(fresh.component_instances[1].circuit_use, records.component_instances[1].circuit_use);
+    s.set_erc_instances(Some(fresh)).unwrap();
+    s.execute(RUN, &json!({})).unwrap();
+    let (after_fresh, _) = s.erc_report().unwrap();
+    assert_eq!(after_fresh.multi_unit_consistency().unwrap().total_findings, 4);
+    assert!(after_fresh.waived.is_empty());
+    assert_eq!(after_fresh.stale_waivers.len(), 1);
+    assert_eq!(after_fresh.stale_waivers[0].status, waivers::Stale::Changed);
+
+    // Restoring original records and removing the waiver retains the active channels and restores all 4 findings.
+    s.set_erc_instances(Some(records)).unwrap();
+    s.apply(waivers::REMOVE, &json!({"finding":{"key":ch2_pin3_key},"expected_revision":s.revision()})).unwrap();
+    s.execute(RUN, &json!({})).unwrap();
+    let (after_remove, _) = s.erc_report().unwrap();
+    assert_eq!(after_remove.multi_unit_consistency().unwrap().total_findings, 4);
+    assert!(after_remove.waived.is_empty());
+    assert!(after_remove.stale_waivers.is_empty());
+
+    // An unrelated project edit invalidates the channel expansion back to native scope.
+    s.apply("project.rename", &json!({"name":"Edited","expected_revision":s.revision()})).unwrap();
+    s.execute(RUN, &json!({})).unwrap();
+    let (native, _) = s.erc_report().unwrap();
+    assert_eq!(native.multi_unit_consistency().unwrap().total_findings, 2);
+    assert!(native.multi_unit_consistency().unwrap().findings.iter().all(|f| f.appearances.iter().all(|at| at.occurrence.is_none())));
+}
+
+#[test]
+fn channel_reference_waivers_probe_retain_scope_and_reject_reused_numeric_ids() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let project = s.snapshot().unwrap();
+    let sheet = project.sheet_target();
+
+    let make_records = |project: &Project| {
+        let mut records = project.repeat_sheet(sheet, 4).unwrap();
+        records.component_instances[1].reference = "R?".into();
+        records.component_instances[2].reference = "R?".into();
+        records.component_instances[3].reference = "R1".into();
+        records
+    };
+    let records = make_records(&project);
+    let ch2_part = format!("component-{}", records.component_instances[1].id);
+    let ch3_part = format!("component-{}", records.component_instances[2].id);
+    let ch4_part = format!("component-{}", records.component_instances[3].id);
+
+    s.set_erc_instances(Some(records.clone())).unwrap();
+    s.execute(RUN, &json!({})).unwrap();
+    let (before, _) = s.erc_report().unwrap();
+    let refs = before.reference_designators().unwrap();
+    assert_eq!(refs.total_findings, 3);
+    let dup_key = refs.findings.iter().find(|f| f.rule == references::DUPLICATE_REFERENCE).unwrap().key.clone();
+    let ch2_key = refs.findings.iter().find(|f| f.parts.as_slice() == [ch2_part.as_str()]).unwrap().key.clone();
+    let ch3_key = refs.findings.iter().find(|f| f.parts.as_slice() == [ch3_part.as_str()]).unwrap().key.clone();
+    assert!(dup_key.contains(&ch4_part));
+
+    // Waive channel 2's R? and the channel-1/channel-4 duplicate R1; channel 3 stays active.
+    s.apply(waivers::WAIVE, &json!({"finding":{"key":ch2_key},"reason":"Channel 2 spare","expected_revision":s.revision()})).unwrap();
+    s.apply(waivers::WAIVE, &json!({"finding":{"key":dup_key},"reason":"Shared channel reference","expected_revision":s.revision()})).unwrap();
+    s.execute(RUN, &json!({})).unwrap();
+    let (after_waive, _) = s.erc_report().unwrap();
+    let after_refs = after_waive.reference_designators().unwrap();
+    assert_eq!(after_refs.total_findings, 1);
+    assert_eq!(after_refs.findings[0].key, ch3_key);
+    assert_eq!(after_waive.waived.len(), 2);
+    assert!(after_waive.stale_waivers.is_empty());
+
+    // A fresh expansion reusing the same numeric IDs must not inherit either waiver.
+    let fresh = make_records(s.project().unwrap());
+    assert_eq!(fresh.component_instances[1].id, records.component_instances[1].id);
+    assert_ne!(fresh.component_instances[1].circuit_use, records.component_instances[1].circuit_use);
+    s.set_erc_instances(Some(fresh)).unwrap();
+    s.execute(RUN, &json!({})).unwrap();
+    let (after_fresh, _) = s.erc_report().unwrap();
+    assert_eq!(after_fresh.reference_designators().unwrap().total_findings, 3);
+    assert!(after_fresh.waived.is_empty());
+    assert_eq!(after_fresh.stale_waivers.len(), 2);
+    assert!(after_fresh.stale_waivers.iter().all(|stale| stale.status == waivers::Stale::Changed));
+
+    // Removing the waivers retains the active channel scope and restores all 3 findings.
+    s.set_erc_instances(Some(records)).unwrap();
+    s.apply(waivers::REMOVE, &json!({"finding":{"key":ch2_key},"expected_revision":s.revision()})).unwrap();
+    s.apply(waivers::REMOVE, &json!({"finding":{"key":dup_key},"expected_revision":s.revision()})).unwrap();
+    s.execute(RUN, &json!({})).unwrap();
+    let (after_remove, _) = s.erc_report().unwrap();
+    assert_eq!(after_remove.reference_designators().unwrap().total_findings, 3);
+    assert!(after_remove.waived.is_empty());
+
+    // Unrelated edits drop the channel expansion back to native scope.
+    s.apply("project.rename", &json!({"name":"Native again","expected_revision":s.revision()})).unwrap();
+    s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.erc_report().unwrap().0.reference_designators().unwrap().total_findings, 0);
+}

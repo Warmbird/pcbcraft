@@ -1855,8 +1855,11 @@ fn erc_dialog_lists_and_navigates_reference_designator_findings() {
 #[test]
 fn erc_dialog_shows_channel_identity_and_navigates_to_the_drawing() {
     let mut h = marked_editor();
-    let snapshot = h.state().session.snapshot().unwrap();
-    let revision = h.state().session.revision();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().set_automation_observing(true);
+    let snapshot = h.state().session().snapshot().unwrap();
+    let revision = h.state().session().revision();
     let symbol = &snapshot.symbols()[0];
     let mut records = snapshot.repeat_sheet(snapshot.sheet_target(), 2).unwrap();
     let channel = records.circuit_uses.last().unwrap().id;
@@ -1867,15 +1870,95 @@ fn erc_dialog_shows_channel_identity_and_navigates_to_the_drawing() {
         .find(|p| p.circuit_use == channel && format!("component-{}", p.definition) == symbol.component_id())
         .unwrap();
     part.reference = "J?".into();
-    let label = format!("J? (component-{}) · Unannotated reference designator", part.id);
-    h.state_mut().session.set_erc_instances(Some(records)).unwrap();
+    let part_id = format!("component-{}", part.id);
+    let label = format!("J? ({part_id}) · Unannotated reference designator");
+    let finding_key = format!("{}/{part_id}", pcbcraft_engine::erc::references::UNANNOTATED_REFERENCE);
+
+    let mut invalid = records.clone();
+    invalid.component_instances[0].id = invalid.component_instances[1].id;
+    assert!(h.state_mut().set_erc_instances(Some(invalid)).is_err());
+
+    h.state_mut().set_erc_instances(Some(records.clone())).unwrap();
     open_erc(&mut h);
     h.get_by_label(&label);
     h.get_by_label_contains(&format!("occurrence {occurrence}"));
     click(&mut h, &format!("Show {}", symbol.id()));
     assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbol.id().as_str()));
-    assert_eq!(h.state().session.revision(), revision);
-    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session().revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session().snapshot().unwrap()));
+
+    // Waiving the channel-only finding from the ERC dialog probes the active expansion and
+    // retains the channels across the automatic rerun; removing the waiver restores it.
+    open_erc(&mut h);
+    live_click(&mut h, &format!("dialog:no_connect_check:waive:{finding_key}"));
+    h.get_by_label(&label);
+    h.event(egui::Event::Text("Channel 2 spare".into()));
+    h.run();
+    live_click(&mut h, "dialog:waive_erc_finding:waive");
+    finish_erc(&mut h);
+    h.get_by_label("Waived: 1 · Stale waivers: 0");
+    h.get_by_label(&format!("Waived · {label}"));
+    assert!(h.query_by_label(&label).is_none());
+
+    live_click(&mut h, &format!("dialog:no_connect_check:remove_waiver:{finding_key}"));
+    finish_erc(&mut h);
+    h.get_by_label(&label);
+    h.get_by_label_contains(&format!("occurrence {occurrence}"));
+    assert!(h.query_by_label_contains("Waived").is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn host_set_erc_instances_feeds_live_mcp_and_retires_obsolete_jobs() {
+    use pcbcraft_engine::erc;
+    use std::{sync::mpsc, time::Instant};
+
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    let revision = app.session().revision();
+    app.run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let snapshot = app.session().snapshot().unwrap();
+    let mut records = snapshot.repeat_sheet(snapshot.sheet_target(), 2).unwrap();
+    records.component_instances[1].reference = "R?".into();
+    let expected_part = format!("component-{}", records.component_instances[1].id);
+    let expected_occ = records.sheet_occurrences.iter().find(|row| row.circuit_use == records.component_instances[1].circuit_use).unwrap().id;
+
+    app.set_erc_instances(Some(records.clone())).unwrap();
+    app.live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    let make_request = |app: &PcbApp| {
+        let (reply, receive) = mpsc::sync_channel(1);
+        let authority = Arc::new(crate::live_control::RequestAuthority::default());
+        (
+            crate::live_control::Request::for_erc_test(
+                json!({"method":"engine.execute","params":{"command":erc::RUN,"params":{},"inspect":false}}),
+                Instant::now() + std::time::Duration::from_secs(10),
+                reply,
+                app.live_control.as_ref().unwrap().current(),
+                authority,
+            ),
+            receive,
+        )
+    };
+
+    let (req, reply) = make_request(&app);
+    app.start_remote_erc(&ctx, req, false);
+    for _ in 0..16 {
+        app.poll_erc(&ctx);
+    }
+    let response = reply.try_recv().unwrap();
+    let finding = &response["result"]["erc_report"]["rules"][8]["result"]["reference_designators"]["findings"][0];
+    assert_eq!(finding["parts"], json!([expected_part]));
+    assert_eq!(finding["appearances"][0]["occurrence"], expected_occ.to_string());
+    assert!(Arc::ptr_eq(&snapshot, &app.session().snapshot().unwrap()));
+
+    // Changing host ERC instances while a live ERC request is active retires the obsolete job.
+    let (in_flight, reply) = make_request(&app);
+    app.start_remote_erc(&ctx, in_flight, false);
+    assert!(app.erc_jobs.busy());
+    app.set_erc_instances(None).unwrap();
+    assert!(!app.erc_jobs.busy());
+    assert_eq!(reply.try_recv().unwrap()["code"], "stale_revision");
 }
 
 /// A grouped report must expose the non-first R1 claimant's own sheet and symbol, without

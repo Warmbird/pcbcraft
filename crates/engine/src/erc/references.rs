@@ -140,13 +140,23 @@ pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, s
         }
         let mut ids = Vec::with_capacity(parts.len());
         let mut ordinals = Vec::with_capacity(parts.len());
+        let mut circuits = Vec::with_capacity(parts.len());
         for part in parts {
             batch.item().await;
             ordinals.push(part.ordinal);
             ids.push(part.id());
+            circuits.push(part.circuit);
         }
         let key = finding_key(rule, reference, &ids);
-        let circuit = || std::iter::once(reference.to_owned()).chain(ids.iter().cloned()).collect();
+        let circuit = || {
+            let mut data: Vec<String> = std::iter::once(reference.to_owned()).chain(ids.iter().cloned()).collect();
+            if circuits.iter().any(|&circuit| scope.added_channel(circuit).is_some()) {
+                for &circuit in &circuits {
+                    data.push(scope.added_channel(circuit).map_or_else(String::new, |(id, _)| id.to_string()));
+                }
+            }
+            data
+        };
         let waived = || {
             waivers::Finding::ReferenceDesignators(Finding {
                 key: key.clone(),

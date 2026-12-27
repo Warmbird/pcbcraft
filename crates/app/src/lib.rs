@@ -989,6 +989,17 @@ impl PcbApp {
         &self.session
     }
 
+    /// Use a [`pcbcraft_engine::Project::repeat_sheet`] expansion for the reference and
+    /// multi-unit ERC rules on the current revision. Both the ERC dialog and live MCP
+    /// requests use the same records; passing `None` or an unrelated edit returns to native
+    /// scope. This is analysis input only: no change to the project, history, or saved
+    /// instances.
+    pub fn set_erc_instances(&mut self, records: Option<pcbcraft_engine::instances::Instances>) -> Result<(), CommandError> {
+        self.session.set_erc_instances(records)?;
+        self.retire_erc_for_scope_change();
+        Ok(())
+    }
+
     pub fn preferences(&self) -> &Preferences {
         &self.preferences
     }

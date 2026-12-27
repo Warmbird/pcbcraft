@@ -71,7 +71,12 @@ impl Rule {
 
     /// Evaluate this rule, leaving out the findings `screen` covers. Read-only.
     pub(crate) fn screened(&self, project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
-        finish(self.evaluate_batched(project, revision, None, &Scope::default(), screen, &mut Batch::default()))
+        self.screened_in_scope(project, revision, &Scope::default(), screen)
+    }
+
+    /// Evaluate this rule under `scope`, leaving out the findings `screen` covers. Read-only.
+    pub(crate) fn screened_in_scope(&self, project: &Project, revision: u64, scope: &Scope<'_>, screen: &mut Screen) -> RuleResult {
+        finish(self.evaluate_batched(project, revision, None, scope, screen, &mut Batch::default()))
     }
 
     /// Evaluate only this rule on `project` in resumable batches, stamped with `revision`,
@@ -573,7 +578,8 @@ fn current_reply(report: &Report) -> Value {
 impl Session {
     /// Use a [`Project::repeat_sheet`] expansion for the reference and multi-unit rules on
     /// this revision. Both interactive and synchronous runs use the same records. Other rules
-    /// still check the drawing. Passing `None` or editing the project returns to native scope.
+    /// still check the drawing. Passing `None` or an unrelated edit returns to native scope;
+    /// waiver-only edits revalidate and keep the active expansion for the rerun.
     /// This is analysis input only: no change to the project, history, or saved instances.
     pub fn set_erc_instances(&mut self, records: Option<Instances>) -> Result<(), CommandError> {
         self.authorize_command(RUN)?;
@@ -587,7 +593,7 @@ impl Session {
         Ok(())
     }
 
-    fn erc_channels(&self) -> Option<&Arc<Instances>> {
+    pub(super) fn erc_channels(&self) -> Option<&Arc<Instances>> {
         self.erc_instances.as_ref().filter(|(revision, _)| *revision == self.revision()).map(|(_, records)| records)
     }
 

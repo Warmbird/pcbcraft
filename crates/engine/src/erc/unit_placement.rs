@@ -121,27 +121,42 @@ fn finding_key(rule: &'static str, ids: &[String], unit: &str) -> String {
 
 /// Circuit fingerprint inputs for a duplicate-unit waiver: reference, unit, claimant part IDs
 /// and placed drawing identities (sheet + part + symbol), independent of on-sheet coordinates.
-fn duplicate_unit_circuit(reference: &str, unit: &str, ids: &[String], claimants: &[(Claimant<'_>, &Placed<'_>)]) -> Vec<String> {
-    let mut data = Vec::with_capacity(4 + ids.len() + claimants.len());
+/// Added-channel claimants also bind to their circuit-use identity so a later expansion that
+/// reuses numeric IDs does not inherit the waiver.
+fn duplicate_unit_circuit(
+    scope: &Scope<'_>,
+    reference: &str,
+    unit: &str,
+    ids: &[String],
+    claimants: &[(Claimant<'_>, &Placed<'_>)],
+) -> Vec<String> {
+    let mut data = Vec::with_capacity(5 + ids.len() + claimants.len());
     data.push(reference.to_owned());
     data.push(unit.to_owned());
     data.push(ids.len().to_string());
     data.extend(ids.iter().cloned());
     data.push(claimants.len().to_string());
     data.extend(claimants.iter().map(|(part, at)| format!("{}/{}/{}", at.sheet.id(), part.id(), at.symbol.id())));
+    if let Some((circuit, _)) = claimants.first().and_then(|(part, _)| scope.added_channel(part.circuit)) {
+        data.push(circuit.to_string());
+    }
     data
 }
 
 /// Circuit fingerprint inputs for an unplaced-unit waiver: reference, unit, group part IDs,
 /// placed unit IDs and the unit's own undrawn input/bidirectional pins.
+/// Added-channel groups also bind to their circuit-use identity so a later expansion that
+/// reuses numeric IDs does not inherit the waiver.
 fn unplaced_unit_circuit(
+    scope: &Scope<'_>,
+    circuit: Option<uuid::Uuid>,
     reference: &str,
     unit: &str,
     ids: &[String],
     by_unit: &BTreeMap<&str, Vec<(Claimant<'_>, &Placed<'_>)>>,
     pins: &[String],
 ) -> Vec<String> {
-    let mut data = Vec::with_capacity(5 + ids.len() + by_unit.len() + pins.len());
+    let mut data = Vec::with_capacity(6 + ids.len() + by_unit.len() + pins.len());
     data.push(reference.to_owned());
     data.push(unit.to_owned());
     data.push(ids.len().to_string());
@@ -150,13 +165,18 @@ fn unplaced_unit_circuit(
     data.extend(by_unit.keys().map(|placed_unit| (*placed_unit).to_owned()));
     data.push(pins.len().to_string());
     data.extend(pins.iter().cloned());
+    if let Some((channel, _)) = scope.added_channel(circuit) {
+        data.push(channel.to_string());
+    }
     data
 }
 
 /// Check one group of parts that share a reference (or one unannotated part).
+#[allow(clippy::too_many_arguments)]
 async fn check_group(
     report: &mut Report,
     project: &Project,
+    scope: &Scope<'_>,
     reference: &str,
     parts: &[Claimant<'_>],
     by_part: &BTreeMap<u64, Vec<Placed<'_>>>,
@@ -196,7 +216,7 @@ async fn check_group(
         let ordinals: BTreeSet<u64> = claimants.iter().map(|(part, _)| part.ordinal).collect();
         let ids: Vec<String> = ordinals.iter().map(|ordinal| format!("component-{ordinal}")).collect();
         let key = finding_key(DUPLICATE_UNIT, &ids, unit);
-        let circuit = || duplicate_unit_circuit(reference, unit, &ids, claimants);
+        let circuit = || duplicate_unit_circuit(scope, reference, unit, &ids, claimants);
         let build_finding = || Finding {
             key: key.clone(),
             rule: DUPLICATE_UNIT,
@@ -266,7 +286,8 @@ async fn check_group(
                 .map(|pin| pin.number.clone())
                 .collect::<Vec<_>>()
         };
-        let circuit = || unplaced_unit_circuit(reference, unit_id, ids, &by_unit, &unplaced_pins());
+        let group_circuit = parts.first().and_then(|part| part.circuit);
+        let circuit = || unplaced_unit_circuit(scope, group_circuit, reference, unit_id, ids, &by_unit, &unplaced_pins());
         let mut build_finding = || {
             let appearances = group_appearances.get_or_insert_with(|| placed.iter().map(|(_, at)| at.appearance()).collect());
             Finding {
@@ -319,10 +340,10 @@ pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, s
     }
     let by_part = scope.placements(project, |id| multi_unit_ordinals.contains(&id), batch).await;
     for ((reference, _), parts) in &annotated {
-        check_group(&mut report, project, reference, parts, &by_part, screen, batch).await;
+        check_group(&mut report, project, scope, reference, parts, &by_part, screen, batch).await;
     }
     for part in unannotated {
-        check_group(&mut report, project, part.reference, &[part], &by_part, screen, batch).await;
+        check_group(&mut report, project, scope, part.reference, &[part], &by_part, screen, batch).await;
     }
     report
 }

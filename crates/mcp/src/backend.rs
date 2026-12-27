@@ -797,6 +797,13 @@ impl Headless {
         self.session.open_snapshot(project);
     }
 
+    /// Use a [`Project::repeat_sheet`] expansion for the reference and multi-unit ERC rules on
+    /// the current revision. Passing `None` or an unrelated project edit returns to native scope.
+    /// This is analysis input only: no change to the project, history, or saved instances.
+    pub fn set_erc_instances(&mut self, records: Option<pcbcraft_engine::instances::Instances>) -> Result<(), Failure> {
+        self.session.set_erc_instances(records).map_err(Failure::from)
+    }
+
     /// Check occupancy without inspecting or traversing the open project.
     pub fn has_project(&self) -> bool {
         self.session.project().is_some()
