@@ -68,6 +68,8 @@ const ISOLATED_SEARCH_CAP: usize = 2048;
 /// Inward erosion safety margin (in nanometres, 100× kernel tolerance) for isolating the
 /// remaining core before exact medial-axis maximum evaluation.
 const CORE_EROSION_MARGIN_NM: f64 = 10.0;
+/// Boundary-distance margin below `limit / 2` used when proving a segment stays sub-limit.
+const SUBLIMIT_CLEARANCE_MARGIN_NM: f64 = WIDTH_TOL_NM * 0.25;
 
 /// Source identity of one copper piece on a layer.
 enum PieceSource {
@@ -602,6 +604,57 @@ impl Corner {
     }
 }
 
+/// Candidate direct throat waiting for narrowest-first coalescing and publication.
+#[derive(Clone, Copy)]
+struct DirectThroat {
+    width: f64,
+    mid: [f64; 2],
+    /// Optional straight-run interval `(origin, unit_dir, lo, hi)` for marker containment.
+    run: Option<([f64; 2], [f64; 2], f64, f64)>,
+}
+
+impl DirectThroat {
+    fn key(self) -> (u64, u64, u64) {
+        (f64_order_key(self.width), f64_order_key(self.mid[0]), f64_order_key(self.mid[1]))
+    }
+
+    fn contains_marker(self, marker: [f64; 2]) -> bool {
+        if dist(marker, self.mid) <= CONTACT_TOL_NM {
+            return true;
+        }
+        if let Some((a, u, lo, hi)) = self.run {
+            let along = dot(sub(marker, a), u);
+            let across = cross(u, sub(marker, a));
+            if along >= lo - CONTACT_TOL_NM && along <= hi + CONTACT_TOL_NM && (across - self.width * 0.5).abs() <= self.width * 0.5 + CONTACT_TOL_NM
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl PartialEq for DirectThroat {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for DirectThroat {}
+
+impl PartialOrd for DirectThroat {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DirectThroat {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        // Reverse ordering so `BinaryHeap::pop` yields the narrowest throat first.
+        other.key().cmp(&self.key())
+    }
+}
+
 /// Opening can leave a grazing join or stepped-endpoint pinch intact. Erosion also rounds back
 /// sharp corners, and a return path can connect the two shoulders elsewhere. Test local minima
 /// between boundary corners on the original copper instead, including outer-to-hole pairs.
@@ -611,8 +664,8 @@ async fn grazing_necks(
     lines: &[([f64; 2], [f64; 2])],
     all_corners: &[Corner],
     shoulder_centers: &mut Option<Vec<[f64; 2]>>,
-    found: &mut CopperPass<'_>,
-    markers: &mut Vec<[f64; 2]>,
+    markers: &[[f64; 2]],
+    candidates: &mut BinaryHeap<DirectThroat>,
 ) {
     let limit = ctx.limit as f64;
     let mut cells = BTreeMap::<(i64, i64), Vec<usize>>::new();
@@ -630,9 +683,7 @@ async fn grazing_necks(
                     else {
                         continue;
                     };
-                    markers.push(mid);
-                    let items = items_at(mid, ctx.members).await;
-                    publish(found, width_finding(Kind::ConnectionWidth, ctx.layer, width, ctx.limit, point_round(mid), items)).await;
+                    candidates.push(DirectThroat { width, mid, run: None });
                 }
             }
         }
@@ -799,7 +850,8 @@ async fn collect_shoulder_centers(island: &Regions, boundaries: &[Boundary], lin
 /// sharp notch pinches bridged by morphological regrowth, stepped edge endpoints, and near-limit
 /// bridges below kernel tolerance). Each side must connect continuously through island copper to a
 /// legal shoulder disk on the outgoing side of the throat, rejecting dead-end stubs, air-gap
-/// jumps, and free tips.
+/// jumps, and free tips. Candidate throats are published narrowest-first and coalesced when a
+/// continuous sub-limit copper segment connects them with no intervening legal shoulder.
 async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_>, markers: &mut Vec<[f64; 2]>) {
     yield_unit().await;
     let Ok(boundaries) = ctx.island.boundaries() else { return };
@@ -851,18 +903,16 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
         }
     }
     let mut shoulder_centers: Option<Vec<[f64; 2]>> = None;
-    grazing_necks(ctx, &boundaries, &lines, &all_corners, &mut shoulder_centers, found, markers).await;
+    let mut candidates: BinaryHeap<DirectThroat> = BinaryHeap::new();
+    grazing_necks(ctx, &boundaries, &lines, &all_corners, &mut shoulder_centers, markers, &mut candidates).await;
     for i in 0..lines.len() {
         yield_unit().await;
         let (a, b) = lines[i];
         for &(c, d) in &lines[i + 1..] {
             yield_unit().await;
-            let Some((width, mid)) = straight_throat(ctx, &boundaries, &lines, &mut shoulder_centers, (a, b), (c, d), markers).await else {
-                continue;
-            };
-            let items = items_at(mid, ctx.members).await;
-            markers.push(mid);
-            publish(found, width_finding(Kind::ConnectionWidth, ctx.layer, width, ctx.limit, point_round(mid), items)).await;
+            if let Some(throat) = straight_throat(ctx, &boundaries, &lines, &mut shoulder_centers, (a, b), (c, d), markers).await {
+                candidates.push(throat);
+            }
         }
     }
     for &idx in &reflex_corners {
@@ -870,13 +920,32 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
         let corner = &all_corners[idx];
         for &(a, b) in &lines {
             yield_unit().await;
-            let Some((width, mid)) = corner_edge_throat(ctx, &boundaries, &lines, &mut shoulder_centers, corner, (a, b), markers).await else {
-                continue;
-            };
-            let items = items_at(mid, ctx.members).await;
-            markers.push(mid);
-            publish(found, width_finding(Kind::ConnectionWidth, ctx.layer, width, ctx.limit, point_round(mid), items)).await;
+            if let Some((width, mid)) = corner_edge_throat(ctx, &boundaries, &lines, &mut shoulder_centers, corner, (a, b), markers).await {
+                candidates.push(DirectThroat { width, mid, run: None });
+            }
         }
+    }
+    let centers = shoulder_centers.as_deref().unwrap_or(&[]);
+    let legal_radius = ctx.limit as f64 * 0.5;
+    let sublimit_radius = legal_radius - SUBLIMIT_CLEARANCE_MARGIN_NM;
+    while let Some(throat) = candidates.pop() {
+        yield_unit().await;
+        let mut duplicate = false;
+        for &marker in markers.iter() {
+            yield_unit().await;
+            if throat.contains_marker(marker)
+                || same_sublimit_constriction(ctx.island, &boundaries, centers, throat.mid, marker, legal_radius, sublimit_radius).await
+            {
+                duplicate = true;
+                break;
+            }
+        }
+        if duplicate {
+            continue;
+        }
+        let items = items_at(throat.mid, ctx.members).await;
+        markers.push(throat.mid);
+        publish(found, width_finding(Kind::ConnectionWidth, ctx.layer, throat.width, ctx.limit, point_round(throat.mid), items)).await;
     }
     if let Some(mut centers) = shoulder_centers {
         while centers.pop().is_some() {
@@ -956,7 +1025,7 @@ async fn straight_throat(
     (a, b): ([f64; 2], [f64; 2]),
     (c, d): ([f64; 2], [f64; 2]),
     markers: &[[f64; 2]],
-) -> Option<(f64, [f64; 2])> {
+) -> Option<DirectThroat> {
     let limit = ctx.limit as f64;
     let ab = sub(b, a);
     let cd = sub(d, c);
@@ -976,11 +1045,10 @@ async fn straight_throat(
     let width = gap;
     let point = |along: f64, across: f64| [a[0] + u[0] * along - u[1] * across, a[1] + u[1] * along + u[0] * across];
     let mid = point((lo + hi) / 2.0, gap / 2.0);
+    let throat = DirectThroat { width, mid, run: Some((a, u, lo, hi)) };
     for &marker in markers {
         yield_unit().await;
-        let along = dot(sub(marker, a), u);
-        let across = cross(u, sub(marker, a));
-        if along >= lo - CONTACT_TOL_NM && along <= hi + CONTACT_TOL_NM && (across - gap * 0.5).abs() <= width * 0.5 + CONTACT_TOL_NM {
+        if throat.contains_marker(marker) {
             return None;
         }
     }
@@ -1007,7 +1075,220 @@ async fn straight_throat(
             return None;
         }
     }
-    Some((width, mid))
+    Some(throat)
+}
+
+#[derive(Clone, Copy)]
+struct SublimitInterval {
+    lo: f64,
+    hi: f64,
+}
+
+impl SublimitInterval {
+    fn key(self) -> (u64, u64) {
+        (f64_order_key(self.lo), f64_order_key(self.hi))
+    }
+}
+
+impl PartialEq for SublimitInterval {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for SublimitInterval {}
+
+impl PartialOrd for SublimitInterval {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SublimitInterval {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        // Reverse ordering so `BinaryHeap::pop` yields the smallest `lo` first.
+        other.key().cmp(&self.key())
+    }
+}
+
+/// Whether `p` and `q` lie in the same contiguous sub-limit constriction: the straight segment
+/// `p..q` stays continuously inside `island` copper, every point on `p..q` lies within
+/// `sublimit_radius` of some boundary edge (proving clearance `< limit / 2` along the segment),
+/// and no legal shoulder disk (`clearance >= legal_radius`) covers an interior projection `wp`
+/// strictly between `p` and `q`.
+async fn same_sublimit_constriction(
+    island: &Regions,
+    boundaries: &[Boundary],
+    shoulder_centers: &[[f64; 2]],
+    p: [f64; 2],
+    q: [f64; 2],
+    legal_radius: f64,
+    sublimit_radius: f64,
+) -> bool {
+    if sublimit_radius <= 0.0 {
+        return false;
+    }
+    let d = sub(q, p);
+    let len = hypot(d);
+    if len <= CONTACT_TOL_NM {
+        return true;
+    }
+    if !segment_inside_island(island, boundaries, p, q).await {
+        return false;
+    }
+    let u = [d[0] / len, d[1] / len];
+    for &center in shoulder_centers {
+        yield_unit().await;
+        let s = dot(sub(center, p), u);
+        if s <= 1e-6 || s >= len - 1e-6 {
+            continue;
+        }
+        let wp = [p[0] + u[0] * s, p[1] + u[1] * s];
+        let to_center = sub(center, wp);
+        let offset = hypot(to_center);
+        let probe_pt = if offset <= legal_radius + 1e-6 {
+            center
+        } else {
+            let scale = legal_radius / offset;
+            [wp[0] + to_center[0] * scale, wp[1] + to_center[1] * scale]
+        };
+        yield_unit().await;
+        if island.signed_point_margin_nm(probe_pt).ok().flatten().is_some_and(|m| -m + 1e-6 >= legal_radius)
+            && segment_inside_island(island, boundaries, wp, probe_pt).await
+        {
+            return false;
+        }
+    }
+    let mut intervals: BinaryHeap<SublimitInterval> = BinaryHeap::new();
+    for boundary in boundaries {
+        yield_unit().await;
+        for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
+            yield_unit().await;
+            for edge in GeomEdge::from_boundary_loop(edges) {
+                yield_unit().await;
+                push_edge_sublimit_intervals(p, u, len, edge, sublimit_radius, &mut intervals);
+            }
+        }
+    }
+    let mut covered = 0.0_f64;
+    let mut ok = false;
+    while let Some(iv) = intervals.pop() {
+        yield_unit().await;
+        if iv.lo > covered + 1e-6 {
+            break;
+        }
+        covered = covered.max(iv.hi);
+        if covered + 1e-6 >= len {
+            ok = true;
+            break;
+        }
+    }
+    while intervals.pop().is_some() {
+        yield_unit().await;
+    }
+    ok
+}
+
+fn ray_disk_interval(p: [f64; 2], u: [f64; 2], len: f64, center: [f64; 2], r: f64) -> Option<(f64, f64)> {
+    if r < 0.0 {
+        return None;
+    }
+    let pc = sub(center, p);
+    let proj = dot(pc, u);
+    let perp = cross(u, pc).abs();
+    if perp > r {
+        return None;
+    }
+    let half = ((r - perp) * (r + perp)).max(0.0).sqrt();
+    let lo = (proj - half).max(0.0);
+    let hi = (proj + half).min(len);
+    (lo <= hi).then_some((lo, hi))
+}
+
+fn clip_linear_interval(s_lo: f64, s_hi: f64, a: f64, b: f64, lo_val: f64, hi_val: f64) -> Option<(f64, f64)> {
+    if b.abs() <= 1e-18 {
+        return (a >= lo_val && a <= hi_val && s_lo <= s_hi).then_some((s_lo, s_hi));
+    }
+    let (t0, t1) = if b > 0.0 { ((lo_val - a) / b, (hi_val - a) / b) } else { ((hi_val - a) / b, (lo_val - a) / b) };
+    let lo = s_lo.max(t0);
+    let hi = s_hi.min(t1);
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// Push all sub-intervals of `s in [0, len]` where `dist(p + s * u, edge) <= r`.
+/// Bounded by at most 1 interval per line segment and 10 per circular arc.
+fn push_edge_sublimit_intervals(p: [f64; 2], u: [f64; 2], len: f64, edge: GeomEdge, r: f64, out: &mut BinaryHeap<SublimitInterval>) {
+    match edge {
+        GeomEdge::Line(a, b) => {
+            let mut merged: Option<(f64, f64)> = ray_disk_interval(p, u, len, a, r);
+            let ab = sub(b, a);
+            let ab_len = hypot(ab);
+            if ab_len > 1e-9 {
+                let e = [ab[0] / ab_len, ab[1] / ab_len];
+                let pa = sub(p, a);
+                let rect = clip_linear_interval(0.0, len, dot(pa, e), dot(u, e), 0.0, ab_len)
+                    .and_then(|(lo, hi)| clip_linear_interval(lo, hi, cross(e, pa), cross(e, u), -r, r));
+                for iv in [ray_disk_interval(p, u, len, b, r), rect].into_iter().flatten() {
+                    merged = Some(match merged {
+                        Some((lo, hi)) => (lo.min(iv.0), hi.max(iv.1)),
+                        None => iv,
+                    });
+                }
+            }
+            if let Some((lo, hi)) = merged {
+                out.push(SublimitInterval { lo, hi });
+            }
+        }
+        GeomEdge::Arc { center, radius: ra, start_angle, sweep, start, end } => {
+            for ep in [start, end] {
+                if let Some((lo, hi)) = ray_disk_interval(p, u, len, ep, r) {
+                    out.push(SublimitInterval { lo, hi });
+                }
+            }
+            let Some((o_lo, o_hi)) = ray_disk_interval(p, u, len, center, ra + r) else {
+                return;
+            };
+            let annulus = if ra > r
+                && let Some((i_lo, i_hi)) = ray_disk_interval(p, u, len, center, ra - r)
+            {
+                [(o_lo < i_lo).then_some((o_lo, i_lo)), (i_hi < o_hi).then_some((i_hi, o_hi))]
+            } else {
+                [Some((o_lo, o_hi)), None]
+            };
+            let pc = sub(center, p);
+            let s_center = dot(pc, u);
+            for (a_lo, a_hi) in annulus.into_iter().flatten() {
+                let mut splits = [0.0_f64; 5];
+                let mut count = 2_usize;
+                splits[0] = a_lo;
+                splits[1] = a_hi;
+                if s_center > a_lo + 1e-9 && s_center < a_hi - 1e-9 {
+                    splits[count] = s_center;
+                    count += 1;
+                }
+                for ang in [start_angle, start_angle + sweep] {
+                    let dir = [ang.cos(), ang.sin()];
+                    let denom = cross(u, dir);
+                    if denom.abs() > 1e-12 {
+                        let s = cross(pc, dir) / denom;
+                        let t = cross(pc, u) / denom;
+                        if t >= -1e-6 && s > a_lo + 1e-9 && s < a_hi - 1e-9 {
+                            splits[count] = s;
+                            count += 1;
+                        }
+                    }
+                }
+                splits[..count].sort_unstable_by(f64::total_cmp);
+                for pair in splits[..count].windows(2) {
+                    let sm = 0.5 * (pair[0] + pair[1]);
+                    let radial = sub([p[0] + u[0] * sm, p[1] + u[1] * sm], center);
+                    if hypot(radial) <= 1e-9 || arc_accepts(radial, start_angle, sweep) {
+                        out.push(SublimitInterval { lo: pair[0], hi: pair[1] });
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Find a legal shoulder disk (`clearance >= radius`) on the outgoing side of `probe.end`

@@ -233,6 +233,158 @@ fn short_parallel_neck_between_wide_shoulders_flags_connection_width() {
     assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
 }
 
+/// A single short stepped sub-limit bridge (e.g. 0.100 mm stepping outward to 0.101 mm with no
+/// intervening legal shoulder) must coalesce to one `connection_width` finding at its narrowest
+/// local throat regardless of step direction, asymmetry, or multiple sub-limit steps, stay quiet
+/// at exact equality, and preserve separate findings when legal copper separates two short necks.
+#[test]
+fn short_stepped_neck_coalesces_to_narrowest_throat() {
+    let solid = || Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() };
+    let origin = [6 * MM, 5_250_000];
+    let stepped_zone = |spans: &[(i64, i64, i64, i64)]| {
+        let mut pts: Vec<[i64; 2]> = Vec::new();
+        let push = |pts: &mut Vec<[i64; 2]>, p: [i64; 2]| {
+            if pts.last() == Some(&p) {
+                return;
+            }
+            if let [.., a, b] = pts.as_slice()
+                && ((a[0] == b[0] && b[0] == p[0]) || (a[1] == b[1] && b[1] == p[1]))
+            {
+                pts.pop();
+            }
+            pts.push(p);
+        };
+        for &(x0, x1, yb, _) in spans {
+            push(&mut pts, [origin[0] + x0, origin[1] + yb]);
+            push(&mut pts, [origin[0] + x1, origin[1] + yb]);
+        }
+        for &(x0, x1, _, yt) in spans.iter().rev() {
+            push(&mut pts, [origin[0] + x1, origin[1] + yt]);
+            push(&mut pts, [origin[0] + x0, origin[1] + yt]);
+        }
+        pts
+    };
+
+    let single_throat_cases = [
+        (
+            "step_out_100_to_101",
+            vec![
+                (-MM, 0, -250_000, 250_000),
+                (0, 10_000, -50_000, 50_000),
+                (10_000, 28_000, -50_500, 50_500),
+                (28_000, MM + 28_000, -250_000, 250_000),
+            ],
+            [6_005_000_i64, 5_250_000_i64],
+        ),
+        (
+            "mirrored_101_to_100",
+            vec![
+                (-MM, 0, -250_000, 250_000),
+                (0, 18_000, -50_500, 50_500),
+                (18_000, 28_000, -50_000, 50_000),
+                (28_000, MM + 28_000, -250_000, 250_000),
+            ],
+            [6_023_000, 5_250_000],
+        ),
+        (
+            "one_sided_step_100_to_101",
+            vec![
+                (-MM, 0, -250_000, 250_000),
+                (0, 10_000, -50_000, 50_000),
+                (10_000, 28_000, -50_000, 51_000),
+                (28_000, MM + 28_000, -250_000, 250_000),
+            ],
+            [6_005_000, 5_250_000],
+        ),
+        (
+            "three_step_102_100_101",
+            vec![
+                (-MM, 0, -250_000, 250_000),
+                (0, 8_000, -51_000, 51_000),
+                (8_000, 18_000, -50_000, 50_000),
+                (18_000, 28_000, -50_500, 50_500),
+                (28_000, MM + 28_000, -250_000, 250_000),
+            ],
+            [6_013_000, 5_250_000],
+        ),
+    ];
+
+    for (label, spans, expected_at) in single_throat_cases {
+        let (mut s, target) = board_with_net();
+        let top = copper_layers(&s)[0];
+        let outline = stepped_zone(&spans);
+        let zone_id = add_zone(&mut s, top, &target, &outline, &[], solid());
+        for (limit, count) in [(150_000_i64, 1_usize), (100_001, 1), (100_000, 0)] {
+            let params = json!({"min_connection_width_nm":limit});
+            let report = check(&s, params.clone());
+            let found = findings(&report, "connection_width");
+            assert_eq!(found.len(), count, "case={label}, limit={limit}: {report:#}");
+            if let Some(v) = found.first() {
+                assert_eq!(v["items"], json!([zone_id]), "case={label}, limit={limit}");
+                assert_eq!(v["measure"], json!({"value":100_000,"limit":limit,"layer":top}), "case={label}, limit={limit}");
+                assert_eq!(v["at"], json!({"x_nm":expected_at[0],"y_nm":expected_at[1]}), "case={label}, limit={limit}");
+            }
+            let mut job = s.design_check_job(&params).unwrap();
+            while !job.step(1) {}
+            assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report, "case={label}, limit={limit}");
+        }
+        let both = check(&s, json!({"min_connection_width_nm":150_000,"min_copper_sliver_nm":150_000}));
+        assert_eq!(findings(&both, "connection_width").len(), 1, "case={label}: {both:#}");
+        assert!(findings(&both, "copper_sliver").is_empty(), "case={label}: {both:#}");
+    }
+
+    // Two distinct short necks separated by an intervening legal shoulder (both symmetric 0.150 mm
+    // middle lobe and one-sided flush-bottom 0.300 mm lobe) must retain both findings.
+    let distinct_neck_cases = [
+        (
+            "symmetric_legal_middle",
+            vec![
+                (-MM, 0, -250_000, 250_000),
+                (0, 10_000, -50_000, 50_000),
+                (10_000, 210_000, -75_000, 75_000),
+                (210_000, 228_000, -50_500, 50_500),
+                (228_000, MM + 228_000, -250_000, 250_000),
+            ],
+            [(6_005_000_i64, 5_250_000_i64, 100_000_i64), (6_219_000, 5_250_000, 101_000)],
+        ),
+        (
+            "flush_bottom_legal_middle",
+            vec![
+                (-MM, 0, -50_000, 450_000),
+                (0, 10_000, -50_000, 50_000),
+                (10_000, 210_000, -50_000, 250_000),
+                (210_000, 228_000, -50_000, 51_000),
+                (228_000, MM + 228_000, -50_000, 450_000),
+            ],
+            [(6_005_000, 5_250_000, 100_000), (6_219_000, 5_250_500, 101_000)],
+        ),
+    ];
+
+    for (label, spans, expected) in distinct_neck_cases {
+        let (mut s, target) = board_with_net();
+        let top = copper_layers(&s)[0];
+        let outline = stepped_zone(&spans);
+        let zone_id = add_zone(&mut s, top, &target, &outline, &[], solid());
+        let params = json!({"min_connection_width_nm":150_000});
+        let report = check(&s, params.clone());
+        let found = findings(&report, "connection_width");
+        assert_eq!(found.len(), 2, "case={label}: {report:#}");
+        for (ex, ey, ew) in expected {
+            assert!(
+                found.iter().any(|v| {
+                    v["items"] == json!([zone_id])
+                        && v["at"] == json!({"x_nm":ex,"y_nm":ey})
+                        && v["measure"] == json!({"value":ew,"limit":150_000,"layer":top})
+                }),
+                "case={label}: missing ({ex},{ey}) width={ew} in {found:?}"
+            );
+        }
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report, "case={label}");
+    }
+}
+
 /// A 0.100 mm neck from a triangular notch tip to the interior of an opposing flat edge is
 /// bridged by morphological regrowth under a 0.150 mm opening, yet must report exactly one
 /// 0.100 mm `connection_width` finding near `(6.000, 5.050)` mm (none at 0.100 mm equality,
