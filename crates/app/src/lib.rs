@@ -994,7 +994,7 @@ impl PcbApp {
     /// requests use the same records; passing `None` or an unrelated edit returns to native
     /// scope. This is analysis input only: no change to the project, history, or saved
     /// instances.
-    pub fn set_erc_instances(&mut self, records: Option<pcbcraft_engine::instances::Instances>) -> Result<(), CommandError> {
+    pub fn set_erc_instances(&mut self, records: Option<pcbcraft_engine::instances::Instances>) -> Result<(), pcbcraft_engine::CommandError> {
         self.session.set_erc_instances(records)?;
         self.retire_erc_for_scope_change();
         Ok(())

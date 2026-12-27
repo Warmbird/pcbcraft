@@ -75,7 +75,7 @@ impl Rule {
     }
 
     /// Evaluate this rule under `scope`, leaving out the findings `screen` covers. Read-only.
-    pub(crate) fn screened_in_scope(&self, project: &Project, revision: u64, scope: &Scope<'_>, screen: &mut Screen) -> RuleResult {
+    fn screened_in_scope(&self, project: &Project, revision: u64, scope: &Scope<'_>, screen: &mut Screen) -> RuleResult {
         finish(self.evaluate_batched(project, revision, None, scope, screen, &mut Batch::default()))
     }
 
