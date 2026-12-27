@@ -299,3 +299,29 @@ fn clears_copper_and_clears_open_edges_enforce_open_outline_paths() {
     assert_eq!(exclusion.contains([0, 7_000_000]).unwrap(), Some(true));
     assert_eq!(exclusion.contains([0, -5_000_000]).unwrap(), Some(false));
 }
+
+/// Adjacent arcs on one contour exclude only their shared corner: an arc chord that crosses
+/// an adjacent true arc away from the shared corner is refined rather than accepted as-is.
+#[test]
+fn adjacent_arc_chord_crossing_neighbour_true_arc_is_refined() {
+    let a = p(0, 0);
+    let q = p(0, 200_000);
+    let r = p(50, 0);
+    let arc0 = ArcEdge { center: p(-62_500_000, 100_000), start: a, end: q, direction: Direction::Clockwise };
+    let arc1 = ArcEdge { center: p(-55_999_975, 86_000), start: q, end: r, direction: Direction::Counterclockwise };
+    let shape = contour(vec![
+        ContourEdge::Arc(arc0),
+        ContourEdge::Arc(arc1),
+        ContourEdge::Line(r, p(1_000_000, 0)),
+        ContourEdge::Line(p(1_000_000, 0), p(1_000_000, 500_000)),
+        ContourEdge::Line(p(1_000_000, 500_000), p(-1_000_000, 500_000)),
+        ContourEdge::Line(p(-1_000_000, 500_000), p(-1_000_000, 0)),
+        ContourEdge::Line(p(-1_000_000, 0), a),
+    ]);
+    assert!(shape.is_simple());
+    let mut budget = MAX_OUTLINE_POINTS;
+    let points = flatten(&shape, &mut budget, 100).unwrap();
+    // Both arcs fit 1 chord at 100 nm sagitta, but arc1's single chord crosses true arc0 away
+    // from their shared corner q, so flattening must refine arc1 past 7 total points.
+    assert!(points.len() > 7, "expected arc1 refinement, got {} points: {points:?}", points.len());
+}

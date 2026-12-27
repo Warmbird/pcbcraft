@@ -9,7 +9,7 @@
 
 use super::{ContourEdge, Outline, OutlineContour, in_contour};
 use crate::{
-    board::geometry::{ArcEdge, arc_angles, arc_radius},
+    board::geometry::{ArcEdge, arc_angles, arc_radius, segment_meets_arc_except},
     schematic::Point,
 };
 use pcbcraft_geometry::{
@@ -557,12 +557,12 @@ fn flatten(contour: &OutlineContour, budget: &mut usize, tolerance: i64) -> Resu
 }
 
 /// Flatten one or more disjoint closed contours, refining arc chords that touch or cross
-/// another edge of the same contour, touch or cross another contour's chords or true arcs,
-/// or cause another disjoint contour's vertex to fall inside a flattened curved contour.
+/// another edge or true arc of the same contour, touch or cross another contour's chords or true
+/// arcs, or cause another disjoint contour's vertex to fall inside a flattened curved contour.
 /// Before appending each source edge's chords, `check` sees the old and new total
-/// subdivision counts across all contours for this pass (with `extra = 0`). Cross-contour
-/// arc and containment scans call `check(0, 0, steps)` before testing edges. The returned
-/// count includes subdivisions collapsed by rounding.
+/// subdivision counts across all contours for this pass (with `extra = 0`). Same-contour and
+/// cross-contour true-arc and containment scans call `check(0, 0, steps)` before testing edges.
+/// The returned count includes subdivisions collapsed by rounding.
 ///
 /// # Errors
 /// Propagates the caller's budget refusal or an invalid or unresolvable outline.
@@ -606,7 +606,7 @@ pub(in crate::board) fn flatten_disjoint_checked<E>(
         }
         let mut refine: Vec<Vec<bool>> = counts.iter().map(|c| vec![false; c.len()]).collect();
         for ((segments, contour), refine) in all_segments.iter().zip(contours).zip(&mut refine) {
-            mark_same_contour_crossings(segments, contour, refine).map_err(&invalid)?;
+            mark_same_contour_crossings(segments, contour, refine, &mut |steps| check(0, 0, steps), &invalid)?;
         }
         mark_cross_contour_conflicts(contours, &all_segments, &all_bounds, &mut refine, &mut |steps| check(0, 0, steps), &invalid)?;
         let mut any = false;
@@ -625,11 +625,18 @@ pub(in crate::board) fn flatten_disjoint_checked<E>(
     }
 }
 
-/// Mark arcs whose chords meet away from a shared corner within one contour.
+/// Mark arcs whose chords meet away from a shared corner within one contour, including arc
+/// chords that touch or cross another true authored arc of the same contour.
 ///
 /// # Errors
-/// A crossing between two straight edges cannot be repaired by refining arcs.
-fn mark_same_contour_crossings(segments: &[(ContourEdge, usize)], contour: &OutlineContour, refine: &mut [bool]) -> Result<(), String> {
+/// Propagates the caller's budget refusal or an unrepairable straight-edge overlap.
+fn mark_same_contour_crossings<E>(
+    segments: &[(ContourEdge, usize)],
+    contour: &OutlineContour,
+    refine: &mut [bool],
+    spend: &mut impl FnMut(u64) -> Result<(), E>,
+    invalid: &impl Fn(String) -> E,
+) -> Result<(), E> {
     for (i, &(first, a)) in segments.iter().enumerate() {
         for (j, &(second, b)) in segments.iter().enumerate().skip(i + 1) {
             let conflict = if j == i + 1 {
@@ -648,8 +655,54 @@ fn mark_same_contour_crossings(segments: &[(ContourEdge, usize)], contour: &Outl
                     }
                 }
                 if !repairable {
-                    return Err("Straight edges of the Board Outline overlap or cross.".to_string());
+                    return Err(invalid("Straight edges of the Board Outline overlap or cross.".to_string()));
                 }
+            }
+        }
+    }
+    if !contour.curved {
+        return Ok(());
+    }
+    spend(contour.edges.len() as u64)?;
+    let arcs: Vec<(usize, ArcEdge, [i64; 4])> = contour
+        .edges
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &edge)| match edge {
+            ContourEdge::Arc(arc) => Some((index, arc, edge.bounds())),
+            ContourEdge::Line(..) => None,
+        })
+        .collect();
+    if arcs.len() < 2 {
+        return Ok(());
+    }
+    spend((segments.len() as u64).saturating_mul(arcs.len() as u64))?;
+    let edge_count = contour.edges.len();
+    for &(segment, a) in segments {
+        if refine[a] || !matches!(contour.edges[a], ContourEdge::Arc(_)) {
+            continue;
+        }
+        let ContourEdge::Line(seg_start, seg_end) = segment else {
+            continue;
+        };
+        let seg_bounds = segment.bounds();
+        for &(b, arc_b, arc_bounds) in &arcs {
+            if b == a || !super::bounds_meet(seg_bounds, arc_bounds) {
+                continue;
+            }
+            let mut shared = [Point { x_nm: 0, y_nm: 0 }; 2];
+            let mut shared_len = 0;
+            if b == (a + 1) % edge_count && seg_end == arc_b.start {
+                shared[shared_len] = arc_b.start;
+                shared_len += 1;
+            }
+            if a == (b + 1) % edge_count && seg_start == arc_b.end {
+                shared[shared_len] = arc_b.end;
+                shared_len += 1;
+            }
+            if segment_meets_arc_except(seg_start, seg_end, arc_b, &shared[..shared_len]) {
+                refine[a] = true;
+                break;
             }
         }
     }

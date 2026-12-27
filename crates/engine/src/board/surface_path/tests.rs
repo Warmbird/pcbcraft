@@ -1429,3 +1429,74 @@ fn facing_curved_disjoint_pieces_refine_chord_crossing_true_arc() {
     assert_eq!(report["pairs"][0]["faces"][0]["state"], "no_surface_path", "{report}");
     assert_eq!(report["findings"], json!([]), "{report}");
 }
+
+/// Facing outward-bowing and inward-bowing arcs on a single closed outer contour (forming a
+/// 50 nm concave notch whose chords at x = 0 and x = +50 nm do not meet) refine the inward-bowing
+/// arc whose chord crosses the other true arc of its own contour. On-board Mains copper reaching
+/// x = +65 nm cannot clip across the air gap into the opposite lobe, so both windings measure a
+/// >10 mm around_board_edge detour with zero findings at 4 mm, and a tight budget covering pass 1
+/// plus the same-contour arc scan refuses the retry.
+#[test]
+fn facing_curved_single_contour_notch_refines_chord_crossing_true_arc() {
+    for reverse in [false, true] {
+        let (mut session, mains, selv) = classified_pair([at(-10_000_000, 0), at(-14_000_000, 0), at(15_000_000, 0), at(20_000_000, 0)]);
+        let front = copper_layers(&session)[0];
+        let mains_pad = pad(&session, 0, "1");
+        let selv_pad = pad(&session, 2, "1");
+        // Mains cap reaches x = +65 nm (15 nm inside true left arc at x = +80 nm); SELV cap reaches x = +3 mm.
+        route(&mut session, front, &[mains_pad, at(mains_pad.x_nm, -2_000_000), at(-5_000_000, -2_000_000), at(-5_000_000, 0), at(-124_935, 0)])
+            .unwrap();
+        route(&mut session, front, &[selv_pad, at(selv_pad.x_nm, -2_000_000), at(5_000_000, -2_000_000), at(5_000_000, 0), at(3_125_000, 0)])
+            .unwrap();
+
+        let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let mut points = [
+            at(-20_000_000, -10_000_000),
+            at(0, -10_000_000),
+            at(0, -100_000),
+            at(0, 100_000),
+            at(0, 5_000_000),
+            at(50, 5_000_000),
+            at(50, 100_000),
+            at(50, -100_000),
+            at(50, -10_000_000),
+            at(25_000_000, -10_000_000),
+            at(25_000_000, 12_000_000),
+            at(-20_000_000, 12_000_000),
+        ];
+        let arcs = if reverse {
+            points.reverse();
+            json!([
+                {"edge": points.len() - 4, "center": at(-62_500_000, 0), "direction": "counterclockwise"},
+                {"edge": points.len() - 8, "center": at(-62_499_950, 0), "direction": "clockwise"},
+            ])
+        } else {
+            json!([
+                {"edge": 2, "center": at(-62_500_000, 0), "direction": "clockwise"},
+                {"edge": 6, "center": at(-62_499_950, 0), "direction": "counterclockwise"},
+            ])
+        };
+        apply(&mut session, ADD_DRAWING, json!({"layer": layer, "closed": true, "points": points, "arcs": arcs}));
+
+        // Tight budget covers outer_contours (1) + pass 1 subdivisions/pairs (78) + same-contour
+        // arc scan (12 + 24) = 115, but not the refinement retry.
+        assert!(matches!(surfaces(view(&session), &mut Budget::new(115)), Err(CommandError::CapExceeded(_))));
+
+        let (boards, cut_outs) = surfaces(view(&session), &mut budget()).unwrap();
+        assert_eq!(boards.len(), 1);
+        assert_eq!(cut_outs, 0);
+        assert!(!boards[0].contains((65.0, 0.0), &mut budget()).unwrap());
+        assert!(!boards[0].sees((-124_935.0, 0.0), (3_000_000.0, 0.0), &mut budget()).unwrap());
+
+        let limits = json!([{"class_a": mains, "class_b": selv, "required_creepage_nm": 4_000_000}]);
+        let report = measure_command(&mut session, json!({"layer": front, "limits": limits})).unwrap();
+        assert_eq!(report["cut_outs_ignored"], 0, "{report}");
+        let face = &report["pairs"][0]["faces"][0];
+        assert_eq!(face["state"], "measured", "{report}");
+        assert_eq!(face["route"], "around_board_edge", "{report}");
+        assert!(face["distance_nm"].as_i64().unwrap() > 10_000_000, "{report}");
+        assert_eq!(face["below_required_creepage"], false, "{report}");
+        assert_eq!(report["findings"], json!([]), "{report}");
+        assert_eq!(session.project().unwrap().measure_surface_paths(&json!({"layer": front, "limits": limits})).unwrap(), report);
+    }
+}
