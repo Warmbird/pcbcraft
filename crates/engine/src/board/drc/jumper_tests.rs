@@ -271,7 +271,7 @@ fn jumper_waiver_is_bound_to_the_reported_conflict() {
         edited["format"] = json!(format!("pcbcraft-board/{version}"));
         earlier.insert(path.clone(), serde_json::to_vec(&edited).unwrap());
         assert!(decode_documents(&earlier).unwrap_err().contains(
-            "jumper waivers require board format pcbcraft-board/100, pcbcraft-board/101 or pcbcraft-board/102, and pcbcraft-board/100 requires one"
+            "jumper waivers require board format pcbcraft-board/100, pcbcraft-board/101, pcbcraft-board/102 or pcbcraft-board/103, and pcbcraft-board/100 requires one"
         ));
     }
     let mut reader = Session::default();

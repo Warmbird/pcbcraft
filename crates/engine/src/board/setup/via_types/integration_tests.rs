@@ -1,6 +1,6 @@
 //! Integration tests for placed via type references (`via_type_id`), `pcb.apply_via_type`,
 //! manual edit reconciliation, fabrication profile modes, stackup edits, clipboard preservation,
-//! persistence compatibility (`pcbcraft-board/102`), and blind-span isolation across connectivity,
+//! persistence compatibility (`pcbcraft-board/103`), and blind-span isolation across connectivity,
 //! ratsnest, clearance, zone fill, DRC, and fabrication export.
 use super::*;
 use crate::{
@@ -150,7 +150,7 @@ fn four_layer_two_net_board() -> Session {
 }
 
 #[test]
-fn through_custom_and_definitions_only_save_identical_bytes_while_typed_vias_use_format_102() {
+fn through_custom_and_definitions_only_save_identical_bytes_while_typed_vias_use_format_103() {
     // 1. Through-only board keeps pcbcraft-board/59 with identical bytes before/after apply + detach + clear.
     let mut s = board_with_layers(4);
     let ids = copper_ids(&s);
@@ -175,7 +175,7 @@ fn through_custom_and_definitions_only_save_identical_bytes_while_typed_vias_use
     let thru_type_id = init_types[0]["id"].as_str().unwrap().to_owned();
     set_types(&mut s, json!({"via_types": init_types})).unwrap();
     s.execute(APPLY_VIA_TYPE, &json!({"vias": [thru_via_id], "via_type_id": thru_type_id, "expected_revision": s.revision()})).unwrap();
-    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/102");
+    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/103");
     s.execute(APPLY_VIA_TYPE, &json!({"vias": [thru_via_id], "via_type_id": null, "expected_revision": s.revision()})).unwrap();
     set_types(&mut s, json!({"via_types": []})).unwrap();
     assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/59");
@@ -205,35 +205,35 @@ fn through_custom_and_definitions_only_save_identical_bytes_while_typed_vias_use
     assert!(reopened_v.span.is_some());
     assert_eq!(encode_documents(reopened_custom).unwrap(), custom_blind_saved);
 
-    // 3. Adding via types without any referencing via uses pcbcraft-board/101 and leaves unmatched custom blind untouched.
+    // 3. Adding via types without any referencing via uses pcbcraft-board/102 and leaves unmatched custom blind untouched.
     let types = via_types_for(&ids);
     let blind_type_id = types[1]["id"].as_str().unwrap().to_owned();
     set_types(&mut s, json!({"via_types": types})).unwrap();
-    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/101");
+    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/102");
     let defs_only = encode_documents(s.snapshot().unwrap()).unwrap();
 
-    // 4. Placing a via referencing via_type_id upgrades to pcbcraft-board/102 and round-trips byte-identically.
+    // 4. Placing a via referencing via_type_id upgrades to pcbcraft-board/103 and round-trips byte-identically.
     let typed_reply = s
         .execute(ADD_VIA, &json!({"at": {"x_nm": 10_000_000, "y_nm": 2_000_000}, "via_type_id": blind_type_id, "expected_revision": s.revision()}))
         .unwrap();
     let typed_id = typed_reply["via_id"].as_str().unwrap().to_owned();
-    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/102");
-    let saved_102 = encode_documents(s.snapshot().unwrap()).unwrap();
-    let raw_102: Value = serde_json::from_slice(&saved_102[&path]).unwrap();
-    assert_eq!(raw_102["format"], "pcbcraft-board/102");
-    let reopened_102 = decode_documents(&saved_102).unwrap();
-    let typed_via = reopened_102.board.vias.iter().find(|v| v.id.to_string() == typed_id).unwrap();
+    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/103");
+    let saved_103 = encode_documents(s.snapshot().unwrap()).unwrap();
+    let raw_103: Value = serde_json::from_slice(&saved_103[&path]).unwrap();
+    assert_eq!(raw_103["format"], "pcbcraft-board/103");
+    let reopened_103 = decode_documents(&saved_103).unwrap();
+    let typed_via = reopened_103.board.vias.iter().find(|v| v.id.to_string() == typed_id).unwrap();
     assert_eq!(typed_via.via_type_id.unwrap().to_string(), blind_type_id);
     assert_eq!(typed_via.diameter_nm, 500_000);
     assert_eq!(typed_via.drill_nm, 200_000);
     assert_eq!(typed_via.span.as_ref().unwrap().start(), ids[0]);
     assert_eq!(typed_via.span.as_ref().unwrap().end(), ids[1]);
-    assert_eq!(encode_documents(reopened_102).unwrap(), saved_102);
+    assert_eq!(encode_documents(reopened_103).unwrap(), saved_103);
 
-    // 5. Older reader formats refuse via_type_id; format 102 refuses missing via_type_id; explicit null/nil/dangling refused.
-    for old_fmt in ["pcbcraft-board/99", "pcbcraft-board/101"] {
-        let mut tampered = saved_102.clone();
-        let mut val = raw_102.clone();
+    // 5. Older reader formats refuse via_type_id; format 103 refuses missing via_type_id; explicit null/nil/dangling refused.
+    for old_fmt in ["pcbcraft-board/99", "pcbcraft-board/102"] {
+        let mut tampered = saved_103.clone();
+        let mut val = raw_103.clone();
         val["format"] = json!(old_fmt);
         tampered.insert(path.clone(), serde_json::to_vec(&val).unwrap());
         assert!(decode_documents(&tampered).is_err(), "{old_fmt} must refuse via_type_id");
@@ -241,32 +241,32 @@ fn through_custom_and_definitions_only_save_identical_bytes_while_typed_vias_use
     {
         let mut tampered = defs_only.clone();
         let mut val: Value = serde_json::from_slice(&defs_only[&path]).unwrap();
-        val["format"] = json!("pcbcraft-board/102");
+        val["format"] = json!("pcbcraft-board/103");
         tampered.insert(path.clone(), serde_json::to_vec(&val).unwrap());
-        assert!(decode_documents(&tampered).is_err(), "102 without via_type_id must be refused");
+        assert!(decode_documents(&tampered).is_err(), "103 without via_type_id must be refused");
     }
     for bad in [json!(null), json!(Uuid::nil()), json!(Uuid::from_u128(0xDEAD))] {
-        let mut tampered = saved_102.clone();
-        let mut val = raw_102.clone();
+        let mut tampered = saved_103.clone();
+        let mut val = raw_103.clone();
         val["vias"][2]["via_type_id"] = bad.clone();
         tampered.insert(path.clone(), serde_json::to_vec(&val).unwrap());
         assert!(decode_documents(&tampered).is_err(), "bad via_type_id {bad} must be refused");
     }
 
-    // 6. Detaching the typed via drops back to pcbcraft-board/101, and clearing types restores pcbcraft-board/99.
+    // 6. Detaching the typed via drops back to pcbcraft-board/102, and clearing types restores pcbcraft-board/99.
     s.execute(APPLY_VIA_TYPE, &json!({"vias": [typed_id], "via_type_id": null, "expected_revision": s.revision()})).unwrap();
-    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/101");
+    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/102");
 
-    // 7. Pad override marker is preserved across format 102 save/reopen.
+    // 7. Pad override marker is preserved across format 103 save/reopen.
     let mut project = (*s.snapshot().unwrap()).clone();
     std::sync::Arc::make_mut(&mut project.board).pad_override_format = true;
     s.open_snapshot(std::sync::Arc::new(project));
     s.execute(APPLY_VIA_TYPE, &json!({"vias": [typed_id], "via_type_id": blind_type_id, "expected_revision": s.revision()})).unwrap();
-    let flagged_102 = encode_documents(s.snapshot().unwrap()).unwrap();
-    let flagged_json: Value = serde_json::from_slice(&flagged_102[&path]).unwrap();
-    assert_eq!(flagged_json["format"], "pcbcraft-board/102");
+    let flagged_103 = encode_documents(s.snapshot().unwrap()).unwrap();
+    let flagged_json: Value = serde_json::from_slice(&flagged_103[&path]).unwrap();
+    assert_eq!(flagged_json["format"], "pcbcraft-board/103");
     assert_eq!(flagged_json["pad_override_format"], json!(true));
-    assert!(decode_documents(&flagged_102).unwrap().board.pad_override_format);
+    assert!(decode_documents(&flagged_103).unwrap().board.pad_override_format);
 }
 
 #[test]
