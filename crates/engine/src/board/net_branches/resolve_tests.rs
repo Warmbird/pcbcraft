@@ -1586,10 +1586,10 @@ fn temp_rise_falls_back_to_authored_net_then_net_class_without_guessing_conflict
     let project_id = s.project().unwrap().id();
     let net_scope = s.project().unwrap().net_scope();
 
-    let class_a: Uuid =
-        serde_json::from_value(run(&mut s, net_classes::CREATE, json!({"name": "PowerA", "rules": {}}))["net_class"]["id"].clone()).unwrap();
-    let class_b: Uuid =
-        serde_json::from_value(run(&mut s, net_classes::CREATE, json!({"name": "PowerB", "rules": {}}))["net_class"]["id"].clone()).unwrap();
+    run(&mut s, net_classes::CREATE, json!({"name": "PowerA", "rules": {}}));
+    run(&mut s, net_classes::CREATE, json!({"name": "PowerB", "rules": {}}));
+    let class_a = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "PowerA").unwrap().id;
+    let class_b = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "PowerB").unwrap().id;
     run(
         &mut s,
         crate::nets::SET_CLASSES,
