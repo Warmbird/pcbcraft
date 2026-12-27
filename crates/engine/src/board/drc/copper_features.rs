@@ -787,9 +787,11 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
                     }
                 }
             }
-            if loop_lines.len() >= 2 && collinear_continue(*loop_lines.last().unwrap(), loop_lines[0]) {
-                let tail = loop_lines.pop().unwrap();
-                loop_lines[0].0 = tail.0;
+            if matches!(loop_lines.as_slice(), [first, .., last] if collinear_continue(*last, *first))
+                && let Some(tail) = loop_lines.pop()
+                && let Some(first) = loop_lines.first_mut()
+            {
+                first.0 = tail.0;
             }
             for seg in loop_lines {
                 yield_unit().await;
