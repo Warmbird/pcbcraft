@@ -257,7 +257,7 @@ fn via_kind_requires_a_string_in_commands_boards_and_profiles() {
     let mut docs = encode_documents(s.snapshot().unwrap()).unwrap();
     let path = docs.keys().find(|k| k.ends_with("/board.json")).unwrap().clone();
     let mut saved: Value = serde_json::from_slice(&docs[&path]).unwrap();
-    assert_eq!(saved["format"], "pcbcraft-board/101");
+    assert_eq!(saved["format"], "pcbcraft-board/102");
     decode_documents(&docs).unwrap();
 
     let tagged = [json!({"through":null}), json!({"blind":[]}), json!({"buried":null})];
@@ -283,8 +283,8 @@ fn named_types_require_their_own_board_header() {
     let mut docs = encode_documents(s.snapshot().unwrap()).unwrap();
     let path = docs.keys().find(|k| k.ends_with("/board.json")).unwrap().clone();
     let saved: Value = serde_json::from_slice(&docs[&path]).unwrap();
-    assert_eq!(saved["format"], "pcbcraft-board/101");
-    for format in [old, "pcbcraft-board/101"] {
+    assert_eq!(saved["format"], "pcbcraft-board/102");
+    for format in [old, "pcbcraft-board/101", "pcbcraft-board/102"] {
         for list in [Some(types.clone()), Some(json!([])), None] {
             let mut value = saved.clone();
             value["format"] = json!(format);
@@ -294,7 +294,13 @@ fn named_types_require_their_own_board_header() {
                 stack.insert("via_types".into(), rows.clone());
             }
             docs.insert(path.clone(), serde_json::to_vec(&value).unwrap());
-            let valid = if format == old { list.is_none() } else { list.as_ref() == Some(&types) };
+            let valid = if format == old {
+                list.is_none()
+            } else if format == "pcbcraft-board/102" {
+                list.as_ref() == Some(&types)
+            } else {
+                false
+            };
             assert_eq!(decode_documents(&docs).is_ok(), valid, "{format} {list:?}");
         }
     }
@@ -316,7 +322,7 @@ fn named_via_types_keep_the_pad_override_marker_across_a_reopen() {
     run(&mut s, json!({"via_types":types})).unwrap();
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let saved_json: Value = serde_json::from_slice(&saved[&path]).unwrap();
-    assert_eq!(saved_json["format"], "pcbcraft-board/101");
+    assert_eq!(saved_json["format"], "pcbcraft-board/102");
     assert_eq!(saved_json["pad_override_format"], json!(true));
 
     let reopened = decode_documents(&saved).unwrap();
@@ -343,4 +349,78 @@ fn compare_enforce_and_unknown_are_distinct() {
     let c = run(&mut s, json!({"via_types":types,"profile":p})).unwrap();
     assert_eq!(c["allowed"], true);
     assert_eq!(c["review"]["conflicts"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn named_via_types_coexist_with_outline_tied_plane_zones() {
+    use crate::board::plane_zone::{APPLY_PLANE_ZONE, PREVIEW_PLANE_ZONE, PlaneZoneReview};
+    use crate::board::setup::LayerPurpose;
+    use crate::{ADD_DRAWING, CONNECT_PINS, INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT, PLACE_RESISTOR};
+
+    let mut s = board();
+    for x in [2_000_000, 12_000_000] {
+        s.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = s.project().unwrap().symbols().map(|sym| sym.id().to_owned()).collect();
+    for (sym, x) in [(&symbols[0], 4_000_000), (&symbols[1], 14_000_000)] {
+        s.apply(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":sym,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":10_000_000,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    s.apply(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    let (board_id, outline, copper, net) = {
+        let project = s.project().unwrap();
+        let target = project.board_target().unwrap();
+        let view = project.board_view(target).unwrap();
+        let layers = view.layers();
+        let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        let copper = order(setup(&s).stackup())[0];
+        let net = project.net_registry.records.iter().find(|r| matches!(r.state, crate::nets::State::Active {})).unwrap().id;
+        (target.board, outline, copper, net)
+    };
+    let stock = json!([{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":20_000_000},{"x_nm":0,"y_nm":20_000_000}]);
+    s.apply(ADD_DRAWING, &json!({"layer":outline,"points":stock,"closed":true,"expected_revision":s.revision()})).unwrap();
+    let preview_args = json!({
+        "board": board_id,
+        "layer": copper,
+        "net": net,
+        "options": crate::board::zones::Options::default(),
+        "pullback_nm": 500_000,
+        "tie_to_outline": true,
+        "expected_revision": s.revision(),
+    });
+    let review: PlaneZoneReview = serde_json::from_value(s.execute(PREVIEW_PLANE_ZONE, &preview_args).unwrap()).unwrap();
+    let mut apply_args = preview_args;
+    apply_args["acceptance"] = json!(review.acceptance);
+    s.execute(APPLY_PLANE_ZONE, &apply_args).unwrap();
+    let tied_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = crate::persistence::test_board_path(&tied_only);
+    assert_eq!(serde_json::from_slice::<Value>(&tied_only[&path]).unwrap()["format"], "pcbcraft-board/101");
+
+    let types = definitions(&s);
+    run(&mut s, json!({"via_types":types})).unwrap();
+    let both = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&both[&path]).unwrap()["format"], "pcbcraft-board/102");
+    let reopened = decode_documents(&both).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), both);
+    assert!(reopened.board.zones[0].outline_tie.is_some());
+    assert_eq!(json!(reopened.board_setup().unwrap().stackup().via_types), types);
+
+    // Format 102 must still validate stored outline ties against the Board Outline.
+    let mut tampered = both.clone();
+    let mut raw: Value = serde_json::from_slice(&tampered[&path]).unwrap();
+    raw["zones"][0]["points"][0]["x_nm"] = json!(1_234_567);
+    tampered.insert(path.clone(), serde_json::to_vec(&raw).unwrap());
+    assert!(decode_documents(&tampered).unwrap_err().contains("outline_tie"));
+
+    // Clearing via types reverts to format 101 byte-for-byte.
+    run(&mut s, json!({"via_types":[]})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), tied_only);
 }
