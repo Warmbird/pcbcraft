@@ -100,3 +100,41 @@ fn python_cancellation_and_stale_revision_prevent_adoption() {
     assert_eq!(serde_json::to_value(err).unwrap()["kind"], "stale_revision");
     live.assert_unchanged(&session);
 }
+
+#[test]
+fn python_two_edits_one_undo_and_forbidden_command_poison() {
+    let mut session = open_session(SessionScope::Edit);
+    let original_name = session.project().unwrap().name.clone();
+    let before = SnapshotBefore::capture(&session);
+    let package = bundled_python();
+    let hash = approval_hash(&package.manifest_bytes, &package.component_bytes);
+
+    let forbidden =
+        json!({"script": "run('project.rename', {'name': 'scratch'})\ntry:\n    run('plugin.run', {})\nexcept RuntimeError:\n    pass\n42"});
+    let (err, _) = *run_package_on_session(&mut session, &package, &hash, "run", &forbidden, Arc::default(), |_| {}).unwrap_err();
+    assert!(matches!(err, HostError::PermissionDenied { .. }), "expected PermissionDenied, got {err:?}");
+    before.assert_unchanged(&session);
+
+    let edit = json!({
+        "script": "r = run('project.rename', {'name': 'Python Renamed'})\nrun('schematic.place_symbol', {'definition': 'resistor', 'x_nm': 0, 'y_nm': 0, 'expected_revision': r['revision']})\n42"
+    });
+    let outcome = run_package_on_session(&mut session, &package, &hash, "run", &edit, Arc::default(), |_| {}).unwrap();
+    assert!(outcome.changed);
+    assert_eq!(outcome.result, 42);
+    assert_eq!(session.project().unwrap().name, "Python Renamed");
+    assert_eq!(session.project().unwrap().symbols().len(), 1);
+    assert_eq!(session.undo.len(), before.undo + 1);
+    assert_eq!(session.redo.len(), 0);
+
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(session.project().unwrap().name, original_name);
+    assert_eq!(session.project().unwrap().symbols().len(), 0);
+    assert_eq!(session.undo.len(), before.undo);
+    assert_eq!(session.redo.len(), 1);
+
+    session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(session.project().unwrap().name, "Python Renamed");
+    assert_eq!(session.project().unwrap().symbols().len(), 1);
+    assert_eq!(session.undo.len(), before.undo + 1);
+    assert_eq!(session.redo.len(), 0);
+}
