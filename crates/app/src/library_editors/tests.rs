@@ -5100,3 +5100,138 @@ fn browse_prefers_the_source_holding_the_published_revision() {
     assert_eq!(state.source_id(), Some("b-new"), "the source holding revision 2, although the publish source comes first");
     assert_eq!(state.selected_key().map(|key| key.revision), Some(2));
 }
+
+/// Applying a Number change in Pin Properties on a valid reciprocal differential pair is refused,
+/// directing the user to Remap pins while preserving the document revision, export and ERC behavior.
+#[test]
+fn pin_properties_apply_refuses_renumbering_differential_pair_and_preserves_export_and_erc() {
+    use pcbcraft_engine::{
+        library,
+        library::sources::{Documents, LOAD_LIBRARY_SOURCE, symbol_digest},
+        nets::PolarityPolicy,
+    };
+
+    let manifest = json!({
+        "format": "pcbcraft-library/1",
+        "id": "usb-parts",
+        "name": "USB Parts",
+        "license": "MIT OR Apache-2.0",
+    });
+    let symbol = json!({
+        "format": library::SYMBOL_FORMAT_V14,
+        "id": "usb-port",
+        "revision": 1,
+        "name": "USB Port",
+        "reference_prefix": "U",
+        "default_value": "USB",
+        "terminals": [
+            {"id": "1", "name": "D+", "electrical_type": "bidirectional", "partner_terminal_id": "2", "role": "positive"},
+            {"id": "2", "name": "D-", "electrical_type": "bidirectional", "partner_terminal_id": "1", "role": "negative"}
+        ],
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "rect", "min_nm": [-2_540_000, -2_540_000], "max_nm": [2_540_000, 2_540_000]}],
+            "pins": [
+                {"terminal": "1", "at_nm": [-5_080_000, -1_270_000]},
+                {"terminal": "2", "at_nm": [-5_080_000, 1_270_000]}
+            ]
+        }]
+    });
+    let mut docs = Documents::from([("library.json".into(), manifest.to_string()), ("symbols/usb-port.json".into(), symbol.to_string())]);
+    let mut seed = pcbcraft_engine::Session::default();
+    seed.apply("project.new", &json!({})).unwrap();
+    seed.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": docs})).unwrap();
+    let definition = seed.libraries().symbol("usb-parts", "usb-port", 1).unwrap();
+    let item = Item::edit_symbol(&definition).unwrap();
+
+    let mut app = PcbApp::default();
+    let id = app.library_editors.open(item, true).unwrap();
+    app.place_library_document(&Context::default(), id, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    app.library_editors.documents.get_mut(&id).unwrap().select(Some(1)).unwrap();
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+
+    let before = h.state().library_editors.documents[&id].session.snapshot();
+    let before_rev = h.state().library_editors.documents[&id].session.revision();
+    let before_export = before.export_native().unwrap();
+
+    h.get_by_label("Number").click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.get_by_label("Number").type_text("3");
+    h.run();
+    crate::tests::click(&mut h, "Apply");
+
+    let doc = &h.state().library_editors.documents[&id];
+    let error = doc.error.as_deref().expect("expected refusal error");
+    assert!(error.contains("Remap pins"), "{error}");
+    assert_eq!(doc.session.revision(), before_rev);
+    assert!(Arc::ptr_eq(&doc.session.snapshot(), &before));
+    assert!(doc.pending());
+
+    let exported = doc.session.snapshot().export_native().unwrap();
+    assert_eq!(exported, before_export);
+    assert_eq!(exported["terminals"][0]["partner_terminal_id"], "2");
+    assert_eq!(exported["terminals"][1]["partner_terminal_id"], "1");
+
+    // Reopen the exported symbol in a schematic and verify ERC still flags USB_P on D- (pin 2).
+    docs.insert("symbols/usb-port.json".into(), exported.to_string());
+    let mut check = pcbcraft_engine::Session::default();
+    check.apply("project.new", &json!({})).unwrap();
+    check.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": docs})).unwrap();
+    let loaded = check.libraries().symbol("usb-parts", "usb-port", 1).unwrap();
+    let digest = symbol_digest(&loaded).unwrap();
+    check
+        .apply(
+            pcbcraft_engine::PLACE_SYMBOL,
+            &json!({
+                "library": "usb-parts", "definition": "usb-port", "definition_revision": 1,
+                "definition_digest": digest, "unit": "main", "x_nm": 0, "y_nm": 0, "expected_revision": check.revision()
+            }),
+        )
+        .unwrap();
+    let pin2 = check.project().unwrap().symbols()[0].pins()[1];
+    for (name, x, y) in [("USB_P", pin2.x_nm, pin2.y_nm), ("USB_N", 25_400_000, 0)] {
+        check
+            .apply(
+                pcbcraft_engine::net_labels::ADD,
+                &json!({"name": name, "style": "local", "x_nm": x, "y_nm": y, "expected_revision": check.revision()}),
+            )
+            .unwrap();
+    }
+    let inspected = check.project().unwrap().inspect_net_registry().unwrap();
+    let net_id = |target: &str| {
+        inspected["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(target)))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let positive = net_id("USB_P");
+    let negative = net_id("USB_N");
+    let pair = pcbcraft_engine::nets::new_pair_id().unwrap().to_string();
+    let rev = check.revision();
+    check
+        .apply(
+            pcbcraft_engine::nets::CREATE_PAIR,
+            &json!({
+                "pair": pair,
+                "name": "USB",
+                "positive": positive,
+                "negative": negative,
+                "polarity_policy": PolarityPolicy::Required.as_str(),
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let report = pcbcraft_engine::erc::run(check.project().unwrap(), check.revision());
+    let dp = report.differential_pair().unwrap();
+    assert_eq!((dp.total_findings, dp.total_errors), (1, 1));
+    assert_eq!(dp.polarity_findings[0].target.terminal, "2");
+    assert_eq!(dp.polarity_findings[0].target.pin_name.as_deref(), Some("D-"));
+}

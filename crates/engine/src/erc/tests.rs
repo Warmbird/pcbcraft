@@ -1679,6 +1679,88 @@ fn differential_partners_survive_single_and_cyclic_remaps() {
     }
 }
 
+/// Generic `Action::Replace` and `Action::ReplaceMany` refuse renumbering terminals that carry
+/// or are referenced by differential partner links, while still permitting renumbering unrelated
+/// unmarked terminals.
+#[test]
+fn replace_and_replace_many_refuse_renumbering_differential_partners() {
+    use authoring::{Action, Primitive};
+
+    let mut docs = usb_library_documents(true);
+    let mut source: Value = serde_json::from_str(&docs["symbols/usb-port.json"]).unwrap();
+    source["terminals"].as_array_mut().unwrap().push(json!({"id": "3", "name": "GND", "electrical_type": "power_in"}));
+    source["units"][0]["pins"].as_array_mut().unwrap().push(json!({"terminal": "3", "at_nm": [0, 5_080_000]}));
+    source["units"].as_array_mut().unwrap().push(json!({
+        "id": "second", "drawing": [], "pins": [{"terminal": "2", "at_nm": [0, 0]}]
+    }));
+    docs.insert("symbols/usb-port.json".into(), source.to_string());
+
+    let mut original = Session::default();
+    original.apply("project.new", &json!({})).unwrap();
+    original.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": docs})).unwrap();
+    let definition = original.libraries().symbol("usb-parts", "usb-port", 1).unwrap();
+    let item = authoring::Item::edit_symbol(&definition).unwrap();
+    let mut editor = authoring::Session::new(item.clone(), true).unwrap();
+    let before = editor.snapshot();
+    let before_rev = editor.revision();
+    let before_export = before.export_native().unwrap();
+
+    // 1. Replace trying to renumber linked pin 1 -> 4 is refused.
+    let mut renamed1 = before.objects[&1].clone();
+    let Primitive::Pin { number, .. } = &mut renamed1 else { panic!("expected pin 1") };
+    *number = "4".into();
+    let err = editor.execute(before_rev, Action::Replace { object: 1, primitive: renamed1.clone() }).unwrap_err();
+    assert!(err.contains("Remap pins"), "{err}");
+    assert_eq!(editor.revision(), before_rev);
+    assert!(Arc::ptr_eq(&editor.snapshot(), &before));
+
+    // 2. ReplaceMany trying to swap or renumber linked pins 1 and 2 is refused.
+    let mut swapped1 = before.objects[&1].clone();
+    let mut swapped2 = before.objects[&2].clone();
+    if let Primitive::Pin { number, .. } = &mut swapped1 {
+        *number = "2".into();
+    }
+    if let Primitive::Pin { number, .. } = &mut swapped2 {
+        *number = "1".into();
+    }
+    let err = editor
+        .execute(before_rev, Action::ReplaceMany { primitives: [(1, swapped1), (2, swapped2)].into_iter().collect() })
+        .unwrap_err();
+    assert!(err.contains("Remap pins"), "{err}");
+    assert_eq!(editor.revision(), before_rev);
+    assert!(Arc::ptr_eq(&editor.snapshot(), &before));
+
+    // 3. Replace trying to renumber a pin referenced only by an incoming link from another pin is refused.
+    let mut incoming_item = item.clone();
+    if let Primitive::Pin { partner_terminal_id, role, .. } = incoming_item.objects.get_mut(&2).unwrap() {
+        *partner_terminal_id = None;
+        *role = None;
+    }
+    let mut incoming_editor = authoring::Session::new(incoming_item, false).unwrap();
+    let mut renamed2 = incoming_editor.snapshot().objects[&2].clone();
+    if let Primitive::Pin { number, .. } = &mut renamed2 {
+        *number = "9".into();
+    }
+    let err = incoming_editor.execute(0, Action::Replace { object: 2, primitive: renamed2 }).unwrap_err();
+    assert!(err.contains("Remap pins"), "{err}");
+    assert_eq!(incoming_editor.revision(), 0);
+
+    // 4. Export remains valid and ERC still catches reversed polarity on the unchanged symbol.
+    let exported = editor.snapshot().export_native().unwrap();
+    assert_eq!(exported, before_export);
+
+    // 5. Renumbering an unrelated unmarked pin (3 -> 4) via Replace still succeeds and preserves 1 <-> 2.
+    let mut renamed3 = before.objects[&3].clone();
+    if let Primitive::Pin { number, .. } = &mut renamed3 {
+        *number = "4".into();
+    }
+    editor.execute(before_rev, Action::Replace { object: 3, primitive: renamed3 }).unwrap();
+    let after_export = editor.snapshot().export_native().unwrap();
+    assert_eq!(after_export["terminals"][0]["partner_terminal_id"], "2");
+    assert_eq!(after_export["terminals"][1]["partner_terminal_id"], "1");
+    assert_eq!(after_export["terminals"][2]["id"], "4");
+}
+
 /// Duplicating, arraying or pasting pins from a paired symbol gives the new terminals fresh
 /// numbers with no differential partner metadata, keeping the original pair valid for export,
 /// publication, ERC and single-step Undo.

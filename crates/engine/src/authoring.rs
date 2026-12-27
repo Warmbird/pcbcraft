@@ -1123,6 +1123,21 @@ impl Item {
             .any(|p| matches!(p, Primitive::Pin { partner_terminal_id: Some(_), .. } | Primitive::Pin { role: Some(_), .. }))
     }
 
+    /// Check whether a logical terminal carries differential-pair metadata or is referenced as a
+    /// partner by any pin in active or inactive units.
+    fn has_differential_link(&self, terminal: &str) -> bool {
+        self.objects
+            .values()
+            .chain(self.other_units.values().flat_map(BTreeMap::values))
+            .any(|p| match p {
+                Primitive::Pin { number, partner_terminal_id, role, .. } => {
+                    (number == terminal && (partner_terminal_id.is_some() || role.is_some()))
+                        || partner_terminal_id.as_deref() == Some(terminal)
+                }
+                _ => false,
+            })
+    }
+
     /// The native symbol format a polarity draft writes once no pin declares a polarity: the
     /// narrowest one its other optional records need, including any remaining swap groups.
     fn polarity_free_symbol_format(&self) -> &'static str {
@@ -1846,12 +1861,38 @@ impl Session {
                     }
                     Action::Replace { object, primitive } => {
                         let slot = next.objects.get_mut(&object).ok_or("Unknown primitive ID.")?;
+                        if let (
+                            Primitive::Pin { number: old_number, .. },
+                            Primitive::Pin { number: new_number, partner_terminal_id: new_partner, role: new_role, .. },
+                        ) = (&*slot, &primitive)
+                            && old_number != new_number
+                            && (self.item.has_differential_link(old_number)
+                                || self.item.has_differential_link(new_number)
+                                || new_partner.is_some()
+                                || new_role.is_some())
+                        {
+                            return Err("Renumber pins with differential partner links through Remap pins so partner links stay intact.".into());
+                        }
                         *slot = primitive;
                     }
                     Action::ReplaceMany { primitives } => {
                         let limit = next.max_objects();
                         if primitives.is_empty() || primitives.len() > limit || primitives.keys().any(|id| !next.objects.contains_key(id)) {
                             return Err("Unknown or empty primitive replacement batch.".into());
+                        }
+                        for (id, primitive) in &primitives {
+                            if let (
+                                Some(Primitive::Pin { number: old_number, .. }),
+                                Primitive::Pin { number: new_number, partner_terminal_id: new_partner, role: new_role, .. },
+                            ) = (self.item.objects.get(id), primitive)
+                                && old_number != new_number
+                                && (self.item.has_differential_link(old_number)
+                                    || self.item.has_differential_link(new_number)
+                                    || new_partner.is_some()
+                                    || new_role.is_some())
+                            {
+                                return Err("Renumber pins with differential partner links through Remap pins so partner links stay intact.".into());
+                            }
                         }
                         next.objects.extend(primitives);
                     }

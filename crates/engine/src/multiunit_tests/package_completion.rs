@@ -232,6 +232,56 @@ fn package_completion_matches_declared_differential_polarity() {
     }
 }
 
+/// Package completion must verify the completed terminal map against reciprocal fixed-function
+/// pairs so a unit with a valid pair (5+ <-> 6-) is never moved onto non-partner terminals
+/// (B's 7+ <-> 10- and C's 9+ <-> 8-).
+#[test]
+fn package_completion_rejects_crossed_differential_partners() {
+    let crossed = [
+        ("5", "6", "positive"),
+        ("6", "5", "negative"),
+        ("7", "10", "positive"),
+        ("10", "7", "negative"),
+        ("9", "8", "positive"),
+        ("8", "9", "negative"),
+    ];
+    let mut session = quad_with_polarities(&crossed);
+    place_loose(&mut session, 1, None);
+    place_loose(&mut session, 2, None);
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    for dry_run in [true, false] {
+        let report = complete(&mut session, Some("project"), dry_run).unwrap();
+        assert_eq!(report["changes"], json!([]));
+        assert_eq!(report["skipped"], json!([]));
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), history);
+        assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
+    }
+
+    // Adding a genuinely reciprocal pair on unit D (11+ <-> 12-) skips crossed B/C and moves A -> D.
+    let crossed_with_valid_d = [
+        ("5", "6", "positive"),
+        ("6", "5", "negative"),
+        ("7", "10", "positive"),
+        ("10", "7", "negative"),
+        ("9", "8", "positive"),
+        ("8", "9", "negative"),
+        ("11", "12", "positive"),
+        ("12", "11", "negative"),
+    ];
+    let mut session = quad_with_polarities(&crossed_with_valid_d);
+    place_loose(&mut session, 1, None);
+    let preview = complete(&mut session, Some("project"), true).unwrap();
+    assert_eq!(preview["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["changes"][0]["to_unit"], "d");
+    assert_eq!(preview["changes"][0]["remapped_terminals"], json!({"5": "11", "6": "12"}));
+    let applied = complete(&mut session, Some("project"), false).unwrap();
+    assert_eq!(applied["changes"], preview["changes"]);
+    assert_eq!(session.snapshot().unwrap().components().count(), 1);
+}
+
 /// Pin a command-loaded synthetic ten-pad footprint to all three complete logical terminal sets.
 fn place_quad_footprints(session: &mut Session, symbols: &[SymbolPlacement]) {
     let mut footprint: Value = serde_json::from_str(include_str!("../../../../examples/native-parts/footprints/illustrative-six-pad.json")).unwrap();

@@ -343,34 +343,88 @@ fn pin_map(symbol: &SymbolPlacement, slot: usize) -> Option<Vec<(Terminal, Termi
         }
     }
     let mut used = BTreeSet::new();
-    from.pins()
-        .iter()
-        .map(|pin| {
-            let compatible = |other: &&crate::schematic::PinDefinition| {
-                pin.offset == other.offset
-                    && pin.name == other.name
-                    && pin.electrical_type == other.electrical_type
-                    && pin.partner_terminal_id.is_some() == other.partner_terminal_id.is_some()
-                    && pin.role == other.role
-                    && pin.alternates == other.alternates
-                    && pin.appearance == other.appearance
-            };
-            let candidate = if let Some(same) = to.pins().iter().filter(compatible).find(|other| other.number == pin.number) {
-                same
-            } else {
-                let mut candidates = to.pins().iter().filter(compatible);
-                let candidate = candidates.next()?;
-                if candidates.next().is_some() {
-                    return None;
-                }
-                candidate
-            };
-            // A shared supply/other aliased terminal is a specific physical pin, not a swappable role.
-            if (pin.number != candidate.number && (shared.contains(&pin.number) || shared.contains(&candidate.number)))
-                || !used.insert(&candidate.number)
+    let mut mapped = BTreeMap::new();
+    let mut pairs = Vec::with_capacity(from.pins().len());
+    for pin in from.pins() {
+        let compatible = |other: &&crate::schematic::PinDefinition| {
+            pin.offset == other.offset
+                && pin.name == other.name
+                && pin.electrical_type == other.electrical_type
+                && pin.partner_terminal_id.is_some() == other.partner_terminal_id.is_some()
+                && pin.role == other.role
+                && pin.alternates == other.alternates
+                && pin.appearance == other.appearance
+        };
+        let candidate = if let Some(same) = to.pins().iter().filter(compatible).find(|other| other.number == pin.number) {
+            same
+        } else {
+            let mut candidates = to.pins().iter().filter(compatible);
+            let candidate = candidates.next()?;
+            if candidates.next().is_some() {
+                return None;
+            }
+            candidate
+        };
+        // A shared supply/other aliased terminal is a specific physical pin, not a swappable role.
+        if (pin.number != candidate.number && (shared.contains(&pin.number) || shared.contains(&candidate.number)))
+            || !used.insert(candidate.number.as_str())
+        {
+            return None;
+        }
+        mapped.insert(pin.number.as_str(), candidate.number.as_str());
+        pairs.push((pin, candidate));
+    }
+    // Validate the completed terminal correspondence against the symbol's authoritative reciprocal
+    // fixed-function pairs so a unit transfer never lands a declared pair onto non-partners.
+    let all_pins = symbol.definition.pins();
+    if all_pins.iter().any(|pin| pin.partner_terminal_id.is_some() || pin.role.is_some()) {
+        let by_id: BTreeMap<&str, &crate::schematic::PinDefinition> = all_pins.iter().map(|pin| (pin.number.as_str(), pin)).collect();
+        let mut incoming: BTreeMap<&str, usize> = BTreeMap::new();
+        for pin in all_pins {
+            if let Some(partner) = pin.partner_terminal_id.as_deref() {
+                *incoming.entry(partner).or_default() += 1;
+            }
+        }
+        let valid_partner = |pin: &crate::schematic::PinDefinition| -> Option<(&str, crate::schematic::DifferentialPolarity)> {
+            let partner_id = pin.partner_terminal_id.as_deref()?;
+            let role = pin.role?;
+            if partner_id == pin.number
+                || incoming.get(partner_id).copied().unwrap_or(0) != 1
+                || incoming.get(pin.number.as_str()).copied().unwrap_or(0) != 1
             {
                 return None;
             }
+            let partner = by_id.get(partner_id)?;
+            (partner.partner_terminal_id.as_deref() == Some(pin.number.as_str()) && partner.role == Some(role.opposite()))
+                .then_some((partner_id, role))
+        };
+        for &(pin, candidate) in &pairs {
+            let marked = pin.partner_terminal_id.is_some()
+                || pin.role.is_some()
+                || candidate.partner_terminal_id.is_some()
+                || candidate.role.is_some()
+                || incoming.contains_key(pin.number.as_str())
+                || incoming.contains_key(candidate.number.as_str());
+            if !marked {
+                continue;
+            }
+            let (src_partner, src_role) = valid_partner(pin)?;
+            let (dst_partner, dst_role) = valid_partner(candidate)?;
+            if src_role != dst_role {
+                return None;
+            }
+            let partner_matches = match mapped.get(src_partner) {
+                Some(&mapped_partner) => mapped_partner == dst_partner,
+                None => pin.number == candidate.number && src_partner == dst_partner && !used.contains(dst_partner),
+            };
+            if !partner_matches {
+                return None;
+            }
+        }
+    }
+    pairs
+        .into_iter()
+        .map(|(pin, candidate)| {
             Some((Terminal::from_number(symbol.ordinal, from, &pin.number)?, Terminal::from_number(symbol.ordinal, to, &candidate.number)?))
         })
         .collect()

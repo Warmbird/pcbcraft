@@ -400,6 +400,15 @@ impl Draft {
         }
         if let Some(object) = self.object {
             let mut primitive: pcbcraft_engine::authoring::Primitive = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            if let (
+                Ok(pcbcraft_engine::authoring::Primitive::Pin { number: old_number, partner_terminal_id: old_partner, role: old_role, .. }),
+                pcbcraft_engine::authoring::Primitive::Pin { number: new_number, partner_terminal_id: new_partner, role: new_role, .. },
+            ) = (serde_json::from_value(self.original.clone()), &primitive)
+                && old_number != *new_number
+                && (old_partner.is_some() || old_role.is_some() || new_partner.is_some() || new_role.is_some())
+            {
+                return Err("Renumber pins with differential partner links through Remap pins so partner links stay intact.".into());
+            }
             if let pcbcraft_engine::authoring::Primitive::Pad { pad } = &mut primitive {
                 pad.update_polygon_envelope();
             }
@@ -941,6 +950,32 @@ mod pin_form_tests {
         assert_eq!(name.as_deref(), Some("D+"));
         assert_eq!(partner_terminal_id.as_deref(), Some("2"));
         assert_eq!(*role, Some(DifferentialPolarity::Positive));
+    }
+
+    /// Pin Properties refuses renumbering a differential-paired pin so the reverse link is never broken.
+    #[test]
+    fn renumbering_marked_pin_in_properties_is_refused() {
+        let mut session = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        let mut pin1 = session.snapshot().objects[&1].clone();
+        let Primitive::Pin { partner_terminal_id, role, .. } = &mut pin1 else { panic!("expected pin 1") };
+        *partner_terminal_id = Some("2".into());
+        *role = Some(DifferentialPolarity::Positive);
+        let mut pin2 = session.snapshot().objects[&3].clone();
+        let Primitive::Pin { partner_terminal_id, role, .. } = &mut pin2 else { panic!("expected pin 2") };
+        *partner_terminal_id = Some("1".into());
+        *role = Some(DifferentialPolarity::Negative);
+        session.execute(0, Action::ReplaceMany { primitives: [(1, pin1), (3, pin2)].into_iter().collect() }).unwrap();
+        let draft = Draft::new(&session.snapshot(), Some(1), session.revision());
+        let mut h =
+            Harness::builder().with_size(egui::vec2(900., 1000.)).build_ui_state(|ui, draft| Draft::show(draft, ui, true, false, "pin"), draft);
+        h.run();
+        h.get_by_label("Number").click();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.get_by_label("Number").type_text("3");
+        h.run();
+        let error = h.state().action().unwrap_err();
+        assert!(error.contains("Remap pins"), "{error}");
     }
 }
 
