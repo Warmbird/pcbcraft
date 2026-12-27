@@ -855,7 +855,8 @@ fn batch_timing_is_byte_identical_records_phases_and_steps_and_parses_legacy_rec
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), transcript.len());
         let reply: Value = serde_json::from_str(lines[2]).unwrap();
-        let uuid = reply["result"]["structuredContent"]["error"]["details"]["steps"][0]["result"]["items"][0]["symbol"]["uuid"].as_str().unwrap();
+        let step = &reply["result"]["structuredContent"]["error"]["details"]["steps"][0]["result"];
+        let uuid = step["sheet"]["objects"][0]["record"]["uuid"].as_str().unwrap();
         assert_eq!(uuid.len(), 36, "invalid symbol uuid: {uuid}");
         for (index, byte) in uuid.bytes().enumerate() {
             if [8, 13, 18, 23].contains(&index) {

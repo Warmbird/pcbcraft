@@ -564,8 +564,8 @@ mod tests {
         let mut check_session = Session::default();
         check_session.open_snapshot(reopened.clone());
         let inspected = check_session.execute(pcbcraft_engine::nets::intent::INSPECT, &json!({"version":1,"target":target})).unwrap();
-        assert_eq!(inspected["declared"]["maximum_continuous_current"], intent["maximum_continuous_current"]);
-        assert_eq!(inspected["declared"]["allowed_temperature_rise"], intent["allowed_temperature_rise"]);
+        assert_eq!(inspected["intent"]["maximum_continuous_current"], intent["maximum_continuous_current"]);
+        assert_eq!(inspected["intent"]["allowed_temperature_rise"], intent["allowed_temperature_rise"]);
 
         // Folder -> packed archive -> folder conversion preserves project/91, UUIDs, and sizing targets.
         let packed_path = dir.path().join("upgraded-sizing.pc");
