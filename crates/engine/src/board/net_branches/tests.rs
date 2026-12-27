@@ -553,7 +553,7 @@ fn rejects_future_footprint_id_on_reopen_while_keeping_deleted_pad() {
     assert_eq!(before_place["health"], "needs_review");
     assert!(before_place["review_reasons"].as_array().unwrap().iter().any(|r| r["kind"] == "PadMissing" && r["pad"]["footprint"] == target_fp));
 
-    run(&mut reopened, PLACE_ASSIGNED_FOOTPRINT, json!({"component":format!("component-{component}"),"x_nm":24_000_000,"y_nm":2_000_000}));
+    run(&mut reopened, PLACE_ASSIGNED_FOOTPRINT, json!({"component":format!("component-{component}"),"x_nm":40_000_000,"y_nm":2_000_000}));
     let new_id = reopened.project().unwrap().board.footprints().iter().find(|f| f.component == component).unwrap().id;
     assert!(new_id > high_water);
     let after_place = only(&mut reopened);
