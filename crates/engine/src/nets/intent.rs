@@ -686,12 +686,8 @@ impl IntentV1 {
                 let (min_length_nm, max_length_nm, length_splits_seen) =
                     Self::checked_lengths(input.min_length_nm.flatten(), input.max_length_nm.flatten(), project, target)?;
                 let voltage = Self::checked_voltage(input.working_voltage.flatten(), project, target)?;
-                let (current_a, rise_k, sizing_net_splits_seen) = Self::checked_sizing(
-                    input.maximum_continuous_current.flatten(),
-                    input.allowed_temperature_rise.flatten(),
-                    project,
-                    target,
-                )?;
+                let (current_a, rise_k, sizing_net_splits_seen) =
+                    Self::checked_sizing(input.maximum_continuous_current.flatten(), input.allowed_temperature_rise.flatten(), project, target)?;
                 let mut intent = Self { voltage, current_a, rise_k, sizing_net_splits_seen, min_length_nm, max_length_nm, length_splits_seen };
                 let before = target.existing(project, !intent.is_empty())?;
                 // A v1 voltage editor reviews or replaces voltage without reviewing or clearing
@@ -712,12 +708,8 @@ impl IntentV1 {
                     return Err(CommandError::InvalidParams("A working_voltage-only update cannot include length limits.".into()));
                 }
                 let voltage = Self::checked_voltage(input.working_voltage.flatten(), project, target)?;
-                let (current_a, rise_k, sizing_net_splits_seen) = Self::checked_sizing(
-                    input.maximum_continuous_current.flatten(),
-                    input.allowed_temperature_rise.flatten(),
-                    project,
-                    target,
-                )?;
+                let (current_a, rise_k, sizing_net_splits_seen) =
+                    Self::checked_sizing(input.maximum_continuous_current.flatten(), input.allowed_temperature_rise.flatten(), project, target)?;
                 let declaring = voltage.is_some() || current_a.is_some() || rise_k.is_some();
                 let before = target.existing(project, declaring)?;
                 let (current_a, rise_k, sizing_net_splits_seen) = if sizing_omitted {
