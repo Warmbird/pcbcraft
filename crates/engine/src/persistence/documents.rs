@@ -410,7 +410,7 @@ pub(crate) const TIED_PLANE_BOARD_FORMAT: &str = "pcbcraft-board/101";
 /// Format 101 vocabulary, each record optional, plus a required nonempty `setup.stackup.via_types` list.
 pub(crate) const VIA_TYPE_BOARD_FORMAT: &str = "pcbcraft-board/102";
 /// Format 102 vocabulary plus at least one placed via with explicit type provenance.
-pub(crate) const VIA_TYPE_REF_BOARD_FORMAT: &str = "pcbcraft-board/104";
+pub(crate) const VIA_TYPE_REF_BOARD_FORMAT: &str = "pcbcraft-board/103";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
