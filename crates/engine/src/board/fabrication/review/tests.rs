@@ -36,6 +36,7 @@ fn polygon_pad_flashes_round_trip_through_fabrication_review() {
                     analytic: None,
                     corner_radius_nm: 0,
                     cardinal: true,
+                    local_x_deg: 0,
                 },
                 true,
                 ApertureFunction::SmdPad,
@@ -72,6 +73,7 @@ fn thin_polygon_pad_uses_stroke_only_or_refuses_export() {
         analytic: None,
         corner_radius_nm: 0,
         cardinal: true,
+        local_x_deg: 0,
     };
     let mut writer = Gerber::new(Frame::BOARD_ZERO);
     for stroke in [0, 1_500] {

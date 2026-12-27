@@ -407,6 +407,7 @@ impl LandGeometry {
             analytic: self.analytic_at(center_on_board, rotation, bottom),
             corner_radius_nm: self.corner_radius_nm,
             cardinal: self.rotation.is_multiple_of(90),
+            local_x_deg: super::view::land_axis_deg(self.rotation, rotation, bottom),
         }
     }
 

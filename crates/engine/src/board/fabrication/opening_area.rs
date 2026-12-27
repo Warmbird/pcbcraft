@@ -114,7 +114,7 @@ mod tests {
 
     fn land(shape: PadShape, size_nm: (i64, i64), corner_radius_nm: i64) -> PadLand {
         let origin = Point { x_nm: 0, y_nm: 0 };
-        PadLand { center: origin, corners: [origin; 4], size_nm, shape, analytic: None, corner_radius_nm, cardinal: true }
+        PadLand { center: origin, corners: [origin; 4], size_nm, shape, analytic: None, corner_radius_nm, cardinal: true, local_x_deg: 0 }
     }
 
     fn analytic_land(shape: PadShape, width_nm: i64, height_nm: i64) -> PadLand {

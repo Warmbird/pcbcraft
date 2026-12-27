@@ -103,6 +103,8 @@ pub struct PadView {
     /// Effective overrides, keyed by physical layer and stored sparsely for simple pads.
     pub stack: Option<Box<ResolvedPadStack>>,
     pub(crate) cardinal: bool,
+    /// Board-space direction of local +X in whole degrees (`0..360`), derived from authored pose.
+    pub(crate) local_x_deg: u16,
     pub drill_nm: Option<i64>,
     /// Finished plated slot resolved after placement mirroring and rotation.
     pub plated_slot: Option<super::slot::ResolvedPlatedSlot>,
@@ -130,6 +132,22 @@ pub struct PadLand {
     /// Whether the authored pad turn is individually cardinal before placement.
     #[serde(skip)]
     pub(crate) cardinal: bool,
+    /// Board-space direction of local +X in whole degrees (`0..360`), derived from authored pose.
+    #[serde(skip)]
+    pub(crate) local_x_deg: u16,
+}
+
+/// Direction of a land's local +X axis in board coordinates (`0..360`, +X right, +Y down),
+/// matching `compound_pad::place_material` and `Footprint::point` without corner quantization.
+pub(super) fn land_axis_deg(local_rotation: u16, footprint_rotation: u16, bottom: bool) -> u16 {
+    let (local, footprint) = (i32::from(local_rotation), i32::from(footprint_rotation));
+    let angle = if bottom { 180 + local - footprint } else { -local - footprint };
+    angle.rem_euclid(360) as u16
+}
+
+fn transform_land_axis_deg(current: u16, turn: u16, flip: bool) -> u16 {
+    let angle = if flip { 180 - i32::from(turn) - i32::from(current) } else { i32::from(current) - i32::from(turn) };
+    angle.rem_euclid(360) as u16
 }
 
 #[derive(Clone, Debug)]
@@ -185,6 +203,7 @@ impl ResolvedPadStack {
             land.center = center;
             land.corners = land.corners.map(&map);
             land.shape = land.shape.map_polygon(&map);
+            land.local_x_deg = transform_land_axis_deg(land.local_x_deg, turn, flip);
         };
         for (id, land) in &mut self.copper {
             *id = layer(*id);
@@ -290,6 +309,7 @@ impl PadView {
         self.center = center;
         self.copper = self.copper.map(|corners| corners.map(&map));
         self.shape = self.shape.map_polygon(map);
+        self.local_x_deg = transform_land_axis_deg(self.local_x_deg, turn, flip);
     }
 
     /// Resolve the copper geometry on one physical layer. An unconfigured board or a
@@ -336,6 +356,7 @@ impl PadView {
             analytic: self.analytic.clone(),
             corner_radius_nm: self.corner_radius_nm,
             cardinal: self.cardinal,
+            local_x_deg: self.local_x_deg,
         })
     }
 
@@ -912,6 +933,7 @@ impl<'a> BoardView<'a> {
                             copper_layers,
                             stack,
                             cardinal: physical.is_some_and(|pad| pad.rotation.is_multiple_of(90)),
+                            local_x_deg: physical.map_or(0, |pad| land_axis_deg(pad.rotation, footprint.rotation, footprint.bottom)),
                             shape: physical.map_or(super::definition::PadShape::Rectangle, |p| {
                                 if p.shape.is_polygon() { p.land().place(p.center, &|point| footprint.point(point)).shape } else { p.shape.clone() }
                             }),

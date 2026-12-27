@@ -4,41 +4,18 @@ use crate::board::{definition::PadShape, user_artwork::FieldRole, view::PadLand}
 use pcbcraft_geometry::planar::{Boundary, Edge};
 use std::f64::consts::{PI, TAU};
 
-/// Orthonormal local `(u, v)` axes of `land` in board coordinates, derived from its projected
-/// nominal corners and snapped to the exact integer degree when within 0.25 degrees.
+/// Orthonormal local `(u, v)` axes of `land` in board coordinates, derived directly from the
+/// authored land rotation composed with placement rotation and bottom reflection.
 fn local_axes(land: &PadLand) -> ([f64; 2], [f64; 2]) {
-    let [c0, c1, c2, c3] = land.corners;
-    let ux = ((c1.x_nm - c0.x_nm) + (c2.x_nm - c3.x_nm)) as f64;
-    let uy = ((c1.y_nm - c0.y_nm) + (c2.y_nm - c3.y_nm)) as f64;
-    let vx = ((c3.x_nm - c0.x_nm) + (c2.x_nm - c1.x_nm)) as f64;
-    let vy = ((c3.y_nm - c0.y_nm) + (c2.y_nm - c1.y_nm)) as f64;
-    let (u_len, v_len) = (ux.hypot(uy), vx.hypot(vy));
-    let unit = |x: f64, y: f64, len: f64| {
-        let deg = y.atan2(x).to_degrees();
-        let rounded = deg.round();
-        if (deg - rounded).abs() < 0.25 {
-            let angle = (rounded as i32).rem_euclid(360);
-            let (sin, cos) = match angle {
-                0 => (0.0, 1.0),
-                90 => (1.0, 0.0),
-                180 => (0.0, -1.0),
-                270 => (-1.0, 0.0),
-                _ => f64::from(angle).to_radians().sin_cos(),
-            };
-            [cos, sin]
-        } else {
-            [x / len, y / len]
-        }
+    let angle = land.local_x_deg % 360;
+    let (sin, cos) = match angle {
+        0 => (0.0, 1.0),
+        90 => (1.0, 0.0),
+        180 => (0.0, -1.0),
+        270 => (-1.0, 0.0),
+        _ => f64::from(angle).to_radians().sin_cos(),
     };
-    if u_len == 0.0 && v_len == 0.0 {
-        ([1.0, 0.0], [0.0, 1.0])
-    } else if u_len >= v_len {
-        let u = unit(ux, uy, u_len);
-        (u, [-u[1], u[0]])
-    } else {
-        let v = unit(vx, vy, v_len);
-        ([v[1], -v[0]], v)
-    }
+    ([cos, sin], [-sin, cos])
 }
 
 /// Diameter in nanometres if `boundaries` is one solid circular disk with no holes.

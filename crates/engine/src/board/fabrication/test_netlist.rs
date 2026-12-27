@@ -656,6 +656,7 @@ mod tests {
             analytic: None,
             corner_radius_nm: 0,
             cardinal: true,
+            local_x_deg: 0,
         }
     }
 

@@ -209,6 +209,7 @@ fn fiducial_openings_measure_physical_contours_in_local_axes() {
     use crate::{
         board::{
             compound_pad::{Anchor, CompoundPad, Primitive},
+            padstack::{LandGeometry, LayerFeature, OffsetLand, PadStack},
             user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
         },
         library_graphics::{Fill, Geometry, Graphic},
@@ -245,7 +246,7 @@ fn fiducial_openings_measure_physical_contours_in_local_axes() {
         pad.height_nm = height_nm;
         pad.rotation = pad_rotation;
         pad.corner_radius_nm = 0;
-        pad.process = Some(Process { mask_margin_nm: Some(margin), ..Process::default() });
+        pad.process = (margin != 0).then_some(Process { mask_margin_nm: Some(margin), ..Process::default() });
         def
     };
 
@@ -325,6 +326,66 @@ fn fiducial_openings_measure_physical_contours_in_local_axes() {
         100_000,
     );
 
+    // 7. Tiny 2 x 2 nm nominal UI envelope on a rotated polygon with no mask margin (inherited mask):
+    // quantized nominal corners lose the 15° pose; authored pose keeps the local 1 x 0.5 mm span.
+    let tiny_box_polygon = make(
+        207,
+        PadShape::Polygon {
+            points: Arc::from([
+                Point { x_nm: -500_000, y_nm: -250_000 },
+                Point { x_nm: 500_000, y_nm: -250_000 },
+                Point { x_nm: 500_000, y_nm: 250_000 },
+                Point { x_nm: -500_000, y_nm: 250_000 },
+            ]),
+            stroke_nm: 0,
+        },
+        2,
+        2,
+        0,
+        0,
+    );
+    // 8. Bottom-face rotated polygon with 2 x 2 nm nominal box and an independent rotated polygon
+    // mask override (different authored angle from copper, also 2 x 2 nm nominal box).
+    let mut independent_mask_pose = make(
+        208,
+        PadShape::Polygon {
+            points: Arc::from([
+                Point { x_nm: -500_000, y_nm: -250_000 },
+                Point { x_nm: 500_000, y_nm: -250_000 },
+                Point { x_nm: 500_000, y_nm: 250_000 },
+                Point { x_nm: -500_000, y_nm: 250_000 },
+            ]),
+            stroke_nm: 0,
+        },
+        2,
+        2,
+        20,
+        0,
+    );
+    independent_mask_pose.pads[0].pad_stack = Some(Box::new(PadStack {
+        mounting_mask: Some(LayerFeature::Shape {
+            land: OffsetLand {
+                geometry: LandGeometry {
+                    width_nm: 2,
+                    height_nm: 2,
+                    rotation: 52,
+                    shape: PadShape::Polygon {
+                        points: Arc::from([
+                            Point { x_nm: -600_000, y_nm: -300_000 },
+                            Point { x_nm: 600_000, y_nm: -300_000 },
+                            Point { x_nm: 600_000, y_nm: 300_000 },
+                            Point { x_nm: -600_000, y_nm: 300_000 },
+                        ]),
+                        stroke_nm: 0,
+                    },
+                    corner_radius_nm: 0,
+                },
+                offset: Point { x_nm: 0, y_nm: 0 },
+            },
+        }),
+        ..PadStack::default()
+    }));
+
     for (id, reference, x, bottom, rotation, def) in [
         (201, "FC", 5_000_000, false, 37, chamfered),
         (202, "FT", 9_000_000, false, 45, trapezoid),
@@ -332,6 +393,8 @@ fn fiducial_openings_measure_physical_contours_in_local_axes() {
         (204, "FE", 17_000_000, false, 30, extended_circle),
         (205, "FL", 21_000_000, true, 33, compound_lobe),
         (206, "FO", 25_000_000, true, 22, compound_circle),
+        (207, "FQ", 29_000_000, false, 15, tiny_box_polygon),
+        (208, "FR", 33_000_000, true, 15, independent_mask_pose),
     ] {
         def.validate().unwrap();
         let placement = serde_json::from_value(json!({"id":id, "board_reference":reference, "library":def.library, "definition":def.id,
@@ -339,7 +402,7 @@ fn fiducial_openings_measure_physical_contours_in_local_axes() {
         board.definitions.insert(def.key(), Arc::new(def));
         board.append(placement).unwrap();
     }
-    project.numeric_id_high_water = Some(206);
+    project.numeric_id_high_water = Some(208);
     s.open_snapshot(snapshot);
 
     let table = details::fiducials(view(&s));
@@ -361,9 +424,11 @@ fn fiducial_openings_measure_physical_contours_in_local_axes() {
             ["FC", "Top", "5", "10", "1.2 × 0.8", "1.4 × 1"],
             ["FE", "Top", "17", "10", "1.1 × 0.8", "Dia 1"],
             ["FP", "Top", "13", "10", "0.7 × 0.5", "0.8 × 0.6"],
+            ["FQ", "Top", "29", "10", "1.000001 × 0.5", "1.000001 × 0.5"],
             ["FT", "Top", "9", "10", "1.1 × 1", "1.3 × 1.2"],
             ["FL", "Bottom", "21", "10", "0.8 × 0.4", "0.9 × 0.5"],
             ["FO", "Bottom", "25", "10", "Dia 1", "Dia 1.2"],
+            ["FR", "Bottom", "33", "10", "0.999999 × 0.5", "1.200001 × 0.600001"],
         ]
     );
     let drawing = view(&s).fabrication_drawing().unwrap();
@@ -371,4 +436,9 @@ fn fiducial_openings_measure_physical_contours_in_local_axes() {
     for expected in ["1.4 × 1", "1.3 × 1.2", "0.8 × 0.6", "1.1 × 0.8", "0.9 × 0.5", "Dia 1.2"] {
         assert!(words.iter().any(|word| word == expected), "{expected}: {words:?}");
     }
+    let joined = words.join(" ");
+    for expected in ["1.000001 × 0.5", "0.999999 × 0.5", "1.200001 × 0.600001"] {
+        assert!(joined.contains(expected), "{expected}: {joined}");
+    }
+    assert!(!joined.contains("1.095336"), "board-axis width leaked: {joined}");
 }
