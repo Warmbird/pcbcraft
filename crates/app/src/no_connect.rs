@@ -382,6 +382,21 @@ fn report_label(ui: &mut Ui, label: String) {
     ui.add(egui::Label::new(&label).truncate().show_tooltip_when_elided(false)).on_hover_text(label);
 }
 
+/// Format the short button label and summary line for one unit placement finding.
+fn unit_placement_summary(finding: &erc::unit_placement::Finding) -> (String, String) {
+    let name = if finding.reference.trim().is_empty() { "(empty)" } else { finding.reference.as_str() };
+    let label = format!("{name} unit {}", finding.unit);
+    let detail = if finding.pins.is_empty() {
+        match finding.parts.as_slice() {
+            [part] => format!("{label} ({part})"),
+            parts => format!("{label} ({} parts)", parts.len()),
+        }
+    } else {
+        format!("{label} (pins {})", finding.pins.join(", "))
+    };
+    (label, format!("{detail} · {}", rule_label(finding.rule)))
+}
+
 /// Render one visible unit placement row. Unit placement findings never remove markers.
 fn show_unit_placement_row(
     ui: &mut Ui,
@@ -393,19 +408,19 @@ fn show_unit_placement_row(
 ) -> Option<RowAction> {
     match row {
         UnitPlacementRow::Finding(finding) => {
-            let name = if finding.reference.trim().is_empty() { "(empty)" } else { finding.reference.as_str() };
-            let detail = if finding.pins.is_empty() {
-                match finding.parts.as_slice() {
-                    [part] => format!("{name} unit {} ({part})", finding.unit),
-                    parts => format!("{name} unit {} ({} parts)", finding.unit, parts.len()),
+            let (_, summary) = unit_placement_summary(finding);
+            report_label(ui, summary.clone());
+            let mut action = None;
+            ui.horizontal(|ui| {
+                if finding.appearances.is_empty() {
+                    ui.label(shell::dim("No placed appearances"));
                 }
-            } else {
-                format!("{name} unit {} (pins {})", finding.unit, finding.pins.join(", "))
-            };
-            report_label(ui, format!("{detail} · {}", rule_label(finding.rule)));
-            if finding.appearances.is_empty() {
-                ui.label(shell::dim("No placed appearances"));
-            }
+                let id = FindingId { key: finding.key.clone(), sheet: None };
+                if controls::named_button(ui, can_show, "Waive…", waiver_target("waive", &id)).clicked() {
+                    action = Some(RowAction::Waive(id, summary));
+                }
+            });
+            return action;
         }
         UnitPlacementRow::Appearance(at) => {
             let sheet = sheet_name(at.sheet).unwrap_or_else(|| at.sheet.id().to_string());
@@ -894,6 +909,10 @@ fn show_waived_row(ui: &mut Ui, project: Option<&Project>, waived: &Waived, acti
             let (label, summary) = multi_unit_summary(finding);
             (label, summary, finding.appearances.first().map(Navigation::from))
         }
+        Finding::UnitPlacement(finding) => {
+            let (label, summary) = unit_placement_summary(finding);
+            (label, summary, finding.appearances.first().map(Navigation::from))
+        }
     };
     report_label(ui, format!("Waived · {summary}"));
     let mut action = None;
@@ -922,9 +941,13 @@ fn show_stale_waiver_row(ui: &mut Ui, project: Option<&Project>, stale: &StaleWa
         Stale::NotFound => "Waived finding no longer found",
     };
     let mut key = stale.waiver.finding.key.splitn(3, '/');
-    let rule = rule_label(key.next().unwrap_or_default());
+    let rule_id = key.next().unwrap_or_default();
+    let rule = rule_label(rule_id);
     let part = key.next().and_then(|part| project.and_then(|p| component_reference(p, part)));
     let subject = match (part, key.next()) {
+        (Some(part), Some(unit)) if matches!(rule_id, erc::unit_placement::DUPLICATE_UNIT | erc::unit_placement::UNPLACED_UNIT) => {
+            format!("{part} unit {unit} · ")
+        }
         (Some(part), Some(pin)) => format!("{part} pin {pin} · "),
         (Some(part), None) => format!("{part} · "),
         (None, _) => String::new(),

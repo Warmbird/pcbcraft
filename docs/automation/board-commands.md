@@ -427,13 +427,16 @@ The rules, in this order, are:
   at most 256 detailed findings with an exact `total_findings`.
 - `unit_placement`: `result.unit_placement` checks multi-unit parts grouped by
   reference (and each unannotated part on its own). A unit placed more than once
-  is an error (`duplicate_unit/<part_1>[,<part_2>,...]/<unit>`) naming every
-  drawing of that unit in `appearances`. Any declared unit that no drawing in a
-  placed group shows is a warning (`unplaced_unit/<part_1>[,<part_2>,...]/<unit>`)
-  naming the group's placed drawings, with optional `pins` listing any of the
-  unit's own input or bidirectional pins not already drawn on a placed unit.
-  Groups with no placed unit are skipped. At most 256 detailed findings are
-  retained; `total_findings` is exact.
+  is an error (`duplicate_unit/<part_1>[,<part_2>,...]/<unit>`, or
+  `duplicate_unit/#<fingerprint>` when longer than 256 bytes or containing
+  control characters) naming every drawing of that unit in `appearances`. Any
+  declared unit that no drawing in a placed group shows is a warning
+  (`unplaced_unit/<part_1>[,<part_2>,...]/<unit>`, or
+  `unplaced_unit/#<fingerprint>` when longer than 256 bytes or containing
+  control characters) naming the group's placed drawings, with optional `pins`
+  listing any of the unit's own input or bidirectional pins not already drawn
+  on a placed unit. Groups with no placed unit are skipped. At most 256
+  detailed findings are retained; `total_findings` is exact.
 
 Two runs on one revision return identical bytes. The live editor prepares a run
 on a snapshot while other requests can proceed. If the project changes or is

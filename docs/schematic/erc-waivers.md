@@ -38,11 +38,13 @@ for example, keeps its voltage rating waiver.
 | Duplicate or unannotated reference | The reference designator and the affected parts |
 | Multi-unit part, value or footprint mismatch | The reference designator, every claiming part, and each part's identity, value or footprint |
 | Multi-unit shared-pin net conflict | The pin, the connected parts and units, and the names of and pins on each conflicting net |
+| Duplicate unit placement | The reference designator, unit, claimant parts, and each placed drawing's sheet and symbol |
+| Unplaced unit | The reference designator, unit, group parts, placed units, and the unit's undrawn input or bidirectional pins |
 
 Moving parts does not change a circuit; renumbering parts does not change a circuit except for
-findings that depend on the reference designator (duplicate or unannotated references, and
-multi-unit part, value or footprint mismatches). Waivers also work for findings that the report
-counts but does not list.
+findings that depend on the reference designator (duplicate or unannotated references,
+multi-unit part, value or footprint mismatches, and unit placement findings). Waivers also work for
+findings that the report counts but does not list.
 
 Two outputs on one net are reported by both the driver rule and the pin conflict rule. Each finding
 has its own key and needs its own waiver.
@@ -84,8 +86,8 @@ large for one reply, `waived` is shortened last, and `waived_truncated` is then 
 the same report, so a waived finding does not fail it. `schematic.check_no_connects` runs only the
 no-connect rule and ignores waivers, so it still reports a waived no-connect finding. Use it when a
 decision about open pins, markers and wire ends must ignore waivers. It does not run the bus,
-hierarchy, driver, pin conflict, voltage rating, capacitor polarity, reference designator or
-multi-unit consistency rules. For a count of every rule that ignores waivers, use
+hierarchy, driver, pin conflict, voltage rating, capacitor polarity, reference designator,
+multi-unit consistency or unit placement rules. For a count of every rule that ignores waivers, use
 `schematic.run_erc` and add the entries in `waived` to `total_findings`, unless `waived_truncated` is true.
 
 In the ERC dialog, live MCP clients can use these targets, where `KEY` is the finding's key. For a

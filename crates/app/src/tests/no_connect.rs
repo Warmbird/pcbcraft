@@ -2526,3 +2526,74 @@ fn erc_dialog_counts_waived_findings_instead_of_no_problems() {
     assert!(h.query_by_label("No problems found.").is_none(), "an accepted finding is still reported");
     assert_eq!(h.state().session.erc_report().unwrap().0.waived[0].reason, "Driven by the test fixture");
 }
+
+/// Unit placement findings offer Waive… in the ERC dialog, render under Waived with Show and
+/// Remove waiver, and report as stale once the missing unit is placed.
+#[test]
+fn erc_dialog_waives_and_restores_unit_placement_findings() {
+    use pcbcraft_engine::PLACE_UNIT;
+
+    // Keep pin 5 as unit b's input while marking the other pins no_connect so the dialog shows
+    // only the unit placement finding, its waived row and its stale row at the top of the list.
+    let mut symbol: serde_json::Value = serde_json::from_str(include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json")).unwrap();
+    for terminal in symbol["terminals"].as_array_mut().unwrap() {
+        if terminal["id"] != "5" {
+            terminal["electrical_type"] = json!("no_connect");
+        }
+    }
+    let mut h = editor(1400., true);
+    h.state_mut().run("project.new", &json!({}));
+    h.state_mut().run(
+        pcbcraft_engine::library::sources::LOAD,
+        &json!({"source":"app-erc-unit-waive","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":symbol.to_string(),
+        }}),
+    );
+    let definition = h.state().session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let main = h.state().session.project().unwrap().sheet_target();
+    let revision = h.state().session.revision();
+    h.state_mut().place_catalog_symbol(&definition, json!({"sheet":main.id(),"x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let sym_a = h.state().session.project().unwrap().symbols()[0].clone();
+    let part_id = sym_a.component_id();
+
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    open_erc(&mut h);
+    let before_total = h.state().session.erc_report().unwrap().0.total_findings;
+    let key = h.state().session.erc_report().unwrap().0.unit_placement().unwrap().findings[0].key.clone();
+    let waive = format!("dialog:no_connect_check:waive:{key}");
+    let revision = h.state().session.revision();
+
+    live_click(&mut h, &waive);
+    h.get_by_label("U1 unit b (pins 5) · Unit not placed");
+    h.event(egui::Event::Text("Spare channel unused".into()));
+    h.run();
+    live_click(&mut h, "dialog:waive_erc_finding:waive");
+    finish_erc(&mut h);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(h.state().session.erc_report().unwrap().0.unit_placement().unwrap().total_findings, 0);
+    h.get_by_label(&format!("No-connect markers: 0 · Findings: {}", before_total - 1));
+    h.get_by_label("Waived: 1 · Stale waivers: 0");
+    h.get_by_label("Waived · U1 unit b (pins 5) · Unit not placed");
+    h.get_by_label("Spare channel unused");
+    h.get_by_label("Show U1 unit b");
+
+    // Clicking Remove waiver restores the active unplaced-unit finding.
+    live_click(&mut h, &format!("dialog:no_connect_check:remove_waiver:{key}"));
+    finish_erc(&mut h);
+    assert_eq!(h.state().session.erc_report().unwrap().0.unit_placement().unwrap().total_findings, 1);
+    assert!(h.query_by_label_contains("Waived · U1 unit b").is_none());
+
+    // Undo restores the waiver; placing unit b then makes it stale (not_found).
+    h.state_mut().run("edit.undo", &json!({}));
+    let rev = h.state().session.revision();
+    h.state_mut().run(PLACE_UNIT, &json!({"sheet":main.id(),"component":part_id,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":rev}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    click(&mut h, "Run again");
+    finish_erc(&mut h);
+    h.get_by_label("Waived: 0 · Stale waivers: 1");
+    h.get_by_label("Waived finding no longer found · U1 unit b · Unit not placed");
+}

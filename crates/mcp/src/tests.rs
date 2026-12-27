@@ -8185,9 +8185,24 @@ fn erc_unit_placement_rule_is_shared_with_mcp() {
     assert_eq!(s.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 
+    // Waiving the unit placement finding over MCP excludes it from the count and lists it under `waived`.
+    let key = finding["key"].as_str().unwrap().to_owned();
+    let waive_params = json!({"finding":{"key":key},"reason":"Spare amplifier unit unused","expected_revision":s.revision()});
+    crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::waivers::WAIVE,"params":waive_params,"inspect":false})).unwrap();
+    let waived_run = call(&mut s, erc::RUN);
+    let waived_rule = waived_run["erc_report"]["rules"].as_array().unwrap().iter().find(|r| r["rule"] == erc::UNIT_PLACEMENT.id).unwrap();
+    assert_eq!(waived_rule["total_findings"], 0);
+    assert_eq!(waived_run["erc_report"]["waived"].as_array().unwrap().len(), 1);
+    assert_eq!(waived_run["erc_report"]["waived"][0]["id"]["key"], key);
+    assert_eq!(waived_run["erc_report"]["waived"][0]["finding"]["rule"], erc::unit_placement::UNPLACED_UNIT);
+
+    // Placing unit b makes the kept waiver stale (not_found) and keeps the unit placement rule clean.
     s.apply(PLACE_UNIT, &json!({"component":part,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     assert_eq!(call(&mut s, erc::REPORT)["status"], "stale");
     let rerun = call(&mut s, erc::RUN);
     let rule = rerun["erc_report"]["rules"].as_array().unwrap().iter().find(|r| r["rule"] == erc::UNIT_PLACEMENT.id).unwrap();
     assert_eq!(rule["total_findings"], 0);
+    assert_eq!(rerun["erc_report"]["stale_waivers"].as_array().unwrap().len(), 1);
+    assert_eq!(rerun["erc_report"]["stale_waivers"][0]["status"], "not_found");
+    assert_eq!(rerun["erc_report"]["stale_waivers"][0]["waiver"]["finding"]["key"], key);
 }

@@ -14,8 +14,9 @@
 //! hierarchical-interface conflicts ([`Project::check_pin_conflicts`]). The seventh compares part
 //! voltage ratings with declared net voltages ([`voltage_rating::check`]), the eighth compares
 //! the signed DC potentials of polarized capacitor terminals ([`capacitor_polarity`]), the ninth
-//! reports duplicate and unannotated reference designators ([`references::check`]), and the tenth
-//! checks multi-unit consistency ([`multi_unit::check`]).
+//! reports duplicate and unannotated reference designators ([`references::check`]), the tenth
+//! checks multi-unit consistency ([`multi_unit::check`]), and the eleventh checks unit placement
+//! ([`unit_placement::check`]).
 //! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
 //! `schematic.check_no_connects` ignores waivers and still reports them.
 
@@ -95,7 +96,7 @@ impl Rule {
             Kind::CapacitorPolarity => capacitor_polarity::evaluate(project, revision, screen),
             Kind::ReferenceDesignators => RuleResult::ReferenceDesignators(references::check(project, revision, screen, batch).await),
             Kind::MultiUnitConsistency => RuleResult::MultiUnitConsistency(multi_unit::check(project, revision, screen, batch).await),
-            Kind::UnitPlacement => RuleResult::UnitPlacement(unit_placement::check(project, revision, batch).await),
+            Kind::UnitPlacement => RuleResult::UnitPlacement(unit_placement::check(project, revision, screen, batch).await),
         }
     }
 }

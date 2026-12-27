@@ -5280,6 +5280,56 @@ fn named_erc_multi_unit_consistency_rows_publish_revision_scoped_handles() {
     assert_eq!(h.state().session.revision(), rev2);
 }
 
+/// Unit placement finding headers publish `dialog:no_connect_check:waive:KEY` (no `:show` or
+/// `:remove`), appearance rows publish revision-scoped `erc_report:report:REVISION:row:INDEX:show`
+/// (no `:remove`), and clicking Show navigates and frames the placed part cleanly.
+#[test]
+fn named_erc_unit_placement_rows_publish_waive_and_show_handles() {
+    use pcbcraft_engine::erc;
+
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    h.state_mut().run("project.new", &json!({}));
+    h.state_mut().run(
+        pcbcraft_engine::library::sources::LOAD,
+        &json!({"source":"up-auto-handles","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    );
+    let definition = h.state().session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let main = h.state().session.project().unwrap().sheet_target();
+    let rev = h.state().session.revision();
+    h.state_mut().place_catalog_symbol(&definition, json!({"sheet":main.id(),"x_nm":0,"y_nm":0,"expected_revision":rev}));
+    let sym_a = h.state().session.project().unwrap().symbols()[0].clone();
+    let part_id = sym_a.component_id();
+
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+
+    let rev0 = h.state().session.revision();
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Electrical:ERC");
+    finish_erc(&mut h);
+    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+
+    let waive_handle = format!("dialog:no_connect_check:waive:{}/{part_id}/b", erc::unit_placement::UNPLACED_UNIT);
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":waive_handle})).is_ok(), "missing or disabled {waive_handle}");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:report:"})).unwrap();
+    let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
+    assert!(!names.contains(&format!("erc_report:report:{rev0}:row:0:show").as_str()), "unit placement header has no show: {names:?}");
+    assert!(!names.contains(&format!("erc_report:report:{rev0}:row:0:remove").as_str()), "unit placement header has no remove: {names:?}");
+    assert!(names.contains(&format!("erc_report:report:{rev0}:row:1:show").as_str()), "missing show handle on appearance row: {names:?}");
+    assert!(!names.contains(&format!("erc_report:report:{rev0}:row:1:remove").as_str()), "appearance row has no remove: {names:?}");
+
+    click_handle(&mut h, &format!("erc_report:report:{rev0}:row:1:show"));
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(sym_a.id().as_str()));
+    assert_eq!(h.state().session.revision(), rev0);
+}
+
 /// Pour Inspector exposes its shared panel header (`panel:Pour Inspector:collapse`) and
 /// view-scoped named automation handles (row targets and close) that support live discovery, collapse (keeping the collapse/expand
 /// header target live while collapsed), expansion, row selection with canvas highlighting, and

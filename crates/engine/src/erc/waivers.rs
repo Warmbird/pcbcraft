@@ -91,6 +91,7 @@ pub enum Finding {
     CapacitorPolarity(super::capacitor_polarity::Finding),
     ReferenceDesignators(super::references::Finding),
     MultiUnitConsistency(super::multi_unit::Finding),
+    UnitPlacement(super::unit_placement::Finding),
 }
 
 impl From<super::undriven_input::Finding> for Finding {
