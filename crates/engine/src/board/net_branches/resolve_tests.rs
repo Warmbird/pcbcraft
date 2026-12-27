@@ -1718,7 +1718,7 @@ fn inactive_explicit_via_net_assignment_fails_closed_as_unresolved() {
     let isolated_via_id = view(&s).vias().iter().find(|v| v.at == isolated_at).unwrap().id;
 
     // Assign an inactive (non-existent) explicit NetAddress to both vias.
-    let inactive_addr = crate::nets::NetAddress { project: s.open_project().unwrap().id, scope: crate::nets::NetScope::Root, net: Uuid::new_v4() };
+    let inactive_addr = crate::nets::NetAddress { project: s.project().unwrap().id(), scope: s.project().unwrap().net_scope(), net: Uuid::new_v4() };
     {
         let project = s.open_project_mut().unwrap();
         let board_mut = std::sync::Arc::make_mut(&mut project.board);
