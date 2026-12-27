@@ -1728,7 +1728,7 @@ fn inactive_explicit_via_net_assignment_fails_closed_as_unresolved() {
         scope: s.project().unwrap().net_scope(),
         net: Uuid::from_u128(0xdead_beef_0001),
     };
-    let mut proj = (**s.project().unwrap()).clone();
+    let mut proj = s.project().unwrap().clone();
     let board_mut = Arc::make_mut(&mut proj.board);
     for v in &mut board_mut.vias {
         if v.id == touching_via_id || v.id == isolated_via_id {
