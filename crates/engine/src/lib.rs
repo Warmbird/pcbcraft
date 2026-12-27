@@ -5139,7 +5139,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_VIA_TYPES,
         title: "Set Via Types",
-        summary: "Preview or replace named via types. Supply via_types or import_profile, not both. Placed vias are unchanged.",
+        summary: "Preview or replace named via types. Supply via_types or import_profile, not both. Placed geometry stays unchanged; detach_in_use clears references to removed types.",
         params: &[
             BOARD,
             Param { required: false, name: "via_types", summary: "Complete replacement list with board copper IDs", kind: ParamKind::ViaTypes },
