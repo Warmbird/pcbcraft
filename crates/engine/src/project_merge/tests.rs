@@ -1343,7 +1343,7 @@ fn routing_via_policy_translates_renumbered_endpoints_without_blessing_stale_or_
     // Colliding new part wired in theirs: current policies stay valid after merge and reopen.
     let merged = merge(&base, &ours_unrelated, &theirs_connected, None).unwrap();
     assert!(merged.renumbered > 0 && merged.settled.is_empty());
-    let reopened = open(&merged.documents);
+    let mut reopened = open(&merged.documents);
     assert_eq!(save(&reopened), merged.documents);
     let report = reopened.execute(crate::design_rules::layers::INSPECT_VIAS, &query).unwrap();
     assert_eq!(report["requires_review"], false);
