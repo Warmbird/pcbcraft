@@ -441,6 +441,11 @@ impl Report {
         self.rules.iter().find_map(|run| run.result.voltage_rating())
     }
 
+    /// The multiple-net-names rule's report, which the schematic findings list navigates.
+    pub fn multiple_net_names(&self) -> Option<&multiple_net_names::Report> {
+        self.rules.iter().find_map(|run| run.result.multiple_net_names())
+    }
+
     /// The footprint rule's report, which lists missing or unresolved part footprints.
     pub fn footprint(&self) -> Option<&footprint::Report> {
         self.rules.iter().find_map(|run| run.result.footprint())
@@ -491,11 +496,6 @@ pub struct Progress {
     pub stage: &'static str,
     pub completed: usize,
     pub total: usize,
-
-    /// The multiple-net-names rule's report, which the schematic findings list navigates.
-    pub fn multiple_net_names(&self) -> Option<&multiple_net_names::Report> {
-        self.rules.iter().find_map(|run| run.result.multiple_net_names())
-    }
 }
 
 /// Resumable ERC evaluation over one immutable project and catalog snapshot.
