@@ -6158,7 +6158,15 @@ fn modify_menu_merges_selected_straight_run_in_one_undo_step() {
         h.run();
         let revision = h.state().session.revision();
         crate::ui_automation::click_handle(&mut h, "toolbar:Modify:menu");
-        crate::ui_automation::click_handle(&mut h, "toolbar:Modify:menu:Merge Tracks");
+        // Preparation repaints until publication finishes, so step until it parks on the pause.
+        crate::ui_automation::dispatch_input(&mut h, "ui.click", json!({"window":0,"target":{"handle":"toolbar:Modify:menu:Merge Tracks"}}));
+        for _ in 0..300 {
+            if h.state().views.active.board.tracks.publication_waits() {
+                break;
+            }
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(!h.state().automation.busy());
         assert!(h.state().views.active.board.tracks.publication_waits());
         assert_eq!(h.state().session.revision(), revision);

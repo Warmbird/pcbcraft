@@ -47,9 +47,10 @@ fn finish_native_grab(ctx: &egui::Context) {
 
 /// Keep ordinary title-bar clicks in the app so a double click can maximize/restore.
 /// As in the shared Craft title-bar helper, start the native move only after egui's
-/// drag threshold. The host uses separate foreground regions to stay usable above modals.
+/// drag threshold. The host uses separate foreground regions to stay usable above modals,
+/// yielding while a popup menu is open so menus that constrain upward remain clickable.
 pub(crate) fn drag_area(ui: &mut Ui, rect: Rect, region: &'static str) {
-    if !rect.is_positive() {
+    if !rect.is_positive() || egui::Popup::is_any_open(ui.ctx()) {
         return;
     }
     let native = ui.new_child(egui::UiBuilder::new().layer_id(interaction_layer()).max_rect(rect));
@@ -118,6 +119,9 @@ pub(crate) fn window_controls(ui: &mut Ui, t: Tokens, compact: bool) {
 pub fn resize_window_edges(ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     finish_native_grab(&ctx);
+    if egui::Popup::is_any_open(&ctx) {
+        return;
+    }
     ctx.move_to_top(interaction_layer());
     // The macOS viewport retains AppKit's resize frame around its full-size content.
     if cfg!(target_os = "macos") || is_maximized(ui) || ui.input(|input| input.viewport().fullscreen.unwrap_or(false)) {
