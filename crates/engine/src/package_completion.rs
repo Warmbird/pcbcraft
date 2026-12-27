@@ -385,7 +385,7 @@ fn pin_map(symbol: &SymbolPlacement, slot: usize) -> Option<Vec<(Terminal, Termi
                 *incoming.entry(partner).or_default() += 1;
             }
         }
-        let valid_partner = |pin: &crate::schematic::PinDefinition| -> Option<(&str, crate::schematic::DifferentialPolarity)> {
+        let valid_partner = |pin: &crate::schematic::PinDefinition| {
             let partner_id = pin.partner_terminal_id.as_deref()?;
             let role = pin.role?;
             if partner_id == pin.number
@@ -396,7 +396,7 @@ fn pin_map(symbol: &SymbolPlacement, slot: usize) -> Option<Vec<(Terminal, Termi
             }
             let partner = by_id.get(partner_id)?;
             (partner.partner_terminal_id.as_deref() == Some(pin.number.as_str()) && partner.role == Some(role.opposite()))
-                .then_some((partner_id, role))
+                .then_some((partner.number.as_str(), role))
         };
         for &(pin, candidate) in &pairs {
             let marked = pin.partner_terminal_id.is_some()
