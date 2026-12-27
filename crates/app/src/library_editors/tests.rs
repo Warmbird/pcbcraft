@@ -5202,12 +5202,8 @@ fn pin_properties_apply_refuses_renumbering_differential_pair_and_preserves_expo
     }
     let inspected = check.project().unwrap().inspect_net_registry().unwrap();
     let net_id = |target: &str| {
-        inspected["nets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(target)))
-            .unwrap()["id"]
+        inspected["nets"].as_array().unwrap().iter().find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(target))).unwrap()
+            ["id"]
             .as_str()
             .unwrap()
             .to_owned()

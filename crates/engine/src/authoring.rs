@@ -1126,16 +1126,12 @@ impl Item {
     /// Check whether a logical terminal carries differential-pair metadata or is referenced as a
     /// partner by any pin in active or inactive units.
     fn has_differential_link(&self, terminal: &str) -> bool {
-        self.objects
-            .values()
-            .chain(self.other_units.values().flat_map(BTreeMap::values))
-            .any(|p| match p {
-                Primitive::Pin { number, partner_terminal_id, role, .. } => {
-                    (number == terminal && (partner_terminal_id.is_some() || role.is_some()))
-                        || partner_terminal_id.as_deref() == Some(terminal)
-                }
-                _ => false,
-            })
+        self.objects.values().chain(self.other_units.values().flat_map(BTreeMap::values)).any(|p| match p {
+            Primitive::Pin { number, partner_terminal_id, role, .. } => {
+                (number == terminal && (partner_terminal_id.is_some() || role.is_some())) || partner_terminal_id.as_deref() == Some(terminal)
+            }
+            _ => false,
+        })
     }
 
     /// The native symbol format a polarity draft writes once no pin declares a polarity: the
