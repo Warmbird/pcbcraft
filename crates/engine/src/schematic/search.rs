@@ -1579,7 +1579,7 @@ mod tests {
             let r1 = &proj.symbols()[0];
             WireEndpoint::Terminal(r1.terminals()[r1.unit_definition().pin_index("1").unwrap()])
         };
-        let vin_port_id = session.project().unwrap().for_sheet(power_sheet).unwrap().labels()[0].id;
+        let vin_port_id = session.project().unwrap().for_sheet(power_sheet).unwrap().labels[0].id;
         let vin_sheet_pin = WireEndpoint::SheetPin(vin_port_id);
         let rev = session.revision();
         let params = json!({"sheet": root.id(), "from": r1_pin1.inspect(), "to": vin_sheet_pin.inspect(), "expected_revision": rev});
@@ -1626,10 +1626,10 @@ mod tests {
         };
         let pwr_label_id = session.project().unwrap().for_sheet(root).unwrap().net_labels()[0].object_id();
         let sig_label_id = session.project().unwrap().for_sheet(root).unwrap().net_labels()[1].object_id();
-        let power_block_id = format!("sheet-symbol-{}", session.project().unwrap().for_sheet(root).unwrap().subsheets()[0].id);
-        let aux_block_id = format!("sheet-symbol-{}", session.project().unwrap().for_sheet(root).unwrap().subsheets()[1].id);
+        let power_block_id = format!("sheet-symbol-{}", session.project().unwrap().for_sheet(root).unwrap().subsheets[0].id);
+        let aux_block_id = format!("sheet-symbol-{}", session.project().unwrap().for_sheet(root).unwrap().subsheets[1].id);
         let vin_port_obj = format!("label-{vin_port_id}");
-        let aux_port_obj = format!("label-{}", session.project().unwrap().for_sheet(aux_sheet).unwrap().labels()[0].id);
+        let aux_port_obj = format!("label-{}", session.project().unwrap().for_sheet(aux_sheet).unwrap().labels[0].id);
 
         // `net_class = "Power"` matches all four connected kinds: symbol, net_label, sheet_symbol, and port.
         let eq = session.execute(SEARCH, &json!({"query": r#"net_class = "Power""#, "mode": "query"})).unwrap();
@@ -1701,7 +1701,7 @@ mod tests {
         no_terminals.apply(crate::net_classes::CREATE, &json!({"name": "Analog", "rules": {}, "expected_revision": rev})).unwrap();
         let analog_class = no_terminals.project().unwrap().net_classes().definitions[0].id;
         let iso_label_id = no_terminals.project().unwrap().for_sheet(top).unwrap().net_labels()[0].id;
-        let iso_port_id = no_terminals.project().unwrap().for_sheet(analog_sheet).unwrap().labels()[0].id;
+        let iso_port_id = no_terminals.project().unwrap().for_sheet(analog_sheet).unwrap().labels[0].id;
         for (sheet, endpoint) in [(top, WireEndpoint::NetLabel(iso_label_id)), (analog_sheet, WireEndpoint::Label(iso_port_id))] {
             let target = no_terminals.project().unwrap().net_class_target_for_endpoint(sheet, endpoint).unwrap().unwrap();
             let rev = no_terminals.revision();

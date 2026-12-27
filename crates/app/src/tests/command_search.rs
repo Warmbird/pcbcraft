@@ -593,6 +593,8 @@ fn command_search_refuses_unknown_archive_options_before_saving() {
 /// commands run without an explicit `view` parameter.
 #[test]
 fn command_search_runs_string_view_reveal_commands_with_focused_view() {
+    use crate::editor_view::DocumentTarget;
+
     let mut h = harness();
     resistor_at_origin(&mut h);
     let root = h.state().session.project().unwrap().sheet_target();
@@ -619,7 +621,7 @@ fn command_search_runs_string_view_reveal_commands_with_focused_view() {
         let project = h.state().session.project().unwrap();
         let proj = project.for_sheet(power).unwrap();
         let symbol = &proj.symbols()[0];
-        let uuid = project.object_uuid(pcbcraft_engine::identity::Kind::Symbol, symbol.ordinal).unwrap();
+        let uuid = proj.inspect_schematic()["symbols"][0]["uuid"].as_str().unwrap().to_owned();
         let note = proj.texts()[0].object_id();
         (symbol.id(), uuid, note)
     };
