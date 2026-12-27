@@ -1325,7 +1325,6 @@ fn routing_via_policy_translates_renumbered_endpoints_without_blessing_stale_or_
     let project = session.project().unwrap().id();
     let board = session.project().unwrap().board_target().unwrap().board;
     let copper = session.project().unwrap().boards().next().unwrap().setup().unwrap().copper_stack().next().unwrap().layer;
-    let class = session.project().unwrap().net_classes().definitions[0].id;
     let first = session.project().unwrap().symbols()[0].id();
     let net = saved_net(&session);
     let net_id: uuid::Uuid = serde_json::from_value(net.clone()).unwrap();
@@ -1435,9 +1434,6 @@ fn routing_via_policy_translates_renumbered_endpoints_without_blessing_stale_or_
         rename(session, &extra_b, "R62");
         connect(session, &extra_a, "2", &extra_b, "1");
         update_board(session);
-        let registry = session.project().unwrap().inspect_net_registry().unwrap();
-        let anchor = registry["nets"].as_array().unwrap().iter().find(|entry| entry["id"].is_null()).unwrap()["anchor"].clone();
-        apply(session, crate::nets::SET_CLASSES, json!({"target":{"kind":"derived","anchor":anchor},"classes":[class]}));
         let registry = session.project().unwrap().inspect_net_registry().unwrap();
         other_net = registry["nets"].as_array().unwrap().iter().map(|entry| &entry["id"]).find(|id| id.is_string() && **id != net).unwrap().clone();
         set_vias(session, "net", &other_net, json!({"vias":["through","blind"]}));
