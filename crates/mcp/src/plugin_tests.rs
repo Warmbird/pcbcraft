@@ -299,7 +299,7 @@ fn batched_run_honors_cancellation_behind_a_full_queue_and_fails_closed_on_overf
             "command":"plugin.run", "params":{"path":dir,"approval":approval,"entry":"rename-and-place"}
         }
     }}, {"jsonrpc":"2.0","id":18,"method":"ping"}]);
-    let cancel = r#"{"method":"notifications\/cancelled","params":{"requestId":17}}"#;
+    let cancel = r#"{"jsonrpc":"2.0","method":"notifications\/cancelled","params":{"requestId":17}}"#;
     let mixed = format!(r#"[{cancel},{{"id":19,"method":"ping"}}]"#);
     for (timed, notification) in [(false, cancel), (true, cancel), (false, mixed.as_str()), (true, mixed.as_str()), (false, "{}")] {
         let overload = notification == "{}";
@@ -353,7 +353,7 @@ fn pending_cancellation_overflow_prevents_the_last_queued_edit() {
     busy["params"]["_meta"] = json!({"progressToken":"busy"});
     let mut queued: Vec<_> = (101..357).map(|id| json!({"id":id,"method":"ping"})).collect();
     queued.push(edit.clone());
-    let cancels: Vec<_> = (101..=357).map(|id| json!({"method":"notifications/cancelled","params":{"requestId":id}})).collect();
+    let cancels: Vec<_> = (101..=357).map(|id| json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}})).collect();
     for (timed, threaded) in [(false, false), (true, false), (false, true), (true, true)] {
         let temp = TempDir::new("pending");
         let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit)));
@@ -368,7 +368,7 @@ fn pending_cancellation_overflow_prevents_the_last_queued_edit() {
             let frames = vec![
                 format!("{}\n", json!(queued)).into_bytes(),
                 format!("{}\n", json!(cancels)).into_bytes(),
-                b"{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":17}}\n".to_vec(),
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":17}}\n".to_vec(),
             ];
             let writer = CancelOnProgress { input: Some(tx), output: SharedVecWriter(Arc::clone(&bytes)), frames, overload: false };
             server.serve_cancellable_with_progress(BufReader::new(input), writer).unwrap();

@@ -46,11 +46,7 @@ impl Requests {
                 let flag = Arc::new(AtomicBool::new(false));
                 self.0.push((id.clone(), Arc::downgrade(&flag)));
                 flags.push((id.clone(), flag));
-            } else if msg["jsonrpc"] == "2.0"
-                && msg["method"] == "notifications/cancelled"
-                && msg.get("id").is_none()
-                && let Some(id) = params.get("requestId")
-            {
+            } else if let Some(id) = super::cancellation_request_id(msg) {
                 for (request, flag) in &self.0 {
                     if request == id
                         && let Some(flag) = flag.upgrade()

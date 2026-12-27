@@ -926,3 +926,335 @@ fn batch_timing_is_byte_identical_records_phases_and_steps_and_parses_legacy_rec
     assert_eq!(legacy.total_calls, 1);
     assert_eq!(legacy.details.batch_begin_ns, 0);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::io::Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// On the progress transport, a timed standalone `engine.execute_batch` attaches its per-step
+/// timings to its own record and drains them so a following JSON-RPC array `ping` inherits none.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn progress_transport_records_standalone_batch_steps_without_leaking_to_next_array() {
+    use std::io::{BufReader, Cursor};
+
+    let mut init = pcbcraft_engine::Session::default();
+    init.apply("project.new", &json!({"name": "Progress Steps"})).unwrap();
+    let project = init.snapshot().unwrap();
+
+    let (sink, captured) = crate::TimingSink::memory();
+    let mut s = Server::new(Box::new(crate::Headless::with_project(project))).with_timing(sink);
+    let batch = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": EXECUTE_BATCH,
+            "arguments": {
+                "steps": [
+                    {"command": "project.rename", "args": {"name": "Renamed"}},
+                    {"command": PLACE_SYMBOL, "args": {"definition": "resistor", "x_nm": 0, "y_nm": 0}}
+                ]
+            }
+        }
+    });
+    let ping_array = json!([{"jsonrpc": "2.0", "id": 2, "method": "ping"}]);
+    let input = format!("{batch}\n{ping_array}\n");
+    let out = SharedBuf::default();
+    s.serve_cancellable_with_progress(BufReader::new(Cursor::new(input)), out.clone()).unwrap();
+
+    let bytes = out.0.lock().unwrap().clone();
+    let replies: Vec<Value> = serde_json::Deserializer::from_slice(&bytes).into_iter::<Value>().map(Result::unwrap).collect();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(body(&replies[0]["result"])["committed"], true, "{}", replies[0]);
+    assert_eq!(replies[1][0]["id"], 2, "{}", replies[1]);
+
+    let records = captured.lock().unwrap().clone();
+    assert_eq!(records.len(), 2, "{records:?}");
+    let batch_rec = &records[0];
+    assert_eq!(batch_rec.tool.as_deref(), Some(EXECUTE_BATCH));
+    assert!(batch_rec.ok);
+    assert_eq!(batch_rec.clamped_ns, 0, "phases overlapped: {batch_rec:?}");
+    assert!(batch_rec.phases.sum() <= batch_rec.total_ns, "{batch_rec:?}");
+    assert!(batch_rec.details.parse_ns > 0, "{batch_rec:?}");
+    assert!(batch_rec.details.batch_begin_ns > 0, "{batch_rec:?}");
+    assert!(batch_rec.details.batch_commit_ns > 0, "{batch_rec:?}");
+    assert_eq!(batch_rec.steps.len(), 2, "{batch_rec:?}");
+    assert_eq!(batch_rec.details.batch_steps_ns, batch_rec.steps.iter().map(|step| step.ns).sum::<u64>(), "{batch_rec:?}");
+    assert_eq!((batch_rec.steps[0].index, batch_rec.steps[0].command.as_str(), batch_rec.steps[0].ok), (0, "project.rename", true));
+    assert_eq!((batch_rec.steps[1].index, batch_rec.steps[1].command.as_str(), batch_rec.steps[1].ok), (1, PLACE_SYMBOL, true));
+
+    let ping_rec = &records[1];
+    assert_eq!(ping_rec.method, "ping");
+    assert!(ping_rec.ok);
+    assert_eq!(ping_rec.clamped_ns, 0, "phases overlapped: {ping_rec:?}");
+    assert!(ping_rec.phases.sum() <= ping_rec.total_ns, "{ping_rec:?}");
+    assert!(ping_rec.steps.is_empty(), "batch steps leaked onto subsequent array ping: {ping_rec:?}");
+}
+
+/// On both the progress transport and in-band dispatch (timed and untimed), `jsonrpc: "1.0"`
+/// cancellation notices neither abort an active batch nor seed a later cancellation, while valid
+/// `jsonrpc: "2.0"` notices still cancel.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn progress_transport_ignores_non_jsonrpc_2_0_cancellations_and_honors_2_0() {
+    use std::{
+        io::{BufReader, Cursor, Read},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+
+    struct SyncBatchBackend {
+        inner: crate::Headless,
+        started: Option<mpsc::Sender<()>>,
+        read_done: Option<mpsc::Receiver<()>>,
+    }
+
+    impl Backend for SyncBatchBackend {
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+            self.inner.call(method, params)
+        }
+        fn supports_execute_batch(&self) -> bool {
+            true
+        }
+        fn execute_batch(&mut self, params: Value, flag: Arc<AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
+            if let Some(started) = self.started.take() {
+                started.send(()).unwrap();
+            }
+            if let Some(read_done) = self.read_done.take() {
+                read_done.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(!flag.load(Ordering::Acquire), "jsonrpc 1.0 cancellation must not set active flag");
+            }
+            self.inner.execute_batch(params, flag)
+        }
+    }
+
+    struct SequencedTail {
+        wait_start: mpsc::Receiver<()>,
+        done: Option<mpsc::Sender<()>>,
+        body: Cursor<Vec<u8>>,
+    }
+
+    impl Read for SequencedTail {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.body.position() == 0 {
+                self.wait_start.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            let n = self.body.read(buf)?;
+            if n == 0
+                && let Some(done) = self.done.take()
+            {
+                let _ = done.send(());
+            }
+            Ok(n)
+        }
+    }
+
+    struct WaitingBackend(mpsc::Sender<()>);
+    impl Backend for WaitingBackend {
+        fn describe(&self) -> String {
+            "waiting batch".into()
+        }
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, Failure> {
+            Err(Failure::new(ErrorCode::Unavailable, "only batch requests are supported"))
+        }
+        fn supports_execute_batch(&self) -> bool {
+            true
+        }
+        fn execute_batch(&mut self, _: Value, flag: Arc<AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
+            self.0.send(()).unwrap();
+            let start = std::time::Instant::now();
+            while !flag.load(Ordering::Acquire) {
+                assert!(start.elapsed() < Duration::from_secs(5), "reader blocked during dispatch");
+                std::thread::yield_now();
+            }
+            Err(Failure::new(ErrorCode::Cancelled, "cancelled"))
+        }
+    }
+
+    struct AfterStart(mpsc::Receiver<()>, Cursor<Vec<u8>>);
+    impl Read for AfterStart {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.1.position() == 0 {
+                self.0.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            self.1.read(buf)
+        }
+    }
+
+    let mut init = pcbcraft_engine::Session::default();
+    init.apply("project.new", &json!({"name": "Original"})).unwrap();
+    let project = init.snapshot().unwrap();
+
+    for timed in [false, true] {
+        // 1. Progress transport: 1.0 notices neither cancel active b1 nor seed b3 or a later b1.
+        let (start_tx, start_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut s = Server::new(Box::new(SyncBatchBackend {
+            inner: crate::Headless::with_project(Arc::clone(&project)),
+            started: Some(start_tx),
+            read_done: Some(done_rx),
+        }));
+        if timed {
+            s = s.with_timing(crate::TimingSink::memory().0);
+        }
+        let b1 = json!({
+            "jsonrpc": "2.0",
+            "id": "b1",
+            "method": "tools/call",
+            "params": {"name": EXECUTE_BATCH, "arguments": {"steps": [{"command": "project.rename", "args": {"name": "Committed1"}}]}}
+        });
+        let bad_active = json!({"jsonrpc": "1.0", "method": "notifications/cancelled", "params": {"requestId": "b1"}});
+        let bad_future = json!({"jsonrpc": "1.0", "method": "notifications/cancelled", "params": {"requestId": "b3"}});
+        let b3 = json!({
+            "jsonrpc": "2.0",
+            "id": "b3",
+            "method": "tools/call",
+            "params": {"name": EXECUTE_BATCH, "arguments": {"steps": [{"command": "project.rename", "args": {"name": "Committed3"}}]}}
+        });
+        let b1_again = json!({
+            "jsonrpc": "2.0",
+            "id": "b1",
+            "method": "tools/call",
+            "params": {"name": EXECUTE_BATCH, "arguments": {"steps": [{"command": "project.rename", "args": {"name": "CommittedReused"}}]}}
+        });
+        let inspect = json!({"jsonrpc": "2.0", "id": "i1", "method": "tools/call", "params": {"name": "inspect_project", "arguments": {}}});
+        let tail = format!("{bad_active}\n{bad_future}\n{b3}\n{b1_again}\n{inspect}\n");
+        let tail_reader = SequencedTail { wait_start: start_rx, done: Some(done_tx), body: Cursor::new(tail.into_bytes()) };
+        let input = Cursor::new(format!("{b1}\n")).chain(tail_reader);
+        let out = SharedBuf::default();
+        s.serve_cancellable_with_progress(BufReader::new(input), out.clone()).unwrap();
+        let bytes = out.0.lock().unwrap().clone();
+        let replies: Vec<Value> = serde_json::Deserializer::from_slice(&bytes).into_iter::<Value>().map(Result::unwrap).collect();
+        assert_eq!(replies.len(), 4, "timed={timed} {replies:?}");
+        for idx in 0..3 {
+            assert_ne!(replies[idx]["result"]["isError"], true, "timed={timed} reply[{idx}]={}", replies[idx]);
+            assert_eq!(body(&replies[idx]["result"])["committed"], true, "timed={timed} reply[{idx}]={}", replies[idx]);
+        }
+        assert_eq!(body(&replies[3]["result"])["project"]["name"], "CommittedReused", "timed={timed} {}", replies[3]);
+
+        // 2. In-band notifications: 1.0 does not seed a later batch; 2.0 does cancel.
+        let mut inband = Server::new(Box::new(crate::Headless::with_project(Arc::clone(&project))));
+        if timed {
+            inband = inband.with_timing(crate::TimingSink::memory().0);
+        }
+        let inband_bad = json!({"jsonrpc": "1.0", "method": "notifications/cancelled", "params": {"requestId": "later-ok"}});
+        assert!(inband.handle_line(&inband_bad.to_string()).is_none());
+        let ok_req = json!({
+            "jsonrpc": "2.0",
+            "id": "later-ok",
+            "method": "tools/call",
+            "params": {"name": EXECUTE_BATCH, "arguments": {"steps": [{"command": "project.rename", "args": {"name": "InBandOk"}}]}}
+        });
+        let ok_reply: Value = serde_json::from_str(&inband.handle_line(&ok_req.to_string()).unwrap()).unwrap();
+        assert_ne!(ok_reply["result"]["isError"], true, "timed={timed} {ok_reply}");
+        assert_eq!(body(&ok_reply["result"])["committed"], true, "timed={timed} {ok_reply}");
+
+        let inband_good = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "later-cancel"}});
+        assert!(inband.handle_line(&inband_good.to_string()).is_none());
+        let cancel_req = json!({
+            "jsonrpc": "2.0",
+            "id": "later-cancel",
+            "method": "tools/call",
+            "params": {"name": EXECUTE_BATCH, "arguments": {"steps": [{"command": "project.rename", "args": {"name": "Never"}}]}}
+        });
+        let cancel_reply: Value = serde_json::from_str(&inband.handle_line(&cancel_req.to_string()).unwrap()).unwrap();
+        assert_eq!(cancel_reply["result"]["isError"], true, "timed={timed} {cancel_reply}");
+        assert_eq!(cancel_reply["result"]["structuredContent"]["error"]["code"], "cancelled", "timed={timed} {cancel_reply}");
+
+        // 3. Progress transport: valid 2.0 notice still cancels an active batch mid-run.
+        let (send, recv) = mpsc::channel();
+        let mut active = Server::new(Box::new(WaitingBackend(send)));
+        if timed {
+            active = active.with_timing(crate::TimingSink::memory().0);
+        }
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": "b4",
+            "method": "tools/call",
+            "params": {"name": EXECUTE_BATCH, "arguments": {"steps": [{"command": INSPECT_SHEET}]}}
+        });
+        let good_cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "b4"}});
+        let input = Cursor::new(format!("{req}\n")).chain(AfterStart(recv, Cursor::new(format!("{good_cancel}\n").into_bytes())));
+        let out = SharedBuf::default();
+        active.serve_cancellable_with_progress(BufReader::new(input), out.clone()).unwrap();
+        let bytes = out.0.lock().unwrap().clone();
+        let replies: Vec<Value> = serde_json::Deserializer::from_slice(&bytes).into_iter::<Value>().map(Result::unwrap).collect();
+        assert_eq!(replies.len(), 1, "timed={timed} {replies:?}");
+        assert_eq!(replies[0]["result"]["structuredContent"]["error"]["code"], "cancelled", "timed={timed} {}", replies[0]);
+    }
+}
+
+/// Pipelined standalone and array frames queued behind a slow batch on the progress transport
+/// record queue wait before decoding and measure request parsing separately without phase overlap.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn progress_transport_pipelined_frame_timing_separates_queue_wait_and_parse() {
+    use std::{
+        io::{BufReader, Cursor},
+        sync::Arc,
+        time::Duration,
+    };
+
+    struct SlowBatchBackend;
+    impl Backend for SlowBatchBackend {
+        fn describe(&self) -> String {
+            "slow batch".into()
+        }
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, Failure> {
+            Ok(json!({}))
+        }
+        fn supports_execute_batch(&self) -> bool {
+            true
+        }
+        fn execute_batch(&mut self, _: Value, _: Arc<std::sync::atomic::AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
+            std::thread::sleep(Duration::from_millis(35));
+            Ok((json!({"revision": 1, "committed": false, "steps": []}), Vec::new()))
+        }
+    }
+
+    let (sink, captured) = crate::TimingSink::memory();
+    let mut s = Server::new(Box::new(SlowBatchBackend)).with_timing(sink);
+    let pad = "x".repeat(512);
+    let req1 = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": EXECUTE_BATCH, "arguments": {"steps": [{"command": INSPECT_SHEET}]}}
+    });
+    let req2 = json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {"pad": pad}});
+    let req3 = json!([{"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {"pad": pad}}]);
+    let input = format!("{req1}\n{req2}\n{req3}\n");
+    let out = SharedBuf::default();
+    s.serve_cancellable_with_progress(BufReader::new(Cursor::new(input)), out).unwrap();
+
+    let records = captured.lock().unwrap().clone();
+    assert_eq!(records.len(), 3, "{records:?}");
+    for (idx, ping) in [(1, &records[1]), (2, &records[2])] {
+        assert_eq!(ping.method, "ping", "record[{idx}]={ping:?}");
+        assert_eq!(ping.clamped_ns, 0, "phases overlapped on record[{idx}]: {ping:?}");
+        assert!(ping.phases.sum() <= ping.total_ns, "record[{idx}]={ping:?}");
+        assert!(ping.details.stdio_queue_wait_ns >= 15_000_000, "expected queue wait on record[{idx}]: {ping:?}");
+        assert!(ping.details.stdio_read_ns < ping.details.stdio_queue_wait_ns, "queue wait leaked into stdio_read_ns on record[{idx}]: {ping:?}");
+        assert!(ping.details.parse_ns > 0, "missing parse_ns on record[{idx}]: {ping:?}");
+        assert!(ping.details.parse_ns < ping.details.stdio_queue_wait_ns, "parse_ns conflated with queue wait on record[{idx}]: {ping:?}");
+        assert!(ping.total_ns >= ping.details.stdio_queue_wait_ns, "end-to-end total lost arrival time on record[{idx}]: {ping:?}");
+    }
+}
