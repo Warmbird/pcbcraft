@@ -30,7 +30,7 @@ fn mark(s: &mut crate::authoring::Session, enabled: bool) -> Result<(), Box<dyn 
 
 /// Build placements, labels and setup through production commands. The source supplies a
 /// synthetic footprint with only pad 1 marked; the two lands never overlap across placements.
-pub(super) fn fixture(second_name: &str, metal_base: bool) -> Result<Session, Box<dyn std::error::Error>> {
+pub(in crate::board::drc) fn fixture(second_name: &str, metal_base: bool) -> Result<Session, Box<dyn std::error::Error>> {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true}))?;
     let mut editor = editor()?;
@@ -172,6 +172,7 @@ fn core_contact_short_survives_report_cap() -> Result<(), Box<dyn std::error::Er
     let mut listed = Findings::default();
     for _ in 0..=MAX_LISTED {
         listed.push(Violation {
+            origin: crate::board::drc::Origin::Standard,
             kind: Kind::Clearance,
             message: "Clearance".into(),
             at: core_short.at,

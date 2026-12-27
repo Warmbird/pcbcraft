@@ -2,7 +2,7 @@
 use super::{Contacts, ShortNet, Violation, digest::Stream};
 use crate::{
     board::{
-        drc::{Findings, Kind},
+        drc::{Findings, Kind, Origin},
         local_nets::LocalNets,
         update::{Baseline, NetState, TerminalKey},
         view::BoardView,
@@ -93,6 +93,7 @@ impl Preparation {
         let nets = contacts.terminals.len();
         let items = contacts.items.len();
         let finding = contacts.at.filter(|_| nets >= 2).map(|at| Violation {
+            origin: Origin::Standard,
             kind: Kind::CoreShort,
             at,
             message: String::new(),

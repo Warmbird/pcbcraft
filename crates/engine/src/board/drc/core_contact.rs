@@ -225,4 +225,4 @@ impl BoardView<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
