@@ -1136,3 +1136,87 @@ fn detached_find_previews_keep_modal_focus_until_activation() {
     assert_eq!(h.state().session.inspect(), history);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
 }
+
+/// Pressing Ctrl+F on Home with an auxiliary active pane never opens a broken auxiliary-sourced
+/// modal that immediately fails with a false "project or pane changed" status message: when only
+/// an auxiliary pane exists it cleanly declines to open Find; when a non-auxiliary project pane
+/// sits beside it on the main host, Find targets that non-auxiliary pane and jumps cleanly.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ctrl_f_on_home_with_auxiliary_active_view_never_reports_stale_pane() {
+    use pcbcraft_chrome::workspace::Placement;
+
+    let (app, sheets, expected_10k) = twelve_10k_across_three_sheets();
+    let before = app.session.snapshot().unwrap();
+    let before_bytes = encode_documents(before.clone()).unwrap();
+    let revision = app.session.revision();
+    let history = app.session.inspect();
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let ctx = h.ctx.clone();
+    h.run();
+
+    // 1. Single pane switched to Parts Library (Placement::Here), then Home -> Ctrl+F declines cleanly.
+    h.state_mut().open_library_workspace(&ctx);
+    h.run();
+    assert!(h.state().views.active.auxiliary());
+    h.state_mut().show_home();
+    h.run();
+    assert!(h.state().home);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "Find must not open without a non-auxiliary pane");
+    assert!(h.state().home, "Home must remain visible");
+    assert!(h.state().message.is_none(), "must not emit false stale-pane status: {:?}", h.state().message);
+
+    // 2. Single pane switched to 3D Render (Placement::Here), then Home -> Ctrl+F declines cleanly.
+    h.state_mut().place_render(&ctx, Placement::Here).unwrap();
+    h.run();
+    assert!(h.state().views.active.render.is_some());
+    assert!(h.state().views.active.auxiliary());
+    h.state_mut().show_home();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().home);
+    assert!(h.state().message.is_none(), "must not emit false stale-pane status: {:?}", h.state().message);
+
+    // 3. Main host split with Schematic + 3D Render (Placement::Beside) where the auxiliary 3D
+    //    Render pane is active, then Home -> Ctrl+F targets the non-auxiliary schematic pane.
+    h.state_mut().enter_workspace(&ctx, "schematic", Placement::Here).unwrap();
+    h.run();
+    assert!(!h.state().views.active.auxiliary());
+    let schematic_pane = h.state().views.active.id();
+    h.state_mut().place_render(&ctx, Placement::Beside).unwrap();
+    h.run();
+    let render_pane = h.state().views.active.id();
+    assert_ne!(render_pane, schematic_pane);
+    assert!(h.state().views.active.auxiliary());
+
+    h.state_mut().show_home();
+    h.run();
+    assert!(h.state().home);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::SchematicSearch(_)), "Find must open using the non-auxiliary peer");
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert!(h.state().home, "opening Find keeps Home until navigation");
+
+    h.event(egui::Event::Text(r#"value = "10k" and sheet = "Signals""#.into()));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert!(!h.state().home, "successful jump from Home must leave Home");
+    assert!(!h.state().views.active.auxiliary());
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(sheets[2])));
+    assert_eq!(h.state().views.active.schematic.selection.symbols, BTreeSet::from([expected_10k[8].id.clone()]));
+    assert!(h.state().views.view(render_pane).is_some_and(|view| view.render.is_some()), "auxiliary peer pane stays intact");
+
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), history);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
+}

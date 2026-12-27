@@ -584,6 +584,15 @@ fn insert_connectivity_nets(connectivity: &Connectivity, net_index: usize, nets:
     }
 }
 
+/// Insert every active net class name bound to `net_id` into `out`.
+fn insert_net_classes(net_id: Option<&Uuid>, net_class_names_by_net: &BTreeMap<Uuid, Vec<&str>>, out: &mut BTreeSet<String>) {
+    if let Some(names) = net_id.and_then(|id| net_class_names_by_net.get(id)) {
+        for &name in names {
+            out.insert(name.to_owned());
+        }
+    }
+}
+
 /// Count compact JSON bytes, including string escaping, without allocating an encoded buffer.
 fn json_bytes(value: &impl Serialize) -> usize {
     struct Counter(usize);
@@ -677,14 +686,14 @@ impl Project {
         let components: BTreeMap<_, _> = rows.iter().map(|row| (row.component.as_str(), row)).collect();
         let part_group_names: BTreeMap<Uuid, &str> = self.part_groups().groups.iter().map(|group| (group.id, group.name.as_str())).collect();
         let class_names: BTreeMap<Uuid, &str> = self.net_classes().definitions.iter().map(|def| (def.id, def.name.as_str())).collect();
-        let classified_terminals = if class_names.is_empty() { BTreeMap::new() } else { self.classified_terminals().unwrap_or_default() };
-        let net_class_names_by_net: BTreeMap<Uuid, Vec<&str>> = if classified_terminals.is_empty() {
+        let classified = if class_names.is_empty() { Default::default() } else { self.classified_anchors().unwrap_or_default() };
+        let net_class_names_by_net: BTreeMap<Uuid, Vec<&str>> = if classified.is_empty() {
             BTreeMap::new()
         } else {
             self.net_registry
                 .records
                 .iter()
-                .filter(|record| !record.class_bindings.is_empty())
+                .filter(|record| matches!(record.state, crate::nets::State::Active {}) && !record.class_bindings.is_empty())
                 .map(|record| {
                     let names = record.class_bindings.iter().filter_map(|binding| class_names.get(&binding.class).copied()).collect();
                     (record.id, names)
@@ -790,13 +799,7 @@ impl Project {
                     }
                 }
                 for pin in symbol.unit_definition().pins() {
-                    if let Some(net_id) = classified_terminals.get(&(symbol.component, pin.number.clone()))
-                        && let Some(names) = net_class_names_by_net.get(net_id)
-                    {
-                        for &name in names {
-                            net_classes.insert(name.to_owned());
-                        }
-                    }
+                    insert_net_classes(classified.terminals.get(&(symbol.component, pin.number.clone())), &net_class_names_by_net, &mut net_classes);
                 }
 
                 let label = if display_val.is_empty() { display_ref.clone() } else { format!("{display_ref} · {display_val}") };
@@ -836,6 +839,8 @@ impl Project {
                 if let Some(net_index) = connectivity.overview_net_index(WireEndpoint::NetLabel(label.id)) {
                     insert_connectivity_nets(connectivity, net_index, &mut nets);
                 }
+                let mut net_classes = BTreeSet::new();
+                insert_net_classes(classified.labels.get(&label.id), &net_class_names_by_net, &mut net_classes);
                 let mut numbers = BTreeMap::new();
                 numbers.insert("x_nm", label.at.x_nm);
                 numbers.insert("y_nm", label.at.y_nm);
@@ -858,7 +863,7 @@ impl Project {
                     part_groups: Vec::new(),
                     authored_net_names: vec![("net_label", "Net label", label.name.clone())],
                     nets,
-                    net_classes: BTreeSet::new(),
+                    net_classes,
                     direct_text: None,
                     numbers,
                 });
@@ -870,6 +875,8 @@ impl Project {
                 if let Some(net_index) = connectivity.overview_net_index(WireEndpoint::Label(port.id)) {
                     insert_connectivity_nets(connectivity, net_index, &mut nets);
                 }
+                let mut net_classes = BTreeSet::new();
+                insert_net_classes(classified.ports.get(&port.id), &net_class_names_by_net, &mut net_classes);
                 let mut numbers = BTreeMap::new();
                 numbers.insert("x_nm", port.at.x_nm);
                 numbers.insert("y_nm", port.at.y_nm);
@@ -891,7 +898,7 @@ impl Project {
                     part_groups: Vec::new(),
                     authored_net_names: vec![("port", "Hierarchical label", port.name.clone())],
                     nets,
-                    net_classes: BTreeSet::new(),
+                    net_classes,
                     direct_text: None,
                     numbers,
                 });
@@ -902,12 +909,14 @@ impl Project {
                 let child_name = projected.child_name(block);
                 let mut authored_net_names = Vec::new();
                 let mut nets = BTreeSet::new();
+                let mut net_classes = BTreeSet::new();
                 for pin in projected.sheet_pins(block) {
                     authored_net_names.push(("sheet_pin", "Sheet pin", pin.label.name.clone()));
                     nets.insert(pin.label.name.clone());
                     if let Some(net_index) = connectivity.overview_net_index(WireEndpoint::SheetPin(pin.label.id)) {
                         insert_connectivity_nets(connectivity, net_index, &mut nets);
                     }
+                    insert_net_classes(classified.ports.get(&pin.label.id), &net_class_names_by_net, &mut net_classes);
                 }
                 let mut numbers = BTreeMap::new();
                 numbers.insert("x_nm", block.at.x_nm);
@@ -930,7 +939,7 @@ impl Project {
                     part_groups: Vec::new(),
                     authored_net_names,
                     nets,
-                    net_classes: BTreeSet::new(),
+                    net_classes,
                     direct_text: Some(("sheet_symbol", "Subsheet", child_name)),
                     numbers,
                 });
@@ -1529,5 +1538,198 @@ mod tests {
         assert_eq!(symbol_ids(&eq_after), vec![symbols[1].clone(), symbols[2].clone()]);
         let ne_after = session.execute(SEARCH, &json!({"query": r#"kind = "symbol" and net != "Unconnected""#, "mode": "query"})).unwrap();
         assert_eq!(symbol_ids(&ne_after), vec![symbols[0].clone()]);
+    }
+
+    /// `net_class` structured queries match classified symbols, net labels, hierarchical ports,
+    /// and parent sheet symbols (and exclude them from `net_class != "..."` and `net_class = ""`),
+    /// including projects whose only classified nets are standalone label-only or port-only nets.
+    #[test]
+    fn net_class_query_matches_symbols_labels_ports_and_sheet_symbols() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let root = session.project().unwrap().sheet_target();
+
+        // Create two child sheets so the root sheet has one classified and one unclassified sheet symbol.
+        let rev = session.revision();
+        let params = json!({"sheet": root.id(), "name": "PowerStage", "x_nm": 40_640_000, "y_nm": 0, "expected_revision": rev});
+        session.apply(hierarchy::CREATE_CHILD, &params).unwrap();
+        let rev = session.revision();
+        let params = json!({"sheet": root.id(), "name": "AuxStage", "x_nm": 40_640_000, "y_nm": 30_480_000, "expected_revision": rev});
+        session.apply(hierarchy::CREATE_CHILD, &params).unwrap();
+        let power_sheet = session.project().unwrap().sheets().find(|s| s.name == "PowerStage").unwrap().target;
+        let aux_sheet = session.project().unwrap().sheets().find(|s| s.name == "AuxStage").unwrap().target;
+
+        // Place hierarchical ports on PowerStage (classified) and AuxStage (unclassified).
+        let rev = session.revision();
+        let params = json!({"sheet": power_sheet.id(), "name": "VIN", "direction": "input", "x_nm": 0, "y_nm": 0, "expected_revision": rev});
+        session.apply(hierarchy::ADD_LABEL, &params).unwrap();
+        let rev = session.revision();
+        let params = json!({"sheet": aux_sheet.id(), "name": "AUX_SIG", "direction": "input", "x_nm": 0, "y_nm": 0, "expected_revision": rev});
+        session.apply(hierarchy::ADD_LABEL, &params).unwrap();
+
+        // Place two resistors on root: R1 connects to the PowerStage VIN sheet pin and a local net label;
+        // R2 stays unclassified alongside an unclassified net label.
+        for y_nm in [0, 30_480_000] {
+            let rev = session.revision();
+            session.apply(PLACE_RESISTOR, &json!({"sheet": root.id(), "x_nm": 0, "y_nm": y_nm, "expected_revision": rev})).unwrap();
+        }
+        let root_symbols: Vec<_> = session.project().unwrap().for_sheet(root).unwrap().symbols().iter().map(|s| s.id()).collect();
+        let r1_pin1 = {
+            let proj = session.project().unwrap().for_sheet(root).unwrap();
+            let r1 = &proj.symbols()[0];
+            WireEndpoint::Terminal(r1.terminals()[r1.unit_definition().pin_index("1").unwrap()])
+        };
+        let vin_port_id = session.project().unwrap().for_sheet(power_sheet).unwrap().labels()[0].id;
+        let vin_sheet_pin = WireEndpoint::SheetPin(vin_port_id);
+        let rev = session.revision();
+        let params = json!({"sheet": root.id(), "from": r1_pin1.inspect(), "to": vin_sheet_pin.inspect(), "expected_revision": rev});
+        session.apply_fixture(crate::CONNECT_PINS, &params).unwrap();
+
+        let r1_pin1_at = session.project().unwrap().for_sheet(root).unwrap().endpoint_position(r1_pin1).unwrap();
+        let rev = session.revision();
+        let params = json!({
+            "sheet": root.id(),
+            "name": "PWR_BUS",
+            "style": "local",
+            "x_nm": r1_pin1_at.x_nm,
+            "y_nm": r1_pin1_at.y_nm,
+            "expected_revision": rev,
+        });
+        session.apply(net_labels::ADD, &params).unwrap();
+        let rev = session.revision();
+        let params = json!({
+            "sheet": root.id(),
+            "name": "SIG_LOCAL",
+            "style": "local",
+            "x_nm": 15_240_000,
+            "y_nm": 30_480_000,
+            "expected_revision": rev,
+        });
+        session.apply(net_labels::ADD, &params).unwrap();
+
+        // Create and assign net class "Power" to the VIN / PWR_BUS net.
+        let rev = session.revision();
+        session.apply(crate::net_classes::CREATE, &json!({"name": "Power", "rules": {}, "expected_revision": rev})).unwrap();
+        let power_class = session.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "Power").unwrap().id;
+        let power_target = session.project().unwrap().net_class_target_for_endpoint(root, r1_pin1).unwrap().unwrap();
+        let rev = session.revision();
+        let params = json!({"target": power_target, "classes": [power_class], "expected_revision": rev});
+        session.apply(crate::nets::SET_CLASSES, &params).unwrap();
+
+        let hit_ids = |reply: &Value| -> BTreeSet<(String, String)> {
+            reply["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|hit| (hit["kind"].as_str().unwrap().to_owned(), hit["object_id"].as_str().unwrap().to_owned()))
+                .collect()
+        };
+        let pwr_label_id = session.project().unwrap().for_sheet(root).unwrap().net_labels()[0].object_id();
+        let sig_label_id = session.project().unwrap().for_sheet(root).unwrap().net_labels()[1].object_id();
+        let power_block_id = format!("sheet-symbol-{}", session.project().unwrap().for_sheet(root).unwrap().subsheets()[0].id);
+        let aux_block_id = format!("sheet-symbol-{}", session.project().unwrap().for_sheet(root).unwrap().subsheets()[1].id);
+        let vin_port_obj = format!("label-{vin_port_id}");
+        let aux_port_obj = format!("label-{}", session.project().unwrap().for_sheet(aux_sheet).unwrap().labels()[0].id);
+
+        // `net_class = "Power"` matches all four connected kinds: symbol, net_label, sheet_symbol, and port.
+        let eq = session.execute(SEARCH, &json!({"query": r#"net_class = "Power""#, "mode": "query"})).unwrap();
+        assert_eq!(eq["total_hits"], 4);
+        assert_eq!(
+            hit_ids(&eq),
+            BTreeSet::from([
+                ("symbol".into(), root_symbols[0].clone()),
+                ("net_label".into(), pwr_label_id.clone()),
+                ("sheet_symbol".into(), power_block_id.clone()),
+                ("port".into(), vin_port_obj.clone()),
+            ])
+        );
+
+        let expected_by_kind = [
+            ("symbol", root_symbols[0].as_str()),
+            ("net_label", pwr_label_id.as_str()),
+            ("port", vin_port_obj.as_str()),
+            ("sheet_symbol", power_block_id.as_str()),
+        ];
+        for (kind, expected_id) in expected_by_kind {
+            let query = format!(r#"kind = "{kind}" and net_class = "Power""#);
+            let reply = session.execute(SEARCH, &json!({"query": query, "mode": "query"})).unwrap();
+            assert_eq!(reply["total_hits"], 1, "{query}");
+            assert_eq!(reply["hits"][0]["object_id"], expected_id);
+            assert!(reply["hits"][0]["matches"].as_array().unwrap().iter().any(|m| m["source"] == "net_class" && m["value"] == "Power"));
+        }
+
+        // `net_class != "Power"` and `net_class = ""` match only the unclassified objects.
+        let expected_unclassified = BTreeSet::from([
+            ("symbol".into(), root_symbols[1].clone()),
+            ("net_label".into(), sig_label_id),
+            ("sheet_symbol".into(), aux_block_id),
+            ("port".into(), aux_port_obj),
+        ]);
+        let ne = session.execute(SEARCH, &json!({"query": r#"net_class != "Power""#, "mode": "query"})).unwrap();
+        assert_eq!(hit_ids(&ne), expected_unclassified);
+        let empty = session.execute(SEARCH, &json!({"query": r#"net_class = """#, "mode": "query"})).unwrap();
+        assert_eq!(hit_ids(&empty), expected_unclassified);
+        assert_eq!(root_symbols.len(), 2);
+
+        // Standalone label-only and port-only classified nets work even when zero terminals are classified.
+        let mut no_terminals = Session::default();
+        no_terminals.apply("project.new", &json!({})).unwrap();
+        let top = no_terminals.project().unwrap().sheet_target();
+        let rev = no_terminals.revision();
+        let params = json!({"sheet": top.id(), "name": "AnalogBlock", "x_nm": 25_400_000, "y_nm": 0, "expected_revision": rev});
+        no_terminals.apply(hierarchy::CREATE_CHILD, &params).unwrap();
+        let analog_sheet = no_terminals.project().unwrap().sheets().find(|s| s.name == "AnalogBlock").unwrap().target;
+
+        let rev = no_terminals.revision();
+        let params = json!({"sheet": top.id(), "name": "ISO_PWR", "style": "local", "x_nm": 0, "y_nm": 0, "expected_revision": rev});
+        no_terminals.apply(net_labels::ADD, &params).unwrap();
+        let rev = no_terminals.revision();
+        let params = json!({
+            "sheet": top.id(),
+            "name": "UNCLASSIFIED_LBL",
+            "style": "local",
+            "x_nm": 0,
+            "y_nm": 12_700_000,
+            "expected_revision": rev,
+        });
+        no_terminals.apply(net_labels::ADD, &params).unwrap();
+        let rev = no_terminals.revision();
+        let params = json!({"sheet": analog_sheet.id(), "name": "ISO_PORT", "direction": "passive", "x_nm": 0, "y_nm": 0, "expected_revision": rev});
+        no_terminals.apply(hierarchy::ADD_LABEL, &params).unwrap();
+
+        let rev = no_terminals.revision();
+        no_terminals.apply(crate::net_classes::CREATE, &json!({"name": "Analog", "rules": {}, "expected_revision": rev})).unwrap();
+        let analog_class = no_terminals.project().unwrap().net_classes().definitions[0].id;
+        let iso_label_id = no_terminals.project().unwrap().for_sheet(top).unwrap().net_labels()[0].id;
+        let iso_port_id = no_terminals.project().unwrap().for_sheet(analog_sheet).unwrap().labels()[0].id;
+        for (sheet, endpoint) in [(top, WireEndpoint::NetLabel(iso_label_id)), (analog_sheet, WireEndpoint::Label(iso_port_id))] {
+            let target = no_terminals.project().unwrap().net_class_target_for_endpoint(sheet, endpoint).unwrap().unwrap();
+            let rev = no_terminals.revision();
+            let params = json!({"target": target, "classes": [analog_class], "expected_revision": rev});
+            no_terminals.apply(crate::nets::SET_CLASSES, &params).unwrap();
+        }
+        assert!(no_terminals.project().unwrap().classified_terminals().unwrap().is_empty());
+
+        let hit_labels = |reply: &Value| -> BTreeSet<(String, String)> {
+            reply["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|hit| (hit["kind"].as_str().unwrap().to_owned(), hit["label"].as_str().unwrap().to_owned()))
+                .collect()
+        };
+        let eq_analog = no_terminals.execute(SEARCH, &json!({"query": r#"net_class = "Analog""#, "mode": "query"})).unwrap();
+        assert_eq!(
+            hit_labels(&eq_analog),
+            BTreeSet::from([
+                ("net_label".into(), "ISO_PWR".into()),
+                ("sheet_symbol".into(), "AnalogBlock".into()),
+                ("port".into(), "ISO_PORT".into()),
+            ])
+        );
+        let ne_analog = no_terminals.execute(SEARCH, &json!({"query": r#"net_class != "Analog""#, "mode": "query"})).unwrap();
+        assert_eq!(hit_labels(&ne_analog), BTreeSet::from([("net_label".into(), "UNCLASSIFIED_LBL".into())]));
+        let empty_analog = no_terminals.execute(SEARCH, &json!({"query": r#"net_class = """#, "mode": "query"})).unwrap();
+        assert_eq!(hit_labels(&empty_analog), BTreeSet::from([("net_label".into(), "UNCLASSIFIED_LBL".into())]));
     }
 }

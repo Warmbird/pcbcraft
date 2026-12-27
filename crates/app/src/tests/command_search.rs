@@ -587,3 +587,69 @@ fn command_search_refuses_unknown_archive_options_before_saving() {
     assert!(field(&h).is_some());
     assert!(h.state().fabrication_exports.captured.is_none());
 }
+
+/// Window reveal commands declare `view` as a decimal string (`Kind::RevealId`) rather than a JSON
+/// integer; command search fills in the focused view in its declared schema type so both reveal
+/// commands run without an explicit `view` parameter.
+#[test]
+fn command_search_runs_string_view_reveal_commands_with_focused_view() {
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+    let root = h.state().session.project().unwrap().sheet_target();
+    let rev = h.state().session.revision();
+    h.state_mut().session.apply(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name": "Power", "expected_revision": rev})).unwrap();
+    let power = h.state().session.project().unwrap().sheets().find(|s| s.name == "Power").unwrap().target;
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(PLACE_SYMBOL, &json!({"sheet": power.id(), "definition": "resistor", "x_nm": 12_700_000, "y_nm": 5_080_000, "expected_revision": rev}))
+        .unwrap();
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::sheet_text::ADD,
+            &json!({"sheet": power.id(), "text": "Power rail note", "x_nm": 25_400_000, "y_nm": -5_080_000, "expected_revision": rev}),
+        )
+        .unwrap();
+    h.run();
+
+    let project_id = h.state().session.project().unwrap().id();
+    let (symbol_id, symbol_uuid, note_id) = {
+        let project = h.state().session.project().unwrap();
+        let proj = project.for_sheet(power).unwrap();
+        let symbol = &proj.symbols()[0];
+        let uuid = project.object_uuid(pcbcraft_engine::identity::Kind::Symbol, symbol.ordinal).unwrap();
+        let note = proj.texts()[0].object_id();
+        (symbol.id(), uuid, note)
+    };
+    let revision = h.state().session.revision().to_string();
+
+    // Run `view.reveal_schematic_object` from Command Search without passing `view`.
+    let object_line = format!(r#"view.reveal_schematic_object {{"uuid":"{symbol_uuid}","expected_revision":"{revision}"}}"#);
+    search(&mut h, &object_line);
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "reveal_schematic_object failed: {:?}", h.state().message);
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(power)));
+    assert_eq!(h.state().views.active.schematic.selection.symbols, std::collections::BTreeSet::from([symbol_id]));
+
+    // Return to root sheet and run `view.reveal_schematic_note` without passing `view`.
+    let source = h.state().views.active.id();
+    h.state_mut().views.open_document(source, DocumentTarget::Sheet(root), &h.state().session).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(root)));
+
+    let note_line = format!(
+        r#"view.reveal_schematic_note {{"project":"{project_id}","sheet":"{}","object_id":"{note_id}","expected_revision":"{revision}"}}"#,
+        power.id()
+    );
+    search(&mut h, &note_line);
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "reveal_schematic_note failed: {:?}", h.state().message);
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(power)));
+    assert_eq!(h.state().views.active.schematic.selection.texts, std::collections::BTreeSet::from([note_id]));
+}

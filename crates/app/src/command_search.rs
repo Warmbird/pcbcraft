@@ -19,6 +19,14 @@ use crate::{Dialog, PcbApp, editor_view::ViewId, live_editor::LiveEditor};
 /// The most the result list takes before it scrolls: eight rows, as the toolkit draws them.
 const ROWS_HEIGHT: f32 = 8.0 * 38.0;
 
+/// How a window command expects its `view` parameter when command search fills in the focused pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewParam {
+    None,
+    Integer,
+    String,
+}
+
 /// A command as the box lists it, read from its `engine.commands` descriptor.
 #[derive(Clone, Debug)]
 struct Entry {
@@ -29,8 +37,8 @@ struct Entry {
     needs: Vec<String>,
     /// An engine command that checks the project revision gets the current one.
     revision: bool,
-    /// A window command that addresses a view gets the focused one.
-    view: bool,
+    /// A window command that addresses a view gets the focused one in its declared schema type.
+    view: ViewParam,
 }
 
 impl Entry {
@@ -44,13 +52,21 @@ impl Entry {
         let declares = |name: &str| descriptor["params"]["properties"].get(name).is_some();
         let engine = pcbcraft_engine::command(&id).is_some();
         let revision = engine && declares("expected_revision");
-        let view = !engine && descriptor["scope"] == "window" && declares("view");
+        let view = if !engine && descriptor["scope"] == "window" {
+            match descriptor["params"]["properties"].get("view") {
+                Some(schema) if schema["type"].as_str() == Some("string") => ViewParam::String,
+                Some(_) => ViewParam::Integer,
+                None => ViewParam::None,
+            }
+        } else {
+            ViewParam::None
+        };
         let needs = descriptor["params"]["required"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .filter(|name| !(revision && *name == "expected_revision") && !(view && *name == "view"))
+            .filter(|name| !(revision && *name == "expected_revision") && !(view != ViewParam::None && *name == "view"))
             .map(str::to_owned)
             .collect();
         Some(Self { id, title, summary, needs, revision, view })
@@ -294,8 +310,14 @@ impl PcbApp {
             if entry.revision {
                 object.entry("expected_revision").or_insert(json!(self.session.revision()));
             }
-            if entry.view {
-                object.entry("view").or_insert(json!(self.views.active.id().0));
+            match entry.view {
+                ViewParam::Integer => {
+                    object.entry("view").or_insert(json!(self.views.active.id().0));
+                }
+                ViewParam::String => {
+                    object.entry("view").or_insert(json!(self.views.active.id().0.to_string()));
+                }
+                ViewParam::None => {}
             }
         }
         self.window_defaults(&entry.id, &mut params);

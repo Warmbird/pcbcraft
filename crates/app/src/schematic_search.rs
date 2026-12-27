@@ -129,6 +129,30 @@ fn format_matches(matches: &[MatchDetail]) -> String {
 }
 
 impl PcbApp {
+    /// Resolve a non-auxiliary project view to target when opening Find in schematic.
+    /// Auxiliary workspaces (Library, Definition editor, Manufacturing, 3D Render) are never valid
+    /// schematic-search sources; when Home is shown over a split main window whose active pane is
+    /// auxiliary, pick a non-auxiliary project pane on the main host instead.
+    pub(super) fn schematic_search_source(&self) -> Option<ViewId> {
+        self.session.project()?;
+        if !self.views.active.auxiliary() {
+            return Some(self.views.active.id());
+        }
+        if !self.home || self.views.host != self.views.main {
+            return None;
+        }
+        let host = self.views.hosts.get(&self.views.main)?;
+        let non_aux = |id: ViewId| self.views.view(id).filter(|view| !view.auxiliary());
+        let visible = host.layout.visible_views();
+        visible
+            .iter()
+            .copied()
+            .find(|&id| non_aux(id).is_some_and(|view| view.workspace == crate::Workspace::Schematic))
+            .or_else(|| visible.iter().copied().find(|&id| non_aux(id).is_some()))
+            .or_else(|| host.layout.views().into_iter().find(|&id| non_aux(id).is_some_and(|view| view.workspace == crate::Workspace::Schematic)))
+            .or_else(|| host.layout.views().into_iter().find(|&id| non_aux(id).is_some()))
+    }
+
     /// Open the design-wide schematic search view over the current project.
     pub(super) fn open_schematic_search(&mut self) {
         // Asking again while Find is open returns keyboard focus to its query, keeping the results.
@@ -136,8 +160,7 @@ impl PcbApp {
             search.focus = true;
             return;
         }
-        if self.session.project().is_some() {
-            let source = self.views.active.id();
+        if let Some(source) = self.schematic_search_source() {
             self.dialog = Dialog::SchematicSearch(Box::new(Search::new(source)));
         }
     }

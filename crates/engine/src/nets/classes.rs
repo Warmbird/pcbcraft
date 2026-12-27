@@ -100,21 +100,41 @@ impl Registry {
         self.records.iter().any(|record| !record.class_bindings.is_empty())
     }
 }
+/// Current classified schematic anchors projected in one graph pass without saved membership.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClassifiedAnchors {
+    pub terminals: std::collections::BTreeMap<(u64, String), Uuid>,
+    pub labels: std::collections::BTreeMap<u64, Uuid>,
+    pub ports: std::collections::BTreeMap<u64, Uuid>,
+}
+
+impl ClassifiedAnchors {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.terminals.is_empty() && self.labels.is_empty() && self.ports.is_empty()
+    }
+}
+
 impl Project {
     /// Project current classified terminals onto stable component/pin keys without saved
     /// membership. Unclassified projects skip graph construction entirely; names are unused.
     pub(crate) fn classified_terminals(&self) -> Result<std::collections::BTreeMap<(u64, String), Uuid>, CommandError> {
-        self.terminal_net_ids(true)
+        Ok(self.anchor_net_ids(true, false)?.terminals)
+    }
+
+    /// Project current classified terminals, net labels, and hierarchical ports in one graph
+    /// pass without saved membership. Unclassified projects skip graph construction entirely.
+    pub(crate) fn classified_anchors(&self) -> Result<ClassifiedAnchors, CommandError> {
+        self.anchor_net_ids(true, true)
     }
 
     /// Resolve all current persistent net terminals for physical zone projection. Display
     /// names never provide identity, and historical bindings are omitted rather than reused.
     pub(crate) fn persistent_terminal_nets(&self) -> Result<std::collections::BTreeMap<(u64, String), Uuid>, CommandError> {
-        self.terminal_net_ids(false)
+        Ok(self.anchor_net_ids(false, false)?.terminals)
     }
 
-    /// Share one graph projection between classified and all-persistent terminal consumers.
-    fn terminal_net_ids(&self, classified_only: bool) -> Result<std::collections::BTreeMap<(u64, String), Uuid>, CommandError> {
+    /// Share one graph projection between classified and all-persistent anchor consumers.
+    fn anchor_net_ids(&self, classified_only: bool, include_interfaces: bool) -> Result<ClassifiedAnchors, CommandError> {
         let records: Vec<_> = self
             .net_registry
             .records
@@ -122,15 +142,24 @@ impl Project {
             .filter(|record| matches!(record.state, State::Active {}) && (!classified_only || !record.class_bindings.is_empty()))
             .collect();
         if records.is_empty() {
-            return Ok(Default::default());
+            return Ok(ClassifiedAnchors::default());
         }
         let graph = Graph::build(self).map_err(CommandError::InvalidParams)?;
-        let mut result = std::collections::BTreeMap::new();
+        let mut result = ClassifiedAnchors::default();
         for record in records {
             let network = graph.network(&record.primary).ok_or_else(|| CommandError::InvalidParams("Missing classified net primary.".into()))?;
             for anchor in &graph.networks[network].anchors {
-                if anchor.kind == super::AnchorKind::Terminal {
-                    result.insert((anchor.object, anchor.terminal.clone()), record.id);
+                match anchor.kind {
+                    super::AnchorKind::Terminal => {
+                        result.terminals.insert((anchor.object, anchor.terminal.clone()), record.id);
+                    }
+                    super::AnchorKind::Label if include_interfaces => {
+                        result.labels.insert(anchor.object, record.id);
+                    }
+                    super::AnchorKind::Port if include_interfaces => {
+                        result.ports.insert(anchor.object, record.id);
+                    }
+                    super::AnchorKind::Label | super::AnchorKind::Port | super::AnchorKind::Junction => {}
                 }
             }
         }
