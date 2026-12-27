@@ -138,7 +138,7 @@ impl PluginRunOutcome {
 
 /// Whether this build target includes the native WebAssembly execution runtime.
 pub const fn execution_supported() -> bool {
-    cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+    cfg!(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))
 }
 
 /// Command descriptors for `plugin.inspect` and `plugin.run`. Kept outside [`COMMANDS`] and
@@ -557,7 +557,7 @@ impl Transaction {
 }
 
 /// Off-thread [`PluginHost`] backed solely by a captured [`DetachedTransaction`].
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 struct DetachedHost {
     transaction: Option<Transaction>,
     cancelled: Arc<AtomicBool>,
@@ -569,7 +569,7 @@ struct DetachedHost {
     logs: Vec<(LogLevel, String)>,
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 impl DetachedHost {
     fn new(tx: DetachedTransaction, cancelled: Arc<AtomicBool>, sink: impl FnMut(Event<'_>) + Send + 'static) -> Self {
         Self {
@@ -593,7 +593,7 @@ impl DetachedHost {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 impl PluginHost for DetachedHost {
     fn command_catalog(&self) -> Vec<CommandSchema> {
         build_command_catalog()
@@ -684,12 +684,12 @@ pub fn run_package_on_detached(
     cancelled: Arc<AtomicBool>,
     sink: impl FnMut(Event<'_>) + Send + 'static,
 ) -> std::result::Result<CompletedPluginRun, Box<(HostError, RunReport)>> {
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         let _ = (package, approval, entry, params, cancelled, sink);
         Err(Box::new((HostError::Unsupported { reason: NO_EXECUTION_HOST.into() }, RunReport { begin: tx.begin, ..RunReport::default() })))
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let base_report = RunReport { begin: tx.begin, ..RunReport::default() };
         let inspected =
@@ -738,12 +738,12 @@ pub fn run_package_on_session(
     cancelled: Arc<AtomicBool>,
     sink: impl FnMut(Event<'_>) + Send + 'static,
 ) -> std::result::Result<PluginRunOutcome, Box<(HostError, RunReport)>> {
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         let _ = (live, package, approval, entry, params, cancelled, sink);
         Err(Box::new((HostError::Unsupported { reason: NO_EXECUTION_HOST.into() }, RunReport::default())))
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let tx = DetachedTransaction::capture(live).map_err(|error| Box::new((error, RunReport::default())))?;
         let adopt_cancel = Arc::clone(&cancelled);
@@ -908,6 +908,6 @@ impl PluginHost for SessionHost {
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod runtime_tests;
