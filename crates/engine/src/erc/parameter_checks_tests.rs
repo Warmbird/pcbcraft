@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session, erc,
-    erc::waivers,
+    PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session,
+    erc::{self, waivers},
     persistence::encode_documents,
     schematic::fields::{Field, Metadata},
 };
@@ -227,7 +227,7 @@ fn parameter_waivers_accept_survive_irrelevant_edits_and_stale_on_change() {
 #[test]
 fn parameter_keys_stay_within_waiver_bounds() {
     let long_ref = format!("@project.{}", "A".repeat(240));
-    let sheet_id = Uuid::new_v4();
+    let sheet_id = Uuid::from_u128(1);
     let ref_key = unresolved_reference_key(sheet_id, &long_ref);
     assert!(ref_key.starts_with(&format!("{UNRESOLVED_REFERENCE}/#")), "{ref_key}");
     assert!(ref_key.len() <= waivers::MAX_KEY_LEN);
