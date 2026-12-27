@@ -498,17 +498,22 @@ fn board_rule_area_filled_copper_reports_rule_areas_without_measure_or_waiver() 
         );
     }
     let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|sym| sym.id()).collect();
-    apply(&mut session, "schematic.connect_pins", json!({"from": {"symbol": symbols[0], "terminal": "1"}, "to": {"symbol": symbols[1], "terminal": "1"}}));
-    apply(&mut session, "schematic.connect_pins", json!({"from": {"symbol": symbols[2], "terminal": "1"}, "to": {"symbol": symbols[3], "terminal": "1"}}));
+    apply(
+        &mut session,
+        "schematic.connect_pins",
+        json!({"from": {"symbol": symbols[0], "terminal": "1"}, "to": {"symbol": symbols[1], "terminal": "1"}}),
+    );
+    apply(
+        &mut session,
+        "schematic.connect_pins",
+        json!({"from": {"symbol": symbols[2], "terminal": "1"}, "to": {"symbol": symbols[3], "terminal": "1"}}),
+    );
     apply(&mut session, crate::INITIALIZE_UPDATE_BASELINE, json!({}));
 
     let pt = |x_nm, y_nm| Point { x_nm, y_nm };
     let outline_layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
-    apply(
-        &mut session,
-        crate::ADD_DRAWING,
-        json!({"layer": outline_layer, "points": [pt(-2_000_000, -2_000_000), pt(32_000_000, -2_000_000), pt(32_000_000, 22_000_000), pt(-2_000_000, 22_000_000)], "closed": true}),
-    );
+    let outline_pts = [pt(-2_000_000, -2_000_000), pt(32_000_000, -2_000_000), pt(32_000_000, 22_000_000), pt(-2_000_000, 22_000_000)];
+    apply(&mut session, crate::ADD_DRAWING, json!({"layer": outline_layer, "points": outline_pts, "closed": true}));
 
     let front = copper_layers(&session)[0];
     let board = view(&session).target.board;
@@ -533,7 +538,8 @@ fn board_rule_area_filled_copper_reports_rule_areas_without_measure_or_waiver() 
     let zone_b_pts = [pt(8_000_000, 15_000_000), pt(12_000_000, 15_000_000), pt(12_000_000, 17_000_000), pt(8_000_000, 17_000_000)];
     let zone_b_opts = Options { priority: 1, connection: Connection::Solid, ..Options::default() };
     apply(&mut session, ADD_ZONE, json!({"layer": front, "target": net_b, "points": zone_b_pts, "options": zone_b_opts}));
-    apply(&mut session, crate::ADD_TRACKS, json!({"layer": front, "width_nm": 200_000, "points": [pt(4_000_000, 12_000_000), pt(12_000_000, 12_000_000)]}));
+    let track_pts = [pt(4_000_000, 12_000_000), pt(12_000_000, 12_000_000)];
+    apply(&mut session, crate::ADD_TRACKS, json!({"layer": front, "width_nm": 200_000, "points": track_pts}));
 
     let area = json!({
         "id": Uuid::from_u128(0xA4EB),
