@@ -2342,11 +2342,12 @@ fn route_rules_checks_the_complete_live_reply_limit() {
     let RoutedPair { project, board, source, load, target, .. } = routed_pair();
     let mut session = Session::default();
     session.open_snapshot(project);
-    let created = apply(
-        &mut session,
-        net_branches::CREATE,
-        json!({"net":target["net"],"pads":[source.clone(),load.clone()],"name":"Trunk","current_a":"3","temp_rise_k":"10"}),
-    );
+    let created = session
+        .execute(
+            net_branches::CREATE,
+            &json!({"expected_revision":session.revision(),"net":target["net"],"pads":[source.clone(),load.clone()],"name":"Trunk","current_a":"3","temp_rise_k":"10"}),
+        )
+        .unwrap();
     let branch_id = created["id"].clone();
     let snapshot = session.snapshot().unwrap();
     let mut live_session = Session::default();
