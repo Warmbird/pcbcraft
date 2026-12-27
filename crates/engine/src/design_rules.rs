@@ -688,8 +688,10 @@ impl Session {
     /// Read the project's rules without changing history.
     ///
     /// Without `resolve`, return `{revision, rules, sets}` with each list in ascending id order.
-    /// With `resolve` (`board`, optional `net` and `layer`, `kind` and `mode`), return
+    /// With `resolve` (`board`, `kind`, `mode`, optional `net` and `layer`), return
     /// `{revision, winner, level, contributors, conflicts}` from [`Project::resolve_design_rule_on_layer`].
+    /// Net minimum-width queries also include `value_nm` (null if unresolved) and `derived`
+    /// (sizing inputs and status, or null without sizing targets).
     /// No match gives null winner and level; an unresolved match retains its level and conflicts.
     /// A winner borrowing a dimension includes the effective `value_nm` and returns its source
     /// as the top-level `rule_set`.
@@ -700,11 +702,16 @@ impl Session {
         let project = self.open_project()?;
         if let Some(value) = params.get("resolve") {
             let query = parse_query(value).map_err(CommandError::InvalidParams)?;
-            let resolution = project.resolve_design_rule_on_layer(query.board, query.net, query.layer, query.kind, query.mode)?;
+            let resolution = project.resolve_design_rule_on_layer(query.board, query.net, query.kind, query.mode, query.layer)?;
             let mut result = json!(resolution);
             result["revision"] = json!(self.revision());
             if let Some(set) = resolution.rule_set {
                 result["winner"]["value_nm"] = json!(set.values.get(&query.kind));
+            }
+            // Preserve the existing response for objects without a net or for unrelated dimensions.
+            if query.kind == Property::MinTrackWidthNm && query.net.is_some() {
+                result["value_nm"] = json!(resolution.value_nm);
+                result["derived"] = json!(resolution.derived);
             }
             return Ok(result);
         }

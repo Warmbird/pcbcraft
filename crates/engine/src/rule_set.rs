@@ -172,7 +172,7 @@ impl ScopedRule {
             return Err(format!("Portable rule sets cannot represent the layer selector in \"{}\".", self.name));
         }
         if self.scope.class_pair.is_some() {
-            return Err(format!("Portable rule sets cannot represent the class pair in \"{}\".", self.name));
+            return Err(format!("Portable rule sets cannot represent the `class_pair` scope in \"{}\".", self.name));
         }
         Ok(())
     }
