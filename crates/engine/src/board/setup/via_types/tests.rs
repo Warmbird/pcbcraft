@@ -355,7 +355,8 @@ fn compare_enforce_and_unknown_are_distinct() {
 fn microvia_only_spans_stay_unverified_without_hiding_explicit_conflicts() {
     let mut s = board();
     let ids = order(setup(&s).stackup());
-    let blind_1_2 = json!([{"id":Uuid::from_u128(20),"name":"Blind 1:2","kind":"blind","start":ids[0],"end":ids[1],"diameter_nm":500000,"drill_nm":200000}]);
+    let blind_1_2 =
+        json!([{"id":Uuid::from_u128(20),"name":"Blind 1:2","kind":"blind","start":ids[0],"end":ids[1],"diameter_nm":500000,"drill_nm":200000}]);
     let blind_2_3 = json!({"supported":true,"permitted_spans":[{"start_copper_index":2,"end_copper_index":3}],"min_finished_hole_nm":250000,"min_land_diameter_nm":600000});
     let micro_1_2 = json!({"supported":true,"permitted_spans":[{"start_copper_index":1,"end_copper_index":2}],"min_diameter_nm":100000,"min_land_diameter_nm":250000,"max_aspect_ratio":"1"});
 
