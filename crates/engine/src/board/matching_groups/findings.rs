@@ -63,20 +63,21 @@ impl GroupCheck {
         if self.done >= self.members.len() {
             return true;
         }
-        let Some((prepared, counterparts)) = self.inputs.take() else {
-            let (copper, counterparts) = report::prepare_inputs(view, &report::ZoneFill::Captured(self.fill.clone()));
-            self.inputs = Some((copper.map(BoardCopper::detach), counterparts));
+        let Some((prepared, counterparts)) = self.inputs.as_ref() else {
+            self.inputs = Some((PreparedCopper::prepare_with_fill(view, self.fill.clone()), view.net_counterparts()));
             return false;
         };
         let project = view.project();
-        let copper = prepared.map(|prepared| BoardCopper::attach(view, prepared));
+        let copper = match prepared {
+            Ok(prepared) => Ok(BoardCopper::attach(view, prepared)),
+            Err(error) => Err(error),
+        };
         let end = self.done.saturating_add((budget / MEMBER_COST).max(1)).min(self.members.len());
         for &member in &self.members[self.done..end] {
-            let length = report::measure_member_with(project, view, copper.as_ref(), &counterparts, member);
+            let length = report::measure_member_with(project, view, copper.as_ref().map_err(|&error| error), counterparts, member);
             self.lengths.insert(member, length);
         }
         self.done = end;
-        self.inputs = Some((copper.map(BoardCopper::detach), counterparts));
         self.done >= self.members.len()
     }
 

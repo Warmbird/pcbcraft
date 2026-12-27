@@ -448,3 +448,73 @@ fn section_scoped_updates_preserve_review_baselines_and_allow_partial_historical
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(inspect(&mut session, &target), json!({"working_voltage":voltage,"max_length_nm":25_000_000}));
 }
+
+/// Current and temperature-rise sizing targets share the electrical intent record with length
+/// limits: scoped length edits preserve sizing and its split-review baseline, scoped
+/// voltage/sizing edits preserve length limits and their split-review baseline, and cross-section
+/// sizing keys are refused on length-only updates.
+#[test]
+fn length_limits_preserve_sizing_targets_and_review_baselines() {
+    let report = |session: &mut Session, target: &Value| session.execute(INSPECT, &json!({"version":1,"target":target})).unwrap();
+    let review = |reasons: Value| json!({"source":"authored_on_net","verification":"unverified","review":"needs_review","reasons":reasons});
+    let current = json!({"source":"authored_on_net","verification":"unverified","review":"current","reasons":[]});
+    let only_req = |session: &Session, target: &Value, only: &str, intent: &Value| json!({"version":1,"expected_revision":session.revision(),"target":target,"only":only,"intent":intent});
+
+    let (mut session, pins) = pin_circuit(4);
+    wire(&mut session, &pins[0], &pins[1]);
+    let middle = wire(&mut session, &pins[1], &pins[2]);
+    wire(&mut session, &pins[2], &pins[3]);
+    let target = promoted(&mut session, &pins[0]);
+
+    let current_a = json!({"value":"2.5","unit":"A"});
+    let rise_k = json!({"value":"10","unit":"K"});
+    let initial = json!({
+        "working_voltage": null,
+        "maximum_continuous_current": current_a,
+        "allowed_temperature_rise": rise_k,
+        "max_length_nm": 25_000_000
+    });
+    session.apply(SET, &request(&session, &target, &initial)).unwrap();
+    assert_eq!(inspect(&mut session, &target), initial);
+
+    // Cross-section sizing keys are refused on a `length_limits`-only update without mutation.
+    let bad = only_req(&session, &target, "length_limits", &json!({"maximum_continuous_current":current_a,"max_length_nm":20_000_000}));
+    assert!(matches!(session.apply(SET, &bad), Err(CommandError::InvalidParams(_))));
+    assert_eq!(inspect(&mut session, &target), initial);
+
+    // Split the owning net so both sizing and length limits need review.
+    apply(&mut session, crate::DELETE_WIRE, json!({"wire":middle}));
+    assert_eq!(report(&mut session, &target)["requirement"], review(json!(["net_split"])));
+
+    // Updating length limits via `only: "length_limits"` preserves sizing and keeps `net_split`
+    // active for sizing until sizing is reviewed too.
+    session.apply(SET, &only_req(&session, &target, "length_limits", &json!({"min_length_nm":10_000_000,"max_length_nm":20_000_000}))).unwrap();
+    let after_lengths = report(&mut session, &target);
+    assert_eq!(
+        after_lengths["intent"],
+        json!({
+            "working_voltage": null,
+            "maximum_continuous_current": current_a,
+            "allowed_temperature_rise": rise_k,
+            "min_length_nm": 10_000_000,
+            "max_length_nm": 20_000_000
+        })
+    );
+    assert_eq!(after_lengths["requirement"], review(json!(["net_split"])));
+    assert_eq!(session.project().unwrap().inspect_length_requirement(&target).unwrap(), current);
+    assert_eq!(session.project().unwrap().inspect_working_voltage_requirement(&target).unwrap(), review(json!(["net_split"])));
+
+    // Reaffirming sizing via `only: "working_voltage"` clears the remaining split review while
+    // keeping both length limits intact across save and reopen.
+    let sizing = json!({"working_voltage":null,"maximum_continuous_current":current_a,"allowed_temperature_rise":rise_k});
+    session.apply(SET, &only_req(&session, &target, "working_voltage", &sizing)).unwrap();
+    let after_sizing = report(&mut session, &target);
+    assert_eq!(after_sizing["intent"], after_lengths["intent"]);
+    assert_eq!(after_sizing["requirement"], current);
+
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    let reopened_report = report(&mut reopened, &target);
+    assert_eq!((&reopened_report["intent"], &reopened_report["requirement"]), (&after_sizing["intent"], &after_sizing["requirement"]));
+}

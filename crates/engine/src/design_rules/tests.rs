@@ -398,7 +398,10 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
             "design_rule" => json!(CREATE),
             "matching_group" => json!(crate::board::matching_groups::CREATE),
             "electrical_intent"
-                if matches!(kind, "working_voltage" | "maximum_continuous_current" | "allowed_temperature_rise" | "min_length_nm" | "max_length_nm") =>
+                if matches!(
+                    kind,
+                    "working_voltage" | "maximum_continuous_current" | "allowed_temperature_rise" | "min_length_nm" | "max_length_nm"
+                ) =>
             {
                 json!(crate::nets::intent::SET)
             }

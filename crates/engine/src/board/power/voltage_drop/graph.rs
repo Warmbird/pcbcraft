@@ -927,6 +927,19 @@ pub(crate) struct PreparedCopper {
     index: BoardCopperIndex,
 }
 
+impl PreparedCopper {
+    /// Build the board geometry and indexes once with the given zone `fill`, without borrowing
+    /// `view`, so a resumable caller can hold it between steps and bind it via
+    /// [`BoardCopper::attach`].
+    pub(crate) fn prepare_with_fill(view: BoardView<'_>, fill: Option<std::sync::Arc<crate::board::fill::Fill>>) -> Result<Self, CommandError> {
+        #[cfg(test)]
+        PREPARED.with(|count| count.set(count.get() + 1));
+        let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
+        let index = BoardCopperIndex::new(view, &geometry);
+        Ok(Self { geometry, fill, index })
+    }
+}
+
 /// Board-wide inputs of [`topology`], prepared once and shared by every net a request
 /// examines: the board geometry with its routed items, the zone fill, the authored copper by
 /// identity and each net membership's items. Building a net's topology from them costs that
@@ -951,30 +964,15 @@ impl<'a> BoardCopper<'a> {
     /// against the same copper as its other checks. `None` means no completed fill: zones then
     /// take part by their authored outlines. Refuses a board whose geometry is invalid.
     pub(crate) fn prepare_with_fill(view: BoardView<'a>, fill: Option<std::sync::Arc<crate::board::fill::Fill>>) -> Result<Self, CommandError> {
-        #[cfg(test)]
-        PREPARED.with(|count| count.set(count.get() + 1));
-        let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
-        let index = BoardCopperIndex::new(view, &geometry);
-        Ok(Self::attach(view, PreparedCopper { geometry, fill, index }))
+        let PreparedCopper { geometry, fill, index } = PreparedCopper::prepare_with_fill(view, fill)?;
+        Ok(Self { view, geometry: PreparedGeometry::Owned(geometry), fill, index: PreparedIndex::Owned(index) })
     }
 
-    /// Keep the owned part of this preparation, without its borrows of the board, so a
-    /// resumable caller can hold it between steps and [`Self::attach`] it again. Zone outlines
-    /// already built are kept with it.
-    pub(crate) fn detach(self) -> PreparedCopper {
-        match (self.geometry, self.index) {
-            (PreparedGeometry::Owned(geometry), PreparedIndex::Owned(index)) => PreparedCopper { geometry, fill: self.fill, index },
-            _ => unreachable!("only an owned BoardCopper can be detached"),
-        }
-    }
-
-    /// Rebuild the preparation from its owned part on `view`, which must show the same board
-    /// snapshot it was prepared from. Nothing is built again: the board geometry, the indexes
-    /// of authored copper by identity and the kept zone outlines are reused, so attaching costs
-    /// nothing beyond binding `view`.
-    pub(crate) fn attach(view: BoardView<'a>, prepared: PreparedCopper) -> Self {
-        let PreparedCopper { geometry, fill, index } = prepared;
-        Self { view, geometry: PreparedGeometry::Owned(geometry), fill, index: PreparedIndex::Owned(index) }
+    /// Bind a [`PreparedCopper`] to `view`, which must show the same board snapshot it was
+    /// prepared from. Nothing is built again: the board geometry, the indexes of authored copper
+    /// by identity and any lazily built zone outlines are shared through `prepared`.
+    pub(crate) fn attach(view: BoardView<'a>, prepared: &'a PreparedCopper) -> Self {
+        Self::from_prepared(view, &prepared.geometry, prepared.fill.clone(), &prepared.index)
     }
 
     /// Reuse an already-built [`BoardGeometry`], captured zone fill and [`BoardCopperIndex`]
@@ -1526,7 +1524,11 @@ fn core_pair(a: (Point, Point), b: (Point, Point)) -> ((f64, f64), (f64, f64), f
 /// involving an arc projects the other item's core witnesses onto the arc by
 /// angle, clamped to the sweep: the arc's junction is that projection and the
 /// other item's is its own witness, with the witness gap between them.
-fn junction(left: &crate::board::clearance::Object, right: &crate::board::clearance::Object, copper: &BoardCopper<'_>) -> ((Point, Point), f64, bool) {
+fn junction(
+    left: &crate::board::clearance::Object,
+    right: &crate::board::clearance::Object,
+    copper: &BoardCopper<'_>,
+) -> ((Point, Point), f64, bool) {
     let (left_arc, right_arc) = (left.contour.arc_geometry(), right.contour.arc_geometry());
     if left_arc.is_none() && right_arc.is_none() {
         let straight = |item: &crate::board::clearance::Object| -> Option<(Point, Point)> {
