@@ -1,7 +1,7 @@
 //! Comprehensive tests for Net Branch sizing resolution and contact-aware queries.
 use super::{
     APPLY, BranchHealth, CREATE, CandidateStatus, INSPECT, PadRef, SelectedSource,
-    resolve::{TempRiseSource, branches_for_copper, branches_for_pad, branches_for_pad_pair, resolve_branch},
+    resolve::{TempRiseSource, branches_for_copper, branches_for_pad, branches_for_pad_pair, branches_for_point, copper_component_memberships, resolve_branch},
 };
 use crate::{
     CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, SET_BOARD_SETUP, SET_RULES, Session,
@@ -1658,8 +1658,9 @@ fn temp_rise_falls_back_to_authored_net_then_net_class_without_guessing_conflict
 
 #[test]
 fn rules_inspect_branch_min_track_width_without_net_returns_value_and_derived() {
-    let (mut s, board, net, pads) = setup_board_with_net(4);
-    let layer = view(&s).copper_layers()[0].id;
+    let (mut s, net, pads) = four_pad_net_fixture(2);
+    let board = view(&s).target.board;
+    let layer = copper_layer_ids(&s)[0];
     let branch_id: Uuid = serde_json::from_value(
         run(
             &mut s,
@@ -1692,8 +1693,9 @@ fn rules_inspect_branch_min_track_width_without_net_returns_value_and_derived() 
 
 #[test]
 fn inactive_explicit_via_net_assignment_fails_closed_as_unresolved() {
-    let (mut s, board, net, pads) = setup_board_with_net(4);
-    let layer = view(&s).copper_layers()[0].id;
+    let (mut s, net, pads) = four_pad_net_fixture(2);
+    let board = view(&s).target.board;
+    let layer = copper_layer_ids(&s)[0];
     let p0 = pads[0].2;
     let mid = Point { x_nm: p0.x_nm + 3_000_000, y_nm: p0.y_nm };
     let isolated_at = Point { x_nm: p0.x_nm + 15_000_000, y_nm: p0.y_nm + 15_000_000 };
@@ -1718,34 +1720,35 @@ fn inactive_explicit_via_net_assignment_fails_closed_as_unresolved() {
     let isolated_via_id = view(&s).vias().iter().find(|v| v.at == isolated_at).unwrap().id;
 
     // Assign an inactive (non-existent) explicit NetAddress to both vias.
-    let inactive_addr = crate::nets::NetAddress { project: s.project().unwrap().id(), scope: s.project().unwrap().net_scope(), net: Uuid::new_v4() };
-    {
-        let project = s.open_project_mut().unwrap();
-        let board_mut = std::sync::Arc::make_mut(&mut project.board);
-        for v in &mut board_mut.vias {
-            if v.id == touching_via_id || v.id == isolated_via_id {
-                v.net_assignment = Some(inactive_addr);
-            }
+    let inactive_addr =
+        crate::nets::NetAddress { project: s.project().unwrap().id(), scope: s.project().unwrap().net_scope(), net: Uuid::from_u128(0xdead_beef_0001) };
+    let mut proj = (**s.project().unwrap()).clone();
+    let board_mut = Arc::make_mut(&mut proj.board);
+    for v in &mut board_mut.vias {
+        if v.id == touching_via_id || v.id == isolated_via_id {
+            v.net_assignment = Some(inactive_addr);
         }
     }
+    let mut test_session = Session::default();
+    test_session.open_snapshot(Arc::new(proj));
 
     // 1. Touching via + branch pad/track must fail closed as unresolved (not select MainTrunk).
-    let res_track = branches_for_copper(view(&s), track_id, Some(layer)).unwrap();
+    let res_track = branches_for_copper(view(&test_session), track_id, Some(layer)).unwrap();
     assert_eq!(res_track.selected_source, SelectedSource::NetDefault);
     assert!(res_track.candidates.is_empty());
     assert!(res_track.warnings.iter().any(|w| w.code == "unresolved_net"));
 
-    let res_point = branches_for_point(view(&s), mid, Some(layer)).unwrap();
+    let res_point = branches_for_point(view(&test_session), mid, Some(layer)).unwrap();
     assert_eq!(res_point.selected_source, SelectedSource::NetDefault);
     assert!(res_point.candidates.is_empty());
     assert!(res_point.warnings.iter().any(|w| w.code == "unresolved_net"));
 
     // 2. copper_component_memberships also fails closed for the unresolved island.
-    let members = copper_component_memberships(view(&s), track_id, Some(layer)).unwrap();
+    let members = copper_component_memberships(view(&test_session), track_id, Some(layer)).unwrap();
     assert!(members.is_empty());
 
     // 3. Isolated inactive-assigned via fails closed as unresolved (not silent Unassigned).
-    let res_isolated = branches_for_copper(view(&s), isolated_via_id, None).unwrap();
+    let res_isolated = branches_for_copper(view(&test_session), isolated_via_id, None).unwrap();
     assert_eq!(res_isolated.selected_source, SelectedSource::NetDefault);
     assert!(res_isolated.candidates.is_empty());
     assert!(res_isolated.warnings.iter().any(|w| w.code == "unresolved_net"));
