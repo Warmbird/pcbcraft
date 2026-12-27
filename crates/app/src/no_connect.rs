@@ -1074,8 +1074,8 @@ impl PcbApp {
     /// a rerun. Show, Remove marker and Run again require current sheet input, preferring the
     /// source, then the active view, then another open schematic. The report stays visible
     /// without sheet input. Only explicit Remove marker / waiver actions can edit the document,
-    /// with a revision check. Waived findings and stale waivers are counted apart;
-    /// "No problems found." needs none of them.
+    /// with a revision check. Waived findings (including when their list is shortened to zero) and
+    /// stale waivers are counted apart; "No problems found." needs none of them.
     pub(super) fn show_erc_report(&mut self, ctx: &egui::Context, mut inspection: Box<Inspection>, ran: Option<(&Arc<erc::Report>, erc::Status)>) {
         let input = self
             .views
@@ -1202,13 +1202,14 @@ impl PcbApp {
                             report.not_checked.len()
                         ));
                     }
-                    // Accepted findings and waivers that no longer apply are not "no problems".
+                    // Accepted findings (even when their list is shortened to zero) and waivers
+                    // that no longer apply are not "no problems".
                     let (waived, stale) = (ran.waived.len(), ran.stale_waivers.len());
-                    if waived + stale > 0 {
+                    if waived + stale > 0 || ran.waived_truncated {
                         let shortened = if ran.waived_truncated { " (list shortened)" } else { "" };
                         ui.label(format!("Waived: {waived}{shortened} · Stale waivers: {stale}"));
                     }
-                    if ran.total_findings + total_markers + not_checked + unchecked_polarity + waived + stale == 0 {
+                    if ran.total_findings + total_markers + not_checked + unchecked_polarity + waived + stale == 0 && !ran.waived_truncated {
                         ui.label("No problems found.");
                     }
                 }

@@ -16,8 +16,10 @@
 //! Ported from Coline (`crates/format/src/parameter.rs`, `crates/model/src/params.rs` and
 //! `crates/engine/src/commands/parameters.rs`, MIT OR Apache-2.0); see `ATTRIBUTION.md`.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map};
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -49,6 +51,56 @@ const MAX_DEPTH: usize = 8;
 const MAX_EXPANSIONS: usize = 256;
 /// The longest text one resolution produces, in bytes.
 const MAX_RESOLVED_LEN: usize = 64 * 1024;
+
+#[cfg(test)]
+std::thread_local! {
+    static COMPONENT_REF_SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COMPONENT_REF_INDEX_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_component_ref_visits() {
+    COMPONENT_REF_SCAN_VISITS.with(|count| count.set(0));
+    COMPONENT_REF_INDEX_VISITS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn component_ref_visits() -> (usize, usize) {
+    (COMPONENT_REF_SCAN_VISITS.with(std::cell::Cell::get), COMPONENT_REF_INDEX_VISITS.with(std::cell::Cell::get))
+}
+
+/// Native designator lookup table for `${REF:FIELD}` cross-references, distinguishing unique,
+/// missing and duplicate native designators identically to [`Project::variable_value`].
+pub(crate) struct ReferenceIndex<'a> {
+    by_reference: HashMap<&'a str, Option<&'a crate::schematic::PartInstance>>,
+}
+
+impl<'a> ReferenceIndex<'a> {
+    /// Build a shared native-reference index over `project.components` in resumable batches.
+    pub(crate) async fn build_batched(project: &'a Project, batch: &mut crate::erc::Batch) -> Self {
+        let mut by_reference: HashMap<&'a str, Option<&'a crate::schematic::PartInstance>> = HashMap::with_capacity(project.components.len());
+        for part in project.components.values() {
+            batch.item().await;
+            #[cfg(test)]
+            COMPONENT_REF_INDEX_VISITS.with(|count| count.set(count.get() + 1));
+            match by_reference.entry(part.reference()) {
+                hash_map::Entry::Vacant(slot) => {
+                    slot.insert(Some(part));
+                }
+                hash_map::Entry::Occupied(mut slot) => {
+                    slot.insert(None);
+                }
+            }
+        }
+        Self { by_reference }
+    }
+
+    /// Look up the single native part with designator `reference`; returns `None` when missing
+    /// or ambiguous (two or more parts share `reference`).
+    fn unique(&self, reference: &str) -> Option<&'a crate::schematic::PartInstance> {
+        self.by_reference.get(reference).copied().flatten()
+    }
+}
 
 /// The standard project parameters. They exist on every project and are empty until set.
 pub const PROJECT_STANDARD: [&str; 4] = ["Revision", "Date", "Company", "DrawnBy"];
@@ -629,21 +681,36 @@ impl Project {
     /// Cross-references require a unique matching designator; no first-match guess is made.
     fn variable_value(&self, sheet: Option<SheetTarget>, component: Option<u64>, name: &str) -> Option<String> {
         let sheet = sheet.and_then(|target| self.sheets.iter().find(|s| target.project == self.id && s.sheet_id == target.sheet));
-        self.variable_value_on_sheet(sheet, None, component, name)
+        self.variable_value_on_sheet(sheet, None, None, component, name)
     }
 
-    /// Resolve one variable in a known sheet, optionally using its precomputed Browser page numbers.
+    /// Resolve one variable in a known sheet, optionally using precomputed Browser page numbers
+    /// and a shared native reference index.
     fn variable_value_on_sheet(
         &self,
         sheet: Option<&SchematicSheet>,
         pages: Option<(usize, usize)>,
+        references: Option<&ReferenceIndex<'_>>,
         component: Option<u64>,
         name: &str,
     ) -> Option<String> {
         if let Some((reference, field)) = name.split_once(':') {
-            let mut parts = self.components.values().filter(|part| part.reference() == reference);
-            let part = parts.next()?;
-            return parts.next().is_none().then(|| component_variable(part, field)).flatten();
+            let part = match references {
+                Some(index) => index.unique(reference)?,
+                None => {
+                    let mut parts = self.components.values().filter(|part| {
+                        #[cfg(test)]
+                        COMPONENT_REF_SCAN_VISITS.with(|count| count.set(count.get() + 1));
+                        part.reference() == reference
+                    });
+                    let part = parts.next()?;
+                    if parts.next().is_some() {
+                        return None;
+                    }
+                    part
+                }
+            };
+            return component_variable(part, field);
         }
         if let Some(part) = component.and_then(|id| self.components.get(&id))
             && let Some(value) = component_variable(part, name)
@@ -664,12 +731,26 @@ impl Project {
         }
     }
 
-    /// Resolve the known sheet's frame text as the editor does, using precomputed Browser page numbers.
-    pub(crate) fn resolve_text_for_known_sheet(&self, sheet: &SchematicSheet, page: usize, count: usize, text: &str) -> Resolved {
-        Self::resolve_text_with(text, &|scope, name| match scope {
-            Some(scope) => self.parameter_value_on_sheet(scope, Some(sheet), Some((page, count)), name),
-            None => self.variable_value_on_sheet(Some(sheet), Some((page, count)), None, name),
-        })
+    /// Resolve the known sheet's frame text as the editor does, using precomputed Browser page
+    /// numbers, a shared native reference index, and cooperative batching across expansions.
+    pub(crate) async fn resolve_text_for_known_sheet_batched(
+        &self,
+        sheet: &SchematicSheet,
+        page: usize,
+        count: usize,
+        references: &ReferenceIndex<'_>,
+        text: &str,
+        batch: &mut crate::erc::Batch,
+    ) -> Resolved {
+        Self::resolve_text_with_batched(
+            text,
+            |scope, name| match scope {
+                Some(scope) => self.parameter_value_on_sheet(scope, Some(sheet), Some((page, count)), name),
+                None => self.variable_value_on_sheet(Some(sheet), Some((page, count)), Some(references), None, name),
+            },
+            batch,
+        )
+        .await
     }
 
     /// Resolve frame text for an output occurrence, using its one-based page number and the
@@ -749,6 +830,93 @@ impl Project {
     fn resolve_text_with(text: &str, lookup: &dyn Fn(Option<Scope>, &str) -> Option<String>) -> Resolved {
         let mut out = Resolved::default();
         Self::resolve_into(lookup, text, 0, 0, &mut { MAX_EXPANSIONS }, &mut out);
+        out
+    }
+
+    /// Resolve all references, including nested ones, cooperatively yielding via `batch` on each
+    /// token step so heavy title-block expansions stay bounded per poll while matching
+    /// [`Self::resolve_text_with`] identically.
+    async fn resolve_text_with_batched(
+        text: &str,
+        lookup: impl Fn(Option<Scope>, &str) -> Option<String>,
+        batch: &mut crate::erc::Batch,
+    ) -> Resolved {
+        enum Step {
+            Text(Range<usize>),
+            Lookup { scope: Option<Scope>, name: Range<usize>, raw: Range<usize>, after: usize },
+        }
+        struct Frame<'a> {
+            text: Cow<'a, str>,
+            steps: Vec<Step>,
+            index: usize,
+            pending: usize,
+            depth: usize,
+        }
+        fn steps_for(text: &str) -> Vec<Step> {
+            let base = text.as_ptr() as usize;
+            let span = |slice: &str| {
+                let start = slice.as_ptr() as usize - base;
+                start..start + slice.len()
+            };
+            pieces(text)
+                .into_iter()
+                .map(|piece| match piece {
+                    Piece::Text(slice) => Step::Text(span(slice)),
+                    Piece::Reference { scope, name, raw } => {
+                        let raw_span = span(raw);
+                        Step::Lookup { scope: Some(scope), name: span(name), after: text.len() - raw_span.end, raw: raw_span }
+                    }
+                    Piece::Variable { name, raw } => {
+                        let raw_span = span(raw);
+                        Step::Lookup { scope: None, name: span(name), after: text.len() - raw_span.end, raw: raw_span }
+                    }
+                })
+                .collect()
+        }
+
+        let mut out = Resolved::default();
+        let mut budget = MAX_EXPANSIONS;
+        let mut stack = vec![Frame { steps: steps_for(text), text: Cow::Borrowed(text), index: 0, pending: 0, depth: 0 }];
+        while let Some(top) = stack.len().checked_sub(1) {
+            if stack[top].index >= stack[top].steps.len() {
+                stack.pop();
+                continue;
+            }
+            batch.item().await;
+            let frame = &mut stack[top];
+            let step_index = frame.index;
+            frame.index += 1;
+            let step = match &frame.steps[step_index] {
+                Step::Text(range) => {
+                    out.text.push_str(&frame.text[range.clone()]);
+                    continue;
+                }
+                Step::Lookup { scope, name, raw, after } => (*scope, name.clone(), raw.clone(), *after),
+            };
+            let (scope, name_range, raw_range, after) = step;
+            let pending = frame.pending;
+            let depth = frame.depth;
+            let name = &frame.text[name_range];
+            let raw = &frame.text[raw_range];
+            let value = (depth < MAX_DEPTH && budget > 0)
+                .then(|| {
+                    budget -= 1;
+                    lookup(scope, name)
+                })
+                .flatten()
+                .filter(|value| out.text.len() + value.len() + after + pending <= MAX_RESOLVED_LEN);
+            if let Some(value) = value {
+                let child_steps = steps_for(&value);
+                stack.push(Frame { text: Cow::Owned(value), steps: child_steps, index: 0, pending: after + pending, depth: depth + 1 });
+            } else {
+                let start = out.text.len();
+                out.text.push_str(raw);
+                out.unknown_spans.push(start..out.text.len());
+                if !out.unknown.iter().any(|u| u == raw) {
+                    out.unknown.push(raw.to_owned());
+                }
+            }
+        }
         out
     }
 

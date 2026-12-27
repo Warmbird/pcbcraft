@@ -303,6 +303,15 @@ impl Template {
         frame
     }
 
+    /// Every authored text item in template order, as its placed anchor and raw text.
+    /// Zone markers carry no parameter references and are excluded.
+    pub(crate) fn text_items(&self, page: Page) -> impl Iterator<Item = (Point, &str)> + '_ {
+        self.items.iter().filter_map(move |item| match item {
+            Item::Text { anchor, at_nm, text, .. } => Some((place(page, *anchor, *at_nm), text.as_str())),
+            Item::Line { .. } | Item::Rect { .. } => None,
+        })
+    }
+
     /// The zone of `page` that holds `at`, divided as the markers in the border show. None when
     /// the template has no zones or the point lies outside its border.
     pub(crate) fn zone(&self, page: Page, at: Point) -> Option<Zone> {

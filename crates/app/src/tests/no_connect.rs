@@ -2827,3 +2827,39 @@ fn erc_dialog_navigates_and_waives_parameter_findings() {
     centered.center_on(expected_point);
     assert_eq!(h.state().views.active.camera.center(), centered.center());
 }
+
+/// When the detail budget elides every waived row (`waived_truncated: true` with zero active,
+/// waived, and stale rows), the ERC dialog still reports the shortened waived list and never
+/// prints "No problems found.", preserving exact counts and MCP truncation parity.
+#[test]
+fn erc_dialog_reports_shortened_waivers_even_with_zero_retained_rows() {
+    use pcbcraft_engine::erc;
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    let mut report = erc::run(app.session.project().unwrap(), app.session.revision());
+    assert_eq!((report.total_findings, report.waived.len(), report.stale_waivers.len(), report.waived_truncated), (0, 0, 0, false));
+    report.waived_truncated = true;
+    let serialized = serde_json::to_value(&report).unwrap();
+    assert_eq!(serialized["total_findings"], json!(0));
+    assert_eq!(serialized["waived"], json!([]));
+    assert_eq!(serialized["stale_waivers"], json!([]));
+    assert_eq!(serialized["waived_truncated"], json!(true));
+
+    let report = Arc::new(report);
+    let source = app.views.active.input(&app.session).unwrap();
+    app.dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(
+        move |ui, app: &mut PcbApp| {
+            if let Dialog::NoConnects(inspection) = std::mem::replace(&mut app.dialog, Dialog::None) {
+                app.show_erc_report(ui.ctx(), inspection, Some((&report, erc::Status::Current)));
+            } else {
+                app.frame(ui);
+            }
+        },
+        app,
+    );
+    h.run();
+    h.get_by_label("No-connect markers: 0 · Findings: 0");
+    h.get_by_label("Waived: 0 (list shortened) · Stale waivers: 0");
+    assert!(h.query_by_label("No problems found.").is_none(), "shortened waived list must not report no problems");
+}

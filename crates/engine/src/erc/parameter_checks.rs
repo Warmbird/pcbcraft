@@ -48,12 +48,14 @@ enum Phase {
     TypeBuild,
     Placements,
     FillAppearances,
+    ReferenceIndex,
+    ResolveFrameText,
     References,
 }
 
 #[cfg(test)]
 impl Phase {
-    const COUNT: usize = 7;
+    const COUNT: usize = 9;
 }
 
 #[cfg(test)]
@@ -635,25 +637,45 @@ async fn check_types(
 }
 
 /// Report rendered title block references that remain unexpanded, once per sheet and spelling.
-/// Resolve with a single Browser-order index, not one traversal per sheet or per reference.
+/// Resolve with a single Browser-order index and one shared batched native reference index, not
+/// one traversal per sheet or per reference.
 async fn check_references(project: &Project, screen: &mut Screen<'_>, report: &mut Report, budget: &mut DetailBudget, batch: &mut Batch) {
-    set_phase!(References);
     let order: BTreeMap<_, _> = project.page_order().into_iter().enumerate().map(|(index, target)| (target.sheet, index + 1)).collect();
+    let mut reference_index: Option<crate::parameters::ReferenceIndex<'_>> = None;
     for sheet in project.sheets.iter() {
+        set_phase!(References);
         batch.item().await;
         let Some(page) = sheet.page() else {
             continue;
         };
+        let Some(template) = page.template() else {
+            continue;
+        };
+        if reference_index.is_none() {
+            set_phase!(ReferenceIndex);
+            reference_index = Some(crate::parameters::ReferenceIndex::build_batched(project, batch).await);
+            set_phase!(References);
+        }
+        let references = reference_index.as_ref().expect("reference index initialized");
         let target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
         let page_number = order.get(&target.sheet).copied().unwrap_or(0);
-        let frame = page.frame(&|text| project.resolve_text_for_known_sheet(sheet, page_number, order.len(), text));
+        let mut resolved_texts: Vec<(Point, crate::parameters::Resolved)> = Vec::new();
+        for (at, raw_text) in template.text_items(page) {
+            set_phase!(ResolveFrameText);
+            batch.item().await;
+            let resolved = project.resolve_text_for_known_sheet_batched(sheet, page_number, order.len(), references, raw_text, batch).await;
+            if !resolved.unknown_spans.is_empty() {
+                resolved_texts.push((at, resolved));
+            }
+        }
+        set_phase!(References);
         let mut seen_order: Vec<&str> = Vec::new();
         let mut entries = BTreeMap::<&str, (usize, usize)>::new();
-        for (text_index, text) in frame.texts.iter().enumerate() {
+        for (text_index, (_, resolved)) in resolved_texts.iter().enumerate() {
             batch.item().await;
-            for span in &text.unknown {
+            for span in &resolved.unknown_spans {
                 batch.item().await;
-                let Some(raw) = text.text.get(span.clone()) else { continue };
+                let Some(raw) = resolved.text.get(span.clone()) else { continue };
                 entries.entry(raw).and_modify(|(_, count)| *count += 1).or_insert_with(|| {
                     seen_order.push(raw);
                     (text_index, 1)
@@ -670,7 +692,7 @@ async fn check_references(project: &Project, screen: &mut Screen<'_>, report: &m
                 continue;
             }
             let key = unresolved_reference_key(target.id(), raw);
-            let text = &frame.texts[text_index];
+            let (at, resolved) = &resolved_texts[text_index];
             let build_finding = || Finding {
                 key: key.clone(),
                 rule: UNRESOLVED_REFERENCE,
@@ -681,14 +703,14 @@ async fn check_references(project: &Project, screen: &mut Screen<'_>, report: &m
                 appearances: Vec::new(),
                 reference: Some(raw.to_owned()),
                 sheet: Some(target),
-                text: Some(text.text.clone()),
-                at: Some(text.at),
+                text: Some(resolved.text.clone()),
+                at: Some(*at),
             };
             if screen.watches_finding(&key, None) {
                 let circuit = waivers::fingerprint(&unresolved_reference_circuit(target.id(), raw, count));
                 if let Some(waiver) = screen.accept_circuit(&key, None, circuit) {
                     let est =
-                        estimate_unresolved_reference_bytes(&key, raw, &text.text, text.at).saturating_add(estimate_waived_wrapper_bytes(waiver));
+                        estimate_unresolved_reference_bytes(&key, raw, &resolved.text, *at).saturating_add(estimate_waived_wrapper_bytes(waiver));
                     if budget.reserve_waived(Some(est), report, None) {
                         screen.push_waived(waiver, waivers::Finding::Parameters(build_finding()));
                     } else {
@@ -698,7 +720,7 @@ async fn check_references(project: &Project, screen: &mut Screen<'_>, report: &m
                 }
             }
             if listed {
-                let est = estimate_unresolved_reference_bytes(&key, raw, &text.text, text.at);
+                let est = estimate_unresolved_reference_bytes(&key, raw, &resolved.text, *at);
                 if budget.reserve_active(est) {
                     report.push(build_finding());
                 } else {

@@ -405,6 +405,7 @@ fn parameter_checks_batched_compute_yields_cooperatively() {
     assert!(phase_yields[Phase::TypeBuild as usize] > 0, "expected TypeBuild yields: {phase_yields:?}");
     assert!(phase_yields[Phase::Placements as usize] > 0, "expected Placements yields: {phase_yields:?}");
     assert!(phase_yields[Phase::FillAppearances as usize] > 0, "expected FillAppearances yields: {phase_yields:?}");
+    assert!(phase_yields[Phase::ResolveFrameText as usize] > 0, "expected ResolveFrameText yields: {phase_yields:?}");
     assert!(phase_yields[Phase::References as usize] > 0, "expected References yields: {phase_yields:?}");
 
     let mut sync_screen = Screen::new(project.erc_waivers());
@@ -528,4 +529,126 @@ fn parameter_detail_budget_avoids_materializing_doomed_findings_and_prioritizes_
     assert!(tiny_waived.is_empty());
     assert!(tiny_stale.is_empty());
     assert_eq!(built_tiny, 0, "tiny budget must build zero doomed findings");
+}
+
+/// Repeated component cross-references (`${REF:FIELD}`) across nested parameters and multiple
+/// sheets build one batched native reference index instead of rescanning `project.components`,
+/// yield cooperatively during both index construction and frame text resolution, and match the
+/// normal frame renderer identically for unique, missing, and duplicate/ambiguous designators.
+#[test]
+fn parameter_reference_checks_share_batched_index_and_match_renderer() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let root = s.project().unwrap().sheet_target();
+
+    // Place 160 unique resistors (`R1`..`R160`) plus 2 duplicate resistors both named `RDUP` so
+    // index construction crosses multiple 64-item batch boundaries and exercises ambiguity.
+    for i in 0..162 {
+        apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":(i as i64) * 5_000_000,"y_nm":0}));
+    }
+    let symbols: Vec<String> = s.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    for (index, symbol) in symbols.iter().enumerate() {
+        let reference = if index < 160 { format!("R{}", index + 1) } else { "RDUP".to_owned() };
+        let mut metadata = Metadata::default();
+        if index == 1 {
+            metadata.fields.insert("2b6f0c1e-4a57-4d3e-9a51-0c8e2f7d1a99".into(), Field { name: "Tolerance".into(), value: "1 %".into() });
+        }
+        let value = if index == 0 { "4k7" } else { "10k" };
+        apply(&mut s, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":reference,"value":value,"metadata":metadata}));
+    }
+
+    apply(&mut s, crate::sheets::CREATE_SHEET, json!({"name":"Second"}));
+    let sheets = s.project().unwrap().page_order();
+    assert_eq!(sheets.len(), 2);
+    let second = sheets.iter().copied().find(|&target| target != root).unwrap();
+
+    // Exact nested cross-reference amplification pattern from review F1: 80 copies of `${R1:VALUE}`
+    // (880 bytes) referenced three times in multiple standard title-block fields across sheets.
+    let repeated_ref = "${R1:VALUE}".repeat(80);
+    assert_eq!(repeated_ref.len(), 880);
+    apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"X","value":repeated_ref}));
+    let chain = "@sheet.Inner ${R2:Tolerance} ${RDUP:VALUE} ${RMISS:VALUE} ${R1:NO_FIELD} @@project.NotARef";
+    apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"Chain","value":chain}));
+    let triple_x = "@project.X @project.X @project.X";
+    for name in ["Title", "Company", "DrawnBy", "Revision"] {
+        apply(&mut s, crate::parameters::SET, json!({"scope":"sheet","sheet":root.id(),"name":name,"value":triple_x}));
+    }
+    apply(&mut s, crate::parameters::SET, json!({"scope":"sheet","sheet":root.id(),"name":"Date","value":"@project.Chain"}));
+    apply(&mut s, crate::parameters::SET, json!({"scope":"sheet","sheet":second.id(),"name":"Title","value":triple_x}));
+    apply(
+        &mut s,
+        crate::parameters::SET,
+        json!({"scope":"sheet","sheet":second.id(),"name":"Inner","value":"${R1:VALUE} ${RDUP:VALUE} ${RMISS:VALUE}"}),
+    );
+    apply(&mut s, crate::parameters::SET, json!({"scope":"sheet","sheet":second.id(),"name":"Revision","value":"@project.Chain"}));
+
+    let project = s.project().unwrap();
+    let revision = s.revision();
+    let scope = erc::finish(Scope::new(project, None, &mut Batch::default()));
+
+    crate::parameters::reset_component_ref_visits();
+    let mut screen = Screen::new(project.erc_waivers());
+    let mut batch = Batch::default();
+    let mut phase_yields = [0usize; Phase::COUNT];
+    let batched = {
+        let mut future = std::pin::pin!(check(project, revision, &scope, &mut screen, &mut batch));
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Pending => {
+                    let phase = CURRENT_PHASE.with(|slot| slot.get());
+                    phase_yields[phase as usize] += 1;
+                }
+                Poll::Ready(report) => break report,
+            }
+        }
+    };
+    let (scan_visits, index_visits) = crate::parameters::component_ref_visits();
+
+    assert_eq!(scan_visits, 0, "known-sheet ERC resolution must never run linear component scans");
+    assert_eq!(index_visits, 162, "shared reference index must visit each component exactly once across all sheets");
+    assert!(phase_yields[Phase::ReferenceIndex as usize] >= 2, "expected multiple ReferenceIndex yields: {phase_yields:?}");
+    assert!(phase_yields[Phase::ResolveFrameText as usize] >= 20, "expected yields inside ResolveFrameText: {phase_yields:?}");
+
+    // Verify exact parity with the normal frame renderer on every sheet, including unique,
+    // missing, and ambiguous (`RDUP`) native designators.
+    let mut expected: Vec<(SheetTarget, String, String, Point)> = Vec::new();
+    for sheet in sheets {
+        let frame = project.for_sheet(sheet).unwrap().frame().unwrap();
+        let mut seen = BTreeMap::<String, (String, Point)>::new();
+        let mut order = Vec::new();
+        for text in &frame.texts {
+            for span in &text.unknown {
+                let raw = text.text[span.clone()].to_owned();
+                if let Entry::Vacant(slot) = seen.entry(raw.clone()) {
+                    order.push(raw);
+                    slot.insert((text.text.clone(), text.at));
+                }
+            }
+        }
+        for raw in order {
+            let (shown, at) = seen.remove(&raw).unwrap();
+            expected.push((sheet, raw, shown, at));
+        }
+    }
+    let actual: Vec<(SheetTarget, String, String, Point)> = batched
+        .findings
+        .iter()
+        .filter(|finding| finding.rule == UNRESOLVED_REFERENCE)
+        .map(|finding| (finding.sheet.unwrap(), finding.reference.clone().unwrap(), finding.text.clone().unwrap(), finding.at.unwrap()))
+        .collect();
+    assert_eq!(actual, expected, "batched ERC unresolved findings must match normal frame rendering byte-for-byte");
+
+    // Sanity-check exact unresolved sets: unique `${R1:VALUE}`, `${R2:Tolerance}`, and escaped
+    // `@@project.NotARef` resolved cleanly, while ambiguous `${RDUP:VALUE}`, missing `${RMISS:VALUE}`,
+    // missing field `${R1:NO_FIELD}`, and root's undefined `@sheet.Inner` stayed unresolved.
+    let root_refs: Vec<&str> = actual.iter().filter(|(sheet, ..)| *sheet == root).map(|(_, reference, ..)| reference.as_str()).collect();
+    let second_refs: Vec<&str> = actual.iter().filter(|(sheet, ..)| *sheet == second).map(|(_, reference, ..)| reference.as_str()).collect();
+    assert_eq!(root_refs, ["@sheet.Inner", "${RDUP:VALUE}", "${RMISS:VALUE}", "${R1:NO_FIELD}"]);
+    assert_eq!(second_refs, ["${RDUP:VALUE}", "${RMISS:VALUE}", "${R1:NO_FIELD}"]);
+    let second_dup = actual.iter().find(|(sheet, reference, ..)| *sheet == second && reference == "${RDUP:VALUE}").unwrap();
+    assert!(
+        second_dup.2.contains("4k7 ${RDUP:VALUE}") && second_dup.2.contains("1 %"),
+        "nested @sheet.Inner and unique ${{R1:VALUE}} / ${{R2:Tolerance}} must expand identically to renderer: {second_dup:?}"
+    );
 }
