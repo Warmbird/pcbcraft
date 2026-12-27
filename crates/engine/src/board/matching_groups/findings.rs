@@ -64,7 +64,7 @@ impl GroupCheck {
             return true;
         }
         let Some((prepared, counterparts)) = self.inputs.as_ref() else {
-            self.inputs = Some((PreparedCopper::prepare_with_fill(view, self.fill.clone()), view.net_counterparts()));
+            self.inputs = Some(report::prepare_inputs(view, &report::ZoneFill::Captured(self.fill.clone())));
             return false;
         };
         let project = view.project();

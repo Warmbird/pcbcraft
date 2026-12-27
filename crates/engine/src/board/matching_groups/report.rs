@@ -14,7 +14,7 @@ use super::{MatchingGroup, Member, Tolerance};
 use crate::{
     CommandError, Project, Session,
     board::{
-        power::voltage_drop::graph::BoardCopper,
+        power::voltage_drop::graph::{BoardCopper, PreparedCopper},
         route_length::{MemberLength, PathSegment},
         view::{BoardView, NetCounterparts},
     },
@@ -278,14 +278,14 @@ pub(crate) enum ZoneFill {
 }
 
 /// Board-wide measurement inputs, prepared on first use and shared by every member of a request.
-type Inputs<'v> = OnceCell<(Result<BoardCopper<'v>, CommandError>, NetCounterparts)>;
+type Inputs = OnceCell<(Result<PreparedCopper, CommandError>, NetCounterparts)>;
 
 /// Prepare the board-wide measurement inputs of `view` with the zone `fill` given: the board
 /// copper, or why it could not be prepared, and the net correspondence.
-pub(crate) fn prepare_inputs<'v>(view: BoardView<'v>, fill: &ZoneFill) -> (Result<BoardCopper<'v>, CommandError>, NetCounterparts) {
+pub(crate) fn prepare_inputs(view: BoardView<'_>, fill: &ZoneFill) -> (Result<PreparedCopper, CommandError>, NetCounterparts) {
     let copper = match fill {
-        ZoneFill::Current => BoardCopper::prepare(view),
-        ZoneFill::Captured(fill) => BoardCopper::prepare_with_fill(view, fill.clone()),
+        ZoneFill::Current => PreparedCopper::prepare_with_fill(view, view.filled_zones().and_then(Result::ok)),
+        ZoneFill::Captured(fill) => PreparedCopper::prepare_with_fill(view, fill.clone()),
     };
     (copper, view.net_counterparts())
 }
@@ -301,18 +301,19 @@ fn measure_members<'a>(project: &Project, view: BoardView<'_>, members: impl Ite
 /// [`measure_members`] with the zone `fill` given and the caller's `inputs`, so a caller that
 /// needs the prepared copper again after measuring reuses the same preparation. `fill` is used
 /// only when `inputs` is still empty.
-fn measure_members_in<'a, 'v>(
+fn measure_members_in<'a>(
     project: &Project,
-    view: BoardView<'v>,
+    view: BoardView<'_>,
     fill: &ZoneFill,
-    inputs: &Inputs<'v>,
+    inputs: &Inputs,
     members: impl Iterator<Item = &'a Member>,
 ) -> BTreeMap<Member, MemberLength> {
     let mut lengths: BTreeMap<Member, MemberLength> = BTreeMap::new();
     for member in members {
         lengths.entry(*member).or_insert_with(|| {
-            let (copper, counterparts) = inputs.get_or_init(|| prepare_inputs(view, fill));
-            measure_member_with(project, view, copper.as_ref(), counterparts, *member)
+            let (prepared, counterparts) = inputs.get_or_init(|| prepare_inputs(view, fill));
+            let copper = prepared.as_ref().map(|prepared| BoardCopper::attach(view, prepared));
+            measure_member_with(project, view, copper.as_ref().map_err(|&error| error), counterparts, *member)
         });
     }
     lengths
@@ -419,8 +420,9 @@ impl Session {
             .iter()
             .map(|group| {
                 let mut report = evaluate(group, &lengths, &project.net_registry);
-                if let Some((copper, _)) = inputs.get() {
-                    add_tune_tracks(project, view, copper.as_ref(), group, &lengths, &mut report);
+                if let Some((prepared, _)) = inputs.get() {
+                    let copper = prepared.as_ref().map(|prepared| BoardCopper::attach(view, prepared));
+                    add_tune_tracks(project, view, copper.as_ref().map_err(|&error| error), group, &lengths, &mut report);
                 }
                 report
             })
