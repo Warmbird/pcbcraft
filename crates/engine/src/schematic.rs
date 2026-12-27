@@ -435,6 +435,8 @@ pub struct PartInstance {
     pub(crate) reference_number: usize,
     pub(crate) reference: String,
     pub(crate) value: String,
+    /// Only a stripped ERC snapshot can carry a frozen display value in lieu of a selection.
+    pub(crate) projected_display_value: Option<Box<str>>,
     pub(crate) designator_locked: bool,
     pub metadata: fields::Metadata,
     /// An explicit simulation source configuration for this placed component.
@@ -481,7 +483,7 @@ impl PartInstance {
         self.part
             .as_ref()
             .and_then(crate::part_instances::Selection::display_primary_value)
-            .map_or(std::borrow::Cow::Borrowed(&self.value), Into::into)
+            .map_or(std::borrow::Cow::Borrowed(self.projected_display_value.as_deref().unwrap_or(&self.value)), Into::into)
     }
 
     /// Publish component-owned fields independently of schematic placement geometry.

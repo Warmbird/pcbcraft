@@ -463,6 +463,73 @@ fn displayed_primary_value_survives_history_and_reopen() {
     assert_eq!(shown(&session), "4.7 kΩ");
 }
 
+/// A typed VALUE joins its displayed spelling, never its stored spelling. Even a typed
+/// power symbol still names its own terminal with the stored spelling, independently.
+#[test]
+fn erc_worker_preserves_typed_value_net_names() {
+    for (literal, power) in [("4.7 kΩ", false), ("4700 Ohm", false), ("4.7 kΩ", true)] {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":false})).unwrap();
+        let mut docs = documents();
+        if power {
+            let mut symbol: Json = serde_json::from_str(&docs["symbols/resistor.json"]).unwrap();
+            symbol["behavior"] = json!({"type":"power","terminal":"1"});
+            docs.insert("symbols/resistor.json".into(), symbol.to_string());
+        }
+        session.execute(sources::LOAD, &json!({"source":"native-parts","documents":docs})).unwrap();
+        let params = placement(&session, false);
+        apply(&mut session, PLACE_PART, params);
+        let symbol = session.project().unwrap().symbols()[0].id();
+        apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"4.7k"}));
+        for x in [25_400_000, 50_800_000] {
+            apply(&mut session, crate::PLACE_SYMBOL, json!({"definition":"op-amp","x_nm":x,"y_nm":0}));
+        }
+        let pin = |index: usize, number: &str| {
+            session.project().unwrap().symbols()[index].terminals().into_iter().find(|pin| pin.number() == number).unwrap()
+        };
+        let (out, input, other) = (pin(1, "OUT"), pin(2, "+"), pin(2, "-"));
+        let mut labels = vec![(out, literal), (input, "${R1:VALUE}")];
+        if power {
+            labels.push((other, "4700 Ohm"));
+        }
+        for (terminal, name) in labels {
+            let at = session.project().unwrap().terminal_position(terminal).unwrap();
+            apply(&mut session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        }
+        let project = session.project().unwrap();
+        let resistor = project.components().next().unwrap();
+        assert_eq!((resistor.value(), &*resistor.display_value()), ("4700 Ohm", "4.7 kΩ"));
+        let graph = project.borrowed_electrical_connectivity();
+        let ids = project.persistent_net_ids().unwrap();
+        let id = |pin| ids[graph.net_index_for(pin).unwrap()].unwrap();
+        assert_eq!(id(out) == id(input), literal == "4.7 kΩ");
+        let direct = crate::erc::run(project, session.revision());
+        let check = direct.undriven_input().unwrap();
+        if power || literal == "4700 Ohm" {
+            assert_eq!(check.total_findings, 1);
+            assert_eq!(check.findings[0].net_id, Some(id(if power { other } else { input })));
+            assert_eq!(check.findings[0].net_names, [if power { "4700 Ohm" } else { "4.7 kΩ" }]);
+        } else {
+            assert_eq!(check.total_findings, 0);
+        }
+        let mut stepped = session.erc_job().unwrap();
+        while !stepped.step(1) {}
+        let stepped = stepped.take_report().unwrap();
+        let mut worker = session.erc_job().unwrap();
+        let request = loop {
+            if let Some(request) = worker.worker_batch().unwrap() {
+                break request;
+            }
+        };
+        let response = crate::erc::execute_worker(request.strip_prefix("erc:").unwrap(), &mut |_| {}).unwrap();
+        let done = worker.worker_completed(&response).unwrap();
+        for report in [&stepped, done.report()] {
+            assert_eq!(report.total_errors(), direct.total_errors());
+            assert_eq!(serde_json::to_vec(report).unwrap(), serde_json::to_vec(&direct).unwrap());
+        }
+    }
+}
+
 /// Inspection reports the SI value drawn on the schematic symbol, the component and its board
 /// footprint next to the stored canonical value, so MCP clients can check the shown text (#844).
 #[test]

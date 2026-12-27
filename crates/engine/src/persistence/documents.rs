@@ -1274,6 +1274,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 /// Decode with the legacy relation exception enabled or disabled. Neither policy allows
 /// relations before format 59 or relaxes the separate driving and slanted-witness gates.
 pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_early_relations: bool) -> Result<Arc<Project>, String> {
+    decode_with_values(documents, read_early_relations, Vec::new())
+}
+
+/// Normal reads derive display values from selections. Only a worker projection supplies them separately.
+pub(super) fn decode_with_values(documents: &Documents, read_early_relations: bool, values: Vec<(u64, String)>) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
@@ -3412,6 +3417,14 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     for (id, selection) in selections {
         let component = Arc::make_mut(&mut project_data.components).get_mut(&id).ok_or("Missing part instance.")?;
         component.part = Some(selection);
+    }
+    // Registry validation below resolves component variables when rebuilding named nets.
+    for (id, value) in values {
+        let component = Arc::make_mut(&mut project_data.components).get_mut(&id).ok_or("Unknown ERC value owner")?;
+        if component.part.is_some() || component.projected_display_value.is_some() {
+            return Err("Duplicate ERC display value".into());
+        }
+        component.projected_display_value = Some(value.into_boxed_str());
     }
     if let Some(baseline) = &project_data.board.baseline {
         if !project_data.boards().any(|board| board.target.board == baseline.board) {
