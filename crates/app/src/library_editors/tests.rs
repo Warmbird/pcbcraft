@@ -5107,7 +5107,7 @@ fn browse_prefers_the_source_holding_the_published_revision() {
 fn pin_properties_apply_refuses_renumbering_differential_pair_and_preserves_export_and_erc() {
     use pcbcraft_engine::{
         library,
-        library::sources::{Documents, LOAD_LIBRARY_SOURCE, symbol_digest},
+        library::sources::{Documents, LOAD as LOAD_LIBRARY_SOURCE, symbol_digest},
         nets::PolarityPolicy,
     };
 
