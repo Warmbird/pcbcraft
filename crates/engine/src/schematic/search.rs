@@ -1440,15 +1440,16 @@ mod tests {
             session.apply(PLACE_RESISTOR, &json!({"sheet": root.id(), "x_nm": x_nm, "y_nm": 0, "expected_revision": rev})).unwrap();
         }
         let symbols: Vec<_> = session.project().unwrap().for_sheet(root).unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
-        let terminal = |s: &Session, symbol: &str, number: &str| {
+        let pin = |s: &Session, symbol: &str, number: &str| {
             let projection = s.project().unwrap().for_sheet(root).unwrap();
             let placed = projection.symbols().iter().find(|placed| placed.id() == symbol).unwrap();
-            WireEndpoint::Terminal(placed.terminals()[placed.unit_definition().pin_index(number).unwrap()])
+            placed.terminals()[placed.unit_definition().pin_index(number).unwrap()]
         };
         let at = |s: &Session, end: WireEndpoint| s.project().unwrap().for_sheet(root).unwrap().endpoint_position(end).unwrap();
 
         // R1.2 gets a wire that leaves the part and ends in free space (unnamed placeholder stub).
-        let stub = terminal(&session, &symbols[0], "2");
+        let stub_pin = pin(&session, &symbols[0], "2");
+        let stub = WireEndpoint::Terminal(stub_pin);
         let start = at(&session, stub);
         let centre = session.project().unwrap().for_sheet(root).unwrap().symbols()[0].position;
         let away = if start.x_nm < centre.x_nm { -7_620_000 } else { 7_620_000 };
@@ -1466,8 +1467,7 @@ mod tests {
         {
             let projected = session.project().unwrap().for_sheet(root).unwrap();
             let connectivity = projected.connectivity();
-            let WireEndpoint::Terminal(pin) = stub else { unreachable!() };
-            let index = connectivity.net_index_for(pin).unwrap();
+            let index = connectivity.net_index_for(stub_pin).unwrap();
             assert_eq!(connectivity.borrowed_net_name(index), None);
             assert_eq!(connectivity.net_name(index), "Unconnected");
         }
@@ -1483,7 +1483,7 @@ mod tests {
         assert_eq!(symbol_ids(&before_ne), symbols);
 
         // R2.2 and R3.1 share local labels literally named `Unconnected`.
-        for end in [terminal(&session, &symbols[1], "2"), terminal(&session, &symbols[2], "1")] {
+        for end in [WireEndpoint::Terminal(pin(&session, &symbols[1], "2")), WireEndpoint::Terminal(pin(&session, &symbols[2], "1"))] {
             let point = at(&session, end);
             let rev = session.revision();
             let params = json!({
@@ -1503,16 +1503,16 @@ mod tests {
         assert_eq!(symbol_ids(&ne), vec![symbols[0].clone()]);
 
         // Real generated net names (two wired terminals with no label) remain searchable.
-        let r1_p1 = terminal(&session, &symbols[0], "1");
-        let r2_p1 = terminal(&session, &symbols[1], "1");
+        let r1_p1_pin = pin(&session, &symbols[0], "1");
+        let r1_p1 = WireEndpoint::Terminal(r1_p1_pin);
+        let r2_p1 = WireEndpoint::Terminal(pin(&session, &symbols[1], "1"));
         let rev = session.revision();
         let wire_params = json!({"sheet": root.id(), "from": r1_p1.inspect(), "to": r2_p1.inspect(), "expected_revision": rev});
         session.apply_fixture(crate::CONNECT_PINS, &wire_params).unwrap();
         let generated_name = {
             let projected = session.project().unwrap().for_sheet(root).unwrap();
             let connectivity = projected.connectivity();
-            let WireEndpoint::Terminal(pin) = r1_p1 else { unreachable!() };
-            let index = connectivity.net_index_for(pin).unwrap();
+            let index = connectivity.net_index_for(r1_p1_pin).unwrap();
             connectivity.borrowed_net_name(index).unwrap().to_owned()
         };
         assert_ne!(generated_name, "Unconnected");
