@@ -1433,9 +1433,9 @@ fn facing_curved_disjoint_pieces_refine_chord_crossing_true_arc() {
 /// Facing outward-bowing and inward-bowing arcs on a single closed outer contour (forming a
 /// 50 nm concave notch whose chords at x = 0 and x = +50 nm do not meet) refine the inward-bowing
 /// arc whose chord crosses the other true arc of its own contour. On-board Mains copper reaching
-/// x = +65 nm cannot clip across the air gap into the opposite lobe, so both windings measure a
-/// >10 mm around_board_edge detour with zero findings at 4 mm, and a tight budget covering pass 1
-/// plus the same-contour arc scan refuses the retry.
+/// x = +65 nm cannot clip across the air gap into the opposite lobe, so both windings measure an
+/// `around_board_edge` detour over 10 mm with zero findings at 4 mm, and a tight budget covering
+/// pass 1 plus the same-contour arc scan refuses the retry.
 #[test]
 fn facing_curved_single_contour_notch_refines_chord_crossing_true_arc() {
     for reverse in [false, true] {
