@@ -1574,25 +1574,37 @@ mod tests {
             session.apply(PLACE_RESISTOR, &json!({"sheet": root.id(), "x_nm": 0, "y_nm": y_nm, "expected_revision": rev})).unwrap();
         }
         let root_symbols: Vec<_> = session.project().unwrap().for_sheet(root).unwrap().symbols().iter().map(|s| s.id()).collect();
-        let r1_pin1 = {
+        let r1_pin2 = {
             let proj = session.project().unwrap().for_sheet(root).unwrap();
             let r1 = &proj.symbols()[0];
-            WireEndpoint::Terminal(r1.terminals()[r1.unit_definition().pin_index("1").unwrap()])
+            WireEndpoint::Terminal(r1.terminals()[r1.unit_definition().pin_index("2").unwrap()])
         };
         let vin_port_id = session.project().unwrap().for_sheet(power_sheet).unwrap().labels[0].id;
         let vin_sheet_pin = WireEndpoint::SheetPin(vin_port_id);
+        let r1_pin2_at = session.project().unwrap().for_sheet(root).unwrap().endpoint_position(r1_pin2).unwrap();
+        let vin_pin_at = session.project().unwrap().for_sheet(root).unwrap().endpoint_position(vin_sheet_pin).unwrap();
+        let bends = if r1_pin2_at.x_nm != vin_pin_at.x_nm && r1_pin2_at.y_nm != vin_pin_at.y_nm {
+            vec![Point { x_nm: r1_pin2_at.x_nm, y_nm: vin_pin_at.y_nm }]
+        } else {
+            Vec::new()
+        };
         let rev = session.revision();
-        let params = json!({"sheet": root.id(), "from": r1_pin1.inspect(), "to": vin_sheet_pin.inspect(), "expected_revision": rev});
-        session.apply_fixture(crate::CONNECT_PINS, &params).unwrap();
+        let params = json!({
+            "sheet": root.id(),
+            "from": r1_pin2.inspect(),
+            "to": vin_sheet_pin.inspect(),
+            "bends": bends,
+            "expected_revision": rev,
+        });
+        session.apply_fixture(crate::DRAW_WIRE, &params).unwrap();
 
-        let r1_pin1_at = session.project().unwrap().for_sheet(root).unwrap().endpoint_position(r1_pin1).unwrap();
         let rev = session.revision();
         let params = json!({
             "sheet": root.id(),
             "name": "PWR_BUS",
             "style": "local",
-            "x_nm": r1_pin1_at.x_nm,
-            "y_nm": r1_pin1_at.y_nm,
+            "x_nm": r1_pin2_at.x_nm,
+            "y_nm": r1_pin2_at.y_nm,
             "expected_revision": rev,
         });
         session.apply(net_labels::ADD, &params).unwrap();
@@ -1611,7 +1623,7 @@ mod tests {
         let rev = session.revision();
         session.apply(crate::net_classes::CREATE, &json!({"name": "Power", "rules": {}, "expected_revision": rev})).unwrap();
         let power_class = session.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "Power").unwrap().id;
-        let power_target = session.project().unwrap().net_class_target_for_endpoint(root, r1_pin1).unwrap().unwrap();
+        let power_target = session.project().unwrap().net_class_target_for_endpoint(root, r1_pin2).unwrap().unwrap();
         let rev = session.revision();
         let params = json!({"target": power_target, "classes": [power_class], "expected_revision": rev});
         session.apply(crate::nets::SET_CLASSES, &params).unwrap();
