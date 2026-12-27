@@ -364,6 +364,140 @@ fn independent_additions_merge_and_divergent_edits_conflict() {
 }
 
 #[test]
+fn concurrent_allocation_merge_renumbers_branch_pad_and_keeps_scalars() {
+    let (mut s, rows) = fixture();
+    let base = save(&s);
+    let base_hw = decode_documents(&base).unwrap().numeric_id_high_water.unwrap();
+    let def = crate::board::definition::basic_components("resistor-0402").unwrap();
+    let add_resistor = |session: &mut Session, reference: &str, x_nm: i64| -> String {
+        run(session, PLACE_RESISTOR, json!({"x_nm":x_nm,"y_nm":0}));
+        let symbol = session.project().unwrap().symbols.last().unwrap();
+        let (sym_id, component) = (symbol.id(), symbol.component);
+        run(session, crate::SET_SYMBOL_FIELDS, json!({"symbol":sym_id,"reference":reference,"value":"R"}));
+        let part = format!("component-{component}");
+        run(
+            session,
+            ASSIGN_FOOTPRINT,
+            json!({"component":part,"library":def.library,"definition":def.id,"definition_revision":def.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        accept(session);
+        run(session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":part,"x_nm":x_nm,"y_nm":2_000_000}));
+        sym_id
+    };
+
+    // Second copy allocates a new part on SUPPLY and authors a branch whose scalar fields look
+    // like moving object IDs.
+    let mut second = Session::default();
+    second.open_snapshot(decode_documents(&base).unwrap());
+    let their_sym = add_resistor(&mut second, "R60", 60_000_000);
+    let their_pin = crate::Terminal::parse(&json!({"symbol":their_sym,"terminal":"2"})).unwrap();
+    let their_at = second.project().unwrap().terminal_position(their_pin).unwrap();
+    run(&mut second, crate::net_labels::ADD, json!({"name":"SUPPLY","style":"local","x_nm":their_at.x_nm,"y_nm":their_at.y_nm}));
+    accept(&mut second);
+    let their_fp = second.project().unwrap().pad_for_terminal(their_pin).unwrap().footprint;
+    assert!(their_fp > base_hw && their_fp <= 64, "base_hw={base_hw} their_fp={their_fp}");
+    let their_info = second.execute(INSPECT, &json!({"include_uncovered_pads":true})).unwrap();
+    let uncovered = their_info["uncovered_pads"].as_array().unwrap();
+    let their_fp_name = format!("footprint-{their_fp}");
+    let supply_net = uncovered.iter().find(|pad| pad["footprint"] == their_fp_name && pad["pad"] == "2").unwrap()["actual_net"].clone();
+    let existing_supply_pad = uncovered.iter().find(|pad| pad["actual_net"] == supply_net && pad["footprint"] != their_fp_name).unwrap();
+    run(
+        &mut second,
+        CREATE,
+        json!({
+            "name": "Their Trunk",
+            "net": supply_net,
+            "pads": [
+                {"footprint": existing_supply_pad["footprint"], "pad": existing_supply_pad["pad"]},
+                {"footprint": their_fp_name, "pad": "2"}
+            ],
+            "min_via_count": their_fp,
+            "current_a": "2.5",
+            "note": their_fp_name,
+            "origin": "agent"
+        }),
+    );
+    let theirs = save(&second);
+
+    // First copy concurrently allocates its own part and authors an independent branch.
+    add_resistor(&mut s, "R50", 50_000_000);
+    let other_row = rows.iter().find(|row| row["net"] != supply_net).unwrap().clone();
+    run(&mut s, CREATE, other_row);
+    let ours = save(&s);
+    let shift = decode_documents(&ours).unwrap().numeric_id_high_water.unwrap() - base_hw;
+    assert!(shift > 0);
+
+    let merged = project_merge::merge(&base, &ours, &theirs, None).unwrap();
+    assert!(merged.renumbered > 0);
+    let mut opened = Session::default();
+    opened.open_snapshot(decode_documents(&merged.documents).unwrap());
+    let inspected = opened.execute(INSPECT, &json!({})).unwrap();
+    let branches = inspected["net_branches"].as_array().unwrap();
+    assert_eq!(branches.len(), 2, "{inspected}");
+    assert!(branches.iter().all(|b| b["health"] == "active"), "{inspected}");
+    let moved = branches.iter().find(|b| b["name"] == "Their Trunk").unwrap();
+    let expected_fp = format!("footprint-{}", their_fp + shift);
+    assert!(moved["pads"].as_array().unwrap().iter().any(|p| p["footprint"] == expected_fp && p["reference"] == "R60"), "{moved}");
+    assert_eq!(moved["min_via_count"], json!(their_fp));
+    assert_eq!(moved["note"], json!(their_fp_name));
+    assert_eq!(moved["origin"], json!("agent"));
+}
+
+#[test]
+fn rejects_malformed_provenance_on_reopen_and_in_apply() {
+    let (mut s, rows) = fixture();
+    let mut create = rows[0].clone();
+    create["origin"] = json!("user");
+    let created = run(&mut s, CREATE, create);
+    assert_eq!(created["net_branch"]["origin"], json!("user"));
+    let saved = save(&s);
+    let path = test_board_path(&saved);
+    let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    for malformed in [json!({"user": null}), Value::Null, json!("other"), json!(1)] {
+        let mut bad = saved.clone();
+        let mut doc = board.clone();
+        doc["net_branches"][0]["origin"] = malformed.clone();
+        bad.insert(path.clone(), serde_json::to_vec(&doc).unwrap());
+        assert!(decode_documents(&bad).is_err(), "reopen accepted {malformed}");
+    }
+    run(&mut s, REMOVE, json!({"id":created["id"]}));
+
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let history = s.undo.len();
+    let mut op0 = rows[0].clone();
+    op0["op"] = json!("create");
+    op0["origin"] = json!("import");
+    for malformed in [json!({"user": null}), Value::Null, json!("other"), json!(1)] {
+        let mut op1 = rows[1].clone();
+        op1["op"] = json!("create");
+        op1["origin"] = malformed.clone();
+        for dry in [true, false] {
+            let params = json!({"expected_revision":revision,"dry_run":dry,"operations":[op0, op1]});
+            assert_eq!(
+                s.execute(APPLY, &params).unwrap_err().details(),
+                json!({"index": 1, "reason": "invalid_record"}),
+                "apply dry={dry} origin={malformed}"
+            );
+            assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+            assert_eq!(s.revision(), revision);
+            assert_eq!(s.undo.len(), history);
+        }
+    }
+    let mut direct_obj = rows[0].clone();
+    direct_obj["expected_revision"] = json!(revision);
+    direct_obj["origin"] = json!({"user": null});
+    assert!(s.execute(CREATE, &direct_obj).is_err());
+    let mut direct_bad = rows[0].clone();
+    direct_bad["expected_revision"] = json!(revision);
+    direct_bad["origin"] = json!("other");
+    assert_eq!(s.execute(CREATE, &direct_bad).unwrap_err().details(), json!({"index": 0, "reason": "invalid_record"}));
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.undo.len(), history);
+}
+
+#[test]
 fn rejects_noncanonical_or_infeasible_intent_without_history() {
     let (mut s, rows) = fixture();
     let before = s.snapshot().unwrap();

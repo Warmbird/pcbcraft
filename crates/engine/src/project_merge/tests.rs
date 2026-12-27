@@ -855,6 +855,37 @@ fn waiver_items_keep_suffixes_and_sort_after_renumbering() {
     assert_eq!(board["waivers"][0]["reason"], "footprint-9");
 }
 
+#[test]
+fn net_branch_renumbering_moves_only_pad_footprints_and_preserves_scalars() {
+    let new = Renumber { after: 8, last: 9, shift: 2 };
+    let mut board = json!({
+        "net_branches": [{
+            "id": "7d4c0a52-1f5e-4c55-9a40-2c1f5c6f2a11",
+            "revision": 9,
+            "name": "footprint-9",
+            "net": "8e5d1b63-2a6f-4d66-8b51-3d2a6d7a3b22",
+            "net_splits_seen": 9,
+            "pads": [
+                {"footprint": "footprint-9", "pad": "2"},
+                {"footprint": "footprint-10", "pad": "1"}
+            ],
+            "min_via_count": 9,
+            "current_a": "2.5",
+            "note": "footprint-9",
+            "origin": "user"
+        }]
+    });
+    new.document("board.json", &mut board).unwrap();
+    let branch = &board["net_branches"][0];
+    assert_eq!(branch["pads"], json!([{"footprint": "footprint-10", "pad": "1"}, {"footprint": "footprint-11", "pad": "2"}]));
+    assert_eq!(branch["revision"], json!(9));
+    assert_eq!(branch["name"], json!("footprint-9"));
+    assert_eq!(branch["net_splits_seen"], json!(9));
+    assert_eq!(branch["min_via_count"], json!(9));
+    assert_eq!(branch["note"], json!("footprint-9"));
+    assert_eq!(branch["origin"], json!("user"));
+}
+
 /// Add a review comment and return its ID.
 fn comment(session: &mut Session, mut params: Value) -> uuid::Uuid {
     params["text"] = json!("Check this");

@@ -35,12 +35,25 @@ pub fn is_edit(command: &str) -> bool {
 }
 
 /// Provenance is descriptive, never permission to edit or a precedence rule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Origin {
     User,
     Agent,
     Import,
+}
+
+impl<'de> Deserialize<'de> for Origin {
+    /// Accept only canonical string provenance so native loading and apply reject object-shaped enums.
+    fn deserialize<D: de::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(de)?;
+        match text.as_str() {
+            "user" => Ok(Self::User),
+            "agent" => Ok(Self::Agent),
+            "import" => Ok(Self::Import),
+            _ => Err(de::Error::unknown_variant(&text, &["user", "agent", "import"])),
+        }
+    }
 }
 
 /// Stable native record. Read only through the closed, named-field decoders below.

@@ -133,6 +133,20 @@ impl Renumber {
                 }
                 Ok(())
             }
+            // Net branches store authored sizing and current intent keyed by UUID. Only pad
+            // footprint addresses name project objects; scalar counts, watermarks and notes
+            // stay untouched.
+            Value::Object(fields) if key == "net_branches" => {
+                if let Some(Value::Array(pads)) = fields.get_mut("pads") {
+                    for pad in pads.iter_mut() {
+                        if let Some(footprint) = pad.get_mut("footprint") {
+                            self.value("footprint", footprint)?;
+                        }
+                    }
+                    pads.sort_by_key(|pad| serde_json::from_value::<crate::board::matching_groups::PadRef>(pad.clone()).ok());
+                }
+                Ok(())
+            }
             // A `{library, id, revision}` reference pins a library item, whose `id` is a library
             // name even when it reads like `symbol-12`.
             Value::Object(fields) if is_library_reference(fields) => Ok(()),
