@@ -361,7 +361,7 @@ fn named_via_types_coexist_with_outline_tied_plane_zones() {
     for x in [2_000_000, 12_000_000] {
         s.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     }
-    let symbols: Vec<_> = s.project().unwrap().symbols().map(|sym| sym.id().to_owned()).collect();
+    let symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|sym| sym.id().to_owned()).collect();
     for (sym, x) in [(&symbols[0], 4_000_000), (&symbols[1], 14_000_000)] {
         s.apply(
             PLACE_FOOTPRINT,
