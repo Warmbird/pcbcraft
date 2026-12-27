@@ -686,7 +686,7 @@ pub fn run_package_on_detached(
 ) -> std::result::Result<CompletedPluginRun, Box<(HostError, RunReport)>> {
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
-        let _ = (package, approval, entry, params, cancelled, sink);
+        let _ = (tx.transaction, package, approval, entry, params, cancelled, sink);
         Err(Box::new((HostError::Unsupported { reason: NO_EXECUTION_HOST.into() }, RunReport { begin: tx.begin, ..RunReport::default() })))
     }
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
