@@ -270,11 +270,8 @@ impl Upgrades {
 
 /// Preserve the replay result alongside any warning about the next Save or Download.
 pub(super) fn recovery_notice(partial: bool, object_ids: bool) -> String {
-    let status = if partial {
-        "Recovered the last readable state · Some later changes could not be recovered"
-    } else {
-        "Recovered project · Not saved"
-    };
+    let status =
+        if partial { "Recovered the last readable state · Some later changes could not be recovered" } else { "Recovered project · Not saved" };
     Upgrades { object_ids, ..Upgrades::default() }.notice_for(status).unwrap_or_else(|| status.to_owned())
 }
 
