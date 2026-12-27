@@ -1723,18 +1723,20 @@ fn replace_and_replace_many_refuse_renumbering_differential_partners() {
     if let Primitive::Pin { number, .. } = &mut swapped2 {
         *number = "1".into();
     }
-    let err = editor
-        .execute(before_rev, Action::ReplaceMany { primitives: [(1, swapped1), (2, swapped2)].into_iter().collect() })
-        .unwrap_err();
+    let err = editor.execute(before_rev, Action::ReplaceMany { primitives: [(1, swapped1), (2, swapped2)].into_iter().collect() }).unwrap_err();
     assert!(err.contains("Remap pins"), "{err}");
     assert_eq!(editor.revision(), before_rev);
     assert!(Arc::ptr_eq(&editor.snapshot(), &before));
 
     // 3. Replace trying to renumber a pin referenced only by an incoming link from another pin is refused.
     let mut incoming_item = item.clone();
-    if let Primitive::Pin { partner_terminal_id, role, .. } = incoming_item.objects.get_mut(&2).unwrap() {
-        *partner_terminal_id = None;
-        *role = None;
+    for primitive in incoming_item.objects.values_mut().chain(incoming_item.other_units.values_mut().flat_map(|unit| unit.values_mut())) {
+        if let Primitive::Pin { number, partner_terminal_id, role, .. } = primitive
+            && number == "2"
+        {
+            *partner_terminal_id = None;
+            *role = None;
+        }
     }
     let mut incoming_editor = authoring::Session::new(incoming_item, false).unwrap();
     let mut renamed2 = incoming_editor.snapshot().objects[&2].clone();
