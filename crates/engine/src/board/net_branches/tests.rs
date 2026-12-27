@@ -560,3 +560,48 @@ fn rejects_future_footprint_id_on_reopen_while_keeping_deleted_pad() {
     assert_eq!(after_place["health"], "needs_review");
     assert!(after_place["review_reasons"].as_array().unwrap().iter().any(|r| r["kind"] == "PadMissing" && r["pad"]["footprint"] == target_fp));
 }
+
+#[test]
+fn move_items_and_board_delete_preserve_persistent_net_branches() {
+    let (mut s, rows) = fixture();
+    let created = run(&mut s, CREATE, rows[0].clone());
+
+    let validated = crate::clipboard::validate_candidate(s.project().unwrap().clone()).unwrap();
+    assert_eq!(validated.board.net_branches, s.project().unwrap().board.net_branches);
+
+    let moved_fp = rows[0]["pads"][0]["footprint"].as_str().unwrap().to_owned();
+    let moved_id = crate::schematic::wiring::parse_id(&moved_fp, "footprint-").unwrap();
+    let before_pos = s.project().unwrap().board.footprints().iter().find(|f| f.id == moved_id).unwrap().position;
+    run(&mut s, crate::board::movement::MOVE_ITEMS, json!({"items":{"footprints":[moved_fp]},"dx_nm":2_000_000,"dy_nm":-1_000_000}));
+    let after_pos = s.project().unwrap().board.footprints().iter().find(|f| f.id == moved_id).unwrap().position;
+    assert_eq!(after_pos.x_nm, before_pos.x_nm + 2_000_000);
+    assert_eq!(after_pos.y_nm, before_pos.y_nm - 1_000_000);
+    let moved_info = only(&mut s);
+    assert_eq!(moved_info["id"], created["id"]);
+    assert_eq!(moved_info["health"], "active", "{moved_info}");
+    assert_eq!(moved_info["review_reasons"], json!([]));
+
+    let other_fp = rows[1]["pads"][0]["footprint"].as_str().unwrap().to_owned();
+    run(&mut s, crate::board::clipboard::DELETE, json!({"items":{"footprints":[other_fp]}}));
+    let after_other_delete = only(&mut s);
+    assert_eq!(after_other_delete["id"], created["id"]);
+    assert_eq!(after_other_delete["health"], "active", "{after_other_delete}");
+    assert_eq!(after_other_delete["review_reasons"], json!([]));
+
+    run(&mut s, crate::board::clipboard::DELETE, json!({"items":{"footprints":[moved_fp]}}));
+    let after_branch_delete = only(&mut s);
+    assert_eq!(after_branch_delete["id"], created["id"]);
+    assert_eq!(after_branch_delete["health"], "needs_review", "{after_branch_delete}");
+    assert!(
+        after_branch_delete["review_reasons"].as_array().unwrap().iter().any(|r| r["kind"] == "PadMissing" && r["pad"]["footprint"] == moved_fp),
+        "{after_branch_delete}"
+    );
+    let saved = save(&s);
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+
+    s.apply("edit.undo", &Value::Null).unwrap();
+    let undone = only(&mut s);
+    assert_eq!(undone["id"], created["id"]);
+    assert_eq!(undone["health"], "active", "{undone}");
+    assert_eq!(undone["review_reasons"], json!([]));
+}

@@ -13086,8 +13086,8 @@ impl Session {
     }
 
     /// Decide whether a changed board needs the native byte-size check. Beyond routed copper,
-    /// package mapping, test points and relations, nonempty reference intent also triggers the
-    /// check: the persisted `reference_intent` object changes board bytes without any copper.
+    /// package mapping, test points and relations, nonempty reference intent and net branches also
+    /// trigger the check because their persisted records change board bytes without any copper.
     fn needs_board_size_check_for(source: Option<&Project>, project: &Project, relations: bool) -> bool {
         source.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board))
             && (!project.board.tracks.is_empty()
@@ -13097,6 +13097,7 @@ impl Session {
                 || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
                 || project.board.has_test_points()
                 || !project.board.reference_intent.is_empty()
+                || !project.board.net_branches.is_empty()
                 || relations && project.board.relations.is_some())
     }
 
