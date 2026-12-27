@@ -377,12 +377,10 @@ async fn estimate_type_mismatch_bytes(
     batch: &mut Batch,
 ) -> Option<usize> {
     set_phase!(TypeEstimate);
-    // {"key":...,"rule":"parameter_type_mismatch","severity":"warning","definition":...,"field":...,"values":[...],"appearances":[...]},
+    // {"key":...,"rule":"parameter_type_mismatch","severity":"warning","definition":...,
+    //  "field":...,"values":[...],"appearances":[...]},
     let def_len = json_str_len(library).saturating_add(1).saturating_add(json_str_len(definition)).saturating_sub(2);
-    let mut bytes = 117usize
-        .saturating_add(json_str_len(key))
-        .saturating_add(def_len)
-        .saturating_add(json_str_len(group.first_name));
+    let mut bytes = 117usize.saturating_add(json_str_len(key)).saturating_add(def_len).saturating_add(json_str_len(group.first_name));
     if bytes > max_bytes {
         return None;
     }
@@ -395,8 +393,9 @@ async fn estimate_type_mismatch_bytes(
             .saturating_add(ord_len)
             .saturating_add(json_str_len(entry.reference))
             .saturating_add(json_str_len(entry.value));
-        // {"part":"component-N","sheet":{"project":"<36>","sheet":"<36>"}[,"occurrence":"<36>"],"symbol":"symbol-...","at":{"x_nm":...,"y_nm":...}},
-        let appearance_bytes = 196usize.saturating_add(ord_len).saturating_add(if entry.circuit.is_some() { 52 } else { 0 });
+        // {"part":"component-N","sheet":{"project":"<36>","sheet":"<36>"},
+        //  ["occurrence":"<36>",]"symbol":"symbol-N","at":{"x_nm":...,"y_nm":...}},
+        let appearance_bytes = 230usize.saturating_add(ord_len).saturating_add(if entry.circuit.is_some() { 52 } else { 0 });
         bytes = bytes.saturating_add(value_bytes).saturating_add(appearance_bytes);
         if bytes > max_bytes {
             return None;
@@ -407,7 +406,8 @@ async fn estimate_type_mismatch_bytes(
 
 /// Conservative serialized JSON byte estimate for an `unresolved_reference` finding.
 fn estimate_unresolved_reference_bytes(key: &str, raw: &str, text: &str, at: Point) -> usize {
-    // {"key":...,"rule":"unresolved_reference","severity":"warning","reference":...,"sheet":{"project":"<36>","sheet":"<36>"},"text":...,"at":{"x_nm":...,"y_nm":...}},
+    // {"key":...,"rule":"unresolved_reference","severity":"warning","reference":...,
+    //  "sheet":{"project":"<36>","sheet":"<36>"},"text":...,"at":{"x_nm":...,"y_nm":...}},
     210usize
         .saturating_add(json_str_len(key))
         .saturating_add(json_str_len(raw))
@@ -687,8 +687,7 @@ async fn check_references(project: &Project, screen: &mut Screen<'_>, report: &m
             if screen.watches_finding(&key, None) {
                 let circuit = waivers::fingerprint(&unresolved_reference_circuit(target.id(), raw, count));
                 if let Some(waiver) = screen.accept_circuit(&key, None, circuit) {
-                    let est = estimate_unresolved_reference_bytes(&key, raw, &text.text, text.at)
-                        .saturating_add(estimate_waived_wrapper_bytes(waiver));
+                    let est = estimate_unresolved_reference_bytes(&key, raw, &text.text, text.at).saturating_add(estimate_waived_wrapper_bytes(waiver));
                     if budget.reserve_waived(Some(est), report, None) {
                         screen.push_waived(waiver, waivers::Finding::Parameters(build_finding()));
                     } else {

@@ -353,11 +353,7 @@ fn scaled_resistors(parts: usize, field_count: usize, include_clean: bool, text_
             let id = Uuid::from_u128(0x0002_0000 + part_index as u128).to_string();
             metadata.fields.insert(id, Field { name: "Clean".into(), value: "10 %".into() });
         }
-        apply(
-            &mut s,
-            SET_SYMBOL_FIELDS,
-            json!({"symbol":symbol,"reference":format!("R{}", part_index + 1),"value":"10k","metadata":metadata}),
-        );
+        apply(&mut s, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":format!("R{}", part_index + 1),"value":"10k","metadata":metadata}));
     }
     s
 }
