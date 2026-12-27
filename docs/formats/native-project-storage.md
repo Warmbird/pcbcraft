@@ -967,6 +967,7 @@ Historical records whose stackup has since changed remain readable and report `s
 with `stale: true` on reopen. Builds whose newest board format is 101 or lower report such a board
 as saved by a newer release. Boards without external impedance results keep their earlier format and
 bytes, and removing the last imported result returns the board to the format its other records need.
+
 ### Straight-via teardrop intents
 
 Board format `pcbcraft-board/37` requires a copper board setup and a nonempty
