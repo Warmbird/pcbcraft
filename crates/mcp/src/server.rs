@@ -74,6 +74,8 @@ pub struct Server {
     timing: Option<TimingSink>,
     cancelled_ids: PendingCancellations,
     #[cfg(not(target_arch = "wasm32"))]
+    cancellation_reader: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     progress_transport: Option<(Arc<Mutex<Cancellations>>, SharedOutput)>,
 }
 
@@ -314,6 +316,8 @@ impl Server {
             initialized: false,
             timing: None,
             cancelled_ids: PendingCancellations::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            cancellation_reader: false,
             #[cfg(not(target_arch = "wasm32"))]
             progress_transport: None,
         }
@@ -574,11 +578,11 @@ impl Server {
         if method == "notifications/initialized" {
             self.initialized = true;
         } else if let Some(id) = cancellation_request_id(msg) {
-            // The reader already consumed valid JSON-RPC 2.0 cancellations in mixed batches.
-            // Keep the original wire bytes for other members' duplicate-key checks, but never
-            // replay a cancellation in-band.
+            // Both background cancellation readers already applied valid JSON-RPC 2.0
+            // cancellations out of band while keeping the original wire bytes for other
+            // members' duplicate-key checks; never replay them into `cancelled_ids`.
             #[cfg(not(target_arch = "wasm32"))]
-            if self.progress_transport.is_some() {
+            if self.progress_transport.is_some() || self.cancellation_reader {
                 return;
             }
             self.cancelled_ids.insert(request_id_key(id));

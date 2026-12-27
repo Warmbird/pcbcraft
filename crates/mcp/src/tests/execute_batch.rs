@@ -1258,3 +1258,111 @@ fn progress_transport_pipelined_frame_timing_separates_queue_wait_and_parse() {
         assert!(ping.total_ns >= ping.details.stdio_queue_wait_ns, "end-to-end total lost arrival time on record[{idx}]: {ping:?}");
     }
 }
+
+/// The standard cancellation reader (`serve_cancellable` / `serve_stdio`) applies valid JSON-RPC
+/// 2.0 cancellations out of band while forwarding raw frame bytes, so dispatching those frames
+/// must not replay cancellations into `Server::cancelled_ids` or overflow its 256-entry cap.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn serve_cancellable_does_not_accumulate_reader_handled_cancellations_past_pending_cap() {
+    use std::io::{BufReader, Cursor};
+
+    let mut init = pcbcraft_engine::Session::default();
+    init.apply("project.new", &json!({"name": "Original"})).unwrap();
+    let project = init.snapshot().unwrap();
+
+    for timed in [false, true] {
+        // 1. One 514-member array (257 distinct batch calls each followed by its valid cancel),
+        // then a fresh batch and inspect in separate frames (3 frames total, no queue saturation).
+        let mut s = Server::new(Box::new(crate::Headless::with_project(std::sync::Arc::clone(&project))));
+        let captured = if timed {
+            let (sink, records) = crate::TimingSink::memory();
+            s = s.with_timing(sink);
+            Some(records)
+        } else {
+            None
+        };
+        let mut array = Vec::with_capacity(514);
+        for i in 0..257 {
+            let id = format!("c-{i}");
+            array.push(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": EXECUTE_BATCH, "arguments": {"steps": [{"command": "project.rename", "args": {"name": format!("Never-{i}")}}]}}
+            }));
+            array.push(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": format!("c-{i}")}}));
+        }
+        assert_eq!(array.len(), 514);
+        let fresh = json!({
+            "jsonrpc": "2.0",
+            "id": "fresh",
+            "method": "tools/call",
+            "params": {"name": EXECUTE_BATCH, "arguments": {"steps": [{"command": "project.rename", "args": {"name": "Committed"}}]}}
+        });
+        let inspect = json!({"jsonrpc": "2.0", "id": "inspect", "method": "tools/call", "params": {"name": "inspect_project", "arguments": {}}});
+        let input = format!("{}\n{fresh}\n{inspect}\n", Value::Array(array));
+        let mut out = Vec::new();
+        s.serve_cancellable(BufReader::new(Cursor::new(input)), &mut out, || {}).unwrap();
+
+        let replies: Vec<Value> = serde_json::Deserializer::from_slice(&out).into_iter::<Value>().map(Result::unwrap).collect();
+        assert_eq!(replies.len(), 3, "timed={timed} {replies:?}");
+        let cancelled_replies = replies[0].as_array().unwrap();
+        assert_eq!(cancelled_replies.len(), 257, "timed={timed}");
+        for (i, reply) in cancelled_replies.iter().enumerate() {
+            assert_eq!(reply["id"], format!("c-{i}"), "timed={timed} {reply}");
+            assert_eq!(reply["result"]["isError"], true, "timed={timed} {reply}");
+            assert_eq!(reply["result"]["structuredContent"]["error"]["code"], "cancelled", "timed={timed} {reply}");
+        }
+        assert_eq!(replies[1]["id"], "fresh", "timed={timed} {}", replies[1]);
+        assert_ne!(replies[1]["result"]["isError"], true, "timed={timed} {}", replies[1]);
+        assert_eq!(body(&replies[1]["result"])["committed"], true, "timed={timed} {}", replies[1]);
+        assert_eq!(body(&replies[2]["result"])["project"]["name"], "Committed", "timed={timed} {}", replies[2]);
+        if let Some(records) = captured {
+            let records = records.lock().unwrap().clone();
+            assert_eq!(records.len(), 259, "timed={timed}");
+            for rec in &records {
+                assert_eq!(rec.clamped_ns, 0, "phases overlapped: {rec:?}");
+            }
+            assert!(records[257].ok, "{:?}", records[257]);
+            assert_eq!(records[257].tool.as_deref(), Some(EXECUTE_BATCH));
+        }
+
+        // After serve_cancellable returns, direct in-band pre-cancellation still works.
+        let inband_cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "inband-after"}});
+        assert!(s.handle_line(&inband_cancel.to_string()).is_none());
+        let inband_req = json!({
+            "jsonrpc": "2.0",
+            "id": "inband-after",
+            "method": "tools/call",
+            "params": {"name": EXECUTE_BATCH, "arguments": {"steps": [{"command": "project.rename", "args": {"name": "NeverInBand"}}]}}
+        });
+        let inband_reply: Value = serde_json::from_str(&s.handle_line(&inband_req.to_string()).unwrap()).unwrap();
+        assert_eq!(inband_reply["result"]["isError"], true, "timed={timed} {inband_reply}");
+        assert_eq!(inband_reply["result"]["structuredContent"]["error"]["code"], "cancelled", "timed={timed} {inband_reply}");
+
+        // 2. Pure cancellation frames (empty batch_flags) also must not populate cancelled_ids.
+        let mut pure = Server::new(Box::new(crate::Headless::with_project(std::sync::Arc::clone(&project))));
+        if timed {
+            pure = pure.with_timing(crate::TimingSink::memory().0);
+        }
+        let pure_cancels: Vec<Value> = (0..257)
+            .map(|i| json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": format!("p-{i}")}}))
+            .collect();
+        let after_pure = json!({
+            "jsonrpc": "2.0",
+            "id": "fresh-after-pure",
+            "method": "tools/call",
+            "params": {"name": EXECUTE_BATCH, "arguments": {"steps": [{"command": "project.rename", "args": {"name": "AfterPure"}}]}}
+        });
+        let pure_input = format!("{}\n{after_pure}\n{inspect}\n", Value::Array(pure_cancels));
+        let mut pure_out = Vec::new();
+        pure.serve_cancellable(BufReader::new(Cursor::new(pure_input)), &mut pure_out, || {}).unwrap();
+        let pure_replies: Vec<Value> = serde_json::Deserializer::from_slice(&pure_out).into_iter::<Value>().map(Result::unwrap).collect();
+        assert_eq!(pure_replies.len(), 2, "timed={timed} {pure_replies:?}");
+        assert_eq!(pure_replies[0]["id"], "fresh-after-pure", "timed={timed} {}", pure_replies[0]);
+        assert_ne!(pure_replies[0]["result"]["isError"], true, "timed={timed} {}", pure_replies[0]);
+        assert_eq!(body(&pure_replies[0]["result"])["committed"], true, "timed={timed} {}", pure_replies[0]);
+        assert_eq!(body(&pure_replies[1]["result"])["project"]["name"], "AfterPure", "timed={timed} {}", pure_replies[1]);
+    }
+}

@@ -153,6 +153,7 @@ impl Server {
         let mut output_err = None;
         for (frame, timing, flags) in &recv {
             self.batch_flags = flags;
+            self.cancellation_reader = true;
             let result = match timing {
                 Some((started, read_done, stdio_read_ns, bytes)) => {
                     let queue_wait_ns = duration_ns(Instant::now().saturating_duration_since(read_done));
@@ -160,6 +161,7 @@ impl Server {
                 }
                 None => self.dispatch_frame(frame, &mut output),
             };
+            self.cancellation_reader = false;
             self.batch_flags.clear();
             self.current_flag = None;
             if let Err(err) = result {
