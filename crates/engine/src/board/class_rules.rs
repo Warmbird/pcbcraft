@@ -252,6 +252,15 @@ impl Context {
         self.by_object.get(index).copied().flatten().and_then(|policy| self.policies.get(policy))
     }
 
+    /// Spacing classes on an object, including classes inherited by a verified net-tie bridge
+    /// without assigning the bridge an independent electrical net.
+    pub(super) fn spacing_classes(&self, index: usize) -> &[Uuid] {
+        if let Some((_, classes)) = self.bridge_clearance.get(&index) {
+            return classes.as_slice();
+        }
+        self.object(index).map_or(&[], |policy| policy.resolution.classes.as_slice())
+    }
+
     /// Broad-phase expansion covers every captured class requirement; narrow-phase decisions
     /// still use the independent requirements of their actual pair.
     pub(crate) fn max_clearance(&self, baseline: i64) -> i64 {

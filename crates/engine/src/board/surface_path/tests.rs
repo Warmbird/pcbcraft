@@ -1500,3 +1500,166 @@ fn facing_curved_single_contour_notch_refines_chord_crossing_true_arc() {
         assert_eq!(session.project().unwrap().measure_surface_paths(&json!({"layer": front, "limits": limits})).unwrap(), report);
     }
 }
+
+/// A verified net-tie bridge carries no independent electrical net, but inherits spacing classes
+/// from its member nets. Its copper participates once per matching requested class on its own
+/// outer face only, giving the exact 3 mm of 4 mm finding on the bridge face while leaving the
+/// opposite face at the 4.2 mm pad-to-track gap with zero findings.
+#[test]
+fn verified_net_tie_bridge_is_measured_on_its_face_only() {
+    use crate::board::{
+        definition::{CopperBinding, PadShape, USER_ARTWORK_FORMAT},
+        pad_groups::Group,
+        track::ADD_VIA,
+        user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+    };
+    use crate::library_graphics::{Fill, Geometry, Graphic};
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    for index in 0..4 {
+        apply(&mut session, PLACE_RESISTOR, json!({"x_nm": index * 10_000_000, "y_nm": 0}));
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let tie_def = basic_components("resistor-0603").unwrap();
+    let other_def = basic_components("resistor-0402").unwrap();
+    let placements = [at(0, 0), at(-15_000_000, -10_000_000), at(15_000_000, 10_000_000), at(20_000_000, 10_000_000)];
+    for (index, ((_, component), position)) in symbols.iter().zip(placements).enumerate() {
+        let def = if index == 0 { &tie_def } else { &other_def };
+        apply(
+            &mut session,
+            ASSIGN_FOOTPRINT,
+            json!({
+                "component": format!("component-{component}"),
+                "library": def.library,
+                "definition": def.id,
+                "definition_revision": def.revision,
+                "mapping": {"1": "1", "2": "2"},
+            }),
+        );
+        let placement = json!({"component": format!("component-{component}"), "x_nm": position.x_nm, "y_nm": position.y_nm});
+        apply(&mut session, PLACE_ASSIGNED_FOOTPRINT, placement);
+    }
+    // Two distinct member nets on the net-tie footprint (R1.1-R2.1 and R1.2-R2.2) plus one SELV net.
+    for (from, to, pin) in [(0, 1, "1"), (0, 1, "2"), (2, 3, "1")] {
+        let link = json!({"from": {"symbol": symbols[from].0, "terminal": pin}, "to": {"symbol": symbols[to].0, "terminal": pin}});
+        apply(&mut session, CONNECT_PINS, link);
+    }
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2, "resolve_existing_footprints": true}));
+    apply(&mut session, INITIALIZE_BASELINE, json!({}));
+
+    let mains = class(&mut session, "Mains");
+    let selv = class(&mut session, "SELV");
+    let aux = class(&mut session, "Aux");
+    assign(&mut session, 0, "1", &[mains]);
+    assign(&mut session, 0, "2", &[mains, aux]);
+    assign(&mut session, 2, "1", &[selv]);
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a": mains, "class_b": selv, "requirement": {"insulation": "basic"}}));
+
+    // Customize only R1's resistor-0603 definition: two 0.6 mm square through-hole pads at (+/-1, 0) mm
+    // and a solid net-tie bridge x = [-0.9, 0.9], y = [-1.5, 1.5] mm on its mounting (front) face.
+    let mut project = session.snapshot().unwrap();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    let tie_key = board.footprints().iter().find(|footprint| footprint.definition == "resistor-0603").unwrap().key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&tie_key).unwrap());
+    definition.format = USER_ARTWORK_FORMAT.to_owned();
+    for (pad, x_nm) in definition.pads.iter_mut().zip([-1_000_000, 1_000_000]) {
+        pad.center = at(x_nm, 0);
+        pad.width_nm = 600_000;
+        pad.height_nm = 600_000;
+        pad.shape = PadShape::Rectangle;
+        pad.corner_radius_nm = 0;
+        pad.copper = CopperBinding::AllCopper;
+        pad.drill_nm = Some(300_000);
+    }
+    definition.net_ties = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::NetTie { id: "bridge".into() } },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: at(-900_000, -1_500_000), max: at(900_000, 1_500_000) },
+            stroke_nm: 0,
+            fill: Fill::Solid,
+        },
+    });
+    session.open_snapshot(project);
+
+    let outline_layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let rect = [at(-25_000_000, -20_000_000), at(30_000_000, -20_000_000), at(30_000_000, 20_000_000), at(-25_000_000, 20_000_000)];
+    apply(&mut session, ADD_DRAWING, json!({"layer": outline_layer, "closed": true, "points": rect}));
+
+    let [front, back] = [copper_layers(&session)[0], copper_layers(&session)[1]];
+    let selv_pad = pad(&session, 2, "1");
+    // DEFAULT_WIDTH_NM = 250_000 (half-width 125_000), so centerline at y = 4.625 mm puts closest
+    // edge at y = 4.5 mm: 3.0 mm from the bridge (y = 1.5 mm) and 4.2 mm from the pads (y = 0.3 mm).
+    route(&mut session, front, &[selv_pad, at(selv_pad.x_nm, 4_625_000), at(-2_000_000, 4_625_000)]).unwrap();
+    let via_at = at(selv_pad.x_nm, 8_000_000);
+    apply(&mut session, ADD_VIA, json!({"at": via_at}));
+    route(&mut session, back, &[via_at, at(selv_pad.x_nm, 4_625_000), at(-2_000_000, 4_625_000)]).unwrap();
+
+    // Confirm the bridge has no electrical net of its own and stays on front copper only.
+    let geometry = BoardGeometry::try_with_arcs(view(&session)).unwrap();
+    let context = NetRules::new(view(&session), view(&session).effective_rules()).unwrap().unwrap().capture(view(&session), &geometry).unwrap();
+    let bridge = (0..geometry.items.len()).find(|&index| geometry.is_tie_bridge(index)).unwrap();
+    assert!(geometry.items[bridge].intended_nets.is_empty());
+    assert!(context.object(bridge).is_none());
+    assert_eq!(geometry.items[bridge].layers, vec![front]);
+
+    let params = json!({"limits": [{"class_a": mains, "class_b": selv, "required_creepage_nm": 4_000_000}]});
+    let before_revision = session.revision();
+    let before_snapshot = session.snapshot().unwrap();
+    let before_bytes = encode_documents(Arc::clone(&before_snapshot)).unwrap();
+    let report = measure_command(&mut session, params.clone()).unwrap();
+    assert_eq!(session.revision(), before_revision);
+    assert!(Arc::ptr_eq(&before_snapshot, &session.snapshot().unwrap()));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
+
+    let faces = report["pairs"][0]["faces"].as_array().unwrap();
+    assert_eq!(faces.len(), 2);
+    assert_eq!(faces[0]["layer"], json!(front));
+    assert_eq!(faces[0]["state"], "measured");
+    assert_eq!(faces[0]["route"], "direct");
+    assert_eq!(faces[0]["distance_nm"], 3_000_000, "{report}");
+    assert_eq!(faces[0]["below_required_creepage"], true, "{report}");
+    // 2 R1 pads + 2 R2 pads + 1 deduplicated bridge (not 2 despite both member nets in Mains).
+    assert_eq!(faces[0]["copper_a"], 5, "{report}");
+
+    assert_eq!(faces[1]["layer"], json!(back));
+    assert_eq!(faces[1]["state"], "measured");
+    assert_eq!(faces[1]["route"], "direct");
+    assert_eq!(faces[1]["distance_nm"], 4_200_000, "front bridge must not leak to back: {report}");
+    assert_eq!(faces[1]["below_required_creepage"], false, "{report}");
+    // Only R1's 2 through-hole pads sit on back copper.
+    assert_eq!(faces[1]["copper_a"], 2, "{report}");
+
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{report}");
+    assert_eq!(findings[0]["layer"], json!(front));
+    assert_eq!(findings[0]["distance_nm"], 3_000_000);
+    assert_eq!(findings[0]["required_creepage_nm"], 4_000_000);
+    assert!(findings[0]["message"].as_str().unwrap().contains("surface path 3 mm of 4 mm required creepage"), "{report}");
+    assert_eq!(session.project().unwrap().measure_surface_paths(&params).unwrap(), report);
+
+    // Move the bridge to the opposite (back) face: now back has the 3 mm finding and front has 4.2 mm.
+    let mut project = session.snapshot().unwrap();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    let definition = Arc::make_mut(board.definitions.get_mut(&tie_key).unwrap());
+    let Artwork::Shape { layer: LayerRef::Copper { side, .. }, .. } = definition.layer_artwork.last_mut().unwrap() else {
+        panic!("expected net-tie bridge artwork");
+    };
+    *side = LocalSide::Opposite;
+    session.open_snapshot(project);
+
+    let flipped = measure_command(&mut session, params.clone()).unwrap();
+    let flipped_faces = flipped["pairs"][0]["faces"].as_array().unwrap();
+    assert_eq!(flipped_faces[0]["distance_nm"], 4_200_000, "{flipped}");
+    assert_eq!(flipped_faces[0]["below_required_creepage"], false, "{flipped}");
+    assert_eq!(flipped_faces[0]["copper_a"], 4, "{flipped}");
+    assert_eq!(flipped_faces[1]["distance_nm"], 3_000_000, "{flipped}");
+    assert_eq!(flipped_faces[1]["below_required_creepage"], true, "{flipped}");
+    assert_eq!(flipped_faces[1]["copper_a"], 3, "{flipped}");
+    let flipped_findings = flipped["findings"].as_array().unwrap();
+    assert_eq!(flipped_findings.len(), 1, "{flipped}");
+    assert_eq!(flipped_findings[0]["layer"], json!(back));
+    assert_eq!(flipped_findings[0]["distance_nm"], 3_000_000);
+    assert_eq!(session.project().unwrap().measure_surface_paths(&params).unwrap(), flipped);
+}

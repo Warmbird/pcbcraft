@@ -1202,7 +1202,7 @@ struct Face {
 struct FaceCopper {
     /// Placed copper contours and poured islands per class, before clipping to a surface.
     pieces: BTreeMap<Uuid, Vec<Arc<CopperItem>>>,
-    /// Copper items per class (pads, tracks, vias, arcs, poured islands).
+    /// Copper items per class (pads, tracks, vias, arcs, net-tie bridges, poured islands).
     items: BTreeMap<Uuid, usize>,
 }
 
@@ -1264,22 +1264,21 @@ impl BoardView<'_> {
         let geometry = BoardGeometry::try_with_arcs(self).map_err(CommandError::Unavailable)?;
         let context = NetRules::new(self, self.effective_rules())?.map(|rules| rules.capture(self, &geometry)).transpose()?;
         let mut copper: Vec<FaceCopper> = faces.iter().map(|_| FaceCopper::default()).collect();
-        for (index, object) in geometry.items.iter().enumerate() {
-            if object.mechanical {
-                continue;
-            }
-            let Some(policy) = context.as_ref().and_then(|context| context.object(index)) else {
-                continue;
-            };
-            let member: BTreeSet<Uuid> = policy.bindings.iter().map(|binding| binding.class).filter(|class| classes.contains(class)).collect();
-            if member.is_empty() {
-                continue;
-            }
-            let mut item: Option<Arc<CopperItem>> = None;
-            for (face, copper) in faces.iter().zip(&mut copper) {
-                if object.layers.contains(&face.layer) {
-                    let shared = item.get_or_insert_with(|| Arc::new(CopperItem::Contour(object.contour.clone())));
-                    copper.add(&member, Arc::clone(shared));
+        if let Some(context) = context.as_ref() {
+            for (index, object) in geometry.items.iter().enumerate() {
+                if object.mechanical {
+                    continue;
+                }
+                let member: BTreeSet<Uuid> = context.spacing_classes(index).iter().copied().filter(|class| classes.contains(class)).collect();
+                if member.is_empty() {
+                    continue;
+                }
+                let mut item: Option<Arc<CopperItem>> = None;
+                for (face, copper) in faces.iter().zip(&mut copper) {
+                    if object.layers.contains(&face.layer) {
+                        let shared = item.get_or_insert_with(|| Arc::new(CopperItem::Contour(object.contour.clone())));
+                        copper.add(&member, Arc::clone(shared));
+                    }
                 }
             }
         }
