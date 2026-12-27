@@ -1,14 +1,19 @@
 //! Duplicate and unannotated reference designator checks.
 //!
 //! Evaluates part instances within board scope using case-sensitive reference matching
-//! (see `docs/multiboard-and-sheet-instances.md`). In the current single-board project model,
+//! (see `docs/design/multiboard-and-sheet-instances.md`). In the current single-board project model,
 //! all project-owned part instances share one scope:
 //! - `duplicate_reference`: two or more parts sharing one annotated reference produce one error
 //!   naming every claimant and every placed appearance.
 //! - `unannotated_reference`: a part whose reference is empty/whitespace-only or ends with `?`
 //!   produces one error naming the part and every placed appearance.
 
-use crate::{PartInstance, Project, SheetTarget, schematic::Point};
+use super::{
+    Batch,
+    occurrences::{Claimant, Scope},
+    waivers::{self, Screen},
+};
+use crate::{Project, SheetTarget, schematic::Point};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -24,6 +29,9 @@ pub const MAX_FINDINGS: usize = 256;
 pub struct Appearance {
     pub part: String,
     pub sheet: SheetTarget,
+    /// Expanded channel address. `sheet` and `symbol` still locate the shared drawing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<uuid::Uuid>,
     pub symbol: String,
     pub unit: String,
     pub at: Point,
@@ -32,7 +40,9 @@ pub struct Appearance {
 /// One duplicate-reference or unannotated-reference finding.
 ///
 /// Finding keys depend only on the rule id and stable identities, never report order:
-/// - `duplicate_reference/<reference>/<part_1>,<part_2>,...`
+/// - `duplicate_reference/<reference>/<part_1>,<part_2>,...`, or
+///   `duplicate_reference/#<fingerprint>` when the plain key would exceed the waiver key limit or
+///   contain control characters
 /// - `unannotated_reference/<part>`
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Finding {
@@ -72,64 +82,111 @@ pub fn is_unannotated(reference: &str) -> bool {
     trimmed.is_empty() || trimmed.ends_with('?')
 }
 
-/// Collect every placed schematic symbol grouped by owning part ordinal, ordered by sheet
-/// order and ascending symbol ordinal within each sheet.
-fn part_appearances(project: &Project) -> BTreeMap<u64, Vec<Appearance>> {
-    let mut by_part: BTreeMap<u64, Vec<Appearance>> = BTreeMap::new();
-    for sheet in project.sheets.iter() {
-        let target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
-        let mut symbols: Vec<_> = sheet.symbols.iter().collect();
-        symbols.sort_unstable_by_key(|symbol| symbol.ordinal);
-        for symbol in symbols {
-            by_part.entry(symbol.component).or_default().push(Appearance {
-                part: symbol.component_id(),
-                sheet: target,
-                symbol: symbol.id(),
-                unit: symbol.unit_id().to_owned(),
-                at: symbol.position,
-            });
-        }
+/// Build a deterministic finding key that always satisfies the ERC waiver key bounds.
+fn finding_key(rule: &'static str, reference: &str, ids: &[String]) -> String {
+    if rule != DUPLICATE_REFERENCE {
+        return format!("{rule}/{}", ids[0]);
     }
-    by_part
+    let id_bytes: usize = ids.iter().map(String::len).sum();
+    let plain_len = rule.len() + 1 + reference.len() + 1 + id_bytes + ids.len().saturating_sub(1);
+    if plain_len <= waivers::MAX_KEY_LEN && !reference.chars().any(char::is_control) {
+        let mut key = String::with_capacity(plain_len);
+        key.push_str(rule);
+        key.push('/');
+        key.push_str(reference);
+        key.push('/');
+        for (index, id) in ids.iter().enumerate() {
+            if index > 0 {
+                key.push(',');
+            }
+            key.push_str(id);
+        }
+        return key;
+    }
+    let identity: Vec<String> = std::iter::once(reference.to_owned()).chain(ids.iter().cloned()).collect();
+    format!("{rule}/#{}", waivers::fingerprint(&identity))
 }
 
-/// Evaluate duplicate and unannotated reference designators on `project`, stamped with `revision`.
-///
-/// Read-only: changes no project data, revision or history. Unannotated parts are reported
-/// individually and excluded from duplicate grouping so two `R?` placeholders do not also
-/// produce a duplicate-reference error. Two runs on one revision produce identical findings
-/// in identical order.
-pub fn check(project: &Project, revision: u64) -> Report {
-    let by_part = part_appearances(project);
-    let mut annotated_by_reference: BTreeMap<&str, Vec<&PartInstance>> = BTreeMap::new();
-    let mut unannotated: Vec<&PartInstance> = Vec::new();
-    for part in project.components.values() {
-        let reference = part.reference();
-        if is_unannotated(reference) {
+/// Classify parts before looking at placements: only retained findings need display addresses.
+/// Groups keep reference order, followed by unannotated parts in component order. Within a
+/// finding, appearances are ordered by part, sheet order and symbol ordinal as before.
+/// Findings `screen` covers are left out.
+pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, screen: &mut Screen<'_>, batch: &mut Batch) -> Report {
+    let mut groups: BTreeMap<&str, Vec<Claimant<'_>>> = BTreeMap::new();
+    let mut unannotated = Vec::new();
+    for part in scope.parts(project) {
+        batch.item().await;
+        if is_unannotated(part.reference) {
             unannotated.push(part);
         } else {
-            annotated_by_reference.entry(reference).or_default().push(part);
+            groups.entry(part.reference).or_default().push(part);
         }
     }
     let mut report = Report { project: project.id(), revision, findings: Vec::new(), total_findings: 0, truncated: false };
-    for (reference, parts) in annotated_by_reference {
-        if parts.len() < 2 {
+    let mut detail_owners = BTreeMap::new();
+    // Keep singleton groups in the traversal so even a clean design yields between groups.
+    let duplicates = groups.into_iter().map(|(reference, parts)| (DUPLICATE_REFERENCE, reference, parts));
+    let individual = unannotated.into_iter().map(|part| (UNANNOTATED_REFERENCE, part.reference, vec![part]));
+    for (rule, reference, parts) in duplicates.chain(individual) {
+        batch.item().await;
+        if rule == DUPLICATE_REFERENCE && parts.len() < 2 {
             continue;
         }
-        let ids: Vec<String> = parts.iter().map(|part| part.id()).collect();
-        let key = format!("{DUPLICATE_REFERENCE}/{reference}/{}", ids.join(","));
-        let appearances = if report.findings.len() < MAX_FINDINGS {
-            parts.iter().flat_map(|part| by_part.get(&part.ordinal).into_iter().flatten().cloned()).collect()
-        } else {
-            Vec::new()
+        let listed = report.findings.len() < MAX_FINDINGS;
+        if !listed && !screen.watches() {
+            report.total_findings += 1;
+            report.truncated = true;
+            continue;
+        }
+        let mut ids = Vec::with_capacity(parts.len());
+        let mut ordinals = Vec::with_capacity(parts.len());
+        let mut circuits = Vec::with_capacity(parts.len());
+        for part in parts {
+            batch.item().await;
+            ordinals.push(part.ordinal);
+            ids.push(part.id());
+            circuits.push(part.circuit);
+        }
+        let key = finding_key(rule, reference, &ids);
+        let circuit = || {
+            let mut data: Vec<String> = std::iter::once(reference.to_owned()).chain(ids.iter().cloned()).collect();
+            if circuits.iter().any(|&circuit| scope.added_channel(circuit).is_some()) {
+                for &circuit in &circuits {
+                    data.push(scope.added_channel(circuit).map_or_else(String::new, |(id, _)| id.to_string()));
+                }
+            }
+            data
         };
-        report.push(DUPLICATE_REFERENCE, key, reference.to_owned(), ids, appearances);
+        let waived = || {
+            waivers::Finding::ReferenceDesignators(Finding {
+                key: key.clone(),
+                rule,
+                severity: "error",
+                reference: reference.to_owned(),
+                parts: ids.clone(),
+                appearances: scope.appearances_for(project, &ordinals),
+            })
+        };
+        if screen.covers(&key, None, circuit, waived) {
+            continue;
+        }
+        if listed {
+            let finding_index = report.findings.len();
+            for ordinal in ordinals {
+                detail_owners.insert(ordinal, finding_index);
+            }
+        }
+        report.push(rule, key, reference.to_owned(), ids, Vec::new());
     }
-    for part in unannotated {
-        let id = part.id();
-        let key = format!("{UNANNOTATED_REFERENCE}/{id}");
-        let appearances = if report.findings.len() < MAX_FINDINGS { by_part.get(&part.ordinal).cloned().unwrap_or_default() } else { Vec::new() };
-        report.push(UNANNOTATED_REFERENCE, key, part.reference().to_owned(), vec![id], appearances);
+    if !detail_owners.is_empty() {
+        let ordered = scope.placements(project, |id| detail_owners.contains_key(&id), batch).await;
+        for (id, placements) in ordered {
+            let finding = &mut report.findings[detail_owners[&id]];
+            for placed in placements {
+                batch.item().await;
+                finding.appearances.push(placed.appearance());
+            }
+        }
     }
     report
 }

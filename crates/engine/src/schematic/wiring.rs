@@ -38,7 +38,7 @@ impl PinNumber {
 }
 
 /// An exact terminal on a symbol, including each member of a shared contact.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Terminal {
     pub(crate) symbol: u64,
     number: PinNumber,
@@ -82,7 +82,7 @@ impl Terminal {
 
 /// An explicit electrical endpoint. Ordinary coincident endpoints remain separate unless
 /// joined by a wire or an authored named contact marker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WireEndpoint {
     Terminal(Terminal),
     Junction(u64),
@@ -138,6 +138,9 @@ pub struct Wire {
     pub(crate) ordinal: u64,
     pub(crate) endpoints: [WireEndpoint; 2],
     pub(crate) bends: Option<Vec<super::Point>>,
+    /// Reviewed-route intent: Clean Up Wires keeps a locked wire exactly as drawn. Other edits
+    /// do not check it yet; an edit that keeps the wire's ID keeps the lock.
+    pub(crate) locked: bool,
 }
 
 impl Wire {
@@ -172,6 +175,11 @@ impl Wire {
         self.bends.as_deref()
     }
 
+    /// Whether this wire is locked against Clean Up Wires.
+    pub fn locked(&self) -> bool {
+        self.locked
+    }
+
     /// Publish the persistent identity, endpoints and authored geometry without display caches.
     pub(crate) fn inspect(&self) -> Value {
         let [from, to] = self.endpoints;
@@ -179,8 +187,19 @@ impl Wire {
         if let Some(bends) = &self.bends {
             out["bends"] = json!(bends);
         }
+        if self.locked {
+            out["locked"] = json!(true);
+        }
         out
     }
+}
+
+/// Incremental state for populating [`Connectivity::overview_interfaces`] within a frame budget.
+#[derive(Default)]
+pub(crate) struct OverviewIndexBuilder {
+    group: usize,
+    item: usize,
+    map: BTreeMap<WireEndpoint, usize>,
 }
 
 /// The typed connectivity of a project snapshot, derived from explicit edges and endpoints.
@@ -209,6 +228,7 @@ impl Connectivity {
     }
 
     /// Report terminal groups, junction/interface identities and any resolved authored names.
+    /// A group without an authored or generated name is marked `placeholder`.
     pub(crate) fn inspect(&self) -> Value {
         let nets: Vec<_> = self
             .nets
@@ -220,6 +240,11 @@ impl Connectivity {
                 let mut net = json!({"name":self.net_name(index),"terminals": group.iter().copied().map(Terminal::inspect).collect::<Vec<_>>()});
                 if !self.names[index].is_empty() {
                     net["names"] = json!(self.names[index]);
+                }
+                // Its name is status text, not a net name: the netlist lists its terminals as
+                // unconnected, and an authored net may use the same literal.
+                if self.borrowed_net_name(index).is_none() {
+                    net["placeholder"] = json!(true);
                 }
                 if !junctions.is_empty() {
                     net["junctions"] = json!(junctions.iter().map(|id| format!("junction-{id}")).collect::<Vec<_>>());
@@ -233,37 +258,63 @@ impl Connectivity {
         json!({"nets": nets, "unconnected": self.unconnected.iter().copied().map(Terminal::inspect).collect::<Vec<_>>()})
     }
 
-    /// Walk endpoint identities and shared symbol contacts; ordinary overlapping geometry stays separate.
+    /// Walk endpoint identities and shared contacts without additional links.
     pub(crate) fn build(symbols: &[SymbolPlacement], wires: &[Wire]) -> Self {
         Self::build_linked(symbols, wires, std::iter::empty())
     }
 
     /// Include caller-supplied edges and the electrical contacts declared by symbol definitions.
     pub(crate) fn build_linked(symbols: &[SymbolPlacement], wires: &[Wire], links: impl IntoIterator<Item = [WireEndpoint; 2]>) -> Self {
-        Self::build_graph(symbols, wires, links, true)
+        crate::erc::finish(Self::build_linked_batched(symbols, wires, links, &mut crate::erc::Batch::default()))
     }
 
-    /// Keep explicit links and contacts within a unit, but do not alias appearances of the
-    /// same terminal across units. This lets ERC detect a shared pin wired to different nets.
-    pub(crate) fn build_linked_unaliased(symbols: &[SymbolPlacement], wires: &[Wire], links: impl IntoIterator<Item = [WireEndpoint; 2]>) -> Self {
-        Self::build_graph(symbols, wires, links, false)
+    /// Build the exact same connectivity graph in resumable batches so cold ERC preparation
+    /// yields between cancellation and browser-frame boundaries.
+    pub(crate) async fn build_linked_batched(
+        symbols: &[SymbolPlacement],
+        wires: &[Wire],
+        links: impl IntoIterator<Item = [WireEndpoint; 2]>,
+        batch: &mut crate::erc::Batch,
+    ) -> Self {
+        Self::build_graph_batched(symbols, wires, links, true, batch).await
     }
 
-    /// Build adjacency from declared contacts and links, optionally joining cross-unit aliases.
-    fn build_graph(symbols: &[SymbolPlacement], wires: &[Wire], links: impl IntoIterator<Item = [WireEndpoint; 2]>, alias_shared_pins: bool) -> Self {
+    /// Build the connectivity graph in resumable batches without implicitly shorting repeated
+    /// multi-unit logical terminals across units, so ERC can detect conflicting nets on a shared pin.
+    pub(crate) async fn build_linked_unaliased_batched(
+        symbols: &[SymbolPlacement],
+        wires: &[Wire],
+        links: impl IntoIterator<Item = [WireEndpoint; 2]>,
+        batch: &mut crate::erc::Batch,
+    ) -> Self {
+        Self::build_graph_batched(symbols, wires, links, false, batch).await
+    }
+
+    /// Traverse wires, links and symbol contacts in resumable batches, optionally aliasing
+    /// repeated multi-unit logical pins across units.
+    async fn build_graph_batched(
+        symbols: &[SymbolPlacement],
+        wires: &[Wire],
+        links: impl IntoIterator<Item = [WireEndpoint; 2]>,
+        alias_shared_pins: bool,
+        batch: &mut crate::erc::Batch,
+    ) -> Self {
         let mut adjacency = BTreeMap::<WireEndpoint, Vec<WireEndpoint>>::new();
         for wire in wires {
+            batch.item().await;
             let [from, to] = wire.endpoints;
             adjacency.entry(from).or_default().push(to);
             adjacency.entry(to).or_default().push(from);
         }
         for [from, to] in links {
+            batch.item().await;
             adjacency.entry(from).or_default().push(to);
             adjacency.entry(to).or_default().push(from);
         }
         // A version-7 symbol declares a shared contact when several pin appearances occupy
         // one local point in its unit. The contact joins them even without a wire.
         for symbol in symbols.iter().filter(|symbol| symbol.definition.format_version >= 7) {
+            batch.item().await;
             let mut by_point = BTreeMap::new();
             for (pin, def) in symbol.terminals().into_iter().zip(symbol.unit_definition().pins()) {
                 let end = WireEndpoint::Terminal(pin);
@@ -274,16 +325,18 @@ impl Connectivity {
                 }
             }
         }
+        // Repeated appearances of the same logical terminal are electrical aliases, including
+        // shared supply pins. Unit IDs and coordinates never establish separate physical pins.
         if alias_shared_pins {
-            // Repeated appearances of the same logical terminal are electrical aliases, including
-            // shared supply pins. Unit IDs and coordinates never establish separate physical pins.
             let mut logical = BTreeMap::<_, Vec<Terminal>>::new();
             for symbol in symbols.iter().filter(|symbol| symbol.definition.units.len() > 1) {
+                batch.item().await;
                 for terminal in symbol.terminals() {
                     logical.entry((symbol.component, terminal.number().to_owned())).or_default().push(terminal);
                 }
             }
             for terminals in logical.values() {
+                batch.item().await;
                 // Multiple drawings of an otherwise bare pin do not make it connected.
                 if terminals.iter().any(|pin| adjacency.contains_key(&WireEndpoint::Terminal(*pin))) {
                     for pair in terminals.windows(2) {
@@ -294,11 +347,15 @@ impl Connectivity {
                 }
             }
         }
-        let unconnected = symbols
-            .iter()
-            .flat_map(SymbolPlacement::terminals)
-            .filter(|terminal| !adjacency.contains_key(&WireEndpoint::Terminal(*terminal)))
-            .collect();
+        let mut unconnected = Vec::new();
+        for symbol in symbols {
+            batch.item().await;
+            for terminal in symbol.terminals() {
+                if !adjacency.contains_key(&WireEndpoint::Terminal(terminal)) {
+                    unconnected.push(terminal);
+                }
+            }
+        }
         let mut interfaces = Vec::new();
         let mut nets = Vec::new();
         let mut junctions = Vec::new();
@@ -309,6 +366,7 @@ impl Connectivity {
             let mut points = BTreeSet::new();
             let mut ports = BTreeSet::new();
             while let Some(endpoint) = pending.pop() {
+                batch.item().await;
                 if let Some(neighbors) = adjacency.remove(&endpoint) {
                     match endpoint {
                         WireEndpoint::Terminal(terminal) => {
@@ -387,13 +445,15 @@ impl Connectivity {
         self.names.get(index).map_or(&[], Vec::as_slice)
     }
     /// Iterate transient members for read-only presentation without a second graph traversal.
-    pub(crate) fn endpoints(&self, index: usize) -> impl Iterator<Item = WireEndpoint> + '_ {
-        self.nets[index]
-            .iter()
+    pub fn endpoints(&self, index: usize) -> impl Iterator<Item = WireEndpoint> + '_ {
+        self.nets
+            .get(index)
+            .into_iter()
+            .flatten()
             .copied()
             .map(WireEndpoint::Terminal)
-            .chain(self.interfaces[index].iter().copied())
-            .chain(self.junctions[index].iter().copied().map(WireEndpoint::Junction))
+            .chain(self.interfaces.get(index).into_iter().flatten().copied())
+            .chain(self.junctions.get(index).into_iter().flatten().copied().map(WireEndpoint::Junction))
     }
     /// Find a group from any endpoint, including label-only and free-wire groups.
     pub fn net_index_for_endpoint(&self, endpoint: WireEndpoint) -> Option<usize> {
@@ -402,6 +462,44 @@ impl Connectivity {
             WireEndpoint::Junction(id) => self.junctions.iter().position(|group| group.contains(&id)),
             _ => self.interfaces.iter().position(|group| group.contains(&endpoint)),
         }
+    }
+    /// Report whether the shared interface endpoint lookup index is already populated.
+    pub(crate) fn has_overview_index(&self) -> bool {
+        self.overview_interfaces.get().is_some()
+    }
+    /// Populate [`Self::overview_interfaces`] incrementally, advancing at most `budget` interface
+    /// endpoints or empty groups per call. Returns `(used, ready)` where `ready` is `true` once
+    /// the cached index is available for indexed [`Self::overview_net_index`] lookups.
+    pub(crate) fn step_overview_index(&self, builder: &mut OverviewIndexBuilder, budget: usize) -> (usize, bool) {
+        if self.overview_interfaces.get().is_some() {
+            builder.map.clear();
+            return (0, true);
+        }
+        if self.interfaces.is_empty() {
+            let _ = self.overview_interfaces.set(Arc::new(BTreeMap::new()));
+            return (0, true);
+        }
+        let mut used = 0;
+        while used < budget && builder.group < self.interfaces.len() {
+            let group = &self.interfaces[builder.group];
+            if let Some(&endpoint) = group.get(builder.item) {
+                builder.map.insert(endpoint, builder.group);
+                builder.item += 1;
+                if builder.item >= group.len() {
+                    builder.item = 0;
+                    builder.group += 1;
+                }
+            } else {
+                builder.item = 0;
+                builder.group += 1;
+            }
+            used += 1;
+        }
+        if builder.group >= self.interfaces.len() {
+            let _ = self.overview_interfaces.set(Arc::new(std::mem::take(&mut builder.map)));
+            return (used, true);
+        }
+        (used, false)
     }
     /// Look up the overview's terminals, labels and sheet pins. Build the interface index once
     /// from the cached graph and share it between overview collection and anchor resolution.
@@ -420,7 +518,13 @@ impl Connectivity {
     }
     /// Derive deterministic names without storing a second persistent net identity.
     pub(crate) fn assign_names(&mut self, names: &BTreeMap<WireEndpoint, (u8, String)>) {
+        crate::erc::finish(self.assign_names_batched(names, &mut crate::erc::Batch::default()));
+    }
+
+    /// Derive deterministic names in resumable batches for cancellable cold ERC preparation.
+    pub(crate) async fn assign_names_batched(&mut self, names: &BTreeMap<WireEndpoint, (u8, String)>, batch: &mut crate::erc::Batch) {
         for (index, ends) in self.interfaces.iter().enumerate() {
+            batch.item().await;
             let sorted: BTreeSet<_> = ends
                 .iter()
                 .copied()

@@ -1,10 +1,12 @@
 use super::*;
 use crate::{
     PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session, erc,
+    erc::waivers,
     persistence::encode_documents,
     schematic::fields::{Field, Metadata},
 };
 use serde_json::{Value, json};
+use std::task::{Context, Poll, Waker};
 
 fn apply(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
@@ -65,6 +67,7 @@ fn tolerance_as_text_and_as_one_percent_is_one_warning() {
     drawn.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     symbols.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(drawn, symbols);
+    assert!(finding.appearances.iter().all(|at| at.occurrence.is_none()));
     assert_eq!(s.execute(erc::RUN, &json!({})).unwrap(), ran);
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(s.execute(erc::REPORT, &json!({})).unwrap()["status"], "stale");
@@ -107,6 +110,23 @@ fn title_block_reference_to_an_undefined_parameter_is_one_warning() {
     assert_eq!(report(&mut s).total_findings, 0);
 }
 
+/// Unresolved `${VAR}` document variables in title blocks are also reported and clear once defined.
+#[test]
+fn title_block_document_variable_unresolved_is_one_warning() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let sheet = s.project().unwrap().sheet_target();
+    apply(&mut s, crate::parameters::SET, json!({"scope":"sheet","sheet":sheet.id(),"name":"Revision","value":"${#}/${##} ${BOARD_REV}"}));
+    let found = report(&mut s);
+    assert_eq!(found.total_findings, 1, "{found:?}");
+    let finding = &found.findings[0];
+    assert_eq!(finding.rule, UNRESOLVED_REFERENCE);
+    assert_eq!(finding.reference.as_deref(), Some("${BOARD_REV}"));
+    assert_eq!(finding.text.as_deref(), Some("1/1 ${BOARD_REV}"));
+    apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"BOARD_REV","value":"RevC"}));
+    assert_eq!(report(&mut s).total_findings, 0);
+}
+
 /// A referenced name is deduplicated within a sheet, not across sheets. Child and root frames
 /// report their Browser numbers and exact anchors even when storage order puts the child last.
 #[test]
@@ -145,4 +165,188 @@ fn quantity_reading() {
     for value in ["tight", "", "%", "1.2.3", "1 % or better", "10 k Ω", "1 mmHg/ss"] {
         assert!(!is_quantity(value), "{value}");
     }
+}
+
+/// Parameter findings can be waived, survive irrelevant moves or page count changes, go stale on
+/// relevant changes, and go not_found once fixed.
+#[test]
+fn parameter_waivers_accept_survive_irrelevant_edits_and_stale_on_change() {
+    let mut s = resistors("tight", "1 %");
+    let sheet = s.project().unwrap().sheet_target();
+    apply(
+        &mut s,
+        crate::parameters::SET,
+        json!({"scope":"sheet","sheet":sheet.id(),"name":"Revision","value":"@instance.Page/@instance.Pages @project.REV"}),
+    );
+    let before = erc::run(s.project().unwrap(), s.revision());
+    let params = before.parameters().unwrap();
+    assert_eq!(params.total_findings, 2);
+    let type_key = params.findings.iter().find(|f| f.rule == PARAMETER_TYPE_MISMATCH).unwrap().key.clone();
+    let ref_key = params.findings.iter().find(|f| f.rule == UNRESOLVED_REFERENCE).unwrap().key.clone();
+
+    apply(&mut s, waivers::WAIVE, json!({"finding":{"key":type_key},"reason":"Intentional text tolerance"}));
+    apply(&mut s, waivers::WAIVE, json!({"finding":{"key":ref_key},"reason":"REV filled at release"}));
+    let waived = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(waived.parameters().unwrap().total_findings, 0);
+    assert_eq!(waived.waived.len(), 2);
+    assert!(waived.waived.iter().any(|w| matches!(&w.finding, waivers::Finding::Parameters(f) if f.key == type_key)));
+    assert!(waived.waived.iter().any(|w| matches!(&w.finding, waivers::Finding::Parameters(f) if f.key == ref_key)));
+    assert!(waived.stale_waivers.is_empty());
+
+    // Adding an unrelated sheet changes @instance.Pages on the first sheet but keeps both waivers valid.
+    apply(&mut s, crate::sheets::CREATE_SHEET, json!({"name":"Second"}));
+    let after_sheet = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(after_sheet.parameters().unwrap().total_findings, 0);
+    assert_eq!(after_sheet.waived.len(), 2);
+    assert!(after_sheet.stale_waivers.is_empty());
+
+    // Changing a field value or repeating @project.REV in another title-block field makes both waivers Changed.
+    let first_symbol = s.project().unwrap().symbols()[0].id();
+    let mut metadata = Metadata::default();
+    metadata.fields.insert("2b6f0c1e-4a57-4d3e-9a51-0c8e2f7d1a01".into(), Field { name: "Tolerance".into(), value: "very tight".into() });
+    apply(&mut s, SET_SYMBOL_FIELDS, json!({"symbol":first_symbol,"reference":"R1","value":"10k","metadata":metadata}));
+    apply(&mut s, crate::parameters::SET, json!({"scope":"sheet","sheet":sheet.id(),"name":"Title","value":"Main @project.REV"}));
+    let after_change = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(after_change.parameters().unwrap().total_findings, 2);
+    assert!(after_change.waived.is_empty());
+    assert_eq!(after_change.stale_waivers.len(), 2);
+    assert!(after_change.stale_waivers.iter().all(|w| w.status == waivers::Stale::Changed));
+
+    // Fixing both findings turns the waivers into NotFound.
+    let mut fixed_meta = Metadata::default();
+    fixed_meta.fields.insert("2b6f0c1e-4a57-4d3e-9a51-0c8e2f7d1a01".into(), Field { name: "Tolerance".into(), value: "2 %".into() });
+    apply(&mut s, SET_SYMBOL_FIELDS, json!({"symbol":first_symbol,"reference":"R1","value":"10k","metadata":fixed_meta}));
+    apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"REV","value":"A"}));
+    let after_fix = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(after_fix.parameters().unwrap().total_findings, 0);
+    assert_eq!(after_fix.stale_waivers.len(), 2);
+    assert!(after_fix.stale_waivers.iter().all(|w| w.status == waivers::Stale::NotFound));
+}
+
+/// Over-limit and control-character keys fall back to bounded fingerprints that satisfy waiver validation.
+#[test]
+fn parameter_keys_stay_within_waiver_bounds() {
+    let long_ref = format!("@project.{}", "A".repeat(240));
+    let sheet_id = Uuid::new_v4();
+    let ref_key = unresolved_reference_key(sheet_id, &long_ref);
+    assert!(ref_key.starts_with(&format!("{UNRESOLVED_REFERENCE}/#")), "{ref_key}");
+    assert!(ref_key.len() <= waivers::MAX_KEY_LEN);
+    assert!(waivers::valid_finding(&json!({"key":ref_key})));
+
+    let ctrl_type = type_mismatch_key("lib", "part", "bad\nfield");
+    assert!(ctrl_type.starts_with(&format!("{PARAMETER_TYPE_MISMATCH}/#")), "{ctrl_type}");
+    assert!(ctrl_type.len() <= waivers::MAX_KEY_LEN);
+    assert!(waivers::valid_finding(&json!({"key":ctrl_type})));
+
+    let long_type = type_mismatch_key(&"l".repeat(120), &"d".repeat(120), &"f".repeat(40));
+    assert!(long_type.starts_with(&format!("{PARAMETER_TYPE_MISMATCH}/#")), "{long_type}");
+    assert!(long_type.len() <= waivers::MAX_KEY_LEN);
+    assert!(waivers::valid_finding(&json!({"key":long_type})));
+}
+
+/// Reports cap retained detail at MAX_FINDINGS with exact totals, and overflow findings remain waivable.
+#[test]
+fn parameter_report_truncates_at_max_findings_and_waives_overflow() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let sheet_count = 10usize;
+    let per_sheet = 27usize;
+    let count = sheet_count * per_sheet;
+    assert!(count > MAX_FINDINGS);
+    let mut sheets = vec![s.project().unwrap().sheet_target()];
+    for i in 1..sheet_count {
+        apply(&mut s, crate::sheets::CREATE_SHEET, json!({"name":format!("S{i}")}));
+        sheets.push(s.project().unwrap().sheets().last().unwrap().target);
+    }
+    let refs: String = (0..per_sheet).map(|i| format!("@project.M{i:02}")).collect::<Vec<_>>().join(" ");
+    for sheet in &sheets {
+        apply(&mut s, crate::parameters::SET, json!({"scope":"sheet","sheet":sheet.id(),"name":"Revision","value":refs}));
+    }
+    let before = erc::run(s.project().unwrap(), s.revision());
+    let params = before.parameters().unwrap();
+    assert_eq!(params.total_findings, count);
+    assert_eq!(params.findings.len(), MAX_FINDINGS);
+    assert!(params.truncated);
+
+    // Waive the last sheet's last finding, which is past MAX_FINDINGS.
+    let overflow_sheet = sheets.last().unwrap();
+    let overflow_ref = format!("@project.M{:02}", per_sheet - 1);
+    let overflow_key = unresolved_reference_key(overflow_sheet.id(), &overflow_ref);
+    assert!(!params.findings.iter().any(|f| f.key == overflow_key));
+    apply(&mut s, waivers::WAIVE, json!({"finding":{"key":overflow_key},"reason":"Overflow sheet waived"}));
+    let after = erc::run(s.project().unwrap(), s.revision());
+    let params_after = after.parameters().unwrap();
+    assert_eq!(params_after.total_findings, count - 1);
+    assert_eq!(params_after.findings.len(), MAX_FINDINGS);
+    assert!(params_after.truncated);
+    assert_eq!(after.waived.len(), 1);
+    let waivers::Finding::Parameters(ref waived_finding) = after.waived[0].finding else {
+        panic!("expected Parameters waived finding");
+    };
+    assert_eq!(waived_finding.key, overflow_key);
+    assert_eq!(waived_finding.sheet, Some(*overflow_sheet));
+}
+
+/// Repeated channel sheets expand field type mismatches across channel occurrences without a second
+/// instance model, and channel waivers reject a fresh expansion reusing numeric IDs.
+#[test]
+fn channel_parameter_type_mismatch_expands_occurrences_and_scopes_waivers() {
+    let mut s = resistors("tight", "1 %");
+    let sheet = s.project().unwrap().sheet_target();
+    let records = s.project().unwrap().repeat_sheet(sheet, 2).unwrap();
+    s.set_erc_instances(Some(records.clone())).unwrap();
+    s.execute(erc::RUN, &json!({})).unwrap();
+    let (before, _) = s.erc_report().unwrap();
+    let params = before.parameters().unwrap();
+    assert_eq!(params.total_findings, 1);
+    let finding = &params.findings[0];
+    assert_eq!(finding.rule, PARAMETER_TYPE_MISMATCH);
+    assert_eq!(finding.values.len(), 4, "two resistors across two channels");
+    assert_eq!(finding.appearances.len(), 4);
+    assert!(finding.appearances.iter().all(|at| at.occurrence.is_some()));
+
+    let key = finding.key.clone();
+    apply(&mut s, waivers::WAIVE, json!({"finding":{"key":key},"reason":"Repeated channel field accepted"}));
+    s.execute(erc::RUN, &json!({})).unwrap();
+    let (after_waive, _) = s.erc_report().unwrap();
+    assert_eq!(after_waive.parameters().unwrap().total_findings, 0);
+    assert_eq!(after_waive.waived.len(), 1);
+    assert!(after_waive.stale_waivers.is_empty());
+
+    // Fresh repeat allocates new circuit-use UUIDs -> waiver becomes Changed.
+    let fresh = s.project().unwrap().repeat_sheet(sheet, 2).unwrap();
+    s.set_erc_instances(Some(fresh)).unwrap();
+    s.execute(erc::RUN, &json!({})).unwrap();
+    let (after_fresh, _) = s.erc_report().unwrap();
+    assert_eq!(after_fresh.parameters().unwrap().total_findings, 1);
+    assert!(after_fresh.waived.is_empty());
+    assert_eq!(after_fresh.stale_waivers.len(), 1);
+    assert_eq!(after_fresh.stale_waivers[0].status, waivers::Stale::Changed);
+
+    // Unrelated edit returns to native scope with occurrence: None.
+    apply(&mut s, "project.rename", json!({"name":"Native again"}));
+    s.execute(erc::RUN, &json!({})).unwrap();
+    let (native, _) = s.erc_report().unwrap();
+    let native_finding = &native.parameters().unwrap().findings[0];
+    assert_eq!(native_finding.values.len(), 2);
+    assert!(native_finding.appearances.iter().all(|at| at.occurrence.is_none()));
+}
+
+/// Batched ERC computation yields cooperatively while evaluating parameter checks.
+#[test]
+fn parameter_checks_batched_compute_yields_cooperatively() {
+    let mut s = resistors("tight", "1 %");
+    let input = s.prepare_erc(&json!({})).unwrap();
+    let mut future = std::pin::pin!(input.compute());
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut yields = 0usize;
+    let prepared = loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Pending => yields += 1,
+            Poll::Ready(prepared) => break prepared,
+        }
+    };
+    assert!(yields > 0, "expected cooperative yields during ERC compute");
+    assert!(prepared.publish(&mut s));
+    assert_eq!(s.erc_report().unwrap().0.parameters().unwrap().total_findings, 1);
 }
