@@ -121,12 +121,16 @@ pub(crate) fn stored<'de, D: de::Deserializer<'de>>(de: D) -> Result<Option<Vec<
 pub(crate) fn validate_stored(rows: &[NetBranch], project: &Project) -> Result<(), String> {
     let splits = membership::split_counts(project);
     let local: std::collections::BTreeSet<_> = membership::local_ids(project).into_values().collect();
+    let high_water = project.allocation_high_water();
     for row in rows {
         if !project.net_registry.has_canonical_record(row.net) && !local.contains(&row.net) {
             return Err("Unknown persistent net in net_branches".into());
         }
         if row.net_splits_seen > splits.get(&row.net).copied().unwrap_or_default() {
             return Err("Net branch watermark exceeds recorded lineage".into());
+        }
+        if let Some(pad) = row.pads.iter().find(|pad| pad.footprint_id() > high_water) {
+            return Err(format!("Net branch pad footprint-{} is above the numeric ID watermark", pad.footprint_id()));
         }
     }
     Ok(())

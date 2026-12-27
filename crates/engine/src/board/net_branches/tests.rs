@@ -518,3 +518,45 @@ fn rejects_noncanonical_or_infeasible_intent_without_history() {
     }
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
+
+#[test]
+fn rejects_future_footprint_id_on_reopen_while_keeping_deleted_pad() {
+    let (mut s, rows) = fixture();
+    run(&mut s, CREATE, rows[0].clone());
+    let saved = save(&s);
+    let path = test_board_path(&saved);
+    let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    let high_water = s.project().unwrap().allocation_high_water();
+
+    // Future unallocated footprint IDs cannot masquerade as retired pads on reopen.
+    for future in [high_water + 1, high_water + 2] {
+        let mut bad = saved.clone();
+        let mut doc = board.clone();
+        let pads = doc["net_branches"][0]["pads"].as_array_mut().unwrap();
+        let last = pads.last_mut().unwrap();
+        last["footprint"] = json!(format!("footprint-{future}"));
+        bad.insert(path.clone(), serde_json::to_vec(&doc).unwrap());
+        let error = decode_documents(&bad).unwrap_err();
+        assert!(error.contains("numeric ID watermark"), "future={future}: {error}");
+    }
+
+    // A genuinely deleted footprint at or below the watermark stays loadable as PadMissing
+    // and is never silently reactivated when the same component is placed again in a new session.
+    let target_fp = rows[0]["pads"][1]["footprint"].as_str().unwrap().to_owned();
+    let target_id = crate::schematic::wiring::parse_id(&target_fp, "footprint-").unwrap();
+    let component = s.project().unwrap().board.footprints().iter().find(|f| f.id == target_id).unwrap().component;
+    run(&mut s, crate::DELETE_FOOTPRINTS, json!({"footprints":[target_fp]}));
+    let deleted_saved = save(&s);
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&deleted_saved).unwrap());
+    let before_place = only(&mut reopened);
+    assert_eq!(before_place["health"], "needs_review");
+    assert!(before_place["review_reasons"].as_array().unwrap().iter().any(|r| r["kind"] == "PadMissing" && r["pad"]["footprint"] == target_fp));
+
+    run(&mut reopened, PLACE_ASSIGNED_FOOTPRINT, json!({"component":format!("component-{component}"),"x_nm":24_000_000,"y_nm":2_000_000}));
+    let new_id = reopened.project().unwrap().board.footprints().iter().find(|f| f.component == component).unwrap().id;
+    assert!(new_id > high_water);
+    let after_place = only(&mut reopened);
+    assert_eq!(after_place["health"], "needs_review");
+    assert!(after_place["review_reasons"].as_array().unwrap().iter().any(|r| r["kind"] == "PadMissing" && r["pad"]["footprint"] == target_fp));
+}
