@@ -660,10 +660,8 @@ impl Ord for DirectThroat {
 /// between boundary corners on the original copper instead, including outer-to-hole pairs.
 async fn grazing_necks(
     ctx: &StraightNeckContext<'_>,
-    boundaries: &[Boundary],
-    lines: &[([f64; 2], [f64; 2])],
+    shoulders: &mut ShoulderSearch<'_>,
     all_corners: &[Corner],
-    shoulder_centers: &mut Option<Vec<[f64; 2]>>,
     markers: &[[f64; 2]],
     candidates: &mut BinaryHeap<DirectThroat>,
 ) {
@@ -679,8 +677,7 @@ async fn grazing_necks(
                 let Some(others) = cells.get(&(x.saturating_add(dx), y.saturating_add(dy))) else { continue };
                 for &other_idx in others {
                     yield_unit().await;
-                    let Some(throat) = grazing_throat(ctx, boundaries, lines, shoulder_centers, corner, &all_corners[other_idx], markers).await
-                    else {
+                    let Some(throat) = grazing_throat(ctx, shoulders, corner, &all_corners[other_idx], markers).await else {
                         continue;
                     };
                     candidates.push(throat);
@@ -699,9 +696,7 @@ async fn grazing_necks(
 
 async fn grazing_throat(
     ctx: &StraightNeckContext<'_>,
-    boundaries: &[Boundary],
-    lines: &[([f64; 2], [f64; 2])],
-    shoulder_centers: &mut Option<Vec<[f64; 2]>>,
+    shoulders: &mut ShoulderSearch<'_>,
     a: &Corner,
     b: &Corner,
     markers: &[[f64; 2]],
@@ -724,14 +719,10 @@ async fn grazing_throat(
     if -ctx.island.signed_point_margin_nm(mid).ok()?? + WIDTH_TOL_NM < width * 0.5 {
         return None;
     }
-    let centers = match shoulder_centers {
-        Some(centers) => centers.as_slice(),
-        None => shoulder_centers.insert(collect_shoulder_centers(ctx.island, boundaries, lines, limit).await).as_slice(),
-    };
     // Require a legal disk reachable through copper on each side of the chord.
     for dir in [[-axis[1], axis[0]], [axis[1], -axis[0]]] {
         let probe = ShoulderProbe { end: mid, dir, axis, radius: limit * 0.5, travel: (limit - width) * 0.5 };
-        connected_shoulder_fits(ctx.island, boundaries, centers, &probe).await?;
+        shoulders.connected_shoulder_fits(&probe).await?;
     }
     Some(DirectThroat { width, mid, run: None })
 }
@@ -900,15 +891,15 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
             }
         }
     }
-    let mut shoulder_centers: Option<Vec<[f64; 2]>> = None;
+    let mut shoulders = ShoulderSearch { island: ctx.island, boundaries: &boundaries, lines: &lines, centers: None, eroded_core: None };
     let mut candidates: BinaryHeap<DirectThroat> = BinaryHeap::new();
-    grazing_necks(ctx, &boundaries, &lines, &all_corners, &mut shoulder_centers, markers, &mut candidates).await;
+    grazing_necks(ctx, &mut shoulders, &all_corners, markers, &mut candidates).await;
     for i in 0..lines.len() {
         yield_unit().await;
         let (a, b) = lines[i];
         for &(c, d) in &lines[i + 1..] {
             yield_unit().await;
-            if let Some(throat) = straight_throat(ctx, &boundaries, &lines, &mut shoulder_centers, (a, b), (c, d), markers).await {
+            if let Some(throat) = straight_throat(ctx, &mut shoulders, (a, b), (c, d), markers).await {
                 candidates.push(throat);
             }
         }
@@ -918,7 +909,7 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
         let corner = &all_corners[idx];
         for &(a, b) in &lines {
             yield_unit().await;
-            if let Some(throat) = corner_edge_throat(ctx, &boundaries, &lines, &mut shoulder_centers, corner, (a, b), markers).await {
+            if let Some(throat) = corner_edge_throat(ctx, &mut shoulders, corner, (a, b), markers).await {
                 candidates.push(throat);
             }
         }
@@ -928,7 +919,6 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
         yield_unit().await;
         coalesced.push(marker);
     }
-    let mut eroded_core: Option<Option<(Regions, i64)>> = None;
     while let Some(throat) = candidates.pop() {
         yield_unit().await;
         let mut duplicate = false;
@@ -942,7 +932,7 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
         if !duplicate {
             for &marker in &coalesced {
                 yield_unit().await;
-                if same_sublimit_constriction(ctx, &boundaries, &mut eroded_core, throat.mid, marker).await {
+                if same_sublimit_constriction(ctx, &boundaries, &mut shoulders.eroded_core, throat.mid, marker).await {
                     duplicate = true;
                     break;
                 }
@@ -960,7 +950,7 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
     while coalesced.pop().is_some() {
         yield_unit().await;
     }
-    if let Some(mut centers) = shoulder_centers {
+    if let Some(mut centers) = shoulders.centers {
         while centers.pop().is_some() {
             yield_unit().await;
         }
@@ -979,9 +969,7 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
 
 async fn corner_edge_throat(
     ctx: &StraightNeckContext<'_>,
-    boundaries: &[Boundary],
-    lines: &[([f64; 2], [f64; 2])],
-    shoulder_centers: &mut Option<Vec<[f64; 2]>>,
+    shoulders: &mut ShoulderSearch<'_>,
     corner: &Corner,
     (a, b): ([f64; 2], [f64; 2]),
     markers: &[[f64; 2]],
@@ -1015,24 +1003,18 @@ async fn corner_edge_throat(
     if -ctx.island.signed_point_margin_nm(mid).ok()?? + WIDTH_TOL_NM < width * 0.5 {
         return None;
     }
-    let centers = match shoulder_centers {
-        Some(centers) => centers.as_slice(),
-        None => shoulder_centers.insert(collect_shoulder_centers(ctx.island, boundaries, lines, limit).await).as_slice(),
-    };
     let radius = limit * 0.5;
     let axis = [-u[1], u[0]];
     for dir in [[-u[0], -u[1]], u] {
         let probe = ShoulderProbe { end: mid, dir, axis, radius, travel: radius - width * 0.5 };
-        connected_shoulder_fits(ctx.island, boundaries, centers, &probe).await?;
+        shoulders.connected_shoulder_fits(&probe).await?;
     }
     Some(DirectThroat { width, mid, run: None })
 }
 
 async fn straight_throat(
     ctx: &StraightNeckContext<'_>,
-    boundaries: &[Boundary],
-    lines: &[([f64; 2], [f64; 2])],
-    shoulder_centers: &mut Option<Vec<[f64; 2]>>,
+    shoulders: &mut ShoulderSearch<'_>,
     (a, b): ([f64; 2], [f64; 2]),
     (c, d): ([f64; 2], [f64; 2]),
     markers: &[[f64; 2]],
@@ -1073,16 +1055,12 @@ async fn straight_throat(
     if -ctx.island.signed_point_margin_nm(mid).ok()?? + 1e-6 < width / 2.0 {
         return None;
     }
-    let centers = match shoulder_centers {
-        Some(centers) => centers.as_slice(),
-        None => shoulder_centers.insert(collect_shoulder_centers(ctx.island, boundaries, lines, limit).await).as_slice(),
-    };
     let radius = limit / 2.0;
     let axis = [-u[1], u[0]];
     let ends = [(point(lo, gap / 2.0), [-u[0], -u[1]]), (point(hi, gap / 2.0), u)];
     for (end, dir) in ends {
         let probe = ShoulderProbe { end, dir, axis, radius, travel: radius - width / 2.0 };
-        connected_shoulder_fits(ctx.island, boundaries, centers, &probe).await?;
+        shoulders.connected_shoulder_fits(&probe).await?;
     }
     Some(throat)
 }
@@ -1140,6 +1118,14 @@ async fn legal_disk_center_core(island: &Regions, legal_radius: f64) -> Option<(
         }
     }
     Some(best.unwrap_or_else(|| (island.clone(), 0)))
+}
+
+/// The throat probes and the marker coalescer use the same island and rule radius.
+async fn cached_center_core<'a>(island: &Regions, radius: f64, cache: &'a mut Option<Option<(Regions, i64)>>) -> Option<&'a (Regions, i64)> {
+    match cache {
+        Some(slot) => slot.as_ref(),
+        None => cache.insert(legal_disk_center_core(island, radius).await).as_ref(),
+    }
 }
 
 /// Positions along a unit axis where a disk is tangent to an edge's supporting line or
@@ -1222,11 +1208,7 @@ async fn has_intervening_legal_disk(
     domain: StripDomain,
 ) -> bool {
     let legal_radius = domain.half_width;
-    let core_slot = match eroded_core {
-        Some(slot) => slot.as_ref(),
-        None => eroded_core.insert(legal_disk_center_core(island, legal_radius).await).as_ref(),
-    };
-    let Some((core, r_core)) = core_slot else {
+    let Some((core, r_core)) = cached_center_core(island, legal_radius, eroded_core).await else {
         return false;
     };
     let (p, u, len) = (domain.p, domain.u, domain.len);
@@ -1255,7 +1237,7 @@ async fn has_intervening_legal_disk(
         Some(b) => (b[2] - b[0]).hypot(b[3] - b[1]) * 0.5,
         None => return true,
     };
-    match medial_axis_witness_in_domain(island, &inter, required, delta, max_core_r, Some(domain)).await {
+    match medial_axis_witness_in_domain(island, &inter, required, delta, max_core_r, WitnessDomain::Strip(domain)).await {
         Some(true) => return true,
         Some(false) => {}
         None => return true,
@@ -1432,9 +1414,51 @@ fn push_edge_sublimit_intervals(p: [f64; 2], u: [f64; 2], len: f64, edge: GeomEd
     }
 }
 
-/// Find a legal shoulder disk (`clearance >= radius`) on the outgoing side of `probe.end`
-/// connected continuously through `island` copper without crossing air or cutouts.
-async fn connected_shoulder_fits(
+/// Lazy, island-local inputs shared by the three kinds of direct throat.
+struct ShoulderSearch<'a> {
+    island: &'a Regions,
+    boundaries: &'a [Boundary],
+    lines: &'a [([f64; 2], [f64; 2])],
+    centers: Option<Vec<[f64; 2]>>,
+    eroded_core: Option<Option<(Regions, i64)>>,
+}
+
+impl ShoulderSearch<'_> {
+    async fn connected_shoulder_fits(&mut self, probe: &ShoulderProbe) -> Option<()> {
+        let centers = match &self.centers {
+            Some(centers) => centers,
+            None => self.centers.insert(collect_shoulder_centers(self.island, self.boundaries, self.lines, 2.0 * probe.radius).await),
+        };
+        if sample_connected_shoulder(self.island, self.boundaries, centers, probe).await.is_some() {
+            return Some(());
+        }
+
+        // A tapered terminal lobe can fit a legal disk between the probe planes, with
+        // neither parallel sides nor an arc center. Search each outgoing core component
+        // separately: sites in different components need not form pairs or triples.
+        let (core, erosion) = cached_center_core(self.island, probe.radius, &mut self.eroded_core).await?;
+        let required = probe.radius - 1e-6;
+        let delta = (required - *erosion as f64).max(0.0);
+        let domain = WitnessDomain::Shoulder { probe, boundaries: self.boundaries };
+        yield_unit().await;
+        for part in core.islands() {
+            yield_unit().await;
+            let Some([x0, y0, x1, y1]) = part.bounds_nm() else { continue };
+            let far = [if probe.dir[0] > 0.0 { x1 } else { x0 }, if probe.dir[1] > 0.0 { y1 } else { y0 }];
+            if !domain.contains(far) {
+                continue;
+            }
+            let max_core_r = (x1 - x0).min(y1 - y0) * 0.5;
+            if medial_axis_witness_in_domain(self.island, &part, required, delta, max_core_r, domain).await == Some(true) {
+                return Some(());
+            }
+        }
+        None
+    }
+}
+
+/// Fast witnesses from transverse planes, the outgoing ray and known shoulder centers.
+async fn sample_connected_shoulder(
     island: &Regions,
     boundaries: &[Boundary],
     shoulder_centers: &[[f64; 2]],
@@ -2688,19 +2712,36 @@ impl StripDomain {
     }
 }
 
+/// A legal disk suffices anywhere for isolated slivers, in the strip for coalescing,
+/// or on the outgoing side with an unobstructed copper path for a direct neck.
+#[derive(Clone, Copy)]
+enum WitnessDomain<'a> {
+    Anywhere,
+    Strip(StripDomain),
+    Shoulder { probe: &'a ShoulderProbe, boundaries: &'a [Boundary] },
+}
+
+impl WitnessDomain<'_> {
+    fn contains(self, pt: [f64; 2]) -> bool {
+        match self {
+            Self::Anywhere => true,
+            Self::Strip(strip) => strip.contains(pt),
+            Self::Shoulder { probe, .. } => dot(sub(pt, probe.end), probe.dir) > 1e-6,
+        }
+    }
+
+    async fn visible(self, island: &Regions, pt: [f64; 2]) -> bool {
+        match self {
+            Self::Shoulder { probe, boundaries } => segment_inside_island(island, boundaries, probe.end, pt).await,
+            Self::Anywhere | Self::Strip(_) => true,
+        }
+    }
+}
+
 /// Local pattern search around a near-limit medial-axis candidate to absorb sub-nanometre
 /// eroded-core offset tolerance and land on the exact medial maximum of `island`
 /// (6 dyadic step scales × 8 directions = at most 48 evaluations, yielding before each).
-async fn refine_inscribed_center(
-    island: &Regions,
-    mut best_pt: [f64; 2],
-    mut best_r: f64,
-    required: f64,
-    domain: Option<StripDomain>,
-) -> Option<bool> {
-    if best_r >= required && domain.is_none_or(|d| d.contains(best_pt)) {
-        return Some(true);
-    }
+async fn refine_inscribed_center(island: &Regions, mut best_pt: [f64; 2], mut best_r: f64, required: f64, domain: WitnessDomain<'_>) -> Option<bool> {
     const DIRS: [[f64; 2]; 8] = [
         [1.0, 0.0],
         [-1.0, 0.0],
@@ -2715,12 +2756,12 @@ async fn refine_inscribed_center(
         let base = best_pt;
         for dir in DIRS {
             let cand = [base[0] + dir[0] * step, base[1] + dir[1] * step];
-            if domain.is_some_and(|d| !d.contains(cand)) {
+            if !domain.contains(cand) {
                 continue;
             }
             yield_unit().await;
             let r = -island.signed_point_margin_nm(cand).ok().flatten()?;
-            if r >= required {
+            if r >= required && domain.visible(island, cand).await {
                 return Some(true);
             }
             if r > best_r {
@@ -2729,7 +2770,7 @@ async fn refine_inscribed_center(
             }
         }
     }
-    Some(best_r >= required && domain.is_none_or(|d| d.contains(best_pt)))
+    Some(false)
 }
 
 #[derive(Clone, Copy)]
@@ -2779,7 +2820,7 @@ struct MedialProbeCtx<'a> {
     min_r: f64,
     max_r: f64,
     bounds: [f64; 4],
-    domain: Option<StripDomain>,
+    domain: WitnessDomain<'a>,
 }
 
 fn edge_bounds_nm(edge: GeomEdge) -> [f64; 4] {
@@ -3143,19 +3184,22 @@ async fn probe_medial_candidate(ctx: &MedialProbeCtx<'_>, pt: [f64; 2], r_solved
     if r_solved < ctx.min_r || r_solved > ctx.max_r || !point_in_bounds(pt, ctx.bounds, 1.0) {
         return Some(false);
     }
-    if ctx.domain.is_some_and(|d| !d.contains(pt)) {
+    probe_center(ctx, pt, refined).await
+}
+
+/// Validate interior and solved centers on the original copper, not just its offset.
+/// A hidden legal disk is not a witness; keep searching for a visible one.
+async fn probe_center(ctx: &MedialProbeCtx<'_>, pt: [f64; 2], refined: &mut BTreeSet<(i64, i64)>) -> Option<bool> {
+    if !ctx.domain.contains(pt) {
         return Some(false);
     }
     yield_unit().await;
     let r_island = -ctx.island.signed_point_margin_nm(pt).ok().flatten()?;
     if r_island >= ctx.required {
-        return Some(true);
+        return Some(ctx.domain.visible(ctx.island, pt).await);
     }
-    if r_island >= ctx.required - 2.0
-        && mark_near_limit(refined, pt)
-        && refine_inscribed_center(ctx.island, pt, r_island, ctx.required, ctx.domain).await?
-    {
-        return Some(true);
+    if r_island >= ctx.required - 2.0 && mark_near_limit(refined, pt) {
+        return refine_inscribed_center(ctx.island, pt, r_island, ctx.required, ctx.domain).await;
     }
     Some(false)
 }
@@ -3163,7 +3207,7 @@ async fn probe_medial_candidate(ctx: &MedialProbeCtx<'_>, pt: [f64; 2], r_solved
 /// Search the eroded core for a disk witness. Release neighbor rows and refinement
 /// keys cooperatively even if a probe succeeds or the kernel returns an error.
 async fn medial_axis_witness(island: &Regions, core: &Regions, required: f64, delta: f64, max_core_r: f64) -> Option<bool> {
-    medial_axis_witness_in_domain(island, core, required, delta, max_core_r, None).await
+    medial_axis_witness_in_domain(island, core, required, delta, max_core_r, WitnessDomain::Anywhere).await
 }
 
 async fn medial_axis_witness_in_domain(
@@ -3172,7 +3216,7 @@ async fn medial_axis_witness_in_domain(
     required: f64,
     delta: f64,
     max_core_r: f64,
-    domain: Option<StripDomain>,
+    domain: WitnessDomain<'_>,
 ) -> Option<bool> {
     yield_unit().await;
     let core_bounds = core.bounds_nm()?;
@@ -3197,25 +3241,14 @@ async fn probe_core(
     refined: &mut BTreeSet<(i64, i64)>,
     higher_neighbors: &mut Vec<Vec<usize>>,
 ) -> Option<bool> {
-    let (island, required) = (ctx.island, ctx.required);
     // 0-site check: interior point of each connected core component.
     yield_unit().await;
     for part in core.islands() {
         yield_unit().await;
         if let Some(pt) = interior_point(&part).await
-            && ctx.domain.is_none_or(|d| d.contains(pt))
+            && probe_center(ctx, pt, refined).await?
         {
-            yield_unit().await;
-            let r_island = -island.signed_point_margin_nm(pt).ok().flatten()?;
-            if r_island >= required {
-                return Some(true);
-            }
-            if r_island >= required - 2.0
-                && mark_near_limit(refined, pt)
-                && refine_inscribed_center(island, pt, r_island, required, ctx.domain).await?
-            {
-                return Some(true);
-            }
+            return Some(true);
         }
     }
 
@@ -4020,15 +4053,17 @@ mod medial_solver_tests {
         let boundaries = island.boundaries().unwrap();
         for (radius, expected) in [(75_000.0, true), (75_000.5, false)] {
             let domain = StripDomain { p: [-100_000.0, 0.0], u: [1.0, 0.0], len: 200_000.0, half_width: radius };
-            let mut core = None;
-            let mut search = std::pin::pin!(has_intervening_legal_disk(&island, &boundaries, &mut core, domain));
+            let mut search = std::pin::pin!(async {
+                let mut shoulders = ShoulderSearch { island: &island, boundaries: &boundaries, lines: &[], centers: None, eroded_core: None };
+                let probe = ShoulderProbe { end: domain.p, dir: domain.u, axis: [0.0, 1.0], radius, travel: radius - 50_000.0 };
+                assert_eq!(shoulders.connected_shoulder_fits(&probe).await.is_some(), expected, "radius={radius}");
+                let away = ShoulderProbe { dir: [-1.0, 0.0], ..probe };
+                assert!(shoulders.connected_shoulder_fits(&away).await.is_none());
+                let found = has_intervening_legal_disk(&island, &boundaries, &mut shoulders.eroded_core, domain).await;
+                assert_eq!(found, expected, "radius={radius}");
+            });
             let mut cx = Context::from_waker(Waker::noop());
-            loop {
-                if let std::task::Poll::Ready(found) = search.as_mut().poll(&mut cx) {
-                    assert_eq!(found, expected, "radius={radius}");
-                    break;
-                }
-            }
+            while search.as_mut().poll(&mut cx).is_pending() {}
         }
     }
 

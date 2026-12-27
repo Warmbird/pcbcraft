@@ -233,6 +233,43 @@ fn short_parallel_neck_between_wide_shoulders_flags_connection_width() {
     assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
 }
 
+/// The terminal lobe fits a 75 µm disk near (101, 30) µm, but neither transverse
+/// probe plane (x = 76 or 126 µm) admits it. There is no wider lobe beyond it.
+#[test]
+fn short_neck_to_off_axis_terminal_shoulder() {
+    let local = [(-1000, -50), (201, -50), (201, 50), (101, 170), (1, 50), (0, 50), (0, 450), (-1000, 450)];
+    for (sx, sy) in [(1_i64, 1_i64), (-1, 1), (1, -1), (-1, -1)] {
+        let (mut s, target) = board_with_net();
+        let top = copper_layers(&s)[0];
+        let mut outline = local.map(|(x, y)| [6 * MM + sx * x * 1000, 5_250_000 + sy * y * 1000]);
+        if sx != sy {
+            outline.reverse();
+        }
+        let zone = add_zone(
+            &mut s,
+            top,
+            &target,
+            &outline,
+            &[],
+            Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() },
+        );
+        for (limit, count) in [(150_000, 1), (100_000, 0)] {
+            let params = json!({"min_connection_width_nm":limit});
+            let report = check(&s, params.clone());
+            let found = findings(&report, "connection_width");
+            assert_eq!(found.len(), count, "sx={sx} sy={sy} limit={limit}: {report:#}");
+            if let Some(v) = found.first() {
+                assert_eq!(v["items"], json!([zone]));
+                assert_eq!(v["measure"], json!({"value":100_000,"limit":limit,"layer":top}));
+                assert_eq!(v["at"], json!({"x_nm":6 * MM + sx * 500,"y_nm":5_250_000}));
+            }
+            let mut job = s.design_check_job(&params).unwrap();
+            while !job.step(1) {}
+            assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+        }
+    }
+}
+
 /// A single short stepped sub-limit bridge (e.g. 0.100 mm stepping outward to 0.101 mm with no
 /// intervening legal shoulder) must coalesce to one `connection_width` finding at its narrowest
 /// local throat regardless of step direction, asymmetry, or multiple sub-limit steps, stay quiet
