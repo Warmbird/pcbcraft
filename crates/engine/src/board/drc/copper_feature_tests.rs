@@ -369,6 +369,145 @@ fn notch_corner_opposite_flat_edge_flags_connection_width() {
     }
 }
 
+/// A 0.100 mm neck where a receding notch tip projects onto the reflex endpoint of an opposite
+/// stepped flat wall (left-stepped, mirrored right-stepped, staggered step-to-step, or
+/// cutout-to-stepped-outer) is bridged by morphological regrowth under a 0.150 mm opening, yet
+/// must report exactly one 0.100 mm `connection_width` finding at `(6.000, 5.050)` mm (none at
+/// 0.100 mm equality, legal width, or without two legal shoulders) in both `check_design` and
+/// budget-1 `CheckJob`.
+#[test]
+fn notch_opposite_stepped_edge_endpoint_flags_connection_width() {
+    let solid = || Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() };
+
+    let left_step = [
+        [5 * MM, 4_800_000],
+        [6 * MM, 4_800_000],
+        [6 * MM, 5 * MM],
+        [7 * MM, 5 * MM],
+        [7 * MM, 5_500_000],
+        [6_200_000, 5_500_000],
+        [6 * MM, 5_100_000],
+        [5_800_000, 5_500_000],
+        [5 * MM, 5_500_000],
+    ];
+    let right_step = [
+        [5 * MM, 5 * MM],
+        [6 * MM, 5 * MM],
+        [6 * MM, 4_800_000],
+        [7 * MM, 4_800_000],
+        [7 * MM, 5_500_000],
+        [6_200_000, 5_500_000],
+        [6 * MM, 5_100_000],
+        [5_800_000, 5_500_000],
+        [5 * MM, 5_500_000],
+    ];
+    let staggered_step = [
+        [5 * MM, 4_800_000],
+        [6 * MM, 4_800_000],
+        [6 * MM, 5 * MM],
+        [7 * MM, 5 * MM],
+        [7 * MM, 5_500_000],
+        [6 * MM, 5_500_000],
+        [6 * MM, 5_100_000],
+        [5 * MM, 5_100_000],
+    ];
+    for (label, outline) in
+        [("left_step", left_step.as_slice()), ("right_step", right_step.as_slice()), ("staggered_step", staggered_step.as_slice())]
+    {
+        let (mut s, target) = board_with_net();
+        let top = copper_layers(&s)[0];
+        let zone_id = add_zone(&mut s, top, &target, outline, &[], solid());
+        for (limit, count) in [(150_000_i64, 1_usize), (140_000, 1), (100_001, 1), (100_000, 0)] {
+            let params = json!({"min_connection_width_nm":limit});
+            let report = check(&s, params.clone());
+            let found = findings(&report, "connection_width");
+            assert_eq!(found.len(), count, "case={label}, limit={limit}: {report:#}");
+            if let Some(v) = found.first() {
+                assert_eq!(v["items"], json!([zone_id]), "case={label}, limit={limit}");
+                assert_eq!(v["measure"], json!({"value":100_000,"limit":limit,"layer":top}), "case={label}, limit={limit}");
+                assert_eq!(v["at"], json!({"x_nm":6 * MM,"y_nm":5_050_000}), "case={label}, limit={limit}");
+            }
+            let mut job = s.design_check_job(&params).unwrap();
+            while !job.step(1) {}
+            assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report, "case={label}, limit={limit}");
+        }
+        let both = check(&s, json!({"min_connection_width_nm":150_000,"min_copper_sliver_nm":150_000}));
+        assert_eq!(findings(&both, "connection_width").len(), 1, "case={label}: {both:#}");
+        assert!(findings(&both, "copper_sliver").is_empty(), "case={label}: {both:#}");
+    }
+
+    // Legal-width stepped-base controls (0.150 mm equality and 0.200 mm wide) stay quiet under 0.150 mm.
+    for tip_y in [5_150_000_i64, 5_200_000] {
+        let (mut s, target) = board_with_net();
+        let top = copper_layers(&s)[0];
+        let legal = [
+            [5 * MM, 4_800_000],
+            [6 * MM, 4_800_000],
+            [6 * MM, 5 * MM],
+            [7 * MM, 5 * MM],
+            [7 * MM, 5_500_000],
+            [6_200_000, 5_500_000],
+            [6 * MM, tip_y],
+            [5_800_000, 5_500_000],
+            [5 * MM, 5_500_000],
+        ];
+        add_zone(&mut s, top, &target, &legal, &[], solid());
+        let params = json!({"min_connection_width_nm":150_000});
+        let report = check(&s, params.clone());
+        assert!(findings(&report, "connection_width").is_empty(), "tip_y={tip_y}: {report:#}");
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    }
+
+    // Free-end stepped notch with no legal shoulder on the right stays quiet.
+    {
+        let (mut s, target) = board_with_net();
+        let top = copper_layers(&s)[0];
+        let free_end = [
+            [5 * MM, 4_800_000],
+            [6 * MM, 4_800_000],
+            [6 * MM, 5 * MM],
+            [6_050_000, 5 * MM],
+            [6_050_000, 5_500_000],
+            [6_030_000, 5_500_000],
+            [6 * MM, 5_100_000],
+            [5_800_000, 5_500_000],
+            [5 * MM, 5_500_000],
+        ];
+        add_zone(&mut s, top, &target, &free_end, &[], solid());
+        let params = json!({"min_connection_width_nm":150_000});
+        let report = check(&s, params.clone());
+        assert!(findings(&report, "connection_width").is_empty(), "free-end stepped notch should stay quiet: {report:#}");
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    }
+
+    // Cutout corner aligned with a stepped outer endpoint flags once even with a wide return path.
+    {
+        let (mut s, target) = board_with_net();
+        let top = copper_layers(&s)[0];
+        let outer = [[5 * MM, 4_800_000], [6 * MM, 4_800_000], [6 * MM, 5 * MM], [7 * MM, 5 * MM], [7 * MM, 6 * MM], [5 * MM, 6 * MM]];
+        let hole = vec![[5_800_000, 5_500_000], [6_200_000, 5_500_000], [6 * MM, 5_100_000]];
+        let zone_id = add_zone(&mut s, top, &target, &outer, &[hole], solid());
+        for (limit, count) in [(150_000_i64, 1_usize), (100_000, 0)] {
+            let params = json!({"min_connection_width_nm":limit});
+            let report = check(&s, params.clone());
+            let found = findings(&report, "connection_width");
+            assert_eq!(found.len(), count, "hole_step limit={limit}: {report:#}");
+            if let Some(v) = found.first() {
+                assert_eq!(v["items"], json!([zone_id]));
+                assert_eq!(v["measure"], json!({"value":100_000,"limit":limit,"layer":top}));
+                assert_eq!(v["at"], json!({"x_nm":6 * MM,"y_nm":5_050_000}));
+            }
+            let mut job = s.design_check_job(&params).unwrap();
+            while !job.step(1) {}
+            assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+        }
+    }
+}
+
 #[test]
 fn limit_width_shoulders_still_anchor_a_narrow_connection() {
     let (mut s, target) = board_with_net();
