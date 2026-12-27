@@ -2274,14 +2274,11 @@ fn named_channel_shared_pin_conflict_reports_local_suffixes_keeps_global_and_sco
         };
         (at(0, "3"), at(1, "3"), at(0, "4"), at(1, "4"))
     };
-    s.apply(net_labels::ADD, &json!({"name":"LEFT","style":"local","x_nm":pin3_a.x_nm,"y_nm":pin3_a.y_nm,"expected_revision":s.revision()}))
-        .unwrap();
+    s.apply(net_labels::ADD, &json!({"name":"LEFT","style":"local","x_nm":pin3_a.x_nm,"y_nm":pin3_a.y_nm,"expected_revision":s.revision()})).unwrap();
     s.apply(net_labels::ADD, &json!({"name":"RIGHT","style":"local","x_nm":pin3_b.x_nm,"y_nm":pin3_b.y_nm,"expected_revision":s.revision()}))
         .unwrap();
-    s.apply(net_labels::ADD, &json!({"name":"VCC","style":"global","x_nm":pin4_a.x_nm,"y_nm":pin4_a.y_nm,"expected_revision":s.revision()}))
-        .unwrap();
-    s.apply(net_labels::ADD, &json!({"name":"BIAS","style":"local","x_nm":pin4_b.x_nm,"y_nm":pin4_b.y_nm,"expected_revision":s.revision()}))
-        .unwrap();
+    s.apply(net_labels::ADD, &json!({"name":"VCC","style":"global","x_nm":pin4_a.x_nm,"y_nm":pin4_a.y_nm,"expected_revision":s.revision()})).unwrap();
+    s.apply(net_labels::ADD, &json!({"name":"BIAS","style":"local","x_nm":pin4_b.x_nm,"y_nm":pin4_b.y_nm,"expected_revision":s.revision()})).unwrap();
 
     let project = s.snapshot().unwrap();
     let sheet = project.sheet_target();
@@ -2300,9 +2297,8 @@ fn named_channel_shared_pin_conflict_reports_local_suffixes_keeps_global_and_sco
     let (report, _) = s.erc_report().unwrap();
     let mu = report.multi_unit_consistency().unwrap();
     assert_eq!(mu.total_findings, 4);
-    let find = |part: &str, terminal: &str| {
-        mu.findings.iter().find(|f| f.parts.as_slice() == [part] && f.terminal.as_deref() == Some(terminal)).unwrap()
-    };
+    let find =
+        |part: &str, terminal: &str| mu.findings.iter().find(|f| f.parts.as_slice() == [part] && f.terminal.as_deref() == Some(terminal)).unwrap();
     let ch1_pin3 = find(&ch1_part, "3");
     let ch1_pin4 = find(&ch1_part, "4");
     let ch2_pin3 = find(&ch2_part, "3");
