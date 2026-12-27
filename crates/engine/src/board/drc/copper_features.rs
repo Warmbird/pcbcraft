@@ -845,6 +845,7 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
     yield_unit().await;
     let Ok(boundaries) = ctx.island.boundaries() else { return };
     let mut lines = Vec::new();
+    let mut arcs = Vec::new();
     let mut all_corners = Vec::new();
     let mut reflex_corners = Vec::new();
     for boundary in &boundaries {
@@ -865,16 +866,20 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
                     if turn < 0.0 || (turn == 0.0 && dot(incoming, outgoing) < 0.0) {
                         reflex_corners.push(idx);
                     }
-                    if let GeomEdge::Line(a, b) = prev
-                        && dist(a, b) > 1e-9
-                    {
-                        if let Some(last_line) = loop_lines.last_mut()
-                            && collinear_continue(*last_line, (a, b))
-                        {
-                            last_line.1 = b;
-                        } else {
-                            loop_lines.push((a, b));
+                    match prev {
+                        GeomEdge::Line(a, b) if dist(a, b) > 1e-9 => {
+                            if let Some(last_line) = loop_lines.last_mut()
+                                && collinear_continue(*last_line, (a, b))
+                            {
+                                last_line.1 = b;
+                            } else {
+                                loop_lines.push((a, b));
+                            }
                         }
+                        GeomEdge::Arc { center, radius, start_angle, sweep, .. } if radius > 1e-9 && sweep.abs() > 1e-9 => {
+                            arcs.push(ArcEdge { center, radius, start_angle, sweep });
+                        }
+                        _ => {}
                     }
                     prev = next;
                 }
@@ -910,6 +915,22 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
         for &(a, b) in &lines {
             yield_unit().await;
             if let Some(throat) = corner_edge_throat(ctx, &mut shoulders, corner, (a, b), markers).await {
+                candidates.push(throat);
+            }
+        }
+    }
+    for i in 0..arcs.len() {
+        yield_unit().await;
+        let arc = arcs[i];
+        for &other in &arcs[i + 1..] {
+            yield_unit().await;
+            if let Some(throat) = arc_arc_throat(ctx, &mut shoulders, arc, other, markers).await {
+                candidates.push(throat);
+            }
+        }
+        for &(a, b) in &lines {
+            yield_unit().await;
+            if let Some(throat) = arc_line_throat(ctx, &mut shoulders, arc, (a, b), markers).await {
                 candidates.push(throat);
             }
         }
@@ -961,10 +982,167 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
     while all_corners.pop().is_some() {
         yield_unit().await;
     }
+    while arcs.pop().is_some() {
+        yield_unit().await;
+    }
     while lines.pop().is_some() {
         yield_unit().await;
     }
     release_boundaries(boundaries).await;
+}
+
+#[derive(Clone, Copy)]
+struct ArcEdge {
+    center: [f64; 2],
+    radius: f64,
+    start_angle: f64,
+    sweep: f64,
+}
+
+async fn validate_curved_throat(
+    ctx: &StraightNeckContext<'_>,
+    shoulders: &mut ShoulderSearch<'_>,
+    p1: [f64; 2],
+    p2: [f64; 2],
+    markers: &[[f64; 2]],
+) -> Option<DirectThroat> {
+    let limit = ctx.limit as f64;
+    let width = dist(p1, p2);
+    if width <= WIDTH_TOL_NM || width + WIDTH_TOL_NM >= limit {
+        return None;
+    }
+    let mid = [(p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5];
+    if is_duplicate_neck(None, mid, markers, ctx.reported_regions).await {
+        return None;
+    }
+    yield_unit().await;
+    if -ctx.island.signed_point_margin_nm(mid).ok()?? + WIDTH_TOL_NM < width * 0.5 {
+        return None;
+    }
+    let axis = sub(p2, p1).map(|v| v / width);
+    let u = [-axis[1], axis[0]];
+    let radius = limit * 0.5;
+    for dir in [[-u[0], -u[1]], u] {
+        let probe = ShoulderProbe { end: mid, dir, axis, radius, travel: radius - width * 0.5 };
+        shoulders.connected_shoulder_fits(&probe).await?;
+    }
+    Some(DirectThroat { width, mid, run: None })
+}
+
+async fn arc_arc_throat(
+    ctx: &StraightNeckContext<'_>,
+    shoulders: &mut ShoulderSearch<'_>,
+    a: ArcEdge,
+    b: ArcEdge,
+    markers: &[[f64; 2]],
+) -> Option<DirectThroat> {
+    // Two convex arcs facing across copper can only form a local maximum, never a neck.
+    if a.sweep > 0.0 && b.sweep > 0.0 {
+        return None;
+    }
+    let delta = sub(b.center, a.center);
+    let center_dist = hypot(delta);
+    let mut best: Option<(f64, [f64; 2], [f64; 2])> = None;
+    if center_dist <= 1e-6 {
+        if let Some(mid_angle) = concentric_arc_overlap_midpoint(a.start_angle, a.sweep, b.start_angle, b.sweep) {
+            let dir = [mid_angle.cos(), mid_angle.sin()];
+            let p1 = [a.center[0] + dir[0] * a.radius, a.center[1] + dir[1] * a.radius];
+            let p2 = [b.center[0] + dir[0] * b.radius, b.center[1] + dir[1] * b.radius];
+            let width = dist(p1, p2);
+            if width > WIDTH_TOL_NM {
+                let axis = sub(p2, p1).map(|v| v / width);
+                let n1 = [-dir[0] * a.sweep.signum(), -dir[1] * a.sweep.signum()];
+                let n2 = [-dir[0] * b.sweep.signum(), -dir[1] * b.sweep.signum()];
+                if dot(n1, axis) > 1.0 - 1e-6 && dot(n2, axis) < -1.0 + 1e-6 {
+                    best = Some((width, p1, p2));
+                }
+            }
+        }
+    } else {
+        let u = [delta[0] / center_dist, delta[1] / center_dist];
+        for s1 in [-1.0_f64, 1.0] {
+            let dir1 = [u[0] * s1, u[1] * s1];
+            if !arc_accepts(dir1, a.start_angle, a.sweep) {
+                continue;
+            }
+            let p1 = [a.center[0] + dir1[0] * a.radius, a.center[1] + dir1[1] * a.radius];
+            let n1 = [-dir1[0] * a.sweep.signum(), -dir1[1] * a.sweep.signum()];
+            for s2 in [-1.0_f64, 1.0] {
+                let dir2 = [u[0] * s2, u[1] * s2];
+                if !arc_accepts(dir2, b.start_angle, b.sweep) {
+                    continue;
+                }
+                let p2 = [b.center[0] + dir2[0] * b.radius, b.center[1] + dir2[1] * b.radius];
+                let width = dist(p1, p2);
+                if width <= WIDTH_TOL_NM || width + WIDTH_TOL_NM >= ctx.limit as f64 {
+                    continue;
+                }
+                let axis = sub(p2, p1).map(|v| v / width);
+                let n2 = [-dir2[0] * b.sweep.signum(), -dir2[1] * b.sweep.signum()];
+                if dot(n1, axis) <= 1.0 - 1e-6 || dot(n2, axis) >= -1.0 + 1e-6 {
+                    continue;
+                }
+                // For one convex and one concave arc, only the closest side (r_convex >= r_concave + width)
+                // is a local minimum of distance.
+                let local_min = match (a.sweep < 0.0, b.sweep < 0.0) {
+                    (true, true) => true,
+                    (true, false) => b.radius + 1e-6 >= a.radius + width,
+                    (false, true) => a.radius + 1e-6 >= b.radius + width,
+                    (false, false) => false,
+                };
+                if local_min && best.is_none_or(|(bw, _, _)| width < bw) {
+                    best = Some((width, p1, p2));
+                }
+            }
+        }
+    }
+    let (_, p1, p2) = best?;
+    validate_curved_throat(ctx, shoulders, p1, p2, markers).await
+}
+
+async fn arc_line_throat(
+    ctx: &StraightNeckContext<'_>,
+    shoulders: &mut ShoulderSearch<'_>,
+    arc: ArcEdge,
+    (a, b): ([f64; 2], [f64; 2]),
+    markers: &[[f64; 2]],
+) -> Option<DirectThroat> {
+    // Only a concave arc facing a straight wall forms a local minimum across copper.
+    if arc.sweep >= 0.0 {
+        return None;
+    }
+    let ab = sub(b, a);
+    let len = hypot(ab);
+    if len <= 1e-9 {
+        return None;
+    }
+    let u = [ab[0] / len, ab[1] / len];
+    let along = dot(sub(arc.center, a), u);
+    if along <= 1e-6 || along >= len - 1e-6 {
+        return None;
+    }
+    let q = [a[0] + u[0] * along, a[1] + u[1] * along];
+    let radial = sub(q, arc.center);
+    let r_len = hypot(radial);
+    if r_len <= arc.radius + WIDTH_TOL_NM {
+        return None;
+    }
+    let dir = [radial[0] / r_len, radial[1] / r_len];
+    if !arc_accepts(dir, arc.start_angle, arc.sweep) {
+        return None;
+    }
+    let p_arc = [arc.center[0] + dir[0] * arc.radius, arc.center[1] + dir[1] * arc.radius];
+    let width = r_len - arc.radius;
+    if width <= WIDTH_TOL_NM || width + WIDTH_TOL_NM >= ctx.limit as f64 {
+        return None;
+    }
+    // Line has copper on its left (`[-u[1], u[0]]`), so `q -> p_arc` must point along `[-u[1], u[0]]`.
+    let n_line = [-u[1], u[0]];
+    let axis = sub(p_arc, q).map(|v| v / width);
+    if dot(n_line, axis) <= 1.0 - 1e-6 {
+        return None;
+    }
+    validate_curved_throat(ctx, shoulders, q, p_arc, markers).await
 }
 
 async fn corner_edge_throat(

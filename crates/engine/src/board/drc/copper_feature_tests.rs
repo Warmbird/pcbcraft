@@ -2352,3 +2352,55 @@ fn long_arc_cut_pour_with_internally_tangent_limit_disk_passes_and_flags_above()
         assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
     }
 }
+
+/// Two opposing round clearance tips cutting into a retained pour form a smooth 100 µm
+/// arc-to-arc neck that opening regrows across. Direct curved-throat detection must report
+/// one `connection_width` finding at (7, 7) mm under 150 µm, stay quiet at 100 µm equality
+/// or when the tips are separated to 150 µm, and match budget-1 `CheckJob`.
+#[test]
+fn opposing_round_clearance_tips_form_connection_width_neck() {
+    for (tip_offset_nm, limit_nm, expected_count) in [
+        (80_000_i64, 150_000_i64, 1_usize),
+        (80_000, 100_000, 0),
+        (105_000, 150_000, 0),
+    ] {
+        let (mut s, target) = board_with_net();
+        let top = copper_layers(&s)[0];
+        set_rules(
+            &mut s,
+            json!(Values { clearance_nm: 19_998, min_track_width_nm: 20_000, ..Values::default() }),
+            None,
+        )
+        .unwrap();
+        for (y0, y1) in [(4 * MM, 7 * MM - tip_offset_nm), (10 * MM, 7 * MM + tip_offset_nm)] {
+            let pts = [Point { x_nm: 7 * MM, y_nm: y0 }, Point { x_nm: 7 * MM, y_nm: y1 }];
+            s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":20_000,"points":pts,"expected_revision":s.revision()})).unwrap();
+        }
+        let zone = add_zone(
+            &mut s,
+            top,
+            &target,
+            &[[5 * MM, 5 * MM], [9 * MM, 5 * MM], [9 * MM, 9 * MM], [5 * MM, 9 * MM]],
+            &[],
+            Options {
+                connection: Connection::Solid,
+                min_island_area_nm2: 0,
+                min_width_nm: 0,
+                remove_unconnected_islands: false,
+                ..Options::default()
+            },
+        );
+        let params = json!({"min_connection_width_nm": limit_nm});
+        let report = check(&s, params.clone());
+        let found = findings(&report, "connection_width");
+        assert_eq!(found.len(), expected_count, "tip_offset_nm={tip_offset_nm} limit_nm={limit_nm}: {report:#}");
+        if let Some(v) = found.first() {
+            assert_eq!(v["items"], json!([zone]));
+            assert_eq!(v["measure"], json!({"value": 100_000, "limit": limit_nm, "layer": top}));
+            assert_eq!(v["at"], json!({"x_nm": 7 * MM, "y_nm": 7 * MM}));
+        }
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    }
+}
