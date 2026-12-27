@@ -543,9 +543,8 @@ impl Transaction {
         // in the scratch session so a later live edit never reuses an observed number.
         let floor = candidate.highest_id().max(self.scratch.revision());
         *live.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.model_refusals.clone();
-        let published = live.publish_change_checked(candidate, floor, |_| {
-            if cancelled.load(Ordering::Acquire) { Err(HostError::Cancelled) } else { Ok(()) }
-        });
+        let published =
+            live.publish_change_checked(candidate, floor, |_| if cancelled.load(Ordering::Acquire) { Err(HostError::Cancelled) } else { Ok(()) });
         if let Err(err) = published {
             live.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
             return Err(err);

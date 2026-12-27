@@ -370,7 +370,8 @@ impl Server {
             return result;
         }
         let context = Self::register(&msg, cancellations, shared_out);
-        let result = self.dispatch_single(msg, trimmed, (started, stdio_read_ns, stdio_queue_wait_ns, parse_ns, payload_bytes), &context, write_shared);
+        let result =
+            self.dispatch_single(msg, trimmed, (started, stdio_read_ns, stdio_queue_wait_ns, parse_ns, payload_bytes), &context, write_shared);
         cancellations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active = None;
         result
     }
