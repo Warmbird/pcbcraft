@@ -1,6 +1,6 @@
 //! Same-build, disposable browser worker protocol. Never run a rule while preparing its input.
 use super::{
-    Project, RULES, Report, RuleResult, Screen, report, voltage_rating,
+    Project, RULES, Report, RuleResult, Screen, capacitor_polarity, report, voltage_rating,
     waivers::{StaleWaiver, Waived},
 };
 use crate::persistence::{DocumentsEncoder, PackedEncoder, decode_packed};
@@ -36,6 +36,7 @@ fn known<E: serde::de::Error>(name: &str) -> Result<Label, E> {
         super::multiply_driven::RULE_ID,
         super::pin_conflict::RULE_ID,
         voltage_rating::VOLTAGE_RATING_EXCEEDED,
+        capacitor_polarity::RULE_ID,
     ];
     LABELS.iter().copied().find(|id| *id == name).ok_or_else(|| E::custom("unknown ERC diagnostic identifier"))
 }
@@ -55,6 +56,18 @@ pub(super) fn conflict_reason<'de, D: Deserializer<'de>>(de: D) -> Result<Option
         .find(|text| *text == reason)
         .map(Some)
         .ok_or_else(|| serde::de::Error::custom("unknown pin conflict reason"))
+}
+
+pub(super) fn polarity_reason<'de, D: Deserializer<'de>>(de: D) -> Result<Label, D::Error> {
+    let reason = String::deserialize(de)?;
+    capacitor_polarity::REASONS.iter().copied().find(|text| *text == reason).ok_or_else(|| serde::de::Error::custom("unknown polarity reason"))
+}
+
+/// Per-component electrical inputs extracted before browser transport strips package definitions.
+#[derive(Serialize, Deserialize)]
+enum WorkerInput {
+    Rating(u64, voltage_rating::Input),
+    Polarity(u64, capacitor_polarity::Input),
 }
 
 /// Build only the schematic input to the shared codecs. In particular, never follow a
@@ -133,7 +146,11 @@ impl Capture {
                     if let Some((&id, component)) = source.components.range((Excluded(*cursor), Unbounded)).next() {
                         // JSON lines cannot contain literal newlines, even in field names.
                         if let Some(rating) = voltage_rating::input(source, component) {
-                            payload.push_str(&serde_json::to_string(&(id, rating)).map_err(|e| e.to_string())?);
+                            payload.push_str(&serde_json::to_string(&WorkerInput::Rating(id, rating)).map_err(|e| e.to_string())?);
+                            payload.push('\n');
+                        }
+                        if let Some(polarity) = capacitor_polarity::input(component) {
+                            payload.push_str(&serde_json::to_string(&WorkerInput::Polarity(id, polarity)).map_err(|e| e.to_string())?);
                             payload.push('\n');
                         }
                         let part = crate::PartInstance { part: None, simulation_source: None, alternates: Vec::new(), ..component.clone() };
@@ -192,23 +209,28 @@ struct Response {
 
 /// Worker entry point. Decoding, connectivity reconstruction and all evaluators run in isolation.
 pub fn execute_worker(request: &str, progress: &mut dyn FnMut(usize)) -> Result<String, String> {
-    let (ratings, request) = request.rsplit_once('\n').unwrap_or(("", request));
+    let (inputs, request) = request.rsplit_once('\n').unwrap_or(("", request));
     let mut fields = request.splitn(3, ':');
     let request = Uuid::parse_str(fields.next().unwrap_or_default()).map_err(|e| e.to_string())?;
     let revision = fields.next().ok_or("Missing ERC revision")?.parse::<u64>().map_err(|e| e.to_string())?;
     let bytes = STANDARD.decode(fields.next().ok_or("Missing ERC snapshot")?).map_err(|e| e.to_string())?;
     let project = decode_packed(&bytes)?.project;
-    let mut parts = Vec::new();
-    for line in ratings.lines() {
-        let (id, input): (u64, voltage_rating::Input) = serde_json::from_str(line).map_err(|e| e.to_string())?;
-        parts.push((project.components.get(&id).ok_or("Unknown rated component")?, input));
+    let (mut ratings, mut polarities) = (Vec::new(), Vec::new());
+    for line in inputs.lines() {
+        match serde_json::from_str::<WorkerInput>(line).map_err(|e| e.to_string())? {
+            WorkerInput::Rating(id, input) => ratings.push((project.components.get(&id).ok_or("Unknown rated component")?, input)),
+            WorkerInput::Polarity(id, input) => polarities.push((project.components.get(&id).ok_or("Unknown polarized component")?, input)),
+        }
     }
     let mut screen = Screen::new(project.erc_waivers());
     let mut rules = Vec::with_capacity(RULES.len());
     for rule in RULES {
         let run = if rule.id == super::VOLTAGE_RATING.id {
-            let ratings = voltage_rating::screen_parts(&project, revision, &mut screen, parts.drain(..));
+            let ratings = voltage_rating::screen_parts(&project, revision, &mut screen, ratings.drain(..));
             super::entry(rule, RuleResult::VoltageRating(ratings))
+        } else if rule.id == super::CAPACITOR_POLARITY.id {
+            let polarity = capacitor_polarity::screen_parts(&project, revision, &mut screen, polarities.drain(..));
+            super::entry(rule, RuleResult::CapacitorPolarity(polarity))
         } else {
             super::rule_run(rule, &project, revision, &mut screen)
         };
@@ -252,6 +274,7 @@ pub(super) fn decode(response: &str, id: Uuid, project: &Project, revision: u64)
             RuleResult::VoltageRating(r) if rule.id == super::VOLTAGE_RATING.id && r.project == project.id() && r.revision == revision => {
                 r.total_errors = errors
             }
+            RuleResult::CapacitorPolarity(r) if rule.id == super::CAPACITOR_POLARITY.id && r.project == project.id() && r.revision == revision => {}
             _ => return Err("ERC worker returned an unexpected rule or snapshot".into()),
         }
         rules.push(super::entry(rule, result));
