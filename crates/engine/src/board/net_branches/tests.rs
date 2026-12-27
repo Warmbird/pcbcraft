@@ -571,11 +571,10 @@ fn move_items_and_board_delete_preserve_persistent_net_branches() {
 
     let moved_fp = rows[0]["pads"][0]["footprint"].as_str().unwrap().to_owned();
     let moved_id = crate::schematic::wiring::parse_id(&moved_fp, "footprint-").unwrap();
-    let before_pos = s.project().unwrap().board.footprints().iter().find(|f| f.id == moved_id).unwrap().position;
+    let before_pos = s.project().unwrap().board.footprints().iter().find(|f| f.id == moved_id).map(|f| (f.x_nm, f.y_nm)).unwrap();
     run(&mut s, crate::board::movement::MOVE_ITEMS, json!({"items":{"footprints":[moved_fp]},"dx_nm":2_000_000,"dy_nm":-1_000_000}));
-    let after_pos = s.project().unwrap().board.footprints().iter().find(|f| f.id == moved_id).unwrap().position;
-    assert_eq!(after_pos.x_nm, before_pos.x_nm + 2_000_000);
-    assert_eq!(after_pos.y_nm, before_pos.y_nm - 1_000_000);
+    let after_pos = s.project().unwrap().board.footprints().iter().find(|f| f.id == moved_id).map(|f| (f.x_nm, f.y_nm)).unwrap();
+    assert_eq!(after_pos, (before_pos.0 + 2_000_000, before_pos.1 - 1_000_000));
     let moved_info = only(&mut s);
     assert_eq!(moved_info["id"], created["id"]);
     assert_eq!(moved_info["health"], "active", "{moved_info}");
