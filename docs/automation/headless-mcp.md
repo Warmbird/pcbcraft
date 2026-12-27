@@ -1145,7 +1145,9 @@ this release; live editor sessions do not list it and return `unavailable`).
   Replies remain in request order.
 - **Net branches:** `net_branches.create`, `.update`, `.remove`, `.inspect` and
   `.apply` are allowed. Use `net_branches.apply` directly when you need a large
-  ordered preview without the batch step result cap.
+  ordered preview without the batch step result cap, and use headless `execute`
+  for `net_branches.inspect` when a single net's full report exceeds the live
+  editor's 16 MiB reply limit.
 - **Annotation previews and warnings:** `annotate.apply` is excluded from batch
   execution because steps carry fixed arguments and scratch review tokens do not
   cross sessions. `annotate.preview` runs as a display-only preview inside a

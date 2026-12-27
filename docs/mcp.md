@@ -723,6 +723,9 @@ see [Round track corners](pcb/round-corners.md).
 [Net branches](pcb/net-branches.md) record sizing and current for overlapping
 subsets of a net's pads without changing connectivity. Search for `branch`, then
 use `net_branches.inspect` and preview `net_branches.apply` with `dry_run: true`.
+In the live editor, a `net_branches.inspect` reply over the 16 MiB frame limit
+returns `cap_exceeded` without dropping reasons; narrow with `net`, omit
+`include_uncovered_pads`, or use a headless session.
 
 `pcb.matching_group_report` evaluates a board's
 [length-matching groups](formats/matching-groups.md#evaluating-groups), or one

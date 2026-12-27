@@ -74,20 +74,30 @@ pub fn check_package_completion_reply_size_limit(request: &Value, report: &Value
     })
 }
 
+/// Guidance returned with `cap_exceeded` when a read-only report exceeds the live frame limit.
+fn report_reply_limit_guidance(id: &str) -> Option<&'static str> {
+    match id {
+        pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES => {
+            Some("Part-group candidate preview exceeds the live reply limit; use a narrower field value pattern.")
+        }
+        pcbcraft_engine::board::fill::INSPECT_FILL => {
+            Some("The zone fill inspection exceeds the 16 MiB live reply limit. Lower `max_points`, or narrow the query with `zones` or `region`.")
+        }
+        pcbcraft_engine::schematic_pdf::EXPORT_PDF => {
+            Some("The schematic PDF exceeds the 16 MiB live reply limit. Export one sheet at a time with `sheet` or use the desktop export dialog.")
+        }
+        pcbcraft_engine::board::net_branches::INSPECT => Some(
+            "The net branch inspection exceeds the 16 MiB live reply limit. Narrow the query with `net`, omit `include_uncovered_pads`, or run `net_branches.inspect` in a headless session.",
+        ),
+        _ => None,
+    }
+}
+
 /// Count the serialized result, envelope and warnings before sending a large read-only
 /// report. Keep the transport limit out of desktop file saves and headless commands.
 fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: usize) -> Result<(), Failure> {
-    let guidance = match id {
-        pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES => {
-            "Part-group candidate preview exceeds the live reply limit; use a narrower field value pattern."
-        }
-        pcbcraft_engine::board::fill::INSPECT_FILL => {
-            "The zone fill inspection exceeds the 16 MiB live reply limit. Lower `max_points`, or narrow the query with `zones` or `region`."
-        }
-        pcbcraft_engine::schematic_pdf::EXPORT_PDF => {
-            "The schematic PDF exceeds the 16 MiB live reply limit. Export one sheet at a time with `sheet` or use the desktop export dialog."
-        }
-        _ => return Ok(()),
+    let Some(guidance) = report_reply_limit_guidance(id) else {
+        return Ok(());
     };
     check_execute_reply_size(request, reply, max_bytes).map_err(|_| Failure::new(ErrorCode::CapExceeded, guidance))
 }
@@ -1332,12 +1342,7 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                         ));
                     }
                 }
-                if matches!(
-                    id,
-                    pcbcraft_engine::board::fill::INSPECT_FILL
-                        | pcbcraft_engine::schematic_pdf::EXPORT_PDF
-                        | pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES
-                ) {
+                if report_reply_limit_guidance(id).is_some() {
                     let size_start = Instant::now();
                     let checked = check_report_reply_size(id, request, &result, reply_limit);
                     timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
