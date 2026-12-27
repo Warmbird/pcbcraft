@@ -23,6 +23,7 @@ use uuid::Uuid;
 pub(in crate::board) mod arcs;
 mod batch;
 mod cache;
+mod connectivity;
 pub(in crate::board) mod coverage;
 mod cuts;
 mod hatch;
@@ -32,8 +33,9 @@ pub(crate) mod reference;
 mod templates;
 pub mod worker;
 pub(super) use cache::CheckerFill;
-pub use cache::FillJob;
 pub(crate) use cache::{Cache, CapturedZoneFill, Observation as FillObservation, SlotStamp};
+pub use cache::{FillIdentity, FillJob};
+pub use connectivity::{IslandConnectivity, IslandStatus};
 use cuts::{Cuts, near};
 pub use inspect::{ZoneMetrics, summarize_fill};
 use templates::{Keepout, Memo, Thermal};
@@ -154,13 +156,20 @@ pub struct Fill {
     pub copper: Copper,
     pub(crate) members: Vec<Vec<usize>>,
     island_components: Vec<Vec<IslandComponent>>,
+    connectivity: Vec<Vec<IslandConnectivity>>,
 }
 
 impl Fill {
     /// Return the completed graph component at these positions in `zones` and `ZoneFill::islands`.
-    /// Missing positions and browser v1 results, which do not carry this partition, return `None`.
+    /// Legacy graph consumers retain their native-only evidence. For both native and isolated
+    /// fills, read the display partition via [`Self::island_connectivity`] instead.
     pub fn island_component(&self, zone: usize, island: usize) -> Option<IslandComponent> {
         self.island_components.get(zone)?.get(island).copied()
+    }
+
+    /// Read the modeled connectivity of a retained island without doing graph work.
+    pub fn island_connectivity(&self, zone: usize, island: usize) -> Option<IslandConnectivity> {
+        self.connectivity.get(zone)?.get(island).copied()
     }
 }
 
@@ -357,6 +366,47 @@ fn board_from_outline(outline: &super::drc::Outline, clearance_nm: i64) -> Resul
 /// outlines never substitute for it.
 fn board_with_error(view: BoardView<'_>) -> Result<(Regions, i64), String> {
     board_from_outline(&view.outline_edges(), view.effective_rules().values.edge_clearance_nm)
+}
+
+/// Choose a verified point strictly on one retained island's copper, never in a hole or void.
+/// Bounding-box centers and mesh centroids are only candidates: each candidate is checked
+/// against the exact analytic region before acceptance.
+pub fn island_point(island: &Island) -> Option<Point> {
+    let inside = |point| matches!(island.region.contains(point), Ok(Some(true)));
+    if let Some([left, top, right, bottom]) = island.region.bounds_nm() {
+        let center = [((left + right) / 2.0).round() as i64, ((top + bottom) / 2.0).round() as i64];
+        if inside(center) {
+            return Some(Point { x_nm: center[0], y_nm: center[1] });
+        }
+    }
+    if let Some([x_nm, y_nm]) = mesh_center([(&island.region, &island.mesh)]) {
+        return Some(Point { x_nm, y_nm });
+    }
+    // Thin or sharply curved slivers may have centroids slightly outside an arc edge; probe
+    // interior barycentric points of the largest triangles before giving up.
+    let mut ranked: Vec<(f64, [[f64; 2]; 3])> = island
+        .mesh
+        .triangles
+        .iter()
+        .filter_map(|triangle| {
+            let a = *island.mesh.vertices_nm.get(triangle[0] as usize)?;
+            let b = *island.mesh.vertices_nm.get(triangle[1] as usize)?;
+            let c = *island.mesh.vertices_nm.get(triangle[2] as usize)?;
+            let area = ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs();
+            (area > 0.0).then_some((area, [a, b, c]))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, [a, b, c]) in ranked {
+        for weights in [[0.5, 0.25, 0.25], [0.25, 0.5, 0.25], [0.25, 0.25, 0.5]] {
+            let x_nm = (a[0] * weights[0] + b[0] * weights[1] + c[0] * weights[2]).round() as i64;
+            let y_nm = (a[1] * weights[0] + b[1] * weights[1] + c[1] * weights[2]).round() as i64;
+            if inside([x_nm, y_nm]) {
+                return Some(Point { x_nm, y_nm });
+            }
+        }
+    }
+    None
 }
 
 /// Choose a camera target on retained copper, falling back to the authored zone when
@@ -914,7 +964,15 @@ pub(in crate::board) fn compute_cancellable(
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
     let root = |node: usize| geometry.items[node].island;
     let objects = obstacles(view, &geometry)?;
-    let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members, island_components: Vec::new() };
+    let mut fill = Fill {
+        board: view.target,
+        zones: Vec::new(),
+        problems: Vec::new(),
+        copper,
+        members,
+        island_components: Vec::new(),
+        connectivity: Vec::new(),
+    };
     if view.zones().is_empty() {
         join_contacts(&geometry.members, root, &mut fill, canceled)?;
         return Ok(Arc::new(fill));
@@ -1023,6 +1081,9 @@ pub(in crate::board) fn compute_cancellable(
         }
     }
     join_contacts(&geometry.members, root, &mut fill, canceled)?;
+    check_cancel(canceled)?;
+    connectivity::classify(&mut fill, view, &geometry.lands, false)?;
+    check_cancel(canceled)?;
     Ok(Arc::new(fill))
 }
 
@@ -1292,7 +1353,15 @@ pub(super) fn preview_copper(view: BoardView<'_>, ready: &Fill) -> Result<Copper
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
     // Direct pad contacts need no persistent zone-net lookup on a zero-zone fill.
     let membership = if ready.zones.is_empty() { BTreeMap::new() } else { persistent_memberships(view)? };
-    let mut fill = Fill { board: view.target, zones: ready.zones.clone(), problems: Vec::new(), copper, members, island_components: Vec::new() };
+    let mut fill = Fill {
+        board: view.target,
+        zones: ready.zones.clone(),
+        problems: Vec::new(),
+        copper,
+        members,
+        island_components: Vec::new(),
+        connectivity: Vec::new(),
+    };
     for zone in &mut fill.zones {
         for island in &mut zone.islands {
             island.contacts.clear();

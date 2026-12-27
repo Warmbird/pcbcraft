@@ -179,6 +179,41 @@ A pad that one spoke reaches still joins the zone, and DRC reports it as
 gets no copper from the zone, and its airwire stays. Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
 
+### Reading the 2D copper warnings
+
+Desktop and browser use the same canvas legend. It lists only warnings on
+shown pours. These marks describe **retained** material, not islands in the
+removal report. They do not change the pour, airwires, design checks or Gerbers.
+
+- **Plain copper** reaches the reference group for that net.
+- **Crosshatch — Floating copper**: no same-net pad or via is reachable,
+  even through other pours, tracks or arcs. A track stub alone is not an anchor.
+- **Diagonal stripes — Split / unanchored**: a pad or via is reachable but
+  the reference group is not. A net without a pad reference has no connected
+  group; its via-bearing groups are unanchored.
+- **Dots — Unknown connection**: missing or conflicting membership prevents
+  a reliable classification.
+
+The reference is the physical group with the most distinct same-net pad
+terminals across the board, including pads outside pours. Count each
+(footprint ID, pad number) once. Equal counts favor the group with the
+lexicographically first such pair. Only unambiguous groups can be references.
+This models connectivity, not a guarantee of ground or a return path.
+
+![Two views of the same split pour: plain, crosshatched and striped copper](retained-copper.svg)
+
+To see this example in either app, put two same-net pads on opposite sides
+of a board. Extend a solid zone beyond the board outline. Cut two parallel
+slots in its interior between the pads, running past both board edges. Keep
+unconnected islands and pour. The empty middle patch is crosshatched and
+one pad's patch is striped. Add a same-net zone overlapping all three outside
+the pads: after refill the warnings disappear, even though the middle patch
+still has no direct pad or via contact. Hide the layer or remove pours to hide
+its warnings. These display patterns follow the actual copper triangles, so
+holes and openings in a hatched pour stay empty.
+
+### Minimum copper width
+
 **Minimum copper width** in zone Properties (`min_width_nm`, 0.15 mm in a new zone) removes
 every part of the fill narrower than that width. Each island is shrunk by half
 the width and grown back by the same distance. For complex islands, the
@@ -484,6 +519,43 @@ changing layer visibility or the board.
 The Pour Inspector has its own panel, so Properties stays visible while it is open. It docks on
 the right above Selection filters by default, and can dock left or float. Drag its edge to
 make it wider, or float it and drag its edges to resize it; the overview grows with the panel.
+
+### Reviewing disconnected islands
+
+Below the whole-pour table, the Pour Inspector shows counts and an expandable read-only
+**Island review** built from the exact current-fill connectivity classification used to mark
+retained copper on the 2D canvas. It never recalculates connectivity from zone outlines,
+direct contact counts or mesh proximity.
+
+- **Classification & contacts**: Lists **Floating**, **Split**, **Unanchored** and **Unknown**
+  retained patches with their net, copper layer, pour label, status, plain-English reason,
+  exact area, a verified coordinate strictly on retained copper (never the center of a cutout
+  or void), and direct versus indirect pad/via contact counts. Retained patches that reach the
+  net's reference group indirectly through tracks, arcs or overlapping copper are distinguished
+  from genuinely isolated material and are not flagged.
+- **Deterministic order & virtualization**: Rows are ordered deterministically by copper stack
+  layer, pour priority and UUID, and island position, and rendered through a virtualized scroll
+  area so long lists remain bounded. Each island target is bound to its exact fill result;
+  pending, failed, stale, canceled or removed fills, same-revision refills, edits, undo, redo
+  and board switches invalidate prior targets rather than jumping to stale geometry or implying
+  zero problems.
+- **Framing, stepping & keyboard behavior**: Click or keyboard-activate any island row, or use
+  **Previous** / **Next** (or Up/Down while an island review control has focus), to step once
+  through every affected patch in either direction before wrapping. Whole-pour Up/Down stepping
+  stays unchanged when stepping the pour table. Activation switches the active copper layer and
+  frames and highlights just that single patch—including in mirrored **Bottom view** and narrow
+  viewports (where a deferred frame queues with a clear cue until panels clear)—without editing
+  the board, changing selection or unhiding hidden layers (a hidden-layer cue is shown instead).
+  Keys are never intercepted while another field, popup or canvas tool owns input, leaving you
+  free to place stitching vias manually.
+- **Optional DRC card warnings**: Inside the **DRC** card, **Pour island warnings (supplemental)**
+  is off by default. Opting in shows the current count and the same review list alongside a DRC
+  check only when the board, revision and fill authority match. The section is clearly labeled
+  as supplemental review, not a native DRC violation, and leaves the DRC report schema, native
+  counts, pass status, filters, cursors, waivers, ordinary finding shortcuts and ratsnest
+  unchanged.
+
+![Pour island review in wide and narrow layouts](island-review-layouts.svg)
 
 ### Fill geometry
 
