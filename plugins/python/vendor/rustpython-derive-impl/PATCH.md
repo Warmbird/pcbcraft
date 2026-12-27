@@ -10,6 +10,8 @@ procedural macros. Two clean builds produced different Wasm even before Wizer.
   stream and interpreter allocation order depend on the build process.
 * `src/compile_bytecode.rs`: use a BTreeMap for module names so frozen bytecode
   is serialized in name order rather than filesystem or randomized map order.
+* Source files are formatted with the repository's `rustfmt.toml`; no other
+  upstream files have semantic changes.
 
 No changes to the VM, compiler-core or codegen. Remove once upstream emits stable
 output and `python3 plugins/python/build.py --verify` passes without this patch.
