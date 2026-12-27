@@ -119,11 +119,16 @@ pub fn file<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerRespon
     let t = Tokens::get();
     // Keep the first row below the trigger and native title-bar hit targets, even when
     // the full list (including Undo History) would push the popup up over the bar.
-    let below_bar = ui.ctx().content_rect().bottom() - ui.max_rect().bottom() - frame().total_margin().sum().y;
+    let bar_height = t.control_height + t.space_6;
+    let room = (ui.ctx().content_rect().height() - bar_height - frame().total_margin().sum().y).max(t.control_height);
     top(ui, "File", |ui| {
         ui.set_width(t.control_height * 8.0 + t.space_12);
+        // The popup's provisional height is smaller than the viewport. Use the full
+        // available height for scrolling, shrinking only to fit a shorter list.
         egui::ScrollArea::vertical()
-            .max_height(below_bar.max(t.control_height))
+            .max_height(room)
+            .min_scrolled_height(room)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 crate::workspace::describe_scroll_viewport(ui);
                 add(ui)
