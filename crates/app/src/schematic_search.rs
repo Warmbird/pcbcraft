@@ -84,9 +84,10 @@ impl Search {
         if fresh {
             return false;
         }
-        let inputs_changed = self.cached.as_ref().is_some_and(|cached| {
-            cached.query != self.query || cached.mode != self.mode || cached.case_sensitive != self.case_sensitive
-        });
+        let inputs_changed = self
+            .cached
+            .as_ref()
+            .is_some_and(|cached| cached.query != self.query || cached.mode != self.mode || cached.case_sensitive != self.case_sensitive);
         let request = Request { query: self.query.clone(), mode: self.mode, case_sensitive: self.case_sensitive, limit: MAX_RESULTS };
         let outcome = project.search_schematic(revision, &request).map_err(|err| err.to_string());
         let hit_count = outcome.as_ref().map_or(0, |report| report.hits.len());

@@ -541,10 +541,7 @@ impl<'a> Candidate<'a> {
             Comparison::GreaterOrEqual => ord != Ordering::Less,
         };
         if matched {
-            push_unique(
-                matches,
-                MatchDetail { source: "property".into(), field_id: None, label: property.into(), value: actual_str, hidden: false },
-            );
+            push_unique(matches, MatchDetail { source: "property".into(), field_id: None, label: property.into(), value: actual_str, hidden: false });
         }
         matched
     }
@@ -1233,11 +1230,7 @@ mod tests {
         let details = by_id["hits"][0]["matches"].as_array().unwrap();
         assert!(
             details.iter().any(|m| {
-                m["source"] == "field"
-                    && m["field_id"] == "manufacturer"
-                    && m["label"] == "Vendor"
-                    && m["value"] == "Yageo"
-                    && m["hidden"] == true
+                m["source"] == "field" && m["field_id"] == "manufacturer" && m["label"] == "Vendor" && m["value"] == "Yageo" && m["hidden"] == true
             }),
             "{details:?}"
         );

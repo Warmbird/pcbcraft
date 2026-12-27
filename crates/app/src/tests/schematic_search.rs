@@ -817,16 +817,8 @@ fn live_mcp_large_search_replies_stay_within_frame_limit() {
         field_map.insert(id, json!({"name": format!("Field {field_idx}"), "value": big_value}));
     }
     let field_obj = Value::Object(field_map);
-    let symbols_in_order: Vec<(String, String)> = app_fields
-        .session
-        .project()
-        .unwrap()
-        .for_sheet(sheet)
-        .unwrap()
-        .symbols()
-        .iter()
-        .map(|s| (s.id(), s.component_id()))
-        .collect();
+    let symbols_in_order: Vec<(String, String)> =
+        app_fields.session.project().unwrap().for_sheet(sheet).unwrap().symbols().iter().map(|s| (s.id(), s.component_id())).collect();
     let rev = app_fields.session.revision();
     app_fields
         .session
