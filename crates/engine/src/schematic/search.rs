@@ -7,8 +7,8 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
 
-use pcbcraft_units::quantity::Quantity;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -25,6 +25,14 @@ pub const SEARCH: &str = "schematic.search";
 
 /// Maximum hits returned in one search reply.
 pub const MAX_RESULTS: usize = 1_000;
+
+/// Largest compact JSON live reply frame (`{"result":...}`, excluding LF) `schematic.search` may
+/// emit. Matches `pcbcraft_mcp::live::MAX_REPLY_BYTES` so GUI, headless and live clients observe
+/// the exact same deterministic prefix, total count and truncation flag.
+pub const MAX_REPLY_BYTES: usize = 16 << 20;
+
+/// Bytes wrapped around a search report by the live reply frame (`{"result":...}`, excluding LF).
+const REPLY_ENVELOPE_BYTES: usize = b"{\"result\":}".len();
 
 /// How the search input is interpreted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,8 +225,8 @@ struct Candidate<'a> {
     net_classes: BTreeSet<String>,
     /// Sheet symbol name (if `HitKind::SheetSymbol`) or free text note body (if `HitKind::Text`).
     direct_text: Option<(&'static str, &'static str, &'a str)>,
-    /// Numeric properties addressable via `property("...")`.
-    numbers: BTreeMap<&'static str, String>,
+    /// Typed numeric properties addressable via `property("...")` in their canonical units.
+    numbers: BTreeMap<&'static str, i64>,
 }
 
 impl<'a> Candidate<'a> {
@@ -490,7 +498,13 @@ impl<'a> Candidate<'a> {
 
     fn eval_component_field(&self, name: &str, comparison: Comparison, target: &str, matches: &mut Vec<MatchDetail>) -> bool {
         let eq = comparison == Comparison::Equal;
-        let field = self.fields.iter().find(|field| field.id.eq_ignore_ascii_case(name) || field.name.eq_ignore_ascii_case(name));
+        // Resolve stable field IDs before display names so a renamed display caption on another
+        // field can never shadow a field's stable identifier.
+        let field = self
+            .fields
+            .iter()
+            .find(|field| field.id.eq_ignore_ascii_case(name))
+            .or_else(|| self.fields.iter().find(|field| field.name.eq_ignore_ascii_case(name)));
         let actual = field.map_or("", |f| f.value);
         let is_equal = actual == target;
         let matched = if eq { is_equal } else { !is_equal };
@@ -513,15 +527,11 @@ impl<'a> Candidate<'a> {
     }
 
     fn eval_number(&self, property: &str, comparison: Comparison, target: &str, matches: &mut Vec<MatchDetail>) -> bool {
-        let actual = self.numbers.get(property).map(String::as_str).or_else(|| {
-            self.fields
-                .iter()
-                .find(|field| field.id.eq_ignore_ascii_case(property) || field.name.eq_ignore_ascii_case(property))
-                .map(|field| field.value)
-        });
-        let Some(actual_raw) = actual else { return false };
-        let Ok(normalized) = Quantity::Ratio.parse(actual_raw) else { return false };
-        let Some(ord) = compare_decimals(normalized.value(), target) else { return false };
+        // Resolve only known typed numeric properties with canonical units; arbitrary component
+        // metadata stays on `field(...)` and is never inferred as a numeric property.
+        let Some(&actual) = self.numbers.get(property) else { return false };
+        let actual_str = actual.to_string();
+        let Some(ord) = compare_decimals(&actual_str, target) else { return false };
         let matched = match comparison {
             Comparison::Equal => ord == Ordering::Equal,
             Comparison::NotEqual => ord != Ordering::Equal,
@@ -533,7 +543,7 @@ impl<'a> Candidate<'a> {
         if matched {
             push_unique(
                 matches,
-                MatchDetail { source: "property".into(), field_id: None, label: property.into(), value: normalized.value().into(), hidden: false },
+                MatchDetail { source: "property".into(), field_id: None, label: property.into(), value: actual_str, hidden: false },
             );
         }
         matched
@@ -560,6 +570,23 @@ fn push_unique(list: &mut Vec<MatchDetail>, detail: MatchDetail) {
     if !list.contains(&detail) {
         list.push(detail);
     }
+}
+
+/// Count compact JSON bytes, including string escaping, without allocating an encoded buffer.
+fn json_bytes(value: &impl Serialize) -> usize {
+    struct Counter(usize);
+    impl Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    if serde_json::to_writer(&mut counter, value).is_err() { usize::MAX } else { counter.0 }
 }
 
 /// Split a canonical decimal string (`[+-]?digits(.digits)?`) into `(negative, int, frac)`.
@@ -593,6 +620,12 @@ fn compare_decimals(lhs: &str, rhs: &str) -> Option<Ordering> {
 impl Project {
     /// Search every sheet in project order without mutating state, revision or history.
     pub fn search_schematic(&self, revision: u64, request: &Request) -> Result<Report, CommandError> {
+        self.search_schematic_within(revision, request, MAX_REPLY_BYTES)
+    }
+
+    /// Search every sheet in project order, keeping the serialized `{"result":...}` frame within
+    /// `max_reply_bytes` by retaining a deterministic prefix of hits while counting all matches.
+    pub(crate) fn search_schematic_within(&self, revision: u64, request: &Request, max_reply_bytes: usize) -> Result<Report, CommandError> {
         let trimmed = request.query.trim();
         if trimmed.is_empty() {
             return Err(CommandError::InvalidParams("Search query must not be empty.".into()));
@@ -608,6 +641,21 @@ impl Project {
         };
         let parsed_mode = if parsed.is_some() { ParsedMode::Query } else { ParsedMode::Text };
         let needle_lower = trimmed.to_lowercase();
+
+        // Measure the worst-case report envelope (`usize::MAX` has maximum digits and `"false"` is
+        // 1 byte longer than `"true"`), including exact JSON escaping of `query` and the live
+        // `{"result":...}` wrapper, so incremental hit accounting never underestimates the frame.
+        let reply_budget = max_reply_bytes.saturating_sub(REPLY_ENVELOPE_BYTES);
+        let base_bytes = json_bytes(&Report {
+            project: self.id(),
+            revision,
+            query: trimmed.to_owned(),
+            mode: request.mode,
+            parsed_mode,
+            total_hits: usize::MAX,
+            truncated: false,
+            hits: Vec::new(),
+        });
 
         // Share part.inspect_fields' physical-component projection; each placed unit below
         // still contributes its own destination, displayed value and field visibility.
@@ -632,6 +680,8 @@ impl Project {
 
         let mut total_hits = 0usize;
         let mut hits = Vec::new();
+        let mut used_bytes = base_bytes;
+        let mut byte_budget_hit = base_bytes > reply_budget;
         let mut accept = |candidate: Candidate<'_>| {
             let matched_details = if let Some(ast) = &parsed {
                 let mut details = Vec::new();
@@ -639,11 +689,13 @@ impl Project {
                     return;
                 }
                 if details.is_empty() {
+                    // The report already carries `query` once at the top level; avoid duplicating
+                    // the raw query string across every matching hit.
                     details.push(MatchDetail {
                         source: "query".into(),
                         field_id: None,
                         label: "Query".into(),
-                        value: trimmed.to_owned(),
+                        value: "matched".into(),
                         hidden: false,
                     });
                 }
@@ -656,8 +708,15 @@ impl Project {
                 details
             };
             total_hits += 1;
-            if hits.len() < limit {
-                hits.push(candidate.into_hit(matched_details));
+            if hits.len() < limit && !byte_budget_hit {
+                let hit = candidate.into_hit(matched_details);
+                let needed = json_bytes(&hit).saturating_add(usize::from(!hits.is_empty()));
+                if used_bytes.saturating_add(needed) <= reply_budget {
+                    used_bytes = used_bytes.saturating_add(needed);
+                    hits.push(hit);
+                } else {
+                    byte_budget_hit = true;
+                }
             }
         };
 
@@ -736,10 +795,10 @@ impl Project {
 
                 let label = if display_val.is_empty() { display_ref.clone() } else { format!("{display_ref} · {display_val}") };
                 let mut numbers = BTreeMap::new();
-                numbers.insert("x_nm", symbol.position.x_nm.to_string());
-                numbers.insert("y_nm", symbol.position.y_nm.to_string());
-                numbers.insert("rotation", (symbol.turns() as i64 * 90).to_string());
-                numbers.insert("pins", symbol.unit_definition().pins().len().to_string());
+                numbers.insert("x_nm", symbol.position.x_nm);
+                numbers.insert("y_nm", symbol.position.y_nm);
+                numbers.insert("rotation", i64::from(symbol.turns()) * 90);
+                numbers.insert("pins", symbol.unit_definition().pins().len() as i64);
 
                 accept(Candidate {
                     sheet_id: sheet.sheet_id,
@@ -775,9 +834,9 @@ impl Project {
                     }
                 }
                 let mut numbers = BTreeMap::new();
-                numbers.insert("x_nm", label.at.x_nm.to_string());
-                numbers.insert("y_nm", label.at.y_nm.to_string());
-                numbers.insert("rotation", label.rotation.to_string());
+                numbers.insert("x_nm", label.at.x_nm);
+                numbers.insert("y_nm", label.at.y_nm);
+                numbers.insert("rotation", i64::from(label.rotation));
                 accept(Candidate {
                     sheet_id: sheet.sheet_id,
                     sheet_name: &sheet.sheet_name,
@@ -812,8 +871,8 @@ impl Project {
                     }
                 }
                 let mut numbers = BTreeMap::new();
-                numbers.insert("x_nm", port.at.x_nm.to_string());
-                numbers.insert("y_nm", port.at.y_nm.to_string());
+                numbers.insert("x_nm", port.at.x_nm);
+                numbers.insert("y_nm", port.at.y_nm);
                 accept(Candidate {
                     sheet_id: sheet.sheet_id,
                     sheet_name: &sheet.sheet_name,
@@ -854,8 +913,8 @@ impl Project {
                     }
                 }
                 let mut numbers = BTreeMap::new();
-                numbers.insert("x_nm", block.at.x_nm.to_string());
-                numbers.insert("y_nm", block.at.y_nm.to_string());
+                numbers.insert("x_nm", block.at.x_nm);
+                numbers.insert("y_nm", block.at.y_nm);
                 accept(Candidate {
                     sheet_id: sheet.sheet_id,
                     sheet_name: &sheet.sheet_name,
@@ -883,10 +942,10 @@ impl Project {
             // 5. Free text notes.
             for note in sheet.texts.iter() {
                 let mut numbers = BTreeMap::new();
-                numbers.insert("x_nm", note.at.x_nm.to_string());
-                numbers.insert("y_nm", note.at.y_nm.to_string());
-                numbers.insert("rotation", note.rotation.to_string());
-                numbers.insert("height_nm", note.height_nm.to_string());
+                numbers.insert("x_nm", note.at.x_nm);
+                numbers.insert("y_nm", note.at.y_nm);
+                numbers.insert("rotation", i64::from(note.rotation));
+                numbers.insert("height_nm", note.height_nm);
                 accept(Candidate {
                     sheet_id: sheet.sheet_id,
                     sheet_name: &sheet.sheet_name,
@@ -1140,5 +1199,196 @@ mod tests {
         assert_eq!(reply["total_hits"], 12);
         assert_eq!(reply["truncated"], true);
         assert_eq!(reply["hits"].as_array().unwrap().len(), 5);
+    }
+
+    /// A renamed display caption on another field cannot shadow a field's stable identifier.
+    #[test]
+    fn field_lookup_resolves_stable_id_before_display_name() {
+        let mut session = multi_sheet_fixture();
+        let main_sheet = session.project().unwrap().sheets().next().unwrap().target;
+        let r1 = session.project().unwrap().for_sheet(main_sheet).unwrap().symbols()[0].clone();
+        let r1_id = r1.id();
+        let rev = session.revision();
+        session
+            .apply(
+                crate::part_instances::SET_FIELDS,
+                &json!({
+                    "expected_revision": rev,
+                    "edits": [{
+                        "component": r1.component_id(),
+                        "fields": {
+                            "description": {"name": "Manufacturer", "value": "X"},
+                            "manufacturer": {"name": "Vendor", "value": "Yageo"}
+                        }
+                    }]
+                }),
+            )
+            .unwrap();
+
+        // Stable ID `manufacturer` resolves to the `manufacturer` field (renamed `Vendor`), not
+        // the alphabetically earlier `description` field whose display name is `Manufacturer`.
+        let by_id = session.execute(SEARCH, &json!({"query": r#"field("manufacturer") = "Yageo""#, "mode": "query"})).unwrap();
+        assert_eq!(by_id["total_hits"], 1);
+        assert_eq!(by_id["hits"][0]["object_id"], r1_id);
+        let details = by_id["hits"][0]["matches"].as_array().unwrap();
+        assert!(
+            details.iter().any(|m| {
+                m["source"] == "field"
+                    && m["field_id"] == "manufacturer"
+                    && m["label"] == "Vendor"
+                    && m["value"] == "Yageo"
+                    && m["hidden"] == true
+            }),
+            "{details:?}"
+        );
+
+        let shadowed = session.execute(SEARCH, &json!({"query": r#"field("manufacturer") = "X""#, "mode": "query"})).unwrap();
+        assert_eq!(shadowed["total_hits"], 0);
+
+        let not_x = session.execute(SEARCH, &json!({"query": r#"field("manufacturer") != "X""#, "mode": "query"})).unwrap();
+        assert!(not_x["hits"].as_array().unwrap().iter().any(|h| h["object_id"] == r1_id));
+
+        let not_yageo = session.execute(SEARCH, &json!({"query": r#"field("manufacturer") != "Yageo""#, "mode": "query"})).unwrap();
+        assert!(!not_yageo["hits"].as_array().unwrap().iter().any(|h| h["object_id"] == r1_id));
+
+        // Stable ID `description` still resolves `description` directly, and display name `Vendor`
+        // resolves `manufacturer` when no stable ID matches.
+        let by_desc_id = session.execute(SEARCH, &json!({"query": r#"field("description") = "X""#, "mode": "query"})).unwrap();
+        assert_eq!(by_desc_id["total_hits"], 1);
+        assert_eq!(by_desc_id["hits"][0]["matches"][0]["field_id"], "description");
+
+        let by_display = session.execute(SEARCH, &json!({"query": r#"field("Vendor") = "Yageo""#, "mode": "query"})).unwrap();
+        assert_eq!(by_display["total_hits"], 1);
+        assert_eq!(by_display["hits"][0]["matches"][0]["field_id"], "manufacturer");
+    }
+
+    /// `property(...)` only resolves known typed numeric properties with canonical units; an
+    /// untyped hidden field captioned `height_nm` stays accessible only via `field(...)`.
+    #[test]
+    fn numeric_property_ignores_untyped_hidden_fields_and_keeps_typed_properties() {
+        let mut session = multi_sheet_fixture();
+        let main_sheet = session.project().unwrap().sheets().next().unwrap().target;
+        let r1 = session.project().unwrap().for_sheet(main_sheet).unwrap().symbols()[0].clone();
+        let rev = session.revision();
+        session
+            .apply(
+                crate::part_instances::SET_FIELDS,
+                &json!({
+                    "expected_revision": rev,
+                    "edits": [{
+                        "component": r1.component_id(),
+                        "fields": {
+                            "description": {"name": "height_nm", "value": "123"}
+                        }
+                    }]
+                }),
+            )
+            .unwrap();
+        let rev = session.revision();
+        session
+            .apply(
+                sheet_text::ADD,
+                &json!({"sheet": main_sheet.id(), "text": "Typed height note", "x_nm": 0, "y_nm": -5_080_000, "expected_revision": rev}),
+            )
+            .unwrap();
+
+        // Untyped hidden field captioned `height_nm` must never match `property("height_nm")`.
+        let fake_eq = session.execute(SEARCH, &json!({"query": r#"property("height_nm") = 123"#, "mode": "query"})).unwrap();
+        assert_eq!(fake_eq["total_hits"], 0);
+
+        let fake_ne = session.execute(SEARCH, &json!({"query": r#"property("height_nm") != 123"#, "mode": "query"})).unwrap();
+        assert_eq!(fake_ne["total_hits"], 1);
+        assert_eq!(fake_ne["hits"][0]["kind"], "text");
+
+        // The same hidden field remains searchable via `field("height_nm")`, reporting hidden metadata.
+        let via_field = session.execute(SEARCH, &json!({"query": r#"field("height_nm") = "123""#, "mode": "query"})).unwrap();
+        assert_eq!(via_field["total_hits"], 1);
+        assert_eq!(via_field["hits"][0]["kind"], "symbol");
+        assert_eq!(via_field["hits"][0]["matches"][0]["field_id"], "description");
+        assert_eq!(via_field["hits"][0]["matches"][0]["hidden"], true);
+
+        // Real typed numeric properties on notes and symbols still work.
+        let note_height = session
+            .execute(SEARCH, &json!({"query": format!(r#"property("height_nm") = {}"#, sheet_text::DEFAULT_HEIGHT_NM), "mode": "query"}))
+            .unwrap();
+        assert_eq!(note_height["total_hits"], 1);
+        assert_eq!(note_height["hits"][0]["kind"], "text");
+        assert_eq!(note_height["hits"][0]["matches"][0]["source"], "property");
+
+        let by_coord = session.execute(SEARCH, &json!({"query": r#"kind = "symbol" and property("x_nm") >= 25400000"#, "mode": "query"})).unwrap();
+        assert_eq!(by_coord["total_hits"], 6);
+        let by_pins = session.execute(SEARCH, &json!({"query": r#"kind = "symbol" and property("pins") = 2"#, "mode": "query"})).unwrap();
+        assert_eq!(by_pins["total_hits"], 12);
+    }
+
+    /// Byte-budgeted reports preserve a deterministic prefix, keep exact `total_hits`, avoid
+    /// repeating the query string per hit, and account for JSON escaping and envelope overhead.
+    #[test]
+    fn search_budgets_reply_bytes_for_large_fields_and_long_boolean_queries() {
+        let mut session = multi_sheet_fixture();
+        let main_sheet = session.project().unwrap().sheets().next().unwrap().target;
+        let symbols: Vec<_> = session.project().unwrap().for_sheet(main_sheet).unwrap().symbols().to_vec();
+        let escaped_value = format!("A{}", "\"".repeat(200));
+        let rev = session.revision();
+        session
+            .apply(
+                crate::part_instances::SET_FIELDS,
+                &json!({
+                    "expected_revision": rev,
+                    "edits": symbols.iter().map(|symbol| json!({
+                        "component": symbol.component_id(),
+                        "fields": {
+                            "description": {"name": "Description", "value": escaped_value}
+                        }
+                    })).collect::<Vec<_>>()
+                }),
+            )
+            .unwrap();
+
+        let project = session.project().unwrap();
+        let full = project
+            .search_schematic(
+                session.revision(),
+                &Request { query: "A".into(), mode: Mode::Text, case_sensitive: true, limit: MAX_RESULTS },
+            )
+            .unwrap();
+        assert_eq!(full.total_hits, 4);
+        assert_eq!(full.hits.len(), 4);
+        assert!(!full.truncated);
+
+        // Choose a budget that fits the envelope plus the first two escaped hits, not the third.
+        let two_hits_report = Report { hits: full.hits[..2].to_vec(), truncated: true, ..full.clone() };
+        let two_hits_frame = REPLY_ENVELOPE_BYTES + json_bytes(&two_hits_report) + 32;
+        let bounded = project
+            .search_schematic_within(
+                session.revision(),
+                &Request { query: "A".into(), mode: Mode::Text, case_sensitive: true, limit: MAX_RESULTS },
+                two_hits_frame,
+            )
+            .unwrap();
+        assert_eq!(bounded.total_hits, 4);
+        assert!(bounded.truncated);
+        assert_eq!(bounded.hits, full.hits[..2]);
+        assert!(REPLY_ENVELOPE_BYTES + serde_json::to_vec(&bounded).unwrap().len() <= two_hits_frame);
+
+        // Whitespace-heavy boolean query with no positive predicate details never copies the query
+        // into every hit and stays well inside the frame budget.
+        let long_query = format!("true{}or false", "\t".repeat(9_000));
+        assert!(long_query.len() <= query::MAX_QUERY_BYTES);
+        let boolean_report = project
+            .search_schematic(
+                session.revision(),
+                &Request { query: long_query.clone(), mode: Mode::Query, case_sensitive: false, limit: MAX_RESULTS },
+            )
+            .unwrap();
+        assert_eq!(boolean_report.parsed_mode, ParsedMode::Query);
+        assert_eq!(boolean_report.total_hits, 12);
+        assert_eq!(boolean_report.query, long_query);
+        for hit in &boolean_report.hits {
+            assert_eq!(hit.matches.len(), 1);
+            assert_eq!(hit.matches[0].source, "query");
+            assert_eq!(hit.matches[0].value, "matched");
+        }
+        assert!(REPLY_ENVELOPE_BYTES + serde_json::to_vec(&boolean_report).unwrap().len() <= MAX_REPLY_BYTES);
     }
 }

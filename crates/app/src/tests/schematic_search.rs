@@ -592,3 +592,257 @@ fn a_plain_find_key_stays_with_the_focused_query() {
     assert_eq!(search.query, "10kx", "End reached the query field and moved its caret to the end");
     assert!(focused(&h));
 }
+
+/// Same-frame query replacement plus Enter/arrow activation always refreshes first, jumps to the
+/// refreshed hit (never dismissing on a stale index or empty/error query) and wraps using the
+/// refreshed hit count.
+#[test]
+fn same_frame_query_replacement_and_activation_use_refreshed_results() {
+    let (mut app, sheets, expected_10k) = twelve_10k_across_three_sheets();
+    app.home = false;
+    let unique_sheet2 = &expected_10k[8];
+    let unique_ref = app
+        .session
+        .project()
+        .unwrap()
+        .for_sheet(unique_sheet2.sheet)
+        .unwrap()
+        .symbols()
+        .iter()
+        .find(|s| s.id() == unique_sheet2.id)
+        .map(|s| app.session.project().unwrap().reference(s))
+        .unwrap();
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+
+    // Deliver Ctrl+A, replacement text and the activation/step key in a single input frame.
+    let replace_and_press = |h: &mut Harness<'_, PcbApp>, replacement: &str, key: Key| {
+        let events = &mut h.input_mut().events;
+        for pressed in [true, false] {
+            events.push(egui::Event::Key { key: Key::A, physical_key: Some(Key::A), pressed, repeat: false, modifiers: Modifiers::COMMAND });
+        }
+        events.push(egui::Event::Text(replacement.to_owned()));
+        for pressed in [true, false] {
+            events.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE });
+        }
+        h.run();
+    };
+
+    // Start with 12 hits for "10k" and select hit 11 via ArrowUp.
+    h.state_mut().open_schematic_search();
+    h.run();
+    h.event(egui::Event::Text("10k".into()));
+    h.run();
+    h.key_press(Key::ArrowUp);
+    h.run();
+    let Dialog::SchematicSearch(search) = &h.state().dialog else { panic!("Find closed early") };
+    assert_eq!(search.selected, 11);
+    assert_eq!(search.report().unwrap().hits.len(), 12);
+
+    // Replace the query with a 1-hit query and press Enter in the SAME frame: Find must jump to
+    // that 1 refreshed hit (index 0, not stale index 11) and only then dismiss.
+    replace_and_press(&mut h, &unique_ref, Key::Enter);
+    assert!(matches!(h.state().dialog, Dialog::None), "successful Enter navigation should dismiss Find");
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(unique_sheet2.sheet)));
+    assert_eq!(h.state().views.active.schematic.selection.symbols, BTreeSet::from([unique_sheet2.id.clone()]));
+
+    // Reopen with 12 hits (hit 11 selected), then replace with a 0-hit query + Enter in one frame:
+    // Find must remain open with zero hits visible instead of dismissing without navigating.
+    h.state_mut().open_schematic_search();
+    h.run();
+    h.event(egui::Event::Text("10k".into()));
+    h.run();
+    h.key_press(Key::ArrowUp);
+    h.run();
+    replace_and_press(&mut h, "no_such_object_xyz", Key::Enter);
+    match &h.state().dialog {
+        Dialog::SchematicSearch(search) => {
+            assert_eq!(search.query, "no_such_object_xyz");
+            assert_eq!(search.report().map(|r| r.hits.len()), Some(0));
+            assert_eq!(search.selected, 0);
+        }
+        other => panic!("zero-hit Enter must keep Find open, got {other:?}"),
+    }
+
+    // In strict Query mode with 12 hits (hit 11 selected), replace with a malformed query + Enter
+    // in one frame: Find must stay open and show the parse error.
+    let Dialog::SchematicSearch(search) = &mut h.state_mut().dialog else { panic!("Find closed") };
+    search.mode = Mode::Query;
+    search.query = r#"value = "10k""#.into();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run();
+    h.key_press(Key::ArrowUp);
+    h.run();
+    replace_and_press(&mut h, "value = ", Key::Enter);
+    match &h.state().dialog {
+        Dialog::SchematicSearch(search) => {
+            assert_eq!(search.query, "value = ");
+            assert!(search.report().is_none(), "malformed strict query must not produce hits");
+        }
+        other => panic!("malformed strict query Enter must keep Find open, got {other:?}"),
+    }
+
+    // With 12 hits (hit 11 selected), replace with a 4-hit query + ArrowUp in the same frame:
+    // wrap modulo the refreshed count (4 -> index 3), never the old count (12 -> index 11).
+    let Dialog::SchematicSearch(search) = &mut h.state_mut().dialog else { panic!("Find closed") };
+    search.mode = Mode::Auto;
+    search.query = "10k".into();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run();
+    h.key_press(Key::ArrowUp);
+    h.run();
+    let Dialog::SchematicSearch(search) = &h.state().dialog else { panic!("Find closed") };
+    assert_eq!(search.selected, 11);
+
+    replace_and_press(&mut h, r#"value = "10k" and sheet = "Power""#, Key::ArrowUp);
+    match &h.state().dialog {
+        Dialog::SchematicSearch(search) => {
+            let report = search.report().expect("refreshed 4-hit report");
+            assert_eq!(report.hits.len(), 4);
+            assert_eq!(search.selected, 3);
+            assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(sheets[1])));
+            assert_eq!(h.state().views.active.schematic.selection.symbols, BTreeSet::from([report.hits[3].object_id.clone()]));
+        }
+        other => panic!("ArrowUp should keep Find open, got {other:?}"),
+    }
+
+    // Same-frame replacement to another 4-hit query + ArrowDown resets then steps to index 1.
+    replace_and_press(&mut h, r#"value = "10k" and sheet = "Signals""#, Key::ArrowDown);
+    match &h.state().dialog {
+        Dialog::SchematicSearch(search) => {
+            let report = search.report().expect("refreshed 4-hit Signals report");
+            assert_eq!(report.hits.len(), 4);
+            assert_eq!(search.selected, 1);
+            assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(sheets[2])));
+            assert_eq!(h.state().views.active.schematic.selection.symbols, BTreeSet::from([report.hits[1].object_id.clone()]));
+        }
+        other => panic!("ArrowDown should keep Find open, got {other:?}"),
+    }
+}
+
+/// Both a long whitespace-heavy boolean query over >1000 matches and a search hitting many large
+/// JSON-escaped component fields fit the actual 16 MiB live MCP reply frame check and wire reader.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_mcp_large_search_replies_stay_within_frame_limit() {
+    assert_eq!(pcbcraft_engine::schematic::search::MAX_REPLY_BYTES, pcbcraft_mcp::live::MAX_REPLY_BYTES);
+
+    let assert_fits_live_frame = |reply: &Value| {
+        pcbcraft_mcp::live::check_reply_size(reply).expect("reply fits live check_reply_size");
+        let mut frame = serde_json::to_vec(&json!({"result": reply})).unwrap();
+        assert!(frame.len() <= pcbcraft_mcp::live::MAX_REPLY_BYTES, "frame {} exceeds MAX_REPLY_BYTES", frame.len());
+        frame.push(b'\n');
+        let parsed = craft_control::read_frame(&mut std::io::Cursor::new(frame), pcbcraft_mcp::live::MAX_REPLY_BYTES)
+            .expect("wire reader accepts frame")
+            .expect("frame present");
+        assert_eq!(parsed["result"]["total_hits"], reply["total_hits"]);
+        assert_eq!(parsed["result"]["truncated"], reply["truncated"]);
+    };
+
+    // 1. Whitespace-heavy boolean query (`true` + 9,000 tabs + `or false`) over 1,024 notes.
+    let mut app_bool = PcbApp::default();
+    app_bool.run("project.new", &json!({"name": "Boolean query budget fixture"}));
+    for name in ["S2", "S3", "S4"] {
+        let rev = app_bool.session.revision();
+        app_bool.session.apply(CREATE_SHEET, &json!({"name": name, "expected_revision": rev})).unwrap();
+    }
+    let note_sheets: Vec<_> = app_bool.session.project().unwrap().sheets().map(|s| s.target).collect();
+    for &sheet in &note_sheets {
+        for idx in 0..256 {
+            let rev = app_bool.session.revision();
+            app_bool
+                .session
+                .apply(
+                    pcbcraft_engine::sheet_text::ADD,
+                    &json!({
+                        "sheet": sheet.id(),
+                        "text": format!("Note {idx}"),
+                        "x_nm": idx as i64 * 2_540_000,
+                        "y_nm": 0,
+                        "expected_revision": rev
+                    }),
+                )
+                .unwrap();
+        }
+    }
+    app_bool.home = false;
+    let mut h_bool =
+        Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(20).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app_bool);
+    h_bool.run();
+    let ctx_bool = h_bool.ctx.clone();
+    let long_query = format!("true{}or false", "\t".repeat(9_000));
+    let bool_reply = pcbcraft_mcp::live::call_editor(
+        &mut crate::live_control::LiveEditor { app: h_bool.state_mut(), ctx: &ctx_bool },
+        &json!({"method": "engine.execute", "params": {"command": SEARCH, "params": {"query": long_query, "mode": "query"}}}),
+    )
+    .unwrap();
+    assert_eq!(bool_reply["parsed_mode"], "query");
+    assert_eq!(bool_reply["total_hits"], 1_024);
+    assert_eq!(bool_reply["truncated"], true);
+    assert_eq!(bool_reply["hits"].as_array().unwrap().len(), 1_000);
+    assert_eq!(bool_reply["hits"][0]["matches"][0]["value"], "matched");
+    assert_fits_live_frame(&bool_reply);
+
+    // 2. 90 symbols (< MAX_RESULTS) with 50 hidden 2,048-char quote-heavy fields each (~18.9 MB
+    //    escaped JSON across all 90 hits): byte budget keeps a deterministic prefix, counts all 90,
+    //    marks truncated, and fits the real 16 MiB live frame limit.
+    let mut app_fields = PcbApp::default();
+    app_fields.run("project.new", &json!({"name": "Large field budget fixture"}));
+    let sheet = app_fields.session.project().unwrap().sheets().next().unwrap().target;
+    for idx in 0..90 {
+        let rev = app_fields.session.revision();
+        app_fields
+            .session
+            .apply(PLACE_RESISTOR, &json!({"sheet": sheet.id(), "x_nm": idx as i64 * 12_700_000, "y_nm": 0, "expected_revision": rev}))
+            .unwrap();
+    }
+    let big_value = format!("A{}", "\"".repeat(2_047));
+    let mut field_map = serde_json::Map::new();
+    for field_idx in 0..50u128 {
+        let id = uuid::Uuid::from_u128(0x1000 + field_idx).to_string();
+        field_map.insert(id, json!({"name": format!("Field {field_idx}"), "value": big_value}));
+    }
+    let field_obj = Value::Object(field_map);
+    let symbols_in_order: Vec<(String, String)> = app_fields
+        .session
+        .project()
+        .unwrap()
+        .for_sheet(sheet)
+        .unwrap()
+        .symbols()
+        .iter()
+        .map(|s| (s.id(), s.component_id()))
+        .collect();
+    let rev = app_fields.session.revision();
+    app_fields
+        .session
+        .apply(
+            pcbcraft_engine::part_instances::SET_FIELDS,
+            &json!({
+                "expected_revision": rev,
+                "edits": symbols_in_order.iter().map(|(_, comp)| json!({"component": comp, "fields": field_obj})).collect::<Vec<_>>()
+            }),
+        )
+        .unwrap();
+    app_fields.home = false;
+    let mut h_fields =
+        Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(20).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app_fields);
+    h_fields.run();
+    let ctx_fields = h_fields.ctx.clone();
+    let field_reply = pcbcraft_mcp::live::call_editor(
+        &mut crate::live_control::LiveEditor { app: h_fields.state_mut(), ctx: &ctx_fields },
+        &json!({"method": "engine.execute", "params": {"command": SEARCH, "params": {"query": "A", "mode": "text", "case_sensitive": true}}}),
+    )
+    .unwrap();
+    assert_eq!(field_reply["total_hits"], 90);
+    assert_eq!(field_reply["truncated"], true);
+    let hits = field_reply["hits"].as_array().unwrap();
+    assert!(!hits.is_empty() && hits.len() < 90, "expected partial prefix within 16 MiB budget, got {}", hits.len());
+    let returned_ids: Vec<&str> = hits.iter().map(|h| h["object_id"].as_str().unwrap()).collect();
+    let expected_prefix: Vec<&str> = symbols_in_order[..hits.len()].iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(returned_ids, expected_prefix, "byte-budgeted hits must preserve deterministic prefix order");
+    assert_fits_live_frame(&field_reply);
+}

@@ -8,7 +8,8 @@ command.
 
 `schematic.search` evaluates text or object queries across all schematic sheets.
 Use Ctrl+F or Analyze → Find to select and frame a result. The report includes
-the total and up to 1,000 hits; refine the query if truncated.
+the total and up to 1,000 hits within the 16 MiB live reply budget; refine the
+query if truncated.
 In a live editor, use `view.reveal_schematic_object` with the hit's `uuid`.
 For a free text note, use `view.reveal_schematic_note` with the report's
 `project` and the hit's `sheet` and `object_id` instead. Both commands take
@@ -59,7 +60,7 @@ property("width_nm") >= 254000 and kind = "track"
 `kind` addresses an object kind, `layer` a layer name, `net` a net name,
 `net_class` a net-class name, `part_reference` a placed part instance's reference,
 `part_group` a part-group name and `footprint` a footprint definition identifier.
-Schematic search also accepts `value`, `sheet`, note `text`, and named visible or hidden fields such as `field("manufacturer") = "Yageo"`.
+Schematic search also accepts `value`, `sheet`, note `text`, named visible or hidden fields such as `field("manufacturer") = "Yageo"` (resolving stable field IDs before display names), and typed numeric properties (`x_nm`, `y_nm`, `rotation`, `pins`, and note `height_nm`).
 The parser retains their strings without resolving them. A syntactically valid
 query need not name an existing kind, layer, part group or property. The board
 API resolves supported values against its addressed snapshot, not during parsing.
