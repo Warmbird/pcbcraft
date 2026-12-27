@@ -339,7 +339,14 @@ impl Coverage {
             let parameters_before = matches!(mode, ParameterEdit).then(|| list_parameters(&mut pair));
             let inspect = matches!(
                 mode,
-                Read | Edit | EditWith(_) | AllocateEditWith(_, _) | ParameterEdit | VariantEdit | WaiverEdit | CaptureEdit | PreparedClipboard { .. }
+                Read | Edit
+                    | EditWith(_)
+                    | AllocateEditWith(_, _)
+                    | ParameterEdit
+                    | VariantEdit
+                    | WaiverEdit
+                    | CaptureEdit
+                    | PreparedClipboard { .. }
             );
             let request = json!({"command":id,"params":params,"inspect":inspect});
             let (mut reply, captured_after) = match mode {
@@ -436,10 +443,8 @@ impl Coverage {
                             assert!(extra.is_some_and(|value| !value.is_null()), "{id} did not return {field}");
                         }
                         assert_eq!(reply_without_extras, *after, "{id} did not return project inspection");
-                        let project_paths: Vec<Vec<&str>> = paths
-                            .iter()
-                            .map(|group| group.iter().copied().filter(|path| path.starts_with("/project/")).collect())
-                            .collect();
+                        let project_paths: Vec<Vec<&str>> =
+                            paths.iter().map(|group| group.iter().copied().filter(|path| path.starts_with("/project/")).collect()).collect();
                         let project_slices: Vec<&[&str]> = project_paths.iter().map(Vec::as_slice).collect();
                         match_allocations(reply, &before, paths);
                         match_allocations(after, &before, &project_slices);
