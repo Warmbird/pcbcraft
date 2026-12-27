@@ -171,6 +171,7 @@ pub(super) fn unsupported(effective: &crate::board::rules::Effective, reason: &s
 
 fn unchecked(rule: LengthRule, limit_nm: i64, message: String, at: Point, items: Vec<String>) -> Violation {
     Violation {
+        origin: super::Origin::Standard,
         kind: Kind::NetLengthUnchecked,
         message,
         at,
@@ -217,6 +218,7 @@ fn finding(geometry: &BoardGeometry, measured: &MemberLength, net: Uuid, rule: L
     }
     items.extend(measured.objects.iter().map(Uuid::to_string));
     Some(Violation {
+        origin: super::Origin::Standard,
         kind: Kind::NetLength,
         message: format!(
             "Net {name} is {length_nm} nm long, {} nm {side} its {role} of {limit_nm} nm. {BASIS}. Rule: {}.",

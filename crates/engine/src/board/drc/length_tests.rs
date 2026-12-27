@@ -562,6 +562,16 @@ fn ambiguous_limited_net_is_reported_as_unchecked() {
     assert!(found[0].message.contains("was not checked (unavailable)"), "{}", found[0].message);
 }
 
+/// A command-built board carrying both a broken net-length limit and an unchecked one, for the
+/// finding schema coverage test.
+pub(super) fn report_board() -> Session {
+    let (mut session, nets) = two_nets();
+    route(&mut session, &nets[0], 30_000_000);
+    limit(&mut session, &nets[0], json!({"max_length_nm": 25_000_000}));
+    limit(&mut session, &nets[1], json!({"min_length_nm": 10_000_000}));
+    session
+}
+
 /// Without authored limits the report has no length findings and lists nothing new, so boards
 /// saved before length limits check exactly as before.
 #[test]
