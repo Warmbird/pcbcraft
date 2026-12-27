@@ -242,6 +242,10 @@ impl Upgrades {
 
     /// The open notice for these changes, or `None` when nothing changed.
     fn notice(self) -> Option<String> {
+        self.notice_for("Project opened")
+    }
+
+    fn notice_for(self, status: &str) -> Option<String> {
         let save = if crate::IN_BROWSER { "Download" } else { "Save" };
         let mut changes = Vec::new();
         if self.libraries {
@@ -260,8 +264,18 @@ impl Upgrades {
             [head @ .., last] => format!("{} and {last}", head.join(", ")),
         };
         let compatibility = if self.object_ids { "; the saved file will require a newer build" } else { "" };
-        Some(format!("Project opened · {save} will {summary}{compatibility}"))
+        Some(format!("{status} · {save} will {summary}{compatibility}"))
     }
+}
+
+/// Preserve the replay result alongside any warning about the next Save or Download.
+pub(super) fn recovery_notice(partial: bool, object_ids: bool) -> String {
+    let status = if partial {
+        "Recovered the last readable state · Some later changes could not be recovered"
+    } else {
+        "Recovered project · Not saved"
+    };
+    Upgrades { object_ids, ..Upgrades::default() }.notice_for(status).unwrap_or_else(|| status.to_owned())
 }
 
 #[derive(Debug)]

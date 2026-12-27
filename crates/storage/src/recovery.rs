@@ -1625,6 +1625,9 @@ pub struct Recovered {
     pub documents: Documents,
     /// The recovered project, decoded from `documents`.
     pub project: Arc<Project>,
+    /// Whether the replayed documents predate permanent schematic IDs, even if the
+    /// editor offer has since adopted IDs in memory.
+    pub needs_object_id_upgrade: bool,
     /// The commands replayed on top of the snapshot, in order.
     pub commands: Vec<String>,
     /// Why replay ended early, if it did.
@@ -1651,7 +1654,8 @@ pub fn recover(dir: &Path, id: &str) -> Result<Recovered, String> {
         Ok(file) => replay(&mut BufReader::new(file), &header.generation, &mut documents, &mut sha256, &mut commands)?,
     };
     let project = decode_documents(&documents)?;
-    Ok(Recovered { documents, project, commands, stop })
+    let needs_object_id_upgrade = !project.saves_object_ids();
+    Ok(Recovered { documents, project, needs_object_id_upgrade, commands, stop })
 }
 
 /// Read a regular file of at most `limit` bytes.
