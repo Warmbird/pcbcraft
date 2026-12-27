@@ -483,6 +483,44 @@ fn routing_job_report_accepts_clean_candidate_despite_paginated_baseline() {
     assert_eq!(report.apply(&mut fixture.session).unwrap(), revision + 1);
 }
 
+/// Routing terminal 1 leaves terminal 2's unrouted length unchecked in both snapshots.
+/// An unchanged finding is not new, but it still rules out a complete comparison.
+#[test]
+fn unchecked_net_length_blocks_an_otherwise_clean_routing_proposal() {
+    let mut fixture = build_routing_fixture(true);
+    let project = fixture.session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let registry = project.inspect_net_registry().unwrap();
+    let other = registry["nets"].as_array().unwrap().iter().find(|net| net["anchor"]["terminal"] == "2").unwrap();
+    let owner = json!({"kind":"net","address":{"project":project.id(),"scope":registry["scope"],"net":other["id"]}});
+    let params = json!({"version":1,"expected_revision":fixture.session.revision(),"target":owner,"intent":{"max_length_nm":25_000_000}});
+    fixture.session.apply(crate::nets::intent::SET, &params).unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let proposal = build_five_track_proposal(&fixture, &query);
+    let drc = proposal.check_drc().unwrap();
+    assert!(drc.introduces_no_new_findings());
+    assert_eq!(drc.baseline.counts.get(&Kind::NetLengthUnchecked), Some(&1));
+    assert_eq!(drc.candidate.counts.get(&Kind::NetLengthUnchecked), Some(&1));
+    assert!(!drc.checks_complete());
+
+    // Isolate each side of the count-map guard, independent of the listed page.
+    let mut single = drc.clone();
+    single.candidate.counts.remove(&Kind::NetLengthUnchecked);
+    assert!(!single.checks_complete());
+    single.baseline.counts.remove(&Kind::NetLengthUnchecked);
+    assert!(single.checks_complete());
+    single.candidate.counts.insert(Kind::NetLengthUnchecked, 1);
+    assert!(!single.checks_complete());
+
+    let before = fixture.session.snapshot().unwrap();
+    let revision = fixture.session.revision();
+    assert!(
+        matches!(fixture.session.apply_routing_proposal(&proposal), Err(CommandError::Unavailable(message)) if message.contains("complete design check"))
+    );
+    assert_eq!(fixture.session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &fixture.session.snapshot().unwrap()));
+}
+
 #[test]
 fn routing_job_report_refuses_floating_track_on_unassigned_pad() {
     let mut fixture = routing_fixture();

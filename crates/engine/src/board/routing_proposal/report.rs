@@ -101,6 +101,7 @@ impl ProposalDrcReport {
                         | Kind::SilkscreenUnavailable
                         | Kind::MaskSliverUnavailable
                         | Kind::ParallelRunUnavailable
+                        | Kind::NetLengthUnchecked
                 )
             })
         })
