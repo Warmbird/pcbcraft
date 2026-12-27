@@ -380,6 +380,7 @@ fn concurrent_allocation_merge_renumbers_branch_pad_and_keeps_scalars() {
             ASSIGN_FOOTPRINT,
             json!({"component":part,"library":def.library,"definition":def.id,"definition_revision":def.revision,"mapping":{"1":"1","2":"2"}}),
         );
+        accept(session);
         run(session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":part,"x_nm":x_nm,"y_nm":2_000_000}));
         sym_id
     };
@@ -420,7 +421,6 @@ fn concurrent_allocation_merge_renumbers_branch_pad_and_keeps_scalars() {
 
     // First copy concurrently allocates its own part and authors an independent branch.
     add_resistor(&mut s, "R50", 50_000_000);
-    accept(&mut s);
     let other_row = rows.iter().find(|row| row["net"] != supply_net).unwrap().clone();
     run(&mut s, CREATE, other_row);
     let ours = save(&s);
