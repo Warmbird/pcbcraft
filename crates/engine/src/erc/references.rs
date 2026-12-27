@@ -8,8 +8,12 @@
 //! - `unannotated_reference`: a part whose reference is empty/whitespace-only or ends with `?`
 //!   produces one error naming the part and every placed appearance.
 
-use super::occurrences::{Claimant, Scope};
-use crate::{Project, SheetTarget, erc::Batch, schematic::Point};
+use super::{
+    Batch,
+    occurrences::{Claimant, Scope},
+    waivers::{self, Screen},
+};
+use crate::{Project, SheetTarget, schematic::Point};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -36,7 +40,9 @@ pub struct Appearance {
 /// One duplicate-reference or unannotated-reference finding.
 ///
 /// Finding keys depend only on the rule id and stable identities, never report order:
-/// - `duplicate_reference/<reference>/<part_1>,<part_2>,...`
+/// - `duplicate_reference/<reference>/<part_1>,<part_2>,...`, or
+///   `duplicate_reference/#<fingerprint>` when the plain key would exceed the waiver key limit or
+///   contain control characters
 /// - `unannotated_reference/<part>`
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Finding {
@@ -76,10 +82,36 @@ pub fn is_unannotated(reference: &str) -> bool {
     trimmed.is_empty() || trimmed.ends_with('?')
 }
 
+/// Build a deterministic finding key that always satisfies the ERC waiver key bounds.
+fn finding_key(rule: &'static str, reference: &str, ids: &[String]) -> String {
+    if rule != DUPLICATE_REFERENCE {
+        return format!("{rule}/{}", ids[0]);
+    }
+    let id_bytes: usize = ids.iter().map(String::len).sum();
+    let plain_len = rule.len() + 1 + reference.len() + 1 + id_bytes + ids.len().saturating_sub(1);
+    if plain_len <= waivers::MAX_KEY_LEN && !reference.chars().any(char::is_control) {
+        let mut key = String::with_capacity(plain_len);
+        key.push_str(rule);
+        key.push('/');
+        key.push_str(reference);
+        key.push('/');
+        for (index, id) in ids.iter().enumerate() {
+            if index > 0 {
+                key.push(',');
+            }
+            key.push_str(id);
+        }
+        return key;
+    }
+    let identity: Vec<String> = std::iter::once(reference.to_owned()).chain(ids.iter().cloned()).collect();
+    format!("{rule}/#{}", waivers::fingerprint(&identity))
+}
+
 /// Classify parts before looking at placements: only retained findings need display addresses.
 /// Groups keep reference order, followed by unannotated parts in component order. Within a
 /// finding, appearances are ordered by part, sheet order and symbol ordinal as before.
-pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, batch: &mut Batch) -> Report {
+/// Findings `screen` covers are left out.
+pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, screen: &mut Screen<'_>, batch: &mut Batch) -> Report {
     let mut groups: BTreeMap<&str, Vec<Claimant<'_>>> = BTreeMap::new();
     let mut unannotated = Vec::new();
     for part in scope.parts(project) {
@@ -100,22 +132,39 @@ pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, b
         if rule == DUPLICATE_REFERENCE && parts.len() < 2 {
             continue;
         }
-        if report.findings.len() == MAX_FINDINGS {
+        let listed = report.findings.len() < MAX_FINDINGS;
+        if !listed && !screen.watches() {
             report.total_findings += 1;
             report.truncated = true;
             continue;
         }
-        let mut key = if rule == DUPLICATE_REFERENCE { format!("{rule}/{reference}/") } else { format!("{rule}/") };
-        let mut ids = Vec::new();
+        let mut ids = Vec::with_capacity(parts.len());
+        let mut ordinals = Vec::with_capacity(parts.len());
         for part in parts {
             batch.item().await;
-            let id = part.id();
-            if !ids.is_empty() {
-                key.push(',');
+            ordinals.push(part.ordinal);
+            ids.push(part.id());
+        }
+        let key = finding_key(rule, reference, &ids);
+        let circuit = || std::iter::once(reference.to_owned()).chain(ids.iter().cloned()).collect();
+        let waived = || {
+            waivers::Finding::ReferenceDesignators(Finding {
+                key: key.clone(),
+                rule,
+                severity: "error",
+                reference: reference.to_owned(),
+                parts: ids.clone(),
+                appearances: scope.appearances_for(project, &ordinals),
+            })
+        };
+        if screen.covers(&key, None, circuit, waived) {
+            continue;
+        }
+        if listed {
+            let finding_index = report.findings.len();
+            for ordinal in ordinals {
+                detail_owners.insert(ordinal, finding_index);
             }
-            key.push_str(&id);
-            detail_owners.insert(part.ordinal, report.findings.len());
-            ids.push(id);
         }
         report.push(rule, key, reference.to_owned(), ids, Vec::new());
     }

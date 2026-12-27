@@ -4,6 +4,7 @@ use super::{
     Batch,
     occurrences::{Claimant, Placed as PlacedSymbol, Scope},
     references,
+    waivers::{self, Screen},
 };
 use crate::{PartInstance, Project, schematic::Connectivity};
 use serde::Serialize;
@@ -107,12 +108,59 @@ fn part_label(part: &PartInstance) -> String {
     label
 }
 
+/// Build a deterministic finding key for a reference-level multi-unit mismatch that always
+/// satisfies the ERC waiver key bounds.
+fn group_finding_key(rule: &'static str, reference: &str, ids: &[String]) -> String {
+    let id_bytes: usize = ids.iter().map(String::len).sum();
+    let plain_len = rule.len() + 1 + reference.len() + 1 + id_bytes + ids.len().saturating_sub(1);
+    if plain_len <= waivers::MAX_KEY_LEN && !reference.chars().any(char::is_control) {
+        let mut key = String::with_capacity(plain_len);
+        key.push_str(rule);
+        key.push('/');
+        key.push_str(reference);
+        key.push('/');
+        for (index, id) in ids.iter().enumerate() {
+            if index > 0 {
+                key.push(',');
+            }
+            key.push_str(id);
+        }
+        return key;
+    }
+    let identity: Vec<String> = std::iter::once(reference.to_owned()).chain(ids.iter().cloned()).collect();
+    format!("{rule}/#{}", waivers::fingerprint(&identity))
+}
+
+/// Build a deterministic finding key for a shared-pin conflict from only the participating parts
+/// and terminal number, keeping it within the ERC waiver key bounds.
+fn shared_pin_key(participants: &[String], terminal: &str) -> String {
+    let id_bytes: usize = participants.iter().map(String::len).sum();
+    let plain_len = SHARED_PIN_NET_CONFLICT.len() + 1 + id_bytes + participants.len().saturating_sub(1) + 1 + terminal.len();
+    if plain_len <= waivers::MAX_KEY_LEN && !terminal.chars().any(char::is_control) {
+        let mut key = String::with_capacity(plain_len);
+        key.push_str(SHARED_PIN_NET_CONFLICT);
+        key.push('/');
+        for (index, id) in participants.iter().enumerate() {
+            if index > 0 {
+                key.push(',');
+            }
+            key.push_str(id);
+        }
+        key.push('/');
+        key.push_str(terminal);
+        return key;
+    }
+    let identity: Vec<String> = participants.iter().cloned().chain(std::iter::once(terminal.to_owned())).collect();
+    format!("{SHARED_PIN_NET_CONFLICT}/#{}", waivers::fingerprint(&identity))
+}
+
 /// Evaluate multi-unit consistency across all sheets of `project`. Read-only and deterministic.
 ///
 /// Multi-unit parts sharing a case-sensitive annotated reference must agree on part, value and assigned
 /// footprint. Any multi-unit part or shared reference whose shared logical pin is externally
 /// connected on more than one unit must connect those appearances to the same net.
-pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, batch: &mut Batch) -> Report {
+/// Findings `screen` covers are left out.
+pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, screen: &mut Screen<'_>, batch: &mut Batch) -> Report {
     let mut report = Report { project: project.id(), revision, findings: Vec::new(), total_findings: 0, truncated: false };
     // A duplicate designator across circuits is an error, not a shared package or shared pin.
     let mut annotated = BTreeMap::new();
@@ -191,42 +239,78 @@ pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, b
                 if distinct < 2 {
                     continue;
                 }
-                if report.findings.len() >= MAX_FINDINGS {
+                let listed = report.findings.len() < MAX_FINDINGS;
+                if !listed && !screen.watches() {
                     report.record_overflow();
                     continue;
                 }
                 let ids: Vec<String> = parts.iter().map(|part| part.id()).collect();
-                let symbols = collect_group_symbols(&parts, &by_part);
-                let mut finding = Finding {
-                    key: format!("{rule}/{reference}/{}", ids.join(",")),
-                    rule,
-                    severity: "error",
-                    reference: reference.to_owned(),
-                    parts: ids,
-                    units: distinct_units(&symbols),
-                    appearances: symbol_appearances(&symbols),
-                    part_labels: Vec::new(),
-                    values: Vec::new(),
-                    footprints: Vec::new(),
-                    terminal: None,
-                    nets: Vec::new(),
-                };
-                match rule {
-                    UNIT_PART_MISMATCH => finding.part_labels.extend(identities.iter().cloned()),
-                    UNIT_VALUE_MISMATCH => finding.values.extend(values.iter().map(|value| (*value).to_owned())),
-                    _ => {
-                        finding.footprints.extend(raw_footprints.iter().map(|label| label.as_deref().unwrap_or("(none)").to_owned()));
-                        finding.footprints.sort();
+                let key = group_finding_key(rule, reference, &ids);
+                let circuit = || {
+                    let mut data = Vec::with_capacity(1 + parts.len() * 2);
+                    data.push(reference.to_owned());
+                    match rule {
+                        UNIT_PART_MISMATCH => {
+                            for part in &parts {
+                                data.push(part.id());
+                                data.push(part_label(part.source));
+                            }
+                        }
+                        UNIT_VALUE_MISMATCH => {
+                            for part in &parts {
+                                data.push(part.id());
+                                data.push(part.source.value().to_owned());
+                            }
+                        }
+                        _ => {
+                            for part in &parts {
+                                data.push(part.id());
+                                data.push(footprint_label(project, part.source).map_or_else(|| "none".to_owned(), |label| format!("some:{label}")));
+                            }
+                        }
                     }
+                    data
+                };
+                let build_finding = || {
+                    let symbols = collect_group_symbols(&parts, &by_part);
+                    let mut finding = Finding {
+                        key: key.clone(),
+                        rule,
+                        severity: "error",
+                        reference: reference.to_owned(),
+                        parts: ids.clone(),
+                        units: distinct_units(&symbols),
+                        appearances: symbol_appearances(&symbols),
+                        part_labels: Vec::new(),
+                        values: Vec::new(),
+                        footprints: Vec::new(),
+                        terminal: None,
+                        nets: Vec::new(),
+                    };
+                    match rule {
+                        UNIT_PART_MISMATCH => finding.part_labels.extend(identities.iter().cloned()),
+                        UNIT_VALUE_MISMATCH => finding.values.extend(values.iter().map(|value| (*value).to_owned())),
+                        _ => {
+                            finding.footprints.extend(raw_footprints.iter().map(|label| label.as_deref().unwrap_or("(none)").to_owned()));
+                            finding.footprints.sort();
+                        }
+                    }
+                    finding
+                };
+                if screen.covers(&key, None, circuit, || waivers::Finding::MultiUnitConsistency(build_finding())) {
+                    continue;
                 }
-                report.push(finding);
+                if listed {
+                    report.push(build_finding());
+                } else {
+                    report.record_overflow();
+                }
             }
         }
         if let Some(shared) = shared_graph.as_mut() {
             let group_symbols = collect_group_symbols(&parts, &by_part);
             if group_symbols.len() >= 2 {
-                let ids: Vec<String> = parts.iter().map(|part| part.id()).collect();
-                check_shared_pins(project, &mut report, reference, &ids, &group_symbols, shared, batch).await;
+                check_shared_pins(project, &mut report, reference, &group_symbols, shared, screen, batch).await;
             }
         }
     }
@@ -241,7 +325,7 @@ pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, b
                 continue;
             }
             let refs: Vec<&PlacedSymbol<'_>> = symbols.iter().collect();
-            check_shared_pins(project, &mut report, part.reference, &[part.id()], &refs, shared, batch).await;
+            check_shared_pins(project, &mut report, part.reference, &refs, shared, screen, batch).await;
         }
     }
 
@@ -322,9 +406,9 @@ async fn check_shared_pins(
     project: &Project,
     report: &mut Report,
     reference: &str,
-    part_ids: &[String],
     symbols: &[&PlacedSymbol<'_>],
     shared: &mut SharedPinGraph,
+    screen: &mut Screen<'_>,
     batch: &mut Batch,
 ) {
     let mut by_terminal: BTreeMap<String, Vec<(usize, Appearance)>> = BTreeMap::new();
@@ -346,29 +430,64 @@ async fn check_shared_pins(
         if net_indices.len() < 2 {
             continue;
         }
-        if report.findings.len() >= MAX_FINDINGS {
+        let listed = report.findings.len() < MAX_FINDINGS;
+        if !listed && !screen.watches() {
             report.record_overflow();
             continue;
         }
+        let mut seen_parts = HashSet::new();
+        let mut participants = Vec::new();
+        for (_, appearance) in &entries {
+            if seen_parts.insert(appearance.part.as_str()) {
+                participants.push(appearance.part.clone());
+            }
+        }
+        let key = shared_pin_key(&participants, &terminal);
         shared.ensure_display_names(project, batch).await;
-        let nets = resolved_net_names(&net_indices, &shared.graph);
-        let units: Vec<String> = entries.iter().map(|(_, appearance)| appearance.unit.clone()).collect::<BTreeSet<_>>().into_iter().collect();
-        let key = format!("{SHARED_PIN_NET_CONFLICT}/{}/{terminal}", part_ids.join(","));
-        let appearances = entries.into_iter().map(|(_, appearance)| appearance).collect();
-        report.push(Finding {
-            key,
-            rule: SHARED_PIN_NET_CONFLICT,
-            severity: "error",
-            reference: reference.to_owned(),
-            parts: part_ids.to_vec(),
-            units,
-            part_labels: Vec::new(),
-            values: Vec::new(),
-            footprints: Vec::new(),
-            terminal: Some(terminal),
-            nets,
-            appearances,
-        });
+        let circuit = || {
+            let net_fps: BTreeMap<usize, String> = net_indices
+                .iter()
+                .map(|&net_index| {
+                    let mut names = shared.graph.net_names(net_index).to_vec();
+                    names.sort();
+                    let pins = waivers::pins_on_net(project, &shared.graph, net_index);
+                    (net_index, waivers::fingerprint(&waivers::counted(&names, pins)))
+                })
+                .collect();
+            let mut per_entry: Vec<String> = Vec::with_capacity(1 + entries.len());
+            per_entry.push(terminal.clone());
+            for (net_index, appearance) in &entries {
+                per_entry.push(format!("{}/{}/{}", appearance.part, appearance.unit, net_fps[net_index]));
+            }
+            waivers::counted(&participants, per_entry)
+        };
+        let build_finding = || {
+            let nets = resolved_net_names(&net_indices, &shared.graph);
+            let units: Vec<String> = entries.iter().map(|(_, appearance)| appearance.unit.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+            let appearances = entries.iter().map(|(_, appearance)| appearance.clone()).collect();
+            Finding {
+                key: key.clone(),
+                rule: SHARED_PIN_NET_CONFLICT,
+                severity: "error",
+                reference: reference.to_owned(),
+                parts: participants.clone(),
+                units,
+                part_labels: Vec::new(),
+                values: Vec::new(),
+                footprints: Vec::new(),
+                terminal: Some(terminal.clone()),
+                nets,
+                appearances,
+            }
+        };
+        if screen.covers(&key, None, circuit, || waivers::Finding::MultiUnitConsistency(build_finding())) {
+            continue;
+        }
+        if listed {
+            report.push(build_finding());
+        } else {
+            report.record_overflow();
+        }
     }
 }
 

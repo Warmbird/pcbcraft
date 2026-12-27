@@ -25,6 +25,9 @@ fn registry_order_is_fixed_and_runs_follow_it() {
             "hierarchy_pairing",
             "undriven_input",
             "multiply_driven",
+            "pin_conflict",
+            "voltage_rating",
+            "capacitor_polarity",
             "reference_designators",
             "multi_unit_consistency",
             "unit_placement",
@@ -33,7 +36,12 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
     assert_eq!(rules()[1].title, "Bus names and entries");
     assert_eq!(rules()[2].title, "Unmatched hierarchical labels");
-    assert_eq!(rules()[5].title, "Duplicate and unannotated references");
+    assert_eq!(rules()[5].title, "Pin-type and interface conflicts");
+    assert_eq!(rules()[6].title, "Voltage ratings");
+    assert_eq!(rules()[7].title, "Capacitor polarity");
+    assert_eq!(rules()[8].title, "Duplicate and unannotated references");
+    assert_eq!(rules()[9].title, "Multi-unit consistency");
+    assert_eq!(rules()[10].title, "Unit placement");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
@@ -51,15 +59,24 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert!(!report.rules[3].truncated);
     assert_eq!(report.rules[4].title, "Conflicting drivers");
     assert_eq!(report.rules[4].total_findings, 0);
+    assert_eq!(report.rules[5].title, rules()[5].title);
     assert_eq!(report.rules[5].total_findings, 0);
     assert!(!report.rules[5].truncated);
-    assert_eq!(rules()[6].title, "Multi-unit consistency");
+    assert_eq!(report.rules[6].title, rules()[6].title);
     assert_eq!(report.rules[6].total_findings, 0);
     assert!(!report.rules[6].truncated);
-    assert_eq!(rules()[7].title, "Unit placement");
     assert_eq!(report.rules[7].title, rules()[7].title);
     assert_eq!(report.rules[7].total_findings, 0);
     assert!(!report.rules[7].truncated);
+    assert_eq!(report.rules[8].title, rules()[8].title);
+    assert_eq!(report.rules[8].total_findings, 0);
+    assert!(!report.rules[8].truncated);
+    assert_eq!(report.rules[9].title, rules()[9].title);
+    assert_eq!(report.rules[9].total_findings, 0);
+    assert!(!report.rules[9].truncated);
+    assert_eq!(report.rules[10].title, rules()[10].title);
+    assert_eq!(report.rules[10].total_findings, 0);
+    assert!(!report.rules[10].truncated);
     assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
@@ -77,6 +94,23 @@ fn runs_on_one_revision_are_byte_identical() {
     assert_eq!(ran, again);
     let reply: Value = serde_json::from_slice(&ran).unwrap();
     assert_eq!(serde_json::to_vec(&reply["erc_report"]).unwrap(), serde_json::to_vec(&serde_json::from_slice::<Value>(&first).unwrap()).unwrap());
+}
+
+/// Oversized details outside the conflict rule must also fit the complete frame.
+#[test]
+fn erc_budget_counts_escaped_strings_and_retains_totals_across_detail_lists() {
+    let s = stub();
+    let mut report = run(s.project().unwrap(), s.revision());
+    if let RuleResult::NoConnectCheck(check) = &mut report.rules[0].result {
+        check.findings[0].key = "\n".repeat(budget::MAX_FRAME_BYTES / 2);
+    }
+    budget::fit(&mut report, budget::MAX_FRAME_BYTES);
+    let check = report.no_connect().unwrap();
+    assert!(check.truncated && report.rules[0].truncated);
+    assert!(check.findings.is_empty() && check.wire_findings.is_empty());
+    assert_eq!((check.total_findings, report.rules[0].total_findings, report.total_findings), (2, 2, 2));
+    let frame = json!({"result": budget::current(&report)});
+    assert!(serde_json::to_vec(&frame).unwrap().len() <= budget::MAX_FRAME_BYTES);
 }
 
 /// Findings in the ERC report keep the keys the focused check has always produced:
@@ -708,7 +742,7 @@ fn reference_designator_report_truncates_at_max_findings_with_exact_total() {
         parts.insert(i, part);
     }
     let report = run(&project, s.revision());
-    let rule_run = &report.rules[5];
+    let rule_run = &report.rules[8];
     assert_eq!(rule_run.rule, REFERENCE_DESIGNATORS.id);
     assert_eq!(rule_run.total_findings, count);
     assert!(rule_run.truncated);
@@ -716,6 +750,56 @@ fn reference_designator_report_truncates_at_max_findings_with_exact_total() {
     assert_eq!(refs.total_findings, count);
     assert_eq!(refs.findings.len(), references::MAX_FINDINGS);
     assert!(refs.truncated);
+}
+
+/// A 24-claimant duplicate group would exceed the 256-byte waiver key limit if every part ID
+/// were concatenated; its bounded fingerprint key passes waiver validation, keeps all 24 part
+/// IDs on the finding, and round-trips through `schematic.waive_erc_finding`.
+#[test]
+fn large_duplicate_reference_group_waives_with_bounded_key() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    for i in 0..24i64 {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":i * 25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let mut project = s.project().unwrap().clone();
+    let expected_ids: Vec<String> = Arc::make_mut(&mut project.components)
+        .values_mut()
+        .map(|part| {
+            part.reference = "R1".to_owned();
+            part.id()
+        })
+        .collect();
+    s.open_snapshot(Arc::new(project));
+
+    let before = run(s.project().unwrap(), s.revision());
+    let refs = before.reference_designators().unwrap();
+    assert_eq!(refs.total_findings, 1);
+    let dup = &refs.findings[0];
+    assert_eq!(dup.rule, references::DUPLICATE_REFERENCE);
+    assert_eq!(dup.reference, "R1");
+    assert_eq!(dup.parts, expected_ids);
+    assert!(dup.key.starts_with("duplicate_reference/#"));
+    assert!(dup.key.len() <= waivers::MAX_KEY_LEN);
+    assert!(waivers::valid_finding(&json!({"key":dup.key})));
+    assert_eq!(dup.key, run(s.project().unwrap(), s.revision()).reference_designators().unwrap().findings[0].key);
+
+    s.apply(waivers::WAIVE, &json!({"finding":{"key":dup.key},"reason":"Intentional parallel group","expected_revision":s.revision()})).unwrap();
+
+    let after = run(s.project().unwrap(), s.revision());
+    let after_refs = after.reference_designators().unwrap();
+    assert_eq!(after_refs.total_findings, 0);
+    assert!(after_refs.findings.is_empty());
+    assert!(after.stale_waivers.is_empty());
+    assert_eq!(after.waived.len(), 1);
+    let waived = &after.waived[0];
+    assert_eq!(waived.id.key, dup.key);
+    assert_eq!(waived.reason, "Intentional parallel group");
+    let waivers::Finding::ReferenceDesignators(ref waived_finding) = waived.finding else { panic!("expected reference designators finding") };
+    assert_eq!(waived_finding.key, dup.key);
+    assert_eq!(waived_finding.reference, "R1");
+    assert_eq!(waived_finding.parts, expected_ids);
+    assert_eq!(waived_finding.appearances.len(), 24);
 }
 
 /// Reopen a snapshot with its lazy `named_graph` cache cleared, matching a freshly opened file.
@@ -820,6 +904,93 @@ fn scaled_labeled_project(sheets: usize, tiles_per_sheet: usize, with_wires_and_
     let mut cold = Session::default();
     cold.open_snapshot(Arc::new(project));
     cold
+}
+
+fn add_port(s: &mut Session, name: &str, at: crate::schematic::Point) {
+    let sheet = s.project().unwrap().sheet_target();
+    s.apply(
+        crate::hierarchy::ADD_LABEL,
+        &json!({"sheet":sheet.id(),"name":name,"direction":"input","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+}
+
+/// A component pin bridges coincident ports, but bare ports do not bridge one another.
+#[test]
+fn cold_hierarchical_labels_contact_pins_without_wires() {
+    use crate::schematic::{Point, WireEndpoint};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let symbol = s.project().unwrap().symbols()[0].clone();
+    let pins = symbol.pins();
+    let bare = Point { x_nm: 25_400_000, y_nm: 0 };
+    for (name, at) in [("A", pins[0]), ("B", pins[1]), ("C", pins[1]), ("D", bare), ("E", bare)] {
+        add_port(&mut s, name, at);
+    }
+    let cold = cold_session(&s);
+    let project = cold.snapshot().unwrap();
+    assert!(project.wires().is_empty());
+    let prepared = finish(cold.prepare_erc(&json!({})).unwrap().compute());
+    assert_eq!(prepared.report.no_connect().unwrap().total_findings, 0);
+    let sync = run(&project, cold.revision());
+    assert_eq!(serde_json::to_vec(&prepared.report).unwrap(), serde_json::to_vec(&sync).unwrap());
+
+    let batched = finish(project.build_topology_batched(None, &mut Batch::default()));
+    let direct = project.build_net_topology(None);
+    for graph in [&batched, &direct] {
+        let port_net = |name: &str| {
+            let label = project.hierarchical_labels().iter().find(|label| label.name == name).unwrap();
+            graph.net_index_for_endpoint(WireEndpoint::Label(label.id)).unwrap()
+        };
+        assert_eq!(graph.net_index_for(symbol.terminals()[0]), Some(port_net("A")));
+        assert_eq!(graph.net_index_for(symbol.terminals()[1]), Some(port_net("B")));
+        assert_eq!(port_net("B"), port_net("C"));
+        assert_ne!(port_net("D"), port_net("E"));
+        assert_eq!(graph.nets.len(), 4);
+    }
+}
+
+/// A full sheet of coincident markers needs one contact star, not a clique.
+#[test]
+fn cold_coincident_labels_match_sync_topology_in_linear_batches() {
+    use crate::schematic::WireEndpoint;
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    for i in 0..256 {
+        session
+            .apply(crate::net_labels::ADD, &json!({"name":format!("N{i}"),"style":"local","x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
+            .unwrap();
+    }
+    let cold = cold_session(&session);
+    let project = cold.snapshot().unwrap();
+    let mut batch = Batch::default();
+    let mut future = std::pin::pin!(project.build_topology_batched(None, &mut batch));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut polls = 0;
+    let graph = loop {
+        polls += 1;
+        // Allow 32 batched items per label plus the sheet pause and final poll.
+        assert!(polls <= 2 + 32 * 256 / 64, "coincident contacts must not expand pairwise");
+        if let Poll::Ready(graph) = future.as_mut().poll(&mut cx) {
+            break graph;
+        }
+    };
+    assert!(polls > 2);
+    assert!(project.named_graph.get().is_none());
+    let sync = project.build_net_topology(None);
+    assert_eq!(graph.nets.len(), 1);
+    for label in project.net_labels() {
+        let end = WireEndpoint::NetLabel(label.id);
+        assert_eq!(graph.net_index_for_endpoint(end), Some(0));
+        assert_eq!(graph.net_index_for_endpoint(end), sync.net_index_for_endpoint(end));
+    }
 }
 
 /// Cold named-graph preparation builds in resumable batches, cancels without touching the
@@ -1399,7 +1570,7 @@ fn multi_unit_consistency_report_truncates_at_max_findings_with_exact_total() {
         parts.insert(second.ordinal, second);
     }
     let report = run(&project, s.revision());
-    let rule_run = &report.rules[6];
+    let rule_run = &report.rules[9];
     assert_eq!(rule_run.rule, MULTI_UNIT_CONSISTENCY.id);
     assert_eq!(rule_run.total_findings, count);
     assert!(rule_run.truncated);
@@ -1564,10 +1735,7 @@ fn multi_unit_batched_compute_yields_and_matches_sync_run() {
     assert_eq!(s.revision(), revision);
 }
 
-/// Cold multi-unit shared-pin analysis builds its unaliased connectivity graph in cancellable
-/// batches without populating the snapshot's cached `named_graph`, matching synchronous `run`.
-#[test]
-fn multi_unit_shared_pin_cold_unaliased_graph_batches_without_touching_cache() {
+fn dual_amplifier_on_one_sheet() -> Session {
     let mut s = Session::default();
     s.apply("project.new", &json!({})).unwrap();
     s.execute(
@@ -1589,6 +1757,40 @@ fn multi_unit_shared_pin_cold_unaliased_graph_batches_without_touching_cache() {
     let part_id = s.project().unwrap().components().next().unwrap().id();
     s.apply(PLACE_UNIT, &json!({"sheet":sheet.id(),"component":part_id,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()}))
         .unwrap();
+    s
+}
+
+/// The independent shared-pin graph must see port contacts even when no wires are drawn.
+#[test]
+fn cold_hierarchical_labels_expose_shared_pin_conflicts() {
+    let mut s = dual_amplifier_on_one_sheet();
+    let symbols = s.project().unwrap().symbols().to_vec();
+    for (symbol, name) in symbols.iter().zip(["VCC", "GND"]) {
+        let at = s.project().unwrap().terminal_position(pin_by_number(symbol, "3")).unwrap();
+        add_port(&mut s, name, at);
+    }
+    let cold = cold_session(&s);
+    let project = cold.snapshot().unwrap();
+    assert!(project.wires().is_empty());
+    let prepared = finish(cold.prepare_erc(&json!({})).unwrap().compute());
+    let sync = run(&project, cold.revision());
+    assert_eq!(serde_json::to_vec(&prepared.report).unwrap(), serde_json::to_vec(&sync).unwrap());
+    let mu = prepared.report.multi_unit_consistency().unwrap();
+    assert_eq!(mu.total_findings, 1);
+    let finding = &mu.findings[0];
+    assert_eq!(finding.rule, multi_unit::SHARED_PIN_NET_CONFLICT);
+    assert_eq!(finding.terminal.as_deref(), Some("3"));
+    assert_eq!(finding.nets, ["GND", "VCC"]);
+    assert_eq!(finding.parts, [symbols[0].component_id()]);
+    assert_eq!(finding.appearances.len(), 2);
+}
+
+/// Cold multi-unit shared-pin analysis builds its unaliased connectivity graph in cancellable
+/// batches without populating the snapshot's cached `named_graph`, matching synchronous `run`.
+#[test]
+fn multi_unit_shared_pin_cold_unaliased_graph_batches_without_touching_cache() {
+    let mut s = dual_amplifier_on_one_sheet();
+    let sheet = s.project().unwrap().sheet_target();
     let symbols = s.project().unwrap().symbols().to_vec();
     label_terminal(&mut s, sheet, pin_by_number(&symbols[0], "3"), "VCC", "global");
     label_terminal(&mut s, sheet, pin_by_number(&symbols[1], "3"), "GND", "global");
@@ -1815,4 +2017,226 @@ fn run_at_schematic_limits_preserves_exact_totals_and_determinism() {
     let check = first.no_connect().unwrap();
     assert_eq!(check.findings.len(), 256);
     assert!(check.wire_findings.is_empty());
+}
+
+/// Multi-unit consistency findings honor the ERC waiver contract: reported keys are accepted by
+/// `waive_erc_finding`, excluded on rerun, and staled (`changed` or `not_found`) when the
+/// underlying mismatch or conflicting net changes.
+#[test]
+fn multi_unit_consistency_waivers_accept_rerun_and_stale_on_relevant_change() {
+    use crate::{PLACE_UNIT, net_labels};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"erc-mu-waive","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let definition = s.libraries.symbol("parts-demo", "dual-amplifier", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let part_id = s.project().unwrap().components().next().unwrap().id();
+    s.apply(PLACE_UNIT, &json!({"component":part_id,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let (pin_a, pin_b) = {
+        let project = s.project().unwrap();
+        let symbols = project.symbols();
+        let a = symbols[0].terminals().into_iter().find(|t| t.number() == "3").unwrap();
+        let b = symbols[1].terminals().into_iter().find(|t| t.number() == "3").unwrap();
+        (project.terminal_position(a).unwrap(), project.terminal_position(b).unwrap())
+    };
+    s.apply(net_labels::ADD, &json!({"name":"VCC","style":"global","x_nm":pin_a.x_nm,"y_nm":pin_a.y_nm,"expected_revision":s.revision()})).unwrap();
+    s.apply(net_labels::ADD, &json!({"name":"GND","style":"global","x_nm":pin_b.x_nm,"y_nm":pin_b.y_nm,"expected_revision":s.revision()})).unwrap();
+
+    // Add a second claimant with a different symbol and value sharing U1, unconnected to pin 3.
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":101_600_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let other_ordinal = s.project().unwrap().symbols()[2].component;
+    let other_id = s.project().unwrap().symbols()[2].component_id();
+    let mut project = (*s.snapshot().unwrap()).clone();
+    {
+        let other = Arc::make_mut(&mut project.components).get_mut(&other_ordinal).unwrap();
+        other.reference = "U1".to_owned();
+        other.value = "10k".to_owned();
+    }
+    s.open_snapshot(Arc::new(project));
+
+    let before = run(s.project().unwrap(), s.revision());
+    let mu = before.multi_unit_consistency().unwrap();
+    assert_eq!(mu.total_findings, 3);
+    let part_finding = mu.findings.iter().find(|f| f.rule == multi_unit::UNIT_PART_MISMATCH).unwrap().clone();
+    let value_finding = mu.findings.iter().find(|f| f.rule == multi_unit::UNIT_VALUE_MISMATCH).unwrap().clone();
+    let pin_finding = mu.findings.iter().find(|f| f.rule == multi_unit::SHARED_PIN_NET_CONFLICT).unwrap().clone();
+    // Uninvolved resistor must not appear in the shared-pin conflict parts or key.
+    assert_eq!(pin_finding.parts, [part_id.as_str()]);
+    assert_eq!(pin_finding.key, format!("{}/{part_id}/3", multi_unit::SHARED_PIN_NET_CONFLICT));
+    assert!(!pin_finding.key.contains(&other_id));
+
+    for (key, reason) in
+        [(&part_finding.key, "Mixed symbol accepted"), (&value_finding.key, "Value difference accepted"), (&pin_finding.key, "Split rail accepted")]
+    {
+        s.apply(waivers::WAIVE, &json!({"finding":{"key":key},"reason":reason,"expected_revision":s.revision()})).unwrap();
+    }
+
+    let after = run(s.project().unwrap(), s.revision());
+    let after_mu = after.multi_unit_consistency().unwrap();
+    assert_eq!(after_mu.total_findings, 0);
+    assert!(after_mu.findings.is_empty());
+    assert!(after.stale_waivers.is_empty());
+    assert_eq!(after.waived.len(), 3);
+    assert!(after.waived.iter().any(|w| matches!(&w.finding, waivers::Finding::MultiUnitConsistency(f) if f.key == pin_finding.key)));
+
+    // Relevant change to the shared-pin conflict (rename GND -> VSS) stales only the pin waiver as Changed.
+    let gnd_label = s.project().unwrap().net_labels().iter().find(|label| label.name == "GND").unwrap().clone();
+    s.apply(
+        net_labels::SET,
+        &json!({
+            "id": gnd_label.object_id(),
+            "name": "VSS",
+            "style": "global",
+            "x_nm": gnd_label.at.x_nm,
+            "y_nm": gnd_label.at.y_nm,
+            "rotation": gnd_label.rotation,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let after_pin_change = run(s.project().unwrap(), s.revision());
+    let mu_after_pin = after_pin_change.multi_unit_consistency().unwrap();
+    assert_eq!(mu_after_pin.total_findings, 1);
+    assert_eq!(mu_after_pin.findings[0].key, pin_finding.key);
+    assert_eq!(after_pin_change.waived.len(), 2);
+    assert_eq!(after_pin_change.stale_waivers.len(), 1);
+    assert_eq!(after_pin_change.stale_waivers[0].waiver.finding.key, pin_finding.key);
+    assert_eq!(after_pin_change.stale_waivers[0].status, waivers::Stale::Changed);
+
+    // Relevant change to the value mismatch (10k -> 22k) stales the value waiver as Changed.
+    let mut project = (*s.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut project.components).get_mut(&other_ordinal).unwrap().value = "22k".to_owned();
+    s.open_snapshot(Arc::new(project));
+    let after_val_change = run(s.project().unwrap(), s.revision());
+    let val_stale = after_val_change.stale_waivers.iter().find(|w| w.waiver.finding.key == value_finding.key).unwrap();
+    assert_eq!(val_stale.status, waivers::Stale::Changed);
+
+    // Resolving the value mismatch (aligning both values) turns the value waiver into NotFound.
+    let expected_val = s.project().unwrap().components().next().unwrap().value().to_owned();
+    let mut project = (*s.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut project.components).get_mut(&other_ordinal).unwrap().value = expected_val;
+    s.open_snapshot(Arc::new(project));
+    let after_val_fixed = run(s.project().unwrap(), s.revision());
+    let val_stale = after_val_fixed.stale_waivers.iter().find(|w| w.waiver.finding.key == value_finding.key).unwrap();
+    assert_eq!(val_stale.status, waivers::Stale::NotFound);
+}
+
+/// Multi-unit finding keys with many claimants fall back to a bounded fingerprint key that
+/// satisfies waiver validation and is accepted by `waive_erc_finding`.
+#[test]
+fn multi_unit_consistency_long_keys_stay_within_waiver_bounds() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"erc-mu-long-key","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let definition = s.libraries.symbol("parts-demo", "dual-amplifier", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    for i in 1..24i64 {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":i * 12_700_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let mut project = (*s.snapshot().unwrap()).clone();
+    for component in Arc::make_mut(&mut project.components).values_mut() {
+        component.reference = "U1".to_owned();
+    }
+    s.open_snapshot(Arc::new(project));
+
+    let before = run(s.project().unwrap(), s.revision());
+    let mu = before.multi_unit_consistency().unwrap();
+    assert_eq!(mu.total_findings, 2);
+    for finding in &mu.findings {
+        assert!(finding.key.starts_with(&format!("{}/#", finding.rule)), "unexpected key {}", finding.key);
+        assert!(finding.key.len() <= waivers::MAX_KEY_LEN);
+        assert!(waivers::valid_finding(&json!({"key":finding.key})));
+        s.apply(waivers::WAIVE, &json!({"finding":{"key":finding.key},"reason":"Bounded long key accepted","expected_revision":s.revision()}))
+            .unwrap();
+    }
+    let after = run(s.project().unwrap(), s.revision());
+    assert_eq!(after.multi_unit_consistency().unwrap().total_findings, 0);
+    assert_eq!(after.waived.len(), 2);
+}
+
+/// Cold `Input::compute` must run display-name assignment in resumable batches rather than inside
+/// one poll, and dropping the future mid-naming must leave `named_graph` unpopulated.
+#[test]
+fn cold_compute_yields_during_display_naming_and_cancels() {
+    let cold = cold_session(&scaled_labeled_project(4, 1, true, true));
+    let snapshot = cold.snapshot().unwrap();
+    assert_eq!(snapshot.components().count(), 1024);
+    assert!(snapshot.named_graph.get().is_none(), "fixture must start cold");
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut topo_batch = Batch::default();
+    let mut topo_fut = std::pin::pin!(snapshot.build_topology_batched(None, &mut topo_batch));
+    let mut topo_polls = 0usize;
+    let graph = loop {
+        topo_polls += 1;
+        if let Poll::Ready(graph) = topo_fut.as_mut().poll(&mut cx) {
+            break graph;
+        }
+    };
+    assert!(graph.nets.len() >= 1024, "expected >=1,024 distinct nets, got {}", graph.nets.len());
+
+    let run_counted = |session: &Session| -> (Prepared, usize) {
+        let mut fut = std::pin::pin!(session.prepare_erc(&json!({})).unwrap().compute());
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut polls = 0usize;
+        let prepared = loop {
+            polls += 1;
+            if let Poll::Ready(prepared) = fut.as_mut().poll(&mut cx) {
+                break prepared;
+            }
+        };
+        (prepared, polls)
+    };
+
+    let (cold_prepared, cold_polls) = run_counted(&cold);
+    assert!(snapshot.named_graph.get().is_none(), "cold compute must not populate shared named_graph");
+
+    // Drop the future past topology construction (inside display naming) and confirm no cache write.
+    {
+        let mut fut = std::pin::pin!(cold.prepare_erc(&json!({})).unwrap().compute());
+        for step in 0..(topo_polls + 10) {
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending), "cold compute must remain cancellable inside display naming at poll {step}");
+        }
+    }
+    assert!(cold.erc_report().is_none());
+    assert!(snapshot.named_graph.get().is_none(), "cancelled cold naming must leave named_graph empty");
+
+    // Warm the cache via synchronous `run`, then compare poll counts: cold minus (topo + warm)
+    // isolates the batched display-naming pass.
+    let sync = run(&snapshot, cold.revision());
+    assert!(snapshot.named_graph.get().is_some());
+    assert_eq!(serde_json::to_vec(&cold_prepared.report).unwrap(), serde_json::to_vec(&sync).unwrap());
+    let (warm_prepared, warm_polls) = run_counted(&cold);
+    assert_eq!(serde_json::to_vec(&warm_prepared.report).unwrap(), serde_json::to_vec(&sync).unwrap());
+    assert!(
+        cold_polls >= topo_polls + warm_polls + 50,
+        "expected cold display naming to add >=50 batched polls (cold={cold_polls}, topo={topo_polls}, warm={warm_polls})"
+    );
 }

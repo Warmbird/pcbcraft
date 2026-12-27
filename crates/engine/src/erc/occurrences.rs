@@ -20,7 +20,7 @@ impl Claimant<'_> {
 
 pub(super) struct Placed<'a> {
     pub symbol: &'a SymbolPlacement,
-    sheet: SheetTarget,
+    pub sheet: SheetTarget,
     occurrence: Option<Uuid>,
     part: u64,
 }
@@ -102,5 +102,31 @@ impl<'a> Scope<'a> {
             }
         }
         by_part
+    }
+
+    /// Collect placed appearances for a single waived finding, in part, sheet and symbol order.
+    pub fn appearances_for(&self, project: &'a Project, ordinals: &[u64]) -> Vec<Appearance> {
+        let mut by_part = BTreeMap::<u64, Vec<Placed<'a>>>::new();
+        for sheet in project.sheets.iter() {
+            let target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
+            let mut symbols = Vec::new();
+            for symbol in sheet.symbols.iter() {
+                if let Some(bindings) = self.by_definition.get(&symbol.component) {
+                    for &(part, circuit) in bindings {
+                        if ordinals.contains(&part) {
+                            let occurrence = Some(self.occurrences[&(circuit, sheet.sheet_id)]);
+                            symbols.push(Placed { symbol, sheet: target, occurrence, part });
+                        }
+                    }
+                } else if ordinals.contains(&symbol.component) {
+                    symbols.push(Placed { symbol, sheet: target, occurrence: None, part: symbol.component });
+                }
+            }
+            symbols.sort_unstable_by_key(|at| at.symbol.ordinal);
+            for at in symbols {
+                by_part.entry(at.part).or_default().push(at);
+            }
+        }
+        by_part.into_values().flat_map(|list| list.into_iter().map(|at| at.appearance())).collect()
     }
 }

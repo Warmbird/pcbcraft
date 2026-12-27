@@ -12,6 +12,7 @@ use super::{
     Batch,
     occurrences::{Claimant, Placed, Scope},
     references,
+    waivers::{self, Screen},
 };
 use crate::{
     Project,
@@ -32,8 +33,10 @@ pub use references::Appearance;
 /// One unit placement finding.
 ///
 /// Finding keys depend only on the rule id and stable identities, never report order:
-/// - `duplicate_unit/<part_1>[,<part_2>,...]/<unit>`
-/// - `unplaced_unit/<part_1>[,<part_2>,...]/<unit>`
+/// - `duplicate_unit/<part_1>[,<part_2>,...]/<unit>`, or `duplicate_unit/#<fingerprint>` when
+///   the plain key would exceed the waiver key limit or contain control characters
+/// - `unplaced_unit/<part_1>[,<part_2>,...]/<unit>`, or `unplaced_unit/#<fingerprint>` when
+///   the plain key would exceed the waiver key limit or contain control characters
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Finding {
     pub key: String,
@@ -94,6 +97,62 @@ fn is_input_or_bidirectional(kind: ElectricalType) -> bool {
     matches!(kind, ElectricalType::Input | ElectricalType::Bidirectional)
 }
 
+/// Build a deterministic finding key that always satisfies the ERC waiver key bounds.
+fn finding_key(rule: &'static str, ids: &[String], unit: &str) -> String {
+    let id_bytes: usize = ids.iter().map(String::len).sum();
+    let plain_len = rule.len() + 1 + id_bytes + ids.len().saturating_sub(1) + 1 + unit.len();
+    if plain_len <= waivers::MAX_KEY_LEN && !unit.chars().any(char::is_control) {
+        let mut key = String::with_capacity(plain_len);
+        key.push_str(rule);
+        key.push('/');
+        for (index, id) in ids.iter().enumerate() {
+            if index > 0 {
+                key.push(',');
+            }
+            key.push_str(id);
+        }
+        key.push('/');
+        key.push_str(unit);
+        return key;
+    }
+    let identity: Vec<String> = ids.iter().cloned().chain(std::iter::once(unit.to_owned())).collect();
+    format!("{rule}/#{}", waivers::fingerprint(&identity))
+}
+
+/// Circuit fingerprint inputs for a duplicate-unit waiver: reference, unit, claimant part IDs
+/// and placed drawing identities (sheet + part + symbol), independent of on-sheet coordinates.
+fn duplicate_unit_circuit(reference: &str, unit: &str, ids: &[String], claimants: &[(Claimant<'_>, &Placed<'_>)]) -> Vec<String> {
+    let mut data = Vec::with_capacity(4 + ids.len() + claimants.len());
+    data.push(reference.to_owned());
+    data.push(unit.to_owned());
+    data.push(ids.len().to_string());
+    data.extend(ids.iter().cloned());
+    data.push(claimants.len().to_string());
+    data.extend(claimants.iter().map(|(part, at)| format!("{}/{}/{}", at.sheet.id(), part.id(), at.symbol.id())));
+    data
+}
+
+/// Circuit fingerprint inputs for an unplaced-unit waiver: reference, unit, group part IDs,
+/// placed unit IDs and the unit's own undrawn input/bidirectional pins.
+fn unplaced_unit_circuit(
+    reference: &str,
+    unit: &str,
+    ids: &[String],
+    by_unit: &BTreeMap<&str, Vec<(Claimant<'_>, &Placed<'_>)>>,
+    pins: &[String],
+) -> Vec<String> {
+    let mut data = Vec::with_capacity(5 + ids.len() + by_unit.len() + pins.len());
+    data.push(reference.to_owned());
+    data.push(unit.to_owned());
+    data.push(ids.len().to_string());
+    data.extend(ids.iter().cloned());
+    data.push(by_unit.len().to_string());
+    data.extend(by_unit.keys().map(|placed_unit| (*placed_unit).to_owned()));
+    data.push(pins.len().to_string());
+    data.extend(pins.iter().cloned());
+    data
+}
+
 /// Check one group of parts that share a reference (or one unannotated part).
 async fn check_group(
     report: &mut Report,
@@ -101,6 +160,7 @@ async fn check_group(
     reference: &str,
     parts: &[Claimant<'_>],
     by_part: &BTreeMap<u64, Vec<Placed<'_>>>,
+    screen: &mut Screen<'_>,
     batch: &mut Batch,
 ) {
     batch.item().await;
@@ -128,29 +188,39 @@ async fn check_group(
         if claimants.len() < 2 {
             continue;
         }
-        if !report.keeps_detail() {
+        let listed = report.keeps_detail();
+        if !listed && !screen.watches() {
             report.record_overflow(true);
             continue;
         }
         let ordinals: BTreeSet<u64> = claimants.iter().map(|(part, _)| part.ordinal).collect();
         let ids: Vec<String> = ordinals.iter().map(|ordinal| format!("component-{ordinal}")).collect();
-        let appearances = claimants.iter().map(|(_, at)| at.appearance()).collect();
-        report.push(Finding {
-            key: format!("{DUPLICATE_UNIT}/{}/{unit}", ids.join(",")),
+        let key = finding_key(DUPLICATE_UNIT, &ids, unit);
+        let circuit = || duplicate_unit_circuit(reference, unit, &ids, claimants);
+        let build_finding = || Finding {
+            key: key.clone(),
             rule: DUPLICATE_UNIT,
             severity: "error",
             reference: reference.to_owned(),
-            parts: ids,
+            parts: ids.clone(),
             unit: (*unit).to_owned(),
             pins: Vec::new(),
-            appearances,
-        });
+            appearances: claimants.iter().map(|(_, at)| at.appearance()).collect(),
+        };
+        if screen.covers(&key, None, circuit, || waivers::Finding::UnitPlacement(build_finding())) {
+            continue;
+        }
+        if listed {
+            report.push(build_finding());
+        } else {
+            report.record_overflow(true);
+        }
     }
 
-    // Terminals already drawn on some placed unit, such as shared supply pins. Used only for
-    // optional input/bidirectional pin detail on retained unplaced-unit findings.
+    // Terminals already drawn on some placed unit, such as shared supply pins. Used for
+    // optional input/bidirectional pin detail on retained and waiver-screened unplaced-unit findings.
     let mut drawn: HashSet<&str> = HashSet::new();
-    if report.keeps_detail() {
+    if report.keeps_detail() || screen.watches() {
         for &(part, at) in &placed {
             batch.item().await;
             if let Some(unit) = part.source.definition.unit(at.symbol.unit_id()) {
@@ -177,33 +247,47 @@ async fn check_group(
         if by_unit.contains_key(unit_id) {
             continue;
         }
-        if !report.keeps_detail() {
+        let listed = report.keeps_detail();
+        if !listed && !screen.watches() {
             report.record_overflow(false);
             continue;
         }
-        let mut seen_pins: HashSet<&str> = HashSet::new();
-        let pins: Vec<String> = unit
-            .pins()
-            .iter()
-            .filter(|pin| {
-                !drawn.contains(pin.number.as_str())
-                    && is_input_or_bidirectional(project.effective_pin(part, pin).1)
-                    && seen_pins.insert(pin.number.as_str())
-            })
-            .map(|pin| pin.number.clone())
-            .collect();
-        let ids = group_ids.get_or_insert_with(|| parts.iter().map(|part| part.id()).collect());
-        let appearances = group_appearances.get_or_insert_with(|| placed.iter().map(|(_, at)| at.appearance()).collect());
-        report.push(Finding {
-            key: format!("{UNPLACED_UNIT}/{}/{unit_id}", ids.join(",")),
-            rule: UNPLACED_UNIT,
-            severity: "warning",
-            reference: reference.to_owned(),
-            parts: ids.clone(),
-            unit: unit_id.to_owned(),
-            pins,
-            appearances: appearances.clone(),
-        });
+        let ids: &[String] = group_ids.get_or_insert_with(|| parts.iter().map(|part| part.id()).collect());
+        let key = finding_key(UNPLACED_UNIT, ids, unit_id);
+        let unplaced_pins = || {
+            let mut seen_pins: HashSet<&str> = HashSet::new();
+            unit.pins()
+                .iter()
+                .filter(|pin| {
+                    !drawn.contains(pin.number.as_str())
+                        && is_input_or_bidirectional(project.effective_pin(part, pin).1)
+                        && seen_pins.insert(pin.number.as_str())
+                })
+                .map(|pin| pin.number.clone())
+                .collect::<Vec<_>>()
+        };
+        let circuit = || unplaced_unit_circuit(reference, unit_id, ids, &by_unit, &unplaced_pins());
+        let mut build_finding = || {
+            let appearances = group_appearances.get_or_insert_with(|| placed.iter().map(|(_, at)| at.appearance()).collect());
+            Finding {
+                key: key.clone(),
+                rule: UNPLACED_UNIT,
+                severity: "warning",
+                reference: reference.to_owned(),
+                parts: ids.to_vec(),
+                unit: unit_id.to_owned(),
+                pins: unplaced_pins(),
+                appearances: appearances.clone(),
+            }
+        };
+        if screen.covers(&key, None, circuit, || waivers::Finding::UnitPlacement(build_finding())) {
+            continue;
+        }
+        if listed {
+            report.push(build_finding());
+        } else {
+            report.record_overflow(false);
+        }
     }
 }
 
@@ -211,7 +295,8 @@ async fn check_group(
 ///
 /// Read-only: changes no project data, revision or history. Single-unit parts are ignored.
 /// Two runs on one revision produce identical findings in identical order.
-pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, batch: &mut Batch) -> Report {
+/// Findings `screen` covers are left out.
+pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, screen: &mut Screen<'_>, batch: &mut Batch) -> Report {
     let mut report = Report { project: project.id(), revision, findings: Vec::new(), total_findings: 0, total_errors: 0, truncated: false };
     let mut annotated = BTreeMap::new();
     let mut unannotated = Vec::new();
@@ -234,10 +319,10 @@ pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, b
     }
     let by_part = scope.placements(project, |id| multi_unit_ordinals.contains(&id), batch).await;
     for ((reference, _), parts) in &annotated {
-        check_group(&mut report, project, reference, parts, &by_part, batch).await;
+        check_group(&mut report, project, reference, parts, &by_part, screen, batch).await;
     }
     for part in unannotated {
-        check_group(&mut report, project, part.reference, &[part], &by_part, batch).await;
+        check_group(&mut report, project, part.reference, &[part], &by_part, screen, batch).await;
     }
     report
 }

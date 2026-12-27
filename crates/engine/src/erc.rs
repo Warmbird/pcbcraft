@@ -9,6 +9,16 @@
 //! `schematic.check_no_connects` response stay as they were. The second rule checks bus
 //! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
 //! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
+//! The fourth reports nets with input pins but no driver ([`undriven_input::check`]), and the fifth
+//! nets whose drivers conflict ([`multiply_driven::check`]). The sixth checks per-net pin-type and
+//! hierarchical-interface conflicts ([`Project::check_pin_conflicts`]). The seventh compares part
+//! voltage ratings with declared net voltages ([`voltage_rating::check`]), the eighth compares
+//! the signed DC potentials of polarized capacitor terminals ([`capacitor_polarity`]), the ninth
+//! reports duplicate and unannotated reference designators ([`references::check`]), the tenth
+//! checks multi-unit consistency ([`multi_unit::check`]), and the eleventh checks unit placement
+//! ([`unit_placement::check`]).
+//! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
+//! `schematic.check_no_connects` ignores waivers and still reports them.
 
 use crate::{CommandError, Project, Session, buses, instances::Instances, no_connect, schematic::Connectivity};
 use occurrences::Scope;
@@ -19,17 +29,23 @@ use std::{
     sync::Arc,
     task::{Context, Poll, Waker},
 };
+use waivers::{Screen, StaleWaiver, Waived};
 
 pub mod multi_unit;
 mod occurrences;
 pub mod references;
 pub mod unit_placement;
 
+mod budget;
+pub mod capacitor_polarity;
 pub mod conflict_table;
 pub mod hierarchy_pairing;
 pub mod multiply_driven;
 mod net_pins;
+pub mod pin_conflict;
 pub mod undriven_input;
+pub mod voltage_rating;
+pub mod waivers;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -47,42 +63,56 @@ pub struct Rule {
 }
 
 impl Rule {
-    /// Evaluate only this rule on `project`, stamped with `revision`. Read-only.
+    /// Evaluate only this rule on `project`, stamped with `revision`, with every finding counted,
+    /// waived or not. Read-only.
     pub fn evaluate(&self, project: &Project, revision: u64) -> RuleResult {
-        finish(self.evaluate_batched(project, revision, None, &Scope::default(), &mut Batch::default()))
+        self.screened(project, revision, &mut Screen::default())
     }
 
-    /// Evaluate only this rule on `project` in resumable batches, stamped with `revision`.
+    /// Evaluate this rule, leaving out the findings `screen` covers. Read-only.
+    pub(crate) fn screened(&self, project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+        finish(self.evaluate_batched(project, revision, None, &Scope::default(), screen, &mut Batch::default()))
+    }
+
+    /// Evaluate only this rule on `project` in resumable batches, stamped with `revision`,
+    /// leaving out the findings `screen` covers.
     async fn evaluate_batched(
         &self,
         project: &Project,
         revision: u64,
         graph: Option<&Connectivity>,
         scope: &Scope<'_>,
+        screen: &mut Screen<'_>,
         batch: &mut Batch,
     ) -> RuleResult {
         match self.kind {
-            Kind::UndrivenInput => RuleResult::UndrivenInputCheck(undriven_input::check(project, revision)),
-            Kind::MultiplyDriven => RuleResult::MultiplyDrivenCheck(multiply_driven::check(project, revision)),
-            Kind::NoConnect => RuleResult::NoConnectCheck(project.check_no_connects_batched(revision, graph, batch).await),
+            Kind::NoConnect => RuleResult::NoConnectCheck(project.screen_no_connects_batched(revision, graph, screen, batch).await),
             Kind::Bus => RuleResult::BusCheck(match graph {
-                Some(graph) => project.check_buses_batched(Some(graph), batch).await,
-                None => project.check_buses(),
+                Some(graph) => project.check_buses_batched(Some(graph), screen, batch).await,
+                None => project.check_buses(screen),
             }),
-            Kind::HierarchyPairing => RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision)),
-            Kind::MultiUnitConsistency => RuleResult::MultiUnitConsistency(multi_unit::check(project, revision, scope, batch).await),
-            Kind::ReferenceDesignators => RuleResult::ReferenceDesignators(references::check(project, revision, scope, batch).await),
-            Kind::UnitPlacement => RuleResult::UnitPlacement(unit_placement::check(project, revision, scope, batch).await),
+            Kind::HierarchyPairing => RuleResult::HierarchyPairing(hierarchy_pairing::screen(project, revision, screen)),
+            Kind::UndrivenInput => RuleResult::UndrivenInputCheck(undriven_input::screen(project, revision, screen)),
+            Kind::MultiplyDriven => RuleResult::MultiplyDrivenCheck(multiply_driven::screen(project, revision, screen)),
+            Kind::PinConflict => RuleResult::PinConflictCheck(project.screen_pin_conflicts(revision, &ConflictTable::defaults(), screen)),
+            Kind::VoltageRating => RuleResult::VoltageRating(voltage_rating::screen(project, revision, screen)),
+            Kind::CapacitorPolarity => capacitor_polarity::evaluate(project, revision, screen),
+            Kind::ReferenceDesignators => RuleResult::ReferenceDesignators(references::check(project, revision, scope, screen, batch).await),
+            Kind::MultiUnitConsistency => RuleResult::MultiUnitConsistency(multi_unit::check(project, revision, scope, screen, batch).await),
+            Kind::UnitPlacement => RuleResult::UnitPlacement(unit_placement::check(project, revision, scope, screen, batch).await),
         }
     }
 }
 
 enum Kind {
-    UndrivenInput,
-    MultiplyDriven,
     NoConnect,
     Bus,
     HierarchyPairing,
+    UndrivenInput,
+    MultiplyDriven,
+    PinConflict,
+    VoltageRating,
+    CapacitorPolarity,
     ReferenceDesignators,
     MultiUnitConsistency,
     UnitPlacement,
@@ -147,8 +177,11 @@ pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unma
 /// The multi-unit consistency rule: part, value, footprint and shared-pin agreement across units.
 pub const MULTI_UNIT_CONSISTENCY: Rule = Rule { id: "multi_unit_consistency", title: "Multi-unit consistency", kind: Kind::MultiUnitConsistency };
 
-/// The unit placement rule: a unit placed twice, or a unit with inputs left unplaced.
+/// The unit placement rule: a unit placed more than once, or a declared unit left unplaced.
 pub const UNIT_PLACEMENT: Rule = Rule { id: "unit_placement", title: "Unit placement", kind: Kind::UnitPlacement };
+
+/// The per-net pin-type and hierarchical-interface conflict rule.
+pub const PIN_CONFLICT: Rule = Rule { id: pin_conflict::RULE_ID, title: "Pin-type and interface conflicts", kind: Kind::PinConflict };
 
 /// Warn once per resolved net containing inputs but no driver.
 pub const UNDRIVEN_INPUT: Rule = Rule { id: undriven_input::RULE_ID, title: "Undriven input nets", kind: Kind::UndrivenInput };
@@ -156,9 +189,26 @@ pub const UNDRIVEN_INPUT: Rule = Rule { id: undriven_input::RULE_ID, title: "Und
 /// Report conflicting physical drivers once per resolved net.
 pub const MULTIPLY_DRIVEN: Rule = Rule { id: multiply_driven::RULE_ID, title: "Conflicting drivers", kind: Kind::MultiplyDriven };
 
+/// The voltage rating rule: parts whose declared voltage is over the usable share of their rating.
+pub const VOLTAGE_RATING: Rule = Rule { id: "voltage_rating", title: "Voltage ratings", kind: Kind::VoltageRating };
+
+/// Polarized capacitors with their positive terminal at the lower DC potential.
+pub const CAPACITOR_POLARITY: Rule = Rule { id: capacitor_polarity::RULE_ID, title: "Capacitor polarity", kind: Kind::CapacitorPolarity };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] =
-    &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, REFERENCE_DESIGNATORS, MULTI_UNIT_CONSISTENCY, UNIT_PLACEMENT];
+static RULES: &[Rule] = &[
+    NO_CONNECT,
+    BUS,
+    HIERARCHY_PAIRING,
+    UNDRIVEN_INPUT,
+    MULTIPLY_DRIVEN,
+    PIN_CONFLICT,
+    VOLTAGE_RATING,
+    CAPACITOR_POLARITY,
+    REFERENCE_DESIGNATORS,
+    MULTI_UNIT_CONSISTENCY,
+    UNIT_PLACEMENT,
+];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -175,16 +225,22 @@ pub enum RuleResult {
     BusCheck(buses::Report),
     /// Unmatched hierarchical label findings for sheets without a parent placement.
     HierarchyPairing(hierarchy_pairing::Report),
+    /// Input nets without a driving terminal.
+    UndrivenInputCheck(undriven_input::Report),
+    /// Conflicting physical drivers.
+    MultiplyDrivenCheck(multiply_driven::Report),
+    /// The per-net pin-type and hierarchical-interface conflict report.
+    PinConflictCheck(pin_conflict::Report),
+    /// Parts over their voltage limit, and parts that could not be compared.
+    VoltageRating(voltage_rating::Report),
+    /// Reversed polarized capacitors, and polarized parts that could not be checked.
+    CapacitorPolarity(capacitor_polarity::Report),
     /// Duplicate and unannotated references.
     ReferenceDesignators(references::Report),
     /// Multi-unit part, value, footprint and shared-pin consistency findings.
     MultiUnitConsistency(multi_unit::Report),
     /// Duplicate and unplaced unit findings.
     UnitPlacement(unit_placement::Report),
-    /// Input nets without a driving terminal.
-    UndrivenInputCheck(undriven_input::Report),
-    /// Conflicting physical drivers.
-    MultiplyDrivenCheck(multiply_driven::Report),
 }
 
 impl RuleResult {
@@ -194,11 +250,14 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.total_findings,
             Self::BusCheck(report) => report.total_findings,
             Self::HierarchyPairing(report) => report.total_findings,
+            Self::UndrivenInputCheck(report) => report.total_findings,
+            Self::MultiplyDrivenCheck(report) => report.total_findings,
+            Self::PinConflictCheck(report) => report.total_findings,
+            Self::VoltageRating(report) => report.total_findings,
+            Self::CapacitorPolarity(report) => report.total_findings,
             Self::ReferenceDesignators(report) => report.total_findings,
             Self::MultiUnitConsistency(report) => report.total_findings,
             Self::UnitPlacement(report) => report.total_findings,
-            Self::UndrivenInputCheck(report) => report.total_findings,
-            Self::MultiplyDrivenCheck(report) => report.total_findings,
         }
     }
 
@@ -209,11 +268,14 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.total_errors,
             Self::BusCheck(report) => report.total_errors,
             Self::HierarchyPairing(report) => report.total_findings,
+            Self::UndrivenInputCheck(_) => 0,
+            Self::MultiplyDrivenCheck(report) => report.total_errors,
+            Self::PinConflictCheck(report) => report.error_count,
+            Self::VoltageRating(report) => report.total_errors,
+            Self::CapacitorPolarity(report) => report.total_findings,
             Self::ReferenceDesignators(report) => report.total_findings,
             Self::MultiUnitConsistency(report) => report.total_findings,
             Self::UnitPlacement(report) => report.total_errors,
-            Self::UndrivenInputCheck(_) => 0,
-            Self::MultiplyDrivenCheck(report) => report.total_errors,
         }
     }
 
@@ -223,11 +285,14 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.truncated,
             Self::BusCheck(report) => report.truncated,
             Self::HierarchyPairing(report) => report.truncated,
+            Self::UndrivenInputCheck(report) => report.truncated,
+            Self::MultiplyDrivenCheck(report) => report.truncated,
+            Self::PinConflictCheck(report) => report.truncated,
+            Self::VoltageRating(report) => report.truncated,
+            Self::CapacitorPolarity(report) => report.truncated,
             Self::ReferenceDesignators(report) => report.truncated,
             Self::MultiUnitConsistency(report) => report.truncated,
             Self::UnitPlacement(report) => report.truncated,
-            Self::UndrivenInputCheck(report) => report.truncated,
-            Self::MultiplyDrivenCheck(report) => report.truncated,
         }
     }
 
@@ -255,22 +320,6 @@ impl RuleResult {
         }
     }
 
-    /// This result as the reference designator report.
-    pub fn reference_designators(&self) -> Option<&references::Report> {
-        match self {
-            Self::ReferenceDesignators(report) => Some(report),
-            _ => None,
-        }
-    }
-
-    /// This result as the multi-unit consistency report, when it is that rule's result.
-    pub fn multi_unit_consistency(&self) -> Option<&multi_unit::Report> {
-        match self {
-            Self::MultiUnitConsistency(report) => Some(report),
-            _ => None,
-        }
-    }
-
     /// This result as the unit placement report, when it is that rule's result.
     pub fn unit_placement(&self) -> Option<&unit_placement::Report> {
         match self {
@@ -294,6 +343,38 @@ impl RuleResult {
             _ => None,
         }
     }
+
+    /// Return the pin-conflict report for this rule only.
+    pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
+        match self {
+            Self::PinConflictCheck(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the voltage rating report, when it is that rule's result.
+    pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
+        match self {
+            Self::VoltageRating(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the reference designator report.
+    pub fn reference_designators(&self) -> Option<&references::Report> {
+        match self {
+            Self::ReferenceDesignators(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the multi-unit consistency report, when it is that rule's result.
+    pub fn multi_unit_consistency(&self) -> Option<&multi_unit::Report> {
+        match self {
+            Self::MultiUnitConsistency(report) => Some(report),
+            _ => None,
+        }
+    }
 }
 
 /// One rule's entry in a report.
@@ -313,7 +394,17 @@ pub struct Report {
     pub project: uuid::Uuid,
     pub revision: u64,
     pub rules: Vec<RuleRun>,
+    /// Findings that count: those a waiver covers are only in `waived`.
     pub total_findings: usize,
+    /// Accepted findings with their reasons, in rule order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waived: Vec<Waived>,
+    /// Whether `waived` leaves out entries, or places of a pin, to keep the report within one reply.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub waived_truncated: bool,
+    /// Waivers whose finding changed or is gone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_waivers: Vec<StaleWaiver>,
 }
 
 /// Whether a report describes the project as it is now.
@@ -352,15 +443,6 @@ impl Report {
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         self.rules.iter().find_map(|run| run.result.hierarchy_pairing())
     }
-    /// The reference designator rule's report, which the schematic findings list navigates.
-    pub fn reference_designators(&self) -> Option<&references::Report> {
-        self.rules.iter().find_map(|run| run.result.reference_designators())
-    }
-
-    /// The multi-unit consistency rule's report, which the schematic findings list navigates.
-    pub fn multi_unit_consistency(&self) -> Option<&multi_unit::Report> {
-        self.rules.iter().find_map(|run| run.result.multi_unit_consistency())
-    }
 
     /// The unit placement rule's report, which the schematic findings list navigates.
     pub fn unit_placement(&self) -> Option<&unit_placement::Report> {
@@ -376,24 +458,58 @@ impl Report {
     pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
         self.rules.iter().find_map(|run| run.result.undriven_input())
     }
+
+    /// The pin-conflict rule's report.
+    pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
+        self.rules.iter().find_map(|run| run.result.pin_conflict())
+    }
+
+    /// Reversed capacitors and those whose orientation could not be checked.
+    pub fn capacitor_polarity(&self) -> Option<&capacitor_polarity::Report> {
+        self.rules.iter().find_map(|run| match &run.result {
+            RuleResult::CapacitorPolarity(report) => Some(report),
+            _ => None,
+        })
+    }
+
+    /// The voltage rating rule's report, which the schematic findings list navigates.
+    pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
+        self.rules.iter().find_map(|run| run.result.voltage_rating())
+    }
+
+    /// The reference designator rule's report, which the schematic findings list navigates.
+    pub fn reference_designators(&self) -> Option<&references::Report> {
+        self.rules.iter().find_map(|run| run.result.reference_designators())
+    }
+
+    /// The multi-unit consistency rule's report, which the schematic findings list navigates.
+    pub fn multi_unit_consistency(&self) -> Option<&multi_unit::Report> {
+        self.rules.iter().find_map(|run| run.result.multi_unit_consistency())
+    }
 }
 
-/// Evaluate every registered rule on `project`, stamped with `revision`. Read-only.
+/// Evaluate every registered rule on `project`, stamped with `revision`, and apply its waivers.
+/// Read-only.
 pub fn run(project: &Project, revision: u64) -> Report {
     finish(run_batched(project, revision, None, None, Batch::default()))
 }
 
-/// Evaluate every registered rule in registry order with cooperative batch yields.
+/// Evaluate every registered rule in registry order with cooperative batch yields, applying the
+/// project's waivers.
 async fn run_batched(project: &Project, revision: u64, graph: Option<&Connectivity>, records: Option<&Instances>, mut batch: Batch) -> Report {
     let scope = Scope::new(project, records, &mut batch).await;
+    let mut screen = Screen::new(project.erc_waivers());
     let mut rules = Vec::with_capacity(RULES.len());
     for rule in RULES {
         batch.pause().await;
-        let result = rule.evaluate_batched(project, revision, graph, &scope, &mut batch).await;
+        let result = rule.evaluate_batched(project, revision, graph, &scope, &mut screen, &mut batch).await;
         rules.push(RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result });
     }
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
-    Report { project: project.id(), revision, rules, total_findings }
+    let (waived, stale_waivers) = screen.finish();
+    let mut report = Report { project: project.id(), revision, rules, total_findings, waived, waived_truncated: false, stale_waivers };
+    budget::fit(&mut report, budget::MAX_FRAME_BYTES);
+    report
 }
 
 /// Immutable command input; cloning the snapshot handle never copies authored project data.
@@ -407,16 +523,19 @@ pub struct Input {
 impl Input {
     /// Evaluate the registry in resumable batches. Dropping the future leaves the session untouched.
     pub async fn compute(self) -> Prepared {
-        // Driver rules need generated names as well as topology. Keep cold builds private
-        // so cancellation neither waits on nor initializes the editor's shared cache.
+        // Driver and conflict rules also read generated net names. Give a cold worker its
+        // own complete graph so none of the rules can enter the editor's lazy initializer.
         let mut batch = Batch::default();
-        let mut project = self.project.as_ref().clone();
-        if project.named_graph.get().is_none() {
-            let mut graph = project.build_topology_batched(None, &mut batch).await;
-            crate::nets::display::assign_batched(&project, &mut graph, &mut batch).await;
-            project.named_graph = Arc::new(std::sync::OnceLock::from(graph));
-        }
-        let report = Arc::new(run_batched(&project, self.revision, project.named_graph.get(), self.instances.as_deref(), batch).await);
+        let private;
+        let project = if self.project.named_graph.get().is_some() {
+            self.project.as_ref()
+        } else {
+            let mut graph = self.project.build_topology_batched(None, &mut batch).await;
+            crate::nets::display::assign_batched(&self.project, &mut graph, &mut batch).await;
+            private = Project { named_graph: Arc::new(graph.into()), ..self.project.as_ref().clone() };
+            &private
+        };
+        let report = Arc::new(run_batched(project, self.revision, project.named_graph.get(), self.instances.as_deref(), batch).await);
         Prepared { input: self, report }
     }
 }
@@ -448,7 +567,7 @@ impl Prepared {
 }
 
 fn current_reply(report: &Report) -> Value {
-    json!({"revision": report.revision, "status": Status::Current, "erc_report": report})
+    json!(budget::current(report))
 }
 
 impl Session {

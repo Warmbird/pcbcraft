@@ -142,6 +142,7 @@ fn duplicate_unit_and_unplaced_input_unit_are_reported() {
 
     let reply = ran["erc_report"]["rules"].as_array().unwrap().iter().find(|rule| rule["rule"] == erc::UNIT_PLACEMENT.id).unwrap();
     let reply = &reply["result"]["unit_placement"]["findings"];
+    assert_eq!(reply, &json!(placement.findings), "both command findings preserve the report's part IDs and locations");
     assert_eq!(reply[0]["rule"], DUPLICATE_UNIT);
     assert_eq!(reply[1]["pins"], json!(["5"]));
     assert!(reply[0].get("pins").is_none(), "an empty pin list is omitted");
@@ -534,7 +535,8 @@ fn unit_placement_scales_linearly_at_ten_thousand_parts() {
     let (report, polls) = {
         let mut batch = Batch::default();
         let scope = Scope::default();
-        let mut future = std::pin::pin!(check(&project, s.revision(), &scope, &mut batch));
+        let mut screen = Screen::default();
+        let mut future = std::pin::pin!(check(&project, s.revision(), &scope, &mut screen, &mut batch));
         let mut polls = 0usize;
         let report = loop {
             polls += 1;
@@ -561,4 +563,175 @@ fn unit_placement_scales_linearly_at_ten_thousand_parts() {
     }
     assert!(ro.erc_report().is_none());
     assert!(Arc::ptr_eq(&snapshot, &ro.snapshot().unwrap()));
+}
+
+/// Unit placement findings honor the ERC waiver contract: reported keys are accepted by
+/// `schematic.waive_erc_finding`, excluded from counts (including `total_errors` for duplicates),
+/// listed under `waived`, survive same-sheet moves, reach past `MAX_FINDINGS`, and stale as
+/// `Changed` or `NotFound` when the relevant placement state changes.
+#[test]
+fn unit_placement_waivers_accept_rerun_overflow_and_stale_on_relevant_change() {
+    let mut s = amplifier(&[]);
+    let first = place_part(&mut s, "a", 0);
+    let second = place_part(&mut s, "a", 50_800_000);
+    set_reference(&mut s, &first, "U1");
+    set_reference(&mut s, &second, "U2");
+    load_legacy_reference(&mut s, &second, "U1");
+
+    let before = erc::run(s.project().unwrap(), s.revision());
+    let placement = before.unit_placement().unwrap();
+    assert_eq!(placement.total_findings, 2);
+    assert_eq!(placement.total_errors, 1);
+    let dup = placement.findings[0].clone();
+    let unplaced = placement.findings[1].clone();
+    assert_eq!(dup.rule, DUPLICATE_UNIT);
+    assert_eq!(unplaced.rule, UNPLACED_UNIT);
+
+    s.apply(waivers::WAIVE, &json!({"finding":{"key":dup.key},"reason":"Intentional parallel unit","expected_revision":s.revision()})).unwrap();
+    s.apply(waivers::WAIVE, &json!({"finding":{"key":unplaced.key},"reason":"Spare unit unused","expected_revision":s.revision()})).unwrap();
+
+    let after = erc::run(s.project().unwrap(), s.revision());
+    let after_up = after.unit_placement().unwrap();
+    assert_eq!(after_up.total_findings, 0);
+    assert_eq!(after_up.total_errors, 0);
+    assert!(after_up.findings.is_empty());
+    assert!(after.stale_waivers.is_empty());
+    assert_eq!(after.waived.len(), 2);
+    assert!(after.waived.iter().any(|w| matches!(&w.finding, waivers::Finding::UnitPlacement(f) if f.key == dup.key)));
+    assert!(after.waived.iter().any(|w| matches!(&w.finding, waivers::Finding::UnitPlacement(f) if f.key == unplaced.key)));
+
+    // Moving a drawing on the same sheet keeps both waivers active.
+    let mut moved = (*s.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut moved.sheets)[0].symbols)[0].position.x_nm += 25_400_000;
+    s.open_snapshot(Arc::new(moved));
+    let after_move = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(after_move.unit_placement().unwrap().total_findings, 0);
+    assert_eq!(after_move.waived.len(), 2);
+    assert!(after_move.stale_waivers.is_empty());
+
+    // Adding a third drawing of unit a changes the duplicate circuit (Changed) while leaving the
+    // unplaced unit b waiver active.
+    let mut third_dup = (*s.snapshot().unwrap()).clone();
+    {
+        let symbols = Arc::make_mut(&mut Arc::make_mut(&mut third_dup.sheets)[0].symbols);
+        let mut extra = symbols[0].clone();
+        extra.ordinal = 99;
+        extra.position.x_nm = 101_600_000;
+        symbols.push(extra);
+    }
+    s.open_snapshot(Arc::new(third_dup));
+    let after_third = erc::run(s.project().unwrap(), s.revision());
+    let up_third = after_third.unit_placement().unwrap();
+    assert_eq!(up_third.total_findings, 1);
+    assert_eq!(up_third.total_errors, 1);
+    assert_eq!(up_third.findings[0].key, dup.key);
+    assert_eq!(after_third.waived.len(), 1);
+    assert_eq!(after_third.stale_waivers.len(), 1);
+    assert_eq!(after_third.stale_waivers[0].waiver.finding.key, dup.key);
+    assert_eq!(after_third.stale_waivers[0].status, waivers::Stale::Changed);
+
+    // Renaming both parts to U9 changes the reference designator on both findings (Changed).
+    let mut renamed = (*s.snapshot().unwrap()).clone();
+    for part in Arc::make_mut(&mut renamed.components).values_mut() {
+        part.reference = "U9".to_owned();
+    }
+    s.open_snapshot(Arc::new(renamed));
+    let after_rename = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(after_rename.unit_placement().unwrap().total_findings, 2);
+    assert_eq!(after_rename.stale_waivers.len(), 2);
+    assert!(after_rename.stale_waivers.iter().all(|w| w.status == waivers::Stale::Changed));
+
+    // Removing the extra drawings and placing unit b resolves both findings -> NotFound.
+    let mut resolved = (*s.snapshot().unwrap()).clone();
+    {
+        let symbols = Arc::make_mut(&mut Arc::make_mut(&mut resolved.sheets)[0].symbols);
+        symbols.truncate(1);
+    }
+    s.open_snapshot(Arc::new(resolved));
+    s.apply(PLACE_UNIT, &json!({"component":first,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let after_resolved = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(after_resolved.unit_placement().unwrap().total_findings, 0);
+    assert_eq!(after_resolved.stale_waivers.len(), 2);
+    assert!(after_resolved.stale_waivers.iter().all(|w| w.status == waivers::Stale::NotFound));
+
+    // Waiving a finding past MAX_FINDINGS still removes it from counts and lists it under waived.
+    let mut ov = amplifier(&[]);
+    place_part(&mut ov, "a", 0);
+    let mut project = ov.project().unwrap().clone();
+    let template = project.components().next().unwrap().clone();
+    let sheet = Arc::make_mut(&mut project.sheets).iter_mut().next().unwrap();
+    let symbol = sheet.symbols[0].clone();
+    let parts = Arc::make_mut(&mut project.components);
+    parts.clear();
+    let symbols = Arc::make_mut(&mut sheet.symbols);
+    symbols.clear();
+    let count = MAX_FINDINGS + 5;
+    for i in 1..=(count as u64) {
+        let mut part = template.clone();
+        part.ordinal = i;
+        part.reference_number = i as usize;
+        part.reference = format!("U{i:04}");
+        parts.insert(i, part);
+        let mut drawing = symbol.clone();
+        drawing.component = i;
+        drawing.ordinal = i;
+        symbols.push(drawing);
+    }
+    ov.open_snapshot(Arc::new(project));
+    let overflow_key = format!("{UNPLACED_UNIT}/component-{count}/b");
+    let before_ov = erc::run(ov.project().unwrap(), ov.revision());
+    assert_eq!(before_ov.unit_placement().unwrap().total_findings, count);
+    assert!(!before_ov.unit_placement().unwrap().findings.iter().any(|f| f.key == overflow_key));
+
+    ov.apply(waivers::WAIVE, &json!({"finding":{"key":overflow_key},"reason":"Overflow spare accepted","expected_revision":ov.revision()})).unwrap();
+    let after_ov = erc::run(ov.project().unwrap(), ov.revision());
+    assert_eq!(after_ov.unit_placement().unwrap().total_findings, count - 1);
+    assert_eq!(after_ov.waived.len(), 1);
+    let waivers::Finding::UnitPlacement(ref waived_finding) = after_ov.waived[0].finding else {
+        panic!("expected UnitPlacement waived finding");
+    };
+    assert_eq!(waived_finding.key, overflow_key);
+    assert_eq!(waived_finding.pins, ["5"]);
+}
+
+/// Unit placement finding keys with many claimants or control characters in the unit id fall back
+/// to a bounded `#<fingerprint>` key that satisfies waiver validation and `waive_erc_finding`.
+#[test]
+fn unit_placement_long_and_control_char_keys_stay_within_waiver_bounds() {
+    let mut s = amplifier(&[]);
+    for i in 0..24i64 {
+        place_part(&mut s, "a", i * 25_400_000);
+    }
+    let mut project = (*s.snapshot().unwrap()).clone();
+    let expected_ids: Vec<String> = Arc::make_mut(&mut project.components)
+        .values_mut()
+        .map(|part| {
+            part.reference = "U1".to_owned();
+            part.id()
+        })
+        .collect();
+    s.open_snapshot(Arc::new(project));
+
+    let before = erc::run(s.project().unwrap(), s.revision());
+    let placement = before.unit_placement().unwrap();
+    assert_eq!(placement.total_findings, 2);
+    assert_eq!(placement.total_errors, 1);
+    for finding in &placement.findings {
+        assert!(finding.key.starts_with(&format!("{}/#", finding.rule)), "unexpected key {}", finding.key);
+        assert!(finding.key.len() <= waivers::MAX_KEY_LEN);
+        assert!(waivers::valid_finding(&json!({"key":finding.key})));
+        assert_eq!(finding.parts, expected_ids);
+        s.apply(waivers::WAIVE, &json!({"finding":{"key":finding.key},"reason":"Bounded key accepted","expected_revision":s.revision()})).unwrap();
+    }
+    let after = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(after.unit_placement().unwrap().total_findings, 0);
+    assert_eq!(after.unit_placement().unwrap().total_errors, 0);
+    assert_eq!(after.waived.len(), 2);
+    assert!(after.stale_waivers.is_empty());
+
+    // Control characters in a unit id also force the bounded fingerprint fallback.
+    let ctrl_key = finding_key(UNPLACED_UNIT, &[String::from("component-1")], "b\n");
+    assert!(ctrl_key.starts_with(&format!("{UNPLACED_UNIT}/#")), "unexpected control-char key {ctrl_key}");
+    assert!(ctrl_key.len() <= waivers::MAX_KEY_LEN);
+    assert!(waivers::valid_finding(&json!({"key":ctrl_key})));
 }

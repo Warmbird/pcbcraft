@@ -137,6 +137,40 @@ fn output_that_cannot_be_written_fails_the_run() {
     }
 }
 
+/// Verify `pcbcraft-cli check` exits 3 on a reversed polarized capacitor, prints both nets and
+/// voltages, and matches read-only headless MCP `erc.run` and `erc.report` JSON.
+#[test]
+fn reversed_capacitor_matches_read_only_headless_mcp() {
+    use pcbcraft_mcp::{Backend, Headless};
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":false})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"capacitor-polarized","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let pins = s.project().unwrap().symbols()[0].pins();
+    for ((name, value), pin) in [("GND", "0"), ("VCC", "12")].into_iter().zip(pins) {
+        let label = json!({"name":name,"style":"local","x_nm":pin.x_nm,"y_nm":pin.y_nm,"expected_revision":s.revision()});
+        s.apply(pcbcraft_engine::net_labels::ADD, &label).unwrap();
+        let project = s.project().unwrap();
+        let registry = project.inspect_net_registry().unwrap();
+        let net = registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == name).unwrap();
+        let address = json!({"project":project.id(),"scope":registry["scope"],"net":net["id"]});
+        let voltage = json!({"magnitude":{"value":value,"unit":"V"},"reference":{"kind":"earth"},"basis":"dc"});
+        let params =
+            json!({"expected_revision":s.revision(),"version":1,"target":{"kind":"net","address":address},"intent":{"working_voltage":voltage}});
+        s.apply("electrical_intent.set", &params).unwrap();
+    }
+    save(&s, dir.path());
+    let output = run(dir.path(), &["check", "board.pc", "--json", "-"]);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("+ on GND (0 V), − on VCC (12 V)"));
+    let cli: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut mcp = Headless::with_scope(SessionScope::ReadOnly, reader(&dir.path().join("board.pc")).snapshot());
+    for command in [erc::RUN, erc::REPORT] {
+        let reply = mcp.call("engine.execute", json!({"command":command,"params":{},"inspect":false})).unwrap();
+        assert_eq!(reply["erc_report"], cli["erc"]);
+    }
+}
+
 /// Unconnected pins are warnings: they fail the check only with `--fail-on warning`. A project
 /// without a board passes on its ERC alone, and `--drc` on it cannot run.
 #[test]
@@ -153,6 +187,15 @@ fn warnings_fail_only_when_asked() {
     assert!(summary.ends_with("DRC: not run; the project has no board\n"), "{summary}");
     assert_eq!(run(dir.path(), &["check", "board.pc", "--fail-on", "warning"]).status.code(), Some(3));
     assert_eq!(run(dir.path(), &["check", "board.pc", "--drc"]).status.code(), Some(1));
+
+    // A waived finding no longer counts; the summary says that there is one.
+    let pin = session.execute(erc::RUN, &json!({})).unwrap()["erc_report"]["rules"][0]["result"]["no_connect_check"]["findings"][0]["key"].take();
+    let waiver = json!({"finding": {"key": pin}, "reason": "Spare part", "expected_revision": session.revision()});
+    session.apply(erc::waivers::WAIVE, &waiver).unwrap();
+    save(&session, dir.path());
+    let summary = run(dir.path(), &["check", "board.pc"]).stdout;
+    assert!(text(&summary).starts_with("ERC: 0 errors, 1 warning\n"), "{}", text(&summary));
+    assert!(text(&summary).contains("\n  note: 1 finding waived\n"), "{}", text(&summary));
 }
 
 /// A project without a board has nothing for DRC to check. Asking for DRC by name fails the run,
@@ -278,4 +321,66 @@ fn export_runs_a_saved_recipe_with_poured_zones() {
     assert!(!dir.path().join("none.zip").exists());
     let taken = run(dir.path(), &["export", "board.pc", "Fab", "by-id.zip"]);
     assert!(text(&taken.stderr).contains("export output already exists"), "{}", text(&taken.stderr));
+}
+
+/// A two-unit amplifier with only unit a placed.
+fn amplifier_with_one_unit() -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": false})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source": "cli-erc-mu", "documents": {
+            "library.json": include_str!("../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json": include_str!("../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let found = s.execute("library.search", &json!({"query": "dual-amplifier", "kind": "symbol"})).unwrap();
+    let digest = found[0]["digest"].as_str().unwrap().to_owned();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"library": "parts-demo", "definition": "dual-amplifier", "definition_revision": 1, "definition_digest": digest, "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s
+}
+
+#[test]
+fn unplaced_unit_is_listed_at_the_placed_drawing() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = save(&amplifier_with_one_unit(), dir.path());
+    let output = run(dir.path(), &["check", "board.pc", "--erc"]);
+    let summary = text(&output.stdout);
+    assert!(summary.contains("  warning: unplaced unit · U1 unit b, sheet Main at "), "{summary}");
+    assert!(!summary.contains("not listed in detail"), "{summary}");
+    assert_eq!(fs::read(dir.path().join("board.pc")).unwrap(), saved);
+}
+
+/// Multi-unit consistency findings are listed in `pcbcraft-cli check` output with exit status 3
+/// and without a spurious "not listed in detail" line.
+#[test]
+fn multi_unit_consistency_finding_is_listed_and_exits_3() {
+    use pcbcraft_engine::{PLACE_UNIT, net_labels};
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = amplifier_with_one_unit();
+    let part_id = s.project().unwrap().components().next().unwrap().id();
+    s.apply(PLACE_UNIT, &json!({"component": part_id, "unit": "b", "x_nm": 50_800_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let (pin_a, pin_b) = {
+        let project = s.project().unwrap();
+        let symbols = project.symbols();
+        let a = symbols[0].terminals().into_iter().find(|t| t.number() == "3").unwrap();
+        let b = symbols[1].terminals().into_iter().find(|t| t.number() == "3").unwrap();
+        (project.terminal_position(a).unwrap(), project.terminal_position(b).unwrap())
+    };
+    s.apply(net_labels::ADD, &json!({"name": "VCC", "style": "global", "x_nm": pin_a.x_nm, "y_nm": pin_a.y_nm, "expected_revision": s.revision()}))
+        .unwrap();
+    s.apply(net_labels::ADD, &json!({"name": "GND", "style": "global", "x_nm": pin_b.x_nm, "y_nm": pin_b.y_nm, "expected_revision": s.revision()}))
+        .unwrap();
+    save(&s, dir.path());
+
+    let output = run(dir.path(), &["check", "board.pc", "--erc"]);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    let summary = text(&output.stdout);
+    assert!(summary.contains("  error: shared pin net conflict · U1 pin 3 (GND, VCC), sheet "), "{summary}");
+    assert!(!summary.contains("not listed in detail"), "{summary}");
 }

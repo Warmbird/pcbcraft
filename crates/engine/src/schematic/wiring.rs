@@ -228,6 +228,7 @@ impl Connectivity {
     }
 
     /// Report terminal groups, junction/interface identities and any resolved authored names.
+    /// A group without an authored or generated name is marked `placeholder`.
     pub(crate) fn inspect(&self) -> Value {
         let nets: Vec<_> = self
             .nets
@@ -239,6 +240,11 @@ impl Connectivity {
                 let mut net = json!({"name":self.net_name(index),"terminals": group.iter().copied().map(Terminal::inspect).collect::<Vec<_>>()});
                 if !self.names[index].is_empty() {
                     net["names"] = json!(self.names[index]);
+                }
+                // Its name is status text, not a net name: the netlist lists its terminals as
+                // unconnected, and an authored net may use the same literal.
+                if self.borrowed_net_name(index).is_none() {
+                    net["placeholder"] = json!(true);
                 }
                 if !junctions.is_empty() {
                     net["junctions"] = json!(junctions.iter().map(|id| format!("junction-{id}")).collect::<Vec<_>>());
@@ -254,7 +260,12 @@ impl Connectivity {
 
     /// Walk endpoint identities and shared contacts without additional links.
     pub(crate) fn build(symbols: &[SymbolPlacement], wires: &[Wire]) -> Self {
-        crate::erc::finish(Self::build_linked_batched(symbols, wires, std::iter::empty(), &mut crate::erc::Batch::default()))
+        Self::build_linked(symbols, wires, std::iter::empty())
+    }
+
+    /// Include caller-supplied edges and the electrical contacts declared by symbol definitions.
+    pub(crate) fn build_linked(symbols: &[SymbolPlacement], wires: &[Wire], links: impl IntoIterator<Item = [WireEndpoint; 2]>) -> Self {
+        crate::erc::finish(Self::build_linked_batched(symbols, wires, links, &mut crate::erc::Batch::default()))
     }
 
     /// Build the exact same connectivity graph in resumable batches so cold ERC preparation
@@ -505,6 +516,11 @@ impl Connectivity {
                 .copied(),
         }
     }
+    /// Derive deterministic names without storing a second persistent net identity.
+    pub(crate) fn assign_names(&mut self, names: &BTreeMap<WireEndpoint, (u8, String)>) {
+        crate::erc::finish(self.assign_names_batched(names, &mut crate::erc::Batch::default()));
+    }
+
     /// Derive deterministic names in resumable batches for cancellable cold ERC preparation.
     pub(crate) async fn assign_names_batched(&mut self, names: &BTreeMap<WireEndpoint, (u8, String)>, batch: &mut crate::erc::Batch) {
         for (index, ends) in self.interfaces.iter().enumerate() {
