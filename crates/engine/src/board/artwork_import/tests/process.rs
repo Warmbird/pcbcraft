@@ -1147,9 +1147,9 @@ fn outline_tied_plane_and_imported_artwork_work_together() {
         "pullback_nm": 500_000,
         "tie_to_outline": true,
     });
-    let preview = s.execute(crate::board::plane_zone::PREVIEW, &plane_args).unwrap();
+    let preview = run(&mut s, crate::board::plane_zone::PREVIEW_PLANE_ZONE, plane_args.clone()).unwrap();
     plane_args["acceptance"] = preview["acceptance"].clone();
-    run(&mut s, crate::board::plane_zone::APPLY, plane_args).unwrap();
+    run(&mut s, crate::board::plane_zone::APPLY_PLANE_ZONE, plane_args).unwrap();
     let with_tied = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_format(&with_tied), crate::persistence::TIED_PLANE_BOARD_FORMAT);
 
