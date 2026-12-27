@@ -46,6 +46,7 @@ pub use documents::{
 };
 mod packed;
 mod power_migration;
+pub(crate) use packed::decode_erc_snapshot;
 pub use packed::{
     PackedEncoder, PackedProject, decode_legacy_packed, decode_packed, encode_deflated_packed_documents, encode_packed, encode_packed_documents,
 };
@@ -1027,6 +1028,7 @@ fn validate_with_hierarchy(
                 reference_number: record.reference_number,
                 reference: record.reference.into_owned(),
                 value: record.value.into_owned(),
+                projected_display_value: None,
                 designator_locked: false,
                 metadata,
                 simulation_source: record.simulation_source,

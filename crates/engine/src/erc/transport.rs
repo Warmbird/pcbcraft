@@ -3,7 +3,7 @@ use super::{
     Project, RULES, Report, RuleResult, Screen, capacitor_polarity, report, voltage_rating,
     waivers::{StaleWaiver, Waived},
 };
-use crate::persistence::{DocumentsEncoder, PackedEncoder, decode_packed};
+use crate::persistence::{DocumentsEncoder, PackedEncoder, decode_erc_snapshot};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::Arc;
@@ -66,6 +66,7 @@ pub(super) fn polarity_reason<'de, D: Deserializer<'de>>(de: D) -> Result<Label,
 /// Per-component electrical inputs extracted before browser transport strips package definitions.
 #[derive(Serialize, Deserialize)]
 enum WorkerInput {
+    DisplayValue(u64, String),
     Rating(u64, voltage_rating::Input),
     Polarity(u64, capacitor_polarity::Input),
 }
@@ -153,7 +154,26 @@ impl Capture {
                             payload.push_str(&serde_json::to_string(&WorkerInput::Polarity(id, polarity)).map_err(|e| e.to_string())?);
                             payload.push('\n');
                         }
-                        let part = crate::PartInstance { part: None, simulation_source: None, alternates: Vec::new(), ..component.clone() };
+                        // ${R1:VALUE} reads the displayed quantity, but a power marker's own
+                        // net name reads the stored value. Preserve both without the selection.
+                        if let std::borrow::Cow::Owned(value) = component.display_value() {
+                            payload.push_str(&serde_json::to_string(&WorkerInput::DisplayValue(id, value)).map_err(|e| e.to_string())?);
+                            payload.push('\n');
+                        }
+                        let part = crate::PartInstance {
+                            definition: component.definition.clone(),
+                            ordinal: id,
+                            reference_number: component.reference_number,
+                            reference: component.reference.clone(),
+                            value: component.value.clone(),
+                            projected_display_value: None,
+                            designator_locked: component.designator_locked,
+                            metadata: component.metadata.clone(),
+                            simulation_source: None,
+                            part: None,
+                            no_connects: component.no_connects.clone(),
+                            alternates: Vec::new(),
+                        };
                         Arc::make_mut(&mut project.components).insert(id, part);
                         *cursor = id;
                     } else {
@@ -207,6 +227,10 @@ struct Response {
     stale_waivers: Vec<StaleWaiver>,
 }
 
+fn bind_inputs<T>(project: &Project, inputs: Vec<(u64, T)>) -> Result<Vec<(&crate::PartInstance, T)>, String> {
+    inputs.into_iter().map(|(id, input)| Ok((project.components.get(&id).ok_or("Unknown ERC component")?, input))).collect()
+}
+
 /// Worker entry point. Decoding, connectivity reconstruction and all evaluators run in isolation.
 pub fn execute_worker(request: &str, progress: &mut dyn FnMut(usize)) -> Result<String, String> {
     let (inputs, request) = request.rsplit_once('\n').unwrap_or(("", request));
@@ -214,14 +238,17 @@ pub fn execute_worker(request: &str, progress: &mut dyn FnMut(usize)) -> Result<
     let request = Uuid::parse_str(fields.next().unwrap_or_default()).map_err(|e| e.to_string())?;
     let revision = fields.next().ok_or("Missing ERC revision")?.parse::<u64>().map_err(|e| e.to_string())?;
     let bytes = STANDARD.decode(fields.next().ok_or("Missing ERC snapshot")?).map_err(|e| e.to_string())?;
-    let project = decode_packed(&bytes)?.project;
-    let (mut ratings, mut polarities) = (Vec::new(), Vec::new());
+    let (mut values, mut ratings, mut polarities) = (Vec::new(), Vec::new(), Vec::new());
     for line in inputs.lines() {
         match serde_json::from_str::<WorkerInput>(line).map_err(|e| e.to_string())? {
-            WorkerInput::Rating(id, input) => ratings.push((project.components.get(&id).ok_or("Unknown rated component")?, input)),
-            WorkerInput::Polarity(id, input) => polarities.push((project.components.get(&id).ok_or("Unknown polarized component")?, input)),
+            WorkerInput::DisplayValue(id, value) => values.push((id, value)),
+            WorkerInput::Rating(id, input) => ratings.push((id, input)),
+            WorkerInput::Polarity(id, input) => polarities.push((id, input)),
         }
     }
+    let project = decode_erc_snapshot(&bytes, values)?;
+    let mut ratings = bind_inputs(&project, ratings)?;
+    let mut polarities = bind_inputs(&project, polarities)?;
     let mut screen = Screen::new(project.erc_waivers());
     let mut rules = Vec::with_capacity(RULES.len());
     for rule in RULES {

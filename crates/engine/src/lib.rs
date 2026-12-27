@@ -13086,6 +13086,7 @@ impl Session {
                 reference: format!("{}{reference_number}", definition.reference_prefix),
                 designator_locked: false,
                 value: params["value"].as_str().unwrap_or(definition.default_value()).to_owned(),
+                projected_display_value: None,
                 metadata: defaults.metadata,
                 simulation_source: None,
                 part: None,
