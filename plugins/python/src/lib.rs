@@ -5,6 +5,8 @@ use std::{
     fmt,
 };
 
+mod json;
+
 use rustpython_vm::{Interpreter, PyObjectRef, PyResult, Settings, VirtualMachine, builtins::PyStrRef, py_io, py_serde, scope::Scope};
 use serde::Deserialize;
 use serde_json::Value;
@@ -68,7 +70,7 @@ fn capture(text: PyStrRef, vm: &VirtualMachine) -> PyResult<usize> {
 /// Cross the one command boundary using JSON, never Python representations.
 fn run(name: PyStrRef, args: PyObjectRef, vm: &VirtualMachine) -> PyResult {
     let name = name.to_str().ok_or_else(|| vm.new_value_error("command name requires UTF-8"))?;
-    let args = serde_json::to_string(&py_serde::PyObjectSerializer::new(vm, &args)).map_err(|e| vm.new_type_error(e.to_string()))?;
+    let args = json::to_string(vm, &args).map_err(|e| vm.new_type_error(e.to_string()))?;
     let reply = commands::run(name, &args).map_err(|e| vm.new_runtime_error(format!("{e:?}")))?;
     py_serde::deserialize(vm, &mut serde_json::Deserializer::from_str(&reply)).map_err(|e| vm.new_value_error(e.to_string()))
 }
@@ -127,7 +129,7 @@ impl exports::craft::plugin::entry::Guest for Python {
                     let _ = vm.write_exception(&mut trace, &exc);
                     invalid(trace.0)
                 })?;
-                serde_json::to_string(&py_serde::PyObjectSerializer::new(vm, &value)).map_err(|e| invalid(e.to_string()))
+                json::to_string(vm, &value).map_err(|e| invalid(e.to_string()))
             })
         });
         let text = OUTPUT.with_borrow_mut(|out| std::mem::take(&mut out.0));

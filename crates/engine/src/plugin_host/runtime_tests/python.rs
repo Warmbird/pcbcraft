@@ -138,3 +138,54 @@ fn python_two_edits_one_undo_and_forbidden_command_poison() {
     assert_eq!(session.undo.len(), before.undo + 1);
     assert_eq!(session.redo.len(), 0);
 }
+
+#[test]
+fn python_non_finite_floats_reject_and_rollback_while_none_succeeds() {
+    let mut session = open_session(SessionScope::Edit);
+    let before = SnapshotBefore::capture(&session);
+    let package = bundled_python();
+    let hash = approval_hash(&package.manifest_bytes, &package.component_bytes);
+
+    for tail in [
+        "float('nan')",
+        "float('inf')",
+        "float('-inf')",
+        "{'reading': float('nan')}",
+        "{float('nan'): 1}",
+        "[1, (2, {'pos': float('inf')})]",
+        "(float('-inf'),)",
+        "run('project.rename', {'name': float('nan')})",
+        "run('project.rename', {'name': 'bad', 'extra': [float('inf')]})",
+        "run('project.rename', {'name': 'bad', 'extra': {'k': float('-inf')}})",
+    ] {
+        let input = json!({"script": format!("run('project.rename', {{'name': 'scratch'}})\n{tail}")});
+        let (err, _) = *run_package_on_session(&mut session, &package, &hash, "run", &input, Arc::default(), |_| {}).unwrap_err();
+        assert!(
+            matches!(&err, HostError::InvalidInput { field, reason } if field == "script" && reason.contains("non-finite")),
+            "{tail}: {err:?}"
+        );
+        before.assert_unchanged(&session);
+    }
+
+    let caught_arg = json!({
+        "script": "try:\n    run('project.rename', {'name': float('nan')})\n    ok = False\nexcept TypeError:\n    ok = True\nok"
+    });
+    let outcome = run_package_on_session(&mut session, &package, &hash, "run", &caught_arg, Arc::default(), |_| {}).unwrap();
+    assert!(!outcome.changed);
+    assert_eq!(outcome.result, true);
+    before.assert_unchanged(&session);
+
+    let none_read = json!({"script": "{'missing': None, 'items': [None, 1.5]}"});
+    let outcome = run_package_on_session(&mut session, &package, &hash, "run", &none_read, Arc::default(), |_| {}).unwrap();
+    assert!(!outcome.changed);
+    assert_eq!(outcome.result, json!({"missing": null, "items": [null, 1.5]}));
+    before.assert_unchanged(&session);
+
+    let none_edit = json!({"script": "run('project.rename', {'name': 'None Result OK'})\nNone"});
+    let outcome = run_package_on_session(&mut session, &package, &hash, "run", &none_edit, Arc::default(), |_| {}).unwrap();
+    assert!(outcome.changed);
+    assert_eq!(outcome.result, serde_json::Value::Null);
+    assert_eq!(session.project().unwrap().name, "None Result OK");
+    assert_eq!(session.undo.len(), before.undo + 1);
+    assert_eq!(session.redo.len(), 0);
+}
