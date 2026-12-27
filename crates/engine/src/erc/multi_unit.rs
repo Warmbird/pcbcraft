@@ -6,11 +6,7 @@ use super::{
     references,
     waivers::{self, Screen},
 };
-use crate::{
-    PartInstance, Project, WireEndpoint,
-    instances::ChannelNaming,
-    schematic::Connectivity,
-};
+use crate::{PartInstance, Project, WireEndpoint, instances::ChannelNaming, schematic::Connectivity};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use uuid::Uuid;

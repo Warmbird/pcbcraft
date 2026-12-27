@@ -2301,10 +2301,7 @@ fn named_channel_shared_pin_conflict_reports_local_suffixes_keeps_global_and_sco
     let mu = report.multi_unit_consistency().unwrap();
     assert_eq!(mu.total_findings, 4);
     let find = |part: &str, terminal: &str| {
-        mu.findings
-            .iter()
-            .find(|f| f.parts.as_slice() == [part] && f.terminal.as_deref() == Some(terminal))
-            .unwrap()
+        mu.findings.iter().find(|f| f.parts.as_slice() == [part] && f.terminal.as_deref() == Some(terminal)).unwrap()
     };
     let ch1_pin3 = find(&ch1_part, "3");
     let ch1_pin4 = find(&ch1_part, "4");
@@ -2323,14 +2320,10 @@ fn named_channel_shared_pin_conflict_reports_local_suffixes_keeps_global_and_sco
         .unwrap();
     s.execute(RUN, &json!({})).unwrap();
     let (after_waive, _) = s.erc_report().unwrap();
-    assert_eq!(after_waive.multi_unit_consistency().unwrap().total_findings, 3);
+    let after_waive_mu = after_waive.multi_unit_consistency().unwrap();
+    assert_eq!(after_waive_mu.total_findings, 3);
     assert!(
-        after_waive
-            .multi_unit_consistency()
-            .unwrap()
-            .findings
-            .iter()
-            .any(|f| f.parts.as_slice() == [ch1_part.as_str()] && f.terminal.as_deref() == Some("3")),
+        after_waive_mu.findings.iter().any(|f| f.parts.as_slice() == [ch1_part.as_str()] && f.terminal.as_deref() == Some("3")),
         "waiving channel 2 must not hide channel 1"
     );
     assert_eq!(after_waive.waived.len(), 1);
@@ -2346,18 +2339,12 @@ fn named_channel_shared_pin_conflict_reports_local_suffixes_keeps_global_and_sco
     s.set_erc_instances(Some(renamed)).unwrap();
     s.execute(RUN, &json!({})).unwrap();
     let (after_rename, _) = s.erc_report().unwrap();
-    assert_eq!(after_rename.multi_unit_consistency().unwrap().total_findings, 4);
+    let after_rename_mu = after_rename.multi_unit_consistency().unwrap();
+    assert_eq!(after_rename_mu.total_findings, 4);
     assert!(after_rename.waived.is_empty());
     assert_eq!(after_rename.stale_waivers.len(), 1);
     assert_eq!(after_rename.stale_waivers[0].status, waivers::Stale::Changed);
-    assert!(
-        after_rename
-            .multi_unit_consistency()
-            .unwrap()
-            .findings
-            .iter()
-            .any(|f| f.parts.as_slice() == [ch2_part.as_str()] && f.nets == ["LEFT_2", "RIGHT_2"])
-    );
+    assert!(after_rename_mu.findings.iter().any(|f| f.parts.as_slice() == [ch2_part.as_str()] && f.nets == ["LEFT_2", "RIGHT_2"]));
 
     // A fresh expansion that reuses the same numeric component IDs must NOT inherit the waiver.
     let fresh = s.project().unwrap().repeat_sheet_named(sheet, 2, Some(alpha)).unwrap();

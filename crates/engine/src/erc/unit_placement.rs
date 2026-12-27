@@ -123,13 +123,7 @@ fn finding_key(rule: &'static str, ids: &[String], unit: &str) -> String {
 /// and placed drawing identities (sheet + part + symbol), independent of on-sheet coordinates.
 /// Added-channel claimants also bind to their circuit-use identity so a later expansion that
 /// reuses numeric IDs does not inherit the waiver.
-fn duplicate_unit_circuit(
-    scope: &Scope<'_>,
-    reference: &str,
-    unit: &str,
-    ids: &[String],
-    claimants: &[(Claimant<'_>, &Placed<'_>)],
-) -> Vec<String> {
+fn duplicate_unit_circuit(scope: &Scope<'_>, reference: &str, unit: &str, ids: &[String], claimants: &[(Claimant<'_>, &Placed<'_>)]) -> Vec<String> {
     let mut data = Vec::with_capacity(5 + ids.len() + claimants.len());
     data.push(reference.to_owned());
     data.push(unit.to_owned());
