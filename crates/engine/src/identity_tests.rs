@@ -695,10 +695,20 @@ fn schematic_object_ids_survive_save_reopen_and_conversion() {
     assert!(before.values().all(|id| id.get_version_num() == 4), "objects a command created hold random ids");
 
     // Inspection reports each id, and each id resolves to its object after reopening.
-    let inspected = session.inspect().to_string();
-    for (&(kind, counter), id) in &before {
-        assert!(inspected.contains(&id.to_string()), "inspection omits {}", identity::handle((kind, counter)));
-        assert_eq!(reopened.resolve_object_uuid(*id), Some((kind, counter)));
+    let inspected = session.inspect();
+    let project_view = &inspected["project"];
+    let mut records: Vec<_> = project_view["components"].as_array().unwrap().iter().collect();
+    for sheet in project_view["sheets"].as_array().unwrap() {
+        for list in ["symbols", "wires", "junctions", "net_labels", "hierarchical_labels", "sheet_symbols"] {
+            records.extend(sheet["schematic"][list].as_array().unwrap());
+        }
+    }
+    assert_eq!(records.len(), before.len());
+    for (&key, id) in &before {
+        let handle = identity::handle(key);
+        let record = records.iter().find(|record| record["id"] == handle).unwrap_or_else(|| panic!("inspection omits {handle}"));
+        assert_eq!(record["uuid"], json!(id), "wrong UUID for {handle}");
+        assert_eq!(reopened.resolve_object_uuid(*id), Some(key));
     }
 
     // Editing the reopened project keeps every id.
@@ -732,6 +742,36 @@ fn schematic_object_ids_survive_save_reopen_and_conversion() {
     assert_eq!(session.project().unwrap().resolve_object_uuid(*new[0].1), None, "an undone object no longer resolves");
     session.execute("edit.redo", &Value::Null).unwrap();
     assert_eq!(object_ids(session.project().unwrap()), added, "redo");
+}
+
+/// Walk the actual creation edits, not just an unrelated edit while the objects exist.
+/// Undo must remove their reverse mappings, and redo must not allocate replacements.
+#[test]
+fn undo_and_redo_restore_the_creation_ids_of_each_schematic_kind() {
+    let mut session = fixture();
+    let mut restored = BTreeSet::new();
+    while !session.undo.is_empty() {
+        let after = object_ids(session.project().unwrap());
+        if after.is_empty() {
+            break; // Do not undo project.new itself.
+        }
+        session.execute("edit.undo", &Value::Null).unwrap();
+        let earlier = session.project().unwrap();
+        let before = object_ids(earlier);
+        for (&key, &id) in &after {
+            if let Some(old) = before.get(&key) {
+                assert_eq!(*old, id, "edit changed {}", identity::handle(key));
+            } else {
+                assert_eq!(earlier.resolve_object_uuid(id), None);
+                restored.insert(key.0);
+            }
+        }
+        session.execute("edit.redo", &Value::Null).unwrap();
+        assert_eq!(object_ids(session.project().unwrap()), after);
+        session.execute("edit.undo", &Value::Null).unwrap();
+        assert_eq!(object_ids(session.project().unwrap()), before);
+    }
+    assert_eq!(restored, identity::Kind::ALL.into_iter().collect());
 }
 
 /// Saved schematic UUIDs coexist with optional profiles and both membership encodings, in
