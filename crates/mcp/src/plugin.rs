@@ -225,8 +225,7 @@ mod tests {
 
     #[test]
     fn headless_with_timing_dispatches_plugin_inspect_and_run_on_all_targets() {
-        let mut server = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, None).with_plugins()))
-            .with_timing(TimingSink::memory().0);
+        let mut server = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, None).with_plugins())).with_timing(TimingSink::memory().0);
         let manifest = r#"{"id":"inline-check","name":"Inline Check","version":"0.1.0","description":"Check","capabilities":["commands@0.2"],"runtime":{"module":"plugin.wasm","entries":[{"name":"run","effect":"read","input_schema":{"type":"object","additionalProperties":false,"properties":{}}}],"commands":[]}}"#;
         let wasm = [0x00_u8, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
         let inspect = server
