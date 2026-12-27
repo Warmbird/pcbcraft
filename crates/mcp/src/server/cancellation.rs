@@ -6,7 +6,7 @@
 use std::{
     io::{self, BufRead, BufReader, Write},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -14,19 +14,85 @@ use std::{
 };
 
 use super::{
-    CallRecord, CallStart, Frame, INVALID_REQUEST, MAX_BATCH, MAX_LINE, PARSE_ERROR, PendingCancellations, PhaseDetails, Server, Value, call_labels,
-    drawing_arc_params, duration_ns, elapsed_ns, error, json, raw_drawing_arc_error, raw_duplicate_error, read_frame_timed, request_id_key,
-    write_frame,
+    CallRecord, CallStart, Frame, INVALID_REQUEST, MAX_BATCH, MAX_LINE, PARSE_ERROR, PhaseDetails, Server, Value, call_labels, drawing_arc_params,
+    duration_ns, elapsed_ns, error, json, raw_drawing_arc_error, raw_duplicate_error, read_frame_timed, request_id_key, write_frame,
 };
 use crate::backend::{CallContext, ProgressCallback};
 
-/// Dispatch transfers a request from pending to active under the reader's same lock.
+/// Per-frame cancellation flags handed from the reader thread to the dispatch loop.
+pub(super) type FrameFlags = Vec<(String, Arc<AtomicBool>)>;
+
+/// Tracks only active and already-queued requests by weak reference so completed requests
+/// expire automatically and late `notifications/cancelled` notices cannot accumulate.
 #[derive(Default)]
-pub(super) struct Cancellations {
+struct Requests {
+    live: Vec<(String, Weak<AtomicBool>)>,
+}
+
+impl Requests {
+    /// Inspect one decoded JSON-RPC frame (single message or bounded batch), registering
+    /// fresh cancellation flags for requests in this frame and applying any
+    /// `notifications/cancelled` notices to matching live requests.
+    ///
+    /// Returns `(only_cancellations, flags)`. When `only_cancellations` is `true`, the frame
+    /// consisted solely of valid `notifications/cancelled` notices and can bypass the queue.
+    fn register_frame(&mut self, text: &str) -> (bool, FrameFlags) {
+        self.live.retain(|(_, flag)| flag.strong_count() != 0);
+        let Ok(value) = serde_json::from_str::<Value>(text.trim()) else {
+            return (false, Vec::new());
+        };
+        let messages = match &value {
+            Value::Array(batch) if batch.is_empty() || batch.len() > MAX_BATCH => return (false, Vec::new()),
+            Value::Array(batch) => batch.as_slice(),
+            _ => std::slice::from_ref(&value),
+        };
+        let mut flags = Vec::new();
+        for msg in messages {
+            if let Some(id) = msg.get("id") {
+                let key = request_id_key(id);
+                let flag = Arc::new(AtomicBool::new(false));
+                self.live.push((key.clone(), Arc::downgrade(&flag)));
+                flags.push((key, flag));
+            }
+        }
+        let mut only_cancellations = true;
+        for msg in messages {
+            if msg.get("id").is_none()
+                && msg.get("jsonrpc").is_none_or(|v| v == "2.0")
+                && msg.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
+                && let Some(id) = msg.get("params").and_then(|p| p.get("requestId"))
+            {
+                let key = request_id_key(id);
+                for (request, flag) in &self.live {
+                    if *request == key
+                        && let Some(flag) = flag.upgrade()
+                    {
+                        flag.store(true, Ordering::Release);
+                    }
+                }
+            } else {
+                only_cancellations = false;
+            }
+        }
+        (only_cancellations, flags)
+    }
+
+    /// Cancel every active and queued request (used when the input queue overflows).
+    fn cancel_all(&mut self) {
+        self.live.retain(|(_, flag)| flag.strong_count() != 0);
+        for (_, flag) in &self.live {
+            if let Some(flag) = flag.upgrade() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Shared queue accounting between the reader thread and the dispatch loop.
+#[derive(Default)]
+struct QueueState {
     queued_bytes: usize,
     overloaded: bool,
-    pub(super) active: Option<(String, Arc<AtomicBool>)>,
-    pending: PendingCancellations,
 }
 
 /// Operations serialized onto the scoped output writer thread so progress callbacks can
@@ -42,7 +108,7 @@ pub(super) enum WriteOp {
 pub(super) type SharedOutput = Arc<Mutex<mpsc::Sender<WriteOp>>>;
 
 /// Message passed from the background stdin frame reader to [`Server::serve_cancellable_inner`].
-type FrameEnvelope = io::Result<(Frame, CallStart, Instant, u64, usize)>;
+type FrameEnvelope = io::Result<(Frame, CallStart, Instant, u64, usize, FrameFlags)>;
 
 /// Adapter so the shared output writer handle can be passed into timed batch handlers.
 struct SharedWriter(SharedOutput);
@@ -72,35 +138,6 @@ fn send_frame(shared_out: &SharedOutput, bytes: &[u8]) -> io::Result<()> {
     guard.send(WriteOp::Frame(bytes.to_vec(), ack_tx)).map_err(|_| io::Error::other("MCP output writer closed"))?;
     drop(guard);
     ack_rx.recv().map_err(|_| io::Error::other("MCP output writer closed"))?
-}
-
-/// Deliver cancellations out of band. Only pure cancellation frames bypass the queue.
-fn consume_cancellations(text: &str, state: &Mutex<Cancellations>) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(text.trim()) else { return false };
-    let messages = match &value {
-        Value::Array(batch) if batch.is_empty() || batch.len() > MAX_BATCH => return false,
-        Value::Array(batch) => batch.as_slice(),
-        _ => std::slice::from_ref(&value),
-    };
-    let mut only_cancellations = true;
-    for msg in messages {
-        if msg.get("id").is_none()
-            && msg.get("jsonrpc").is_none_or(|v| v == "2.0")
-            && msg.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
-            && let Some(id) = msg.get("params").and_then(|p| p.get("requestId"))
-        {
-            let key = request_id_key(id);
-            let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((_, flag)) = state.active.as_ref().filter(|(id, _)| *id == key) {
-                flag.store(true, Ordering::Release);
-            } else {
-                state.pending.insert(key);
-            }
-        } else {
-            only_cancellations = false;
-        }
-    }
-    only_cancellations
 }
 
 impl Server {
@@ -142,12 +179,13 @@ impl Server {
     ) -> io::Result<()> {
         let stop = Arc::new(AtomicBool::new(false));
         let reader_stop = Arc::clone(&stop);
-        let cancellations = Arc::new(Mutex::new(Cancellations::default()));
-        let reader_state = Arc::clone(&cancellations);
+        let queue_state = Arc::new(Mutex::new(QueueState::default()));
+        let reader_state = Arc::clone(&queue_state);
         // Up to 64 queued lines and 64 MiB payload. Never block behind ordinary frames: the next
         // line may cancel the running guest or batch. On overflow fail the stream closed instead.
         let (tx, rx) = mpsc::sync_channel::<FrameEnvelope>(64);
         let reader = std::thread::Builder::new().name("mcp-stdin-reader".into()).spawn(move || {
+            let mut requests = Requests::default();
             while !reader_stop.load(Ordering::Acquire) {
                 match read_frame_timed(&mut input, MAX_LINE) {
                     Ok(None) => break,
@@ -158,16 +196,21 @@ impl Server {
                         let read_done = Instant::now();
                         let started = CallStart { instant: timed.started_at, wall: timed.started_wall };
                         let read_ns = duration_ns(read_done.saturating_duration_since(timed.started_at));
-                        if let Frame::Message(ref bytes) = timed.frame
+                        let flags = if let Frame::Message(ref bytes) = timed.frame
                             && let Ok(text) = std::str::from_utf8(bytes)
-                            && consume_cancellations(text, &reader_state)
                         {
-                            continue;
-                        }
+                            let (only_cancellations, flags) = requests.register_frame(text);
+                            if only_cancellations {
+                                continue;
+                            }
+                            flags
+                        } else {
+                            Vec::new()
+                        };
                         let mut state = reader_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         let size = timed.payload_bytes.min(MAX_LINE);
                         if state.queued_bytes + size <= 4 * MAX_LINE {
-                            match tx.try_send(Ok((timed.frame, started, read_done, read_ns, timed.payload_bytes))) {
+                            match tx.try_send(Ok((timed.frame, started, read_done, read_ns, timed.payload_bytes, flags))) {
                                 Ok(()) => {
                                     state.queued_bytes += size;
                                     continue;
@@ -177,9 +220,7 @@ impl Server {
                             }
                         }
                         state.overloaded = true;
-                        if let Some((_, flag)) = &state.active {
-                            flag.store(true, Ordering::Release);
-                        }
+                        requests.cancel_all();
                         break;
                     }
                     Err(error) => {
@@ -211,7 +252,7 @@ impl Server {
                 }
             });
             for item in &rx {
-                let (frame, started, read_done, read_ns, payload_bytes) = match item {
+                let (frame, started, read_done, read_ns, payload_bytes, flags) = match item {
                     Ok(entry) => entry,
                     Err(error) => {
                         loop_result = Err(error);
@@ -220,14 +261,14 @@ impl Server {
                 };
                 let queue_wait_ns = duration_ns(Instant::now().saturating_duration_since(read_done));
                 {
-                    let mut state = cancellations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut state = queue_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if state.overloaded {
                         loop_result = Err(io::Error::other("MCP input queue full; cancelling stream"));
                         break;
                     }
                     state.queued_bytes -= payload_bytes.min(MAX_LINE);
                 }
-                let result = self.handle_cancellable_frame(frame, started, read_ns, queue_wait_ns, payload_bytes, &cancellations, &shared_out);
+                let result = self.handle_cancellable_frame(frame, started, read_ns, queue_wait_ns, payload_bytes, flags, &shared_out);
                 if let Err(error) = result {
                     loop_result = Err(error);
                     break;
@@ -249,7 +290,7 @@ impl Server {
             }
             return Err(err);
         }
-        if cancellations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).overloaded {
+        if queue_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).overloaded {
             let _ = reader.join();
             return Err(io::Error::other("MCP input queue full; cancelling stream"));
         }
@@ -267,7 +308,7 @@ impl Server {
         stdio_read_ns: u64,
         stdio_queue_wait_ns: u64,
         payload_bytes: usize,
-        cancellations: &Arc<Mutex<Cancellations>>,
+        mut flags: FrameFlags,
         shared_out: &SharedOutput,
     ) -> io::Result<()> {
         let write_shared = |bytes: &[u8]| send_frame(shared_out, bytes);
@@ -358,7 +399,7 @@ impl Server {
         };
         if msg.is_array() {
             let mut out = SharedWriter(Arc::clone(shared_out));
-            self.batch_transport = Some((Arc::clone(cancellations), Arc::clone(shared_out)));
+            self.batch_transport = Some((flags, Arc::clone(shared_out)));
             let result = if self.timing.is_some() {
                 self.handle_line_timed(&line, started, stdio_read_ns, stdio_queue_wait_ns, Some(&mut out)).map(|_| ())
             } else if let Some(reply) = self.handle_line_untimed(&line) {
@@ -369,24 +410,19 @@ impl Server {
             self.batch_transport = None;
             return result;
         }
-        let context = Self::register(&msg, cancellations, shared_out);
-        let result =
-            self.dispatch_single(msg, trimmed, (started, stdio_read_ns, stdio_queue_wait_ns, parse_ns, payload_bytes), &context, write_shared);
-        cancellations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active = None;
-        result
+        let context = Self::context_for_frame_message(&msg, &mut flags, shared_out);
+        self.dispatch_single(msg, trimmed, (started, stdio_read_ns, stdio_queue_wait_ns, parse_ns, payload_bytes), &context, write_shared)
     }
 
-    pub(super) fn register(msg: &Value, cancellations: &Mutex<Cancellations>, shared_out: &SharedOutput) -> CallContext {
-        let req_id = msg.get("id").map(request_id_key);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        if let Some(ref key) = req_id
-            && let Ok(mut state) = cancellations.lock()
-        {
-            if state.overloaded || state.pending.take(key) {
-                cancelled.store(true, Ordering::Release);
-            }
-            state.active = Some((key.clone(), Arc::clone(&cancelled)));
-        }
+    /// Take the pre-registered cancellation flag for `msg` (if any) and wire `_meta.progressToken`
+    /// onto `shared_out`. Dropping the returned [`CallContext`] expires the weak entry in the
+    /// reader thread's [`Requests`] table.
+    pub(super) fn context_for_frame_message(msg: &Value, flags: &mut FrameFlags, shared_out: &SharedOutput) -> CallContext {
+        let cancelled = msg
+            .get("id")
+            .map(request_id_key)
+            .and_then(|key| flags.iter().position(|(id, _)| *id == key).map(|idx| flags.remove(idx).1))
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let progress_token = msg.get("params").and_then(|p| p.get("_meta")).and_then(|m| m.get("progressToken")).cloned();
         let on_progress: Option<ProgressCallback> = progress_token.map(|token| {
             let out = Arc::clone(shared_out);
@@ -458,53 +494,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decoded_notifications_reach_active_and_pending_without_consuming_mixed_batches() {
-        let flag = Arc::new(AtomicBool::new(false));
-        let state = Mutex::new(Cancellations { active: Some(("17".into(), flag.clone())), ..Default::default() });
+    fn decoded_notifications_reach_live_requests_without_consuming_mixed_batches() {
+        let mut requests = Requests::default();
+        let (only_cancel, active) = requests.register_frame(r#"{"jsonrpc":"2.0","id":17,"method":"ping"}"#);
+        assert!(!only_cancel);
+        assert_eq!(active.len(), 1);
+        let (only_cancel_queued, queued) = requests.register_frame(r#"{"jsonrpc":"2.0","id":18,"method":"ping"}"#);
+        assert!(!only_cancel_queued);
+        assert_eq!(queued.len(), 1);
+
         let mixed = r#"[{"method":"ping","id":1},{"method":"notifications\/cancelled","params":{"requestId":17}}]"#;
-        assert!(!consume_cancellations(mixed, &state));
-        assert!(flag.load(Ordering::Acquire));
-        assert!(consume_cancellations(r#"[{"method":"notifications/\u0063ancelled","params":{"requestId":18}}]"#, &state));
-        let mut state = state.lock().unwrap();
-        assert!(!state.pending.take("17"));
-        assert!(state.pending.take("18"));
-        assert!(!state.pending.take("18"));
+        let (only_cancel_mixed, mixed_flags) = requests.register_frame(mixed);
+        assert!(!only_cancel_mixed);
+        assert_eq!(mixed_flags.len(), 1);
+        assert!(active[0].1.load(Ordering::Acquire));
+
+        let (only_cancel_escaped, escaped_flags) =
+            requests.register_frame(r#"[{"method":"notifications/\u0063ancelled","params":{"requestId":18}}]"#);
+        assert!(only_cancel_escaped);
+        assert!(escaped_flags.is_empty());
+        assert!(queued[0].1.load(Ordering::Acquire));
     }
 
     #[test]
-    fn cancellation_distinguishes_numeric_and_string_ids_and_ignores_non_2_0() {
-        let numeric = Arc::new(AtomicBool::new(false));
-        let state = Mutex::new(Cancellations { active: Some((request_id_key(&json!(7)), numeric.clone())), ..Default::default() });
+    fn cancellation_distinguishes_numeric_and_string_ids_and_ignores_non_2_0_and_completed() {
+        let mut requests = Requests::default();
+        let (_, flags) = requests.register_frame(r#"[{"jsonrpc":"2.0","id":7,"method":"ping"},{"jsonrpc":"2.0","id":"7","method":"ping"}]"#);
         // Non-2.0 cancellation notices are ignored.
         let bad = json!({"jsonrpc": "1.0", "method": "notifications/cancelled", "params": {"requestId": 7}}).to_string();
-        assert!(!consume_cancellations(&bad, &state));
-        assert!(!numeric.load(Ordering::Acquire));
+        let (only_cancel, _) = requests.register_frame(&bad);
+        assert!(!only_cancel);
+        assert!(!flags[0].1.load(Ordering::Acquire));
         // String "7" does not match numeric 7.
         let string_id = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "7"}}).to_string();
-        assert!(consume_cancellations(&string_id, &state));
-        assert!(!numeric.load(Ordering::Acquire));
-        assert!(state.lock().unwrap().pending.take(&request_id_key(&json!("7"))));
+        assert!(requests.register_frame(&string_id).0);
+        assert!(!flags[0].1.load(Ordering::Acquire));
+        assert!(flags[1].1.load(Ordering::Acquire));
         // Numeric 7 cancels the active numeric request.
         let num_id = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}}).to_string();
-        assert!(consume_cancellations(&num_id, &state));
-        assert!(numeric.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn pending_capacity_fails_closed_only_on_new_overflow() {
-        let mut pending = PendingCancellations::default();
-        for id in 0..256 {
-            pending.insert(id.to_string());
+        assert!(requests.register_frame(&num_id).0);
+        assert!(flags[0].1.load(Ordering::Acquire));
+        // Dropping the flags retires them; hundreds of late cancels do not affect future requests.
+        drop(flags);
+        for id in 0..300 {
+            let late = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}}).to_string();
+            assert!(requests.register_frame(&late).0);
         }
-        pending.insert("0".into());
-        assert!(!pending.take("256"));
-        assert!(pending.take("1"));
-        pending.insert("256".into());
-        pending.insert("257".into());
-        assert!(pending.take("257"));
-        assert!(pending.take("258"));
-        let mut bytes = PendingCancellations { bytes: MAX_LINE, ..Default::default() };
-        bytes.insert("1".into());
-        assert!(bytes.take("2"));
+        assert!(requests.live.is_empty());
+        let (_, fresh) = requests.register_frame(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#);
+        assert!(!fresh[0].1.load(Ordering::Acquire));
     }
 }

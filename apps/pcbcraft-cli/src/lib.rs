@@ -1611,35 +1611,36 @@ fn plugin_run_options(mut options: &[OsString]) -> Option<PluginRunOptions> {
 }
 
 /// Inspect a plugin package directory and return its manifest and approval JSON.
-fn inspect_plugin_package(package: &Path) -> Result<Value, String> {
+fn inspect_plugin_package(package: &Path) -> Result<Value, Failure> {
     #[cfg(feature = "plugins")]
     {
-        let path = package.to_str().ok_or_else(|| "package path must be valid UTF-8".to_owned())?;
-        pcbcraft_mcp::plugin::inspect_from_params(&json!({"path": path})).map_err(|failure| failure.message().to_owned())
+        let path = package.to_str().ok_or_else(|| Failure::new(ErrorCode::InvalidParams, "package path must be valid UTF-8"))?;
+        pcbcraft_mcp::plugin::inspect_from_params(&json!({"path": path}))
     }
     #[cfg(not(feature = "plugins"))]
     {
         let _ = package;
-        Err("this build was compiled without the `plugins` feature".to_owned())
+        Err(Failure::new(ErrorCode::Unavailable, "this build was compiled without the `plugins` feature"))
     }
 }
 
 /// CLI handler for `pcbcraft-cli plugin.inspect`.
 fn cli_plugin_inspect(package: &Path) -> Result<(), String> {
-    let value = inspect_plugin_package(package)?;
+    let value = inspect_plugin_package(package)
+        .map_err(|failure| serde_json::to_string(&failure.to_json()).unwrap_or_else(|_| failure.message().to_owned()))?;
     let encoded = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
     println!("{encoded}");
     Ok(())
 }
 
 /// Run an approved plugin synchronously against `project` and return the result JSON.
-fn run_plugin_package(project_path: &Path, package: &Path, opts: PluginRunOptions) -> Result<Value, String> {
+fn run_plugin_package(project_path: &Path, package: &Path, opts: PluginRunOptions) -> Result<Value, Failure> {
     #[cfg(feature = "plugins")]
     {
-        let opened = load_project(project_path, opts.scope)?;
+        let opened = load_project(project_path, opts.scope).map_err(Failure::from)?;
         let mut session = pcbcraft_engine::Session::with_scope(opts.scope);
         session.open_snapshot(opened.project);
-        let path = package.to_str().ok_or_else(|| "package path must be valid UTF-8".to_owned())?;
+        let path = package.to_str().ok_or_else(|| Failure::new(ErrorCode::InvalidParams, "package path must be valid UTF-8"))?;
         let params = json!({
             "path": path,
             "approval": opts.approval,
@@ -1647,26 +1648,26 @@ fn run_plugin_package(project_path: &Path, package: &Path, opts: PluginRunOption
             "params": opts.params,
         });
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (value, _) = pcbcraft_mcp::plugin::run_on_session(&mut session, &params, cancelled, None).map_err(|err| err.0.message().to_owned())?;
+        let (value, _) = pcbcraft_mcp::plugin::run_on_session(&mut session, &params, cancelled, None).map_err(|err| err.0)?;
         if let Some(destination) = opts.output {
-            let snapshot = session.snapshot().ok_or_else(|| "no project snapshot after plugin run".to_owned())?;
+            let snapshot = session.snapshot().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project snapshot after plugin run"))?;
             let encoding = pcbcraft_storage::conversion::encoding_for(&destination);
             let source_folder = project_folder(project_path);
-            save_copy(snapshot, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder))
-                .map_err(|err| err.message().to_owned())?;
+            save_copy(snapshot, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder))?;
         }
         Ok(value)
     }
     #[cfg(not(feature = "plugins"))]
     {
         let _ = (project_path, package, opts);
-        Err("this build was compiled without the `plugins` feature".to_owned())
+        Err(Failure::new(ErrorCode::Unavailable, "this build was compiled without the `plugins` feature"))
     }
 }
 
 /// CLI handler for `pcbcraft-cli plugin.run`.
 fn cli_plugin_run(project: &Path, package: &Path, opts: PluginRunOptions) -> Result<(), String> {
-    let value = run_plugin_package(project, package, opts)?;
+    let value = run_plugin_package(project, package, opts)
+        .map_err(|failure| serde_json::to_string(&failure.to_json()).unwrap_or_else(|_| failure.message().to_owned()))?;
     let encoded = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
     println!("{encoded}");
     Ok(())

@@ -106,7 +106,7 @@ fn cli_plugin_output_cannot_pollute_the_opened_project_folder() {
             },
         )
         .unwrap_err();
-        assert!(err.contains("inside the opened project folder"), "{err}");
+        assert!(err.message().contains("inside the opened project folder"), "{err:?}");
         assert!(!output.exists());
         load_project(&source, SessionScope::ReadOnly).unwrap();
     }
@@ -134,17 +134,19 @@ fn cli_plugin_run_rejects_stale_hash_and_read_only_edits() {
         },
     )
     .unwrap_err();
-    assert!(err.contains("approval hash") || err.contains("changed"), "unexpected error: {err}");
+    assert_eq!(err.code(), ErrorCode::InvalidParams.as_str());
+    assert_eq!(err.details()["kind"], "invalid_input", "{err:?}");
+    assert_eq!(err.details()["field"], "approval", "{err:?}");
     assert!(!bad_output.exists());
 
-    // Read-only scope refuses an editing plugin.
+    // Read-only scope refuses an editing plugin with typed runtime details.
     let ro_err = run_plugin_package(
         &project_path,
         &edit_dir,
         PluginRunOptions { approval, entry: "rename-and-place".to_owned(), params: json!({}), output: None, scope: SessionScope::ReadOnly },
     )
     .unwrap_err();
-    assert!(!ro_err.is_empty());
+    assert_eq!(ro_err.details()["kind"], "command_failed", "{ro_err:?}");
 
     // Option parsing rejects --read-only paired with --output.
     assert!(

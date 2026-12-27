@@ -342,7 +342,7 @@ fn batched_run_honors_cancellation_behind_a_full_queue_and_fails_closed_on_overf
 }
 
 #[test]
-fn pending_cancellation_overflow_prevents_the_last_queued_edit() {
+fn queued_batch_of_257_requests_honors_cancellation_of_last_edit() {
     let dir = fixture_dir("two-edits");
     let approval = approval_hash(&std::fs::read(dir.join("manifest.json")).unwrap(), &std::fs::read(dir.join("plugin.wasm")).unwrap());
     let edit = json!({"id":357,"method":"tools/call","params":{"name":"execute","arguments":{
@@ -354,36 +354,90 @@ fn pending_cancellation_overflow_prevents_the_last_queued_edit() {
     let mut queued: Vec<_> = (101..357).map(|id| json!({"id":id,"method":"ping"})).collect();
     queued.push(edit.clone());
     let cancels: Vec<_> = (101..=357).map(|id| json!({"method":"notifications/cancelled","params":{"requestId":id}})).collect();
-    for (timed, threaded) in [(false, false), (true, false), (false, true), (true, true)] {
+    for timed in [false, true] {
         let temp = TempDir::new("pending");
         let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit)));
         if timed {
             server = server.with_timing(TimingSink::to_file(&temp.path().join("timing.jsonl")).unwrap());
         }
         let before = parse_text_result(&tool_call(&mut server, 1, "inspect_project", json!({})));
-        let reply = if threaded {
-            let (tx, rx) = mpsc::sync_channel(0);
-            let input = ChannelReader { rx, buf: format!("{busy}\n").into_bytes(), pos: 0 };
-            let bytes = Arc::new(Mutex::new(Vec::new()));
-            let frames = vec![
-                format!("{}\n", json!(queued)).into_bytes(),
-                format!("{}\n", json!(cancels)).into_bytes(),
-                b"{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":17}}\n".to_vec(),
-            ];
-            let writer = CancelOnProgress { input: Some(tx), output: SharedVecWriter(Arc::clone(&bytes)), frames, overload: false };
-            server.serve_cancellable(BufReader::new(input), writer, || {}).unwrap();
-            let text = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
-            let responses: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
-            responses[256].clone()
-        } else {
-            assert!(server.handle_line(&json!(cancels).to_string()).is_none());
-            serde_json::from_str(&server.handle_line(&edit.to_string()).unwrap()).unwrap()
-        };
+        let (tx, rx) = mpsc::sync_channel(0);
+        let input = ChannelReader { rx, buf: format!("{busy}\n").into_bytes(), pos: 0 };
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let frames = vec![
+            format!("{}\n", json!(queued)).into_bytes(),
+            format!("{}\n", json!(cancels)).into_bytes(),
+            b"{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":17}}\n".to_vec(),
+        ];
+        let writer = CancelOnProgress { input: Some(tx), output: SharedVecWriter(Arc::clone(&bytes)), frames, overload: false };
+        server.serve_cancellable(BufReader::new(input), writer, || {}).unwrap();
+        let text = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        let responses: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        let reply = responses[256].clone();
         assert_eq!(reply["id"], 357);
         assert_eq!(reply["result"]["structuredContent"]["error"]["details"]["kind"], "cancelled", "{reply}");
         let after = parse_text_result(&tool_call(&mut server, 2, "inspect_project", json!({})));
         assert_eq!(after["revision"], before["revision"]);
         assert_eq!(after["project"], before["project"]);
+    }
+}
+
+#[test]
+fn late_cancellations_after_completed_requests_do_not_cancel_later_plugin_or_batch_runs() {
+    let dir = fixture_dir("read-sheet");
+    let approval = approval_hash(&std::fs::read(dir.join("manifest.json")).unwrap(), &std::fs::read(dir.join("plugin.wasm")).unwrap());
+    let mut script = String::new();
+    for id in 1..=300 {
+        script.push_str(&json!({"jsonrpc": "2.0", "id": id, "method": "ping"}).to_string());
+        script.push('\n');
+        script.push_str(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}}).to_string());
+        script.push('\n');
+    }
+    script.push_str(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 401,
+            "method": "tools/call",
+            "params": {
+                "name": "execute",
+                "arguments": {
+                    "command": "plugin.run",
+                    "params": {"path": dir, "approval": approval, "entry": "inspect-sheet", "params": {}}
+                }
+            }
+        })
+        .to_string(),
+    );
+    script.push('\n');
+    script.push_str(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 402,
+            "method": "tools/call",
+            "params": {
+                "name": crate::EXECUTE_BATCH,
+                "arguments": {
+                    "steps": [{"command": "schematic.inspect_sheet", "args": {}}]
+                }
+            }
+        })
+        .to_string(),
+    );
+    script.push('\n');
+
+    for timed in [false, true] {
+        let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit)));
+        if timed {
+            server = server.with_timing(TimingSink::memory().0);
+        }
+        let mut out = Vec::new();
+        server.serve_cancellable(BufReader::new(std::io::Cursor::new(script.as_bytes().to_vec())), &mut out, || {}).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let frames: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let plugin_reply = frames.iter().find(|f| f["id"] == 401).expect("plugin.run reply");
+        assert_ne!(plugin_reply["result"]["isError"], true, "late cancels must not cancel fresh plugin.run: {plugin_reply}");
+        let batch_reply = frames.iter().find(|f| f["id"] == 402).expect("execute_batch reply");
+        assert_ne!(batch_reply["result"]["isError"], true, "late cancels must not cancel fresh execute_batch: {batch_reply}");
     }
 }
 

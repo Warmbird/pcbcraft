@@ -1,12 +1,11 @@
 //! JSON-RPC 2.0 framing and the MCP lifecycle / tools / resources methods.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fmt,
     io::{BufRead, Write},
-    sync::atomic::Ordering,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -61,15 +60,14 @@ the view, and leave unrelated panes alone.";
 #[cfg(not(target_arch = "wasm32"))]
 mod cancellation;
 #[cfg(not(target_arch = "wasm32"))]
-use cancellation::{Cancellations, SharedOutput};
+use cancellation::SharedOutput;
 
 pub struct Server {
     backend: Box<dyn Backend>,
     initialized: bool,
     timing: Option<TimingSink>,
-    cancelled_ids: PendingCancellations,
     #[cfg(not(target_arch = "wasm32"))]
-    batch_transport: Option<(Arc<Mutex<Cancellations>>, SharedOutput)>,
+    batch_transport: Option<(Vec<(String, Arc<std::sync::atomic::AtomicBool>)>, SharedOutput)>,
 }
 
 fn response(id: Value, result: Value) -> Value {
@@ -306,7 +304,6 @@ impl Server {
             backend,
             initialized: false,
             timing: None,
-            cancelled_ids: PendingCancellations::default(),
             #[cfg(not(target_arch = "wasm32"))]
             batch_transport: None,
         }
@@ -442,31 +439,18 @@ impl Server {
         self.handle_message(msg, None)
     }
 
-    fn notification(&mut self, jsonrpc: Option<&Value>, method: &str, params: &Value) {
+    fn notification(&mut self, method: &str) {
         if method == "notifications/initialized" {
             self.initialized = true;
-        } else if method == "notifications/cancelled"
-            && jsonrpc.is_none_or(|v| v == "2.0")
-            && let Some(id) = params.get("requestId")
-        {
-            // The reader already consumed these in mixed batches. Keep the original wire
-            // bytes for the other members' duplicate-key checks, but never replay a cancel.
-            #[cfg(not(target_arch = "wasm32"))]
-            if self.batch_transport.is_some() {
-                return;
-            }
-            self.cancelled_ids.insert(request_id_key(id));
         }
     }
 
     /// Share JSON-RPC handling for programmatic messages and requests parsed from the wire.
     fn handle_message(&mut self, msg: Value, raw_error: Option<&str>) -> Option<Value> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((state, out)) = self.batch_transport.clone() {
-            let context = Self::register(&msg, &state, &out);
-            let reply = self.handle_message_with_context(msg, raw_error, &context);
-            state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active = None;
-            return reply;
+        if let Some((flags, out)) = self.batch_transport.as_mut() {
+            let context = Self::context_for_frame_message(&msg, flags, out);
+            return self.handle_message_with_context(msg, raw_error, &context);
         }
         self.handle_message_with_context(msg, raw_error, &CallContext::default())
     }
@@ -483,12 +467,9 @@ impl Server {
         };
         let params = o.get("params").cloned().unwrap_or(Value::Null);
         let Some(id) = id else {
-            self.notification(o.get("jsonrpc"), method, &params);
+            self.notification(method);
             return None;
         };
-        if self.cancelled_ids.take(&request_id_key(&id)) {
-            context.cancelled.store(true, Ordering::Release);
-        }
         Some(match self.request_with_context(method, &params, raw_error, context) {
             Ok(r) => response(id, r),
             Err((code, m)) => error(id, code, m),
@@ -884,11 +865,9 @@ impl Server {
     /// Share timed JSON-RPC handling and return `(reply_value, ok)`.
     #[cfg(not(target_arch = "wasm32"))]
     fn handle_message_timed(&mut self, msg: Value, remap_error: Option<&'static str>, details: &mut PhaseDetails) -> Option<(Value, bool)> {
-        if let Some((state, out)) = self.batch_transport.clone() {
-            let context = Self::register(&msg, &state, &out);
-            let reply = self.handle_message_timed_with_context(msg, remap_error, details, &context);
-            state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active = None;
-            return reply;
+        if let Some((flags, out)) = self.batch_transport.as_mut() {
+            let context = Self::context_for_frame_message(&msg, flags, out);
+            return self.handle_message_timed_with_context(msg, remap_error, details, &context);
         }
         self.handle_message_timed_with_context(msg, remap_error, details, &CallContext::default())
     }
@@ -916,12 +895,9 @@ impl Server {
         };
         let params = o.get("params").cloned().unwrap_or(Value::Null);
         let Some(id) = id else {
-            self.notification(o.get("jsonrpc"), method, &params);
+            self.notification(method);
             return None;
         };
-        if self.cancelled_ids.take(&request_id_key(&id)) {
-            context.cancelled.store(true, Ordering::Release);
-        }
         details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
         Some(match self.request_timed_with_context(method, &params, remap_error, details, context) {
             Ok((r, ok)) => {
@@ -1112,42 +1088,9 @@ fn call_labels(msg: &Value) -> (String, Option<String>, Option<String>) {
 }
 
 /// Canonical string key for matching a JSON-RPC `id` against `notifications/cancelled`.
+#[cfg(not(target_arch = "wasm32"))]
 fn request_id_key(id: &Value) -> String {
     id.to_string()
-}
-
-/// Once an id cannot be retained, no subsequent run on this connection can safely
-/// assume it wasn't cancelled. Fail closed until reconnect, including in-band dispatch.
-#[derive(Default)]
-struct PendingCancellations {
-    ids: BTreeSet<String>,
-    bytes: usize,
-    overflow: bool,
-}
-
-impl PendingCancellations {
-    fn insert(&mut self, key: String) {
-        if self.overflow || self.ids.contains(&key) {
-            return;
-        }
-        if self.ids.len() == 256 || key.len() > MAX_LINE - self.bytes {
-            self.overflow = true;
-            return;
-        }
-        self.bytes += key.len();
-        self.ids.insert(key);
-    }
-
-    fn take(&mut self, key: &str) -> bool {
-        if self.overflow {
-            return true;
-        }
-        if self.ids.remove(key) {
-            self.bytes -= key.len();
-            return true;
-        }
-        false
-    }
 }
 
 /// Adapter so `write_frame` can write through a `&mut dyn Write`.

@@ -1658,7 +1658,7 @@ fn cross_probe(session: &Session, params: &Value) -> Result<Value, Failure> {
 impl Headless {
     /// Execute a command with only its deprecation warnings.
     fn execute_unwarned(&mut self, request: Value, context: &CallContext) -> Result<(Value, Vec<Value>), Failure> {
-        if !self.timing_enabled {
+        if !self.timing_enabled || cfg!(target_arch = "wasm32") {
             let result = if let Some(result) = self.try_plugin_command(&request, context, None) {
                 result?
             } else if let Some(result) = self.try_file_command(&request) {
@@ -1687,11 +1687,7 @@ impl Headless {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let result = match self.try_file_command(&request) {
-                Some(result) => result?,
-                None => serve_session(&mut self.session, "engine.execute", &request, self.api_version)?,
-            };
-            Ok((result, execute_warnings(&request, self.deprecations)))
+            unreachable!()
         }
     }
 }
