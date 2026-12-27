@@ -16,8 +16,8 @@ use crate::{
 };
 pub(crate) use commands::{COMMANDS, field_schema, plan, validate_field};
 pub use resolve::{
-    BranchCandidate, BranchConflict, BranchHealth, BranchQueryResult, BranchResolution, BranchWarning, CandidateStatus, LayerWidthDerivation,
-    LayerWidthResolution, SelectedSource, ViaCountDerivation, ViaResolution,
+    BranchCandidate, BranchConflict, BranchHealth, BranchQueryResult, BranchResolution, BranchWarning, CandidateStatus, DimensionProvenance,
+    LayerWidthDerivation, LayerWidthResolution, SelectedSource, ViaCountDerivation, ViaResolution, WidthResolution,
 };
 use serde::{Deserialize, Serialize, de};
 use uuid::Uuid;

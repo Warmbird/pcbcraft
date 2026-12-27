@@ -725,3 +725,772 @@ fn contact_aware_copper_half_routed_completed_tap_and_connectivity_recompute() {
         assert!(via.get("branch").is_none() && via.get("branch_id").is_none() && via.get("net_branch").is_none());
     }
 }
+
+#[test]
+fn f1_locality_reuses_snapshot_index_and_bounds_copper_query_work() {
+    use super::resolve::{COPPER_QUERY_BRANCHES_CHECKED, COPPER_QUERY_CANDIDATE_SHAPES, SNAPSHOT_INDEX_BUILDS};
+    use crate::board::view::FOOTPRINT_GEOMETRY_RESOLUTIONS;
+
+    let (mut s, net, pads) = four_pad_net_fixture(2);
+    let board = view(&s).target.board;
+    let layer = copper_layer_ids(&s)[0];
+
+    let trunk_id: Uuid = serde_json::from_value(
+        run(
+            &mut s,
+            CREATE,
+            json!({
+                "name": "LocalTrunk",
+                "net": net,
+                "pads": [pads[0].1, pads[1].1],
+                "min_width_nm": 1_000_000,
+                "preferred_width_nm": 1_500_000
+            }),
+        )["id"]
+            .clone(),
+    )
+    .unwrap();
+
+    let p0 = pads[0].2;
+    let p1 = pads[1].2;
+    let mid = Point { x_nm: (p0.x_nm + p1.x_nm) / 2, y_nm: p0.y_nm };
+    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": layer, "points": [p0, mid], "width_nm": 1_500_000}));
+    let trunk_track_id = view(&s).tracks()[0].id;
+
+    let reset = || {
+        SNAPSHOT_INDEX_BUILDS.with(|c| c.set(0));
+        COPPER_QUERY_CANDIDATE_SHAPES.with(|c| c.set(0));
+        COPPER_QUERY_BRANCHES_CHECKED.with(|c| c.set(0));
+        FOOTPRINT_GEOMETRY_RESOLUTIONS.with(|c| c.set(0));
+    };
+    let read_counts = || {
+        (
+            SNAPSHOT_INDEX_BUILDS.with(|c| c.get()),
+            COPPER_QUERY_CANDIDATE_SHAPES.with(|c| c.get()),
+            COPPER_QUERY_BRANCHES_CHECKED.with(|c| c.get()),
+            FOOTPRINT_GEOMETRY_RESOLUTIONS.with(|c| c.get()),
+        )
+    };
+
+    // First query on this snapshot builds the reusable index once; second query reuses it.
+    reset();
+    let first = branches_for_copper(view(&s), trunk_track_id, Some(layer)).unwrap();
+    assert_eq!(first.selected_source, SelectedSource::Branch { branch_id: trunk_id, revision: 1, name: "LocalTrunk".into() });
+    assert_eq!(SNAPSHOT_INDEX_BUILDS.with(|c| c.get()), 1);
+
+    reset();
+    let warm = branches_for_copper(view(&s), trunk_track_id, Some(layer)).unwrap();
+    assert_eq!(warm.selected_source, first.selected_source);
+    let (base_builds, base_shapes, base_branches, base_fps) = read_counts();
+    assert_eq!(base_builds, 0, "repeat query on same snapshot must reuse BranchSnapshotIndex");
+    assert_eq!(base_branches, 1);
+
+    // Add 100 unrelated footprints, 100 unrelated tracks, and an unrelated persistent net with
+    // 10 unrelated branches placed far from the contacted island.
+    let def = crate::board::definition::basic_components("resistor-0402").unwrap();
+    let mut unrelated_symbols = Vec::new();
+    for i in 0..100i64 {
+        run(&mut s, PLACE_RESISTOR, json!({"x_nm": 200_000_000 + i * 5_000_000, "y_nm": 200_000_000}));
+        let sym = s.project().unwrap().symbols.last().unwrap();
+        let sym_id = sym.id();
+        let comp = sym.component;
+        if i < 2 {
+            unrelated_symbols.push(sym_id);
+        }
+        let part = format!("component-{comp}");
+        run(
+            &mut s,
+            ASSIGN_FOOTPRINT,
+            json!({
+                "component": part,
+                "library": def.library,
+                "definition": def.id,
+                "definition_revision": def.revision,
+                "mapping": {"1": "1", "2": "2"}
+            }),
+        );
+        run(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component": part, "x_nm": 500_000_000 + i * 5_000_000, "y_nm": 500_000_000}));
+        let x = 500_000_000 + i * 5_000_000;
+        run(
+            &mut s,
+            ADD_TRACKS,
+            json!({
+                "board": board,
+                "layer": layer,
+                "points": [Point { x_nm: x, y_nm: 600_000_000 }, Point { x_nm: x + 2_000_000, y_nm: 600_000_000 }],
+                "width_nm": 250_000
+            }),
+        );
+    }
+    run(
+        &mut s,
+        CONNECT_PINS,
+        json!({"from": {"symbol": unrelated_symbols[0], "terminal": "1"}, "to": {"symbol": unrelated_symbols[1], "terminal": "1"}}),
+    );
+    let pin_u = crate::Terminal::parse(&json!({"symbol": unrelated_symbols[0], "terminal": "1"})).unwrap();
+    let at_u = s.project().unwrap().terminal_position(pin_u).unwrap();
+    run(&mut s, crate::net_labels::ADD, json!({"name": "UNRELATED_NET", "style": "local", "x_nm": at_u.x_nm, "y_nm": at_u.y_nm}));
+    run(&mut s, INITIALIZE_BASELINE, json!({}));
+
+    let info = s.execute(INSPECT, &json!({"include_uncovered_pads": true})).unwrap();
+    let mut unrelated_net = None;
+    let mut unrelated_pads = Vec::new();
+    for pad in info["uncovered_pads"].as_array().unwrap() {
+        let candidate_net: Uuid = serde_json::from_value(pad["actual_net"].clone()).unwrap();
+        if candidate_net != net {
+            unrelated_net = Some(candidate_net);
+            unrelated_pads.push(json!({"footprint": pad["footprint"], "pad": pad["pad"]}));
+        }
+    }
+    let unrelated_net = unrelated_net.expect("unrelated persistent net");
+    assert!(unrelated_pads.len() >= 2);
+    for i in 0..10 {
+        run(
+            &mut s,
+            CREATE,
+            json!({
+                "name": format!("Unrelated-{i}"),
+                "net": unrelated_net,
+                "pads": [unrelated_pads[0], unrelated_pads[1]],
+                "min_width_nm": 300_000
+            }),
+        );
+    }
+
+    // First query on mutated snapshot rebuilds the index once; steady-state query stays strictly
+    // bounded to the contacted component and contacted net regardless of unrelated board size.
+    reset();
+    let after_first = branches_for_copper(view(&s), trunk_track_id, Some(layer)).unwrap();
+    assert_eq!(after_first.selected_source, first.selected_source);
+    assert_eq!(SNAPSHOT_INDEX_BUILDS.with(|c| c.get()), 1);
+
+    reset();
+    let after_warm = branches_for_copper(view(&s), trunk_track_id, Some(layer)).unwrap();
+    assert_eq!(after_warm.selected_source, first.selected_source);
+    let (big_builds, big_shapes, big_branches, big_fps) = read_counts();
+    assert_eq!(big_builds, 0);
+    assert_eq!(big_branches, base_branches, "unrelated-net branches must not be checked");
+    assert_eq!(big_fps, base_fps, "unrelated footprints must not be resolved");
+    assert_eq!(big_shapes, base_shapes, "unrelated copper shapes must not be touched");
+}
+
+#[test]
+fn f2_intrinsic_local_copper_and_unmapped_pad_conflict_detection() {
+    use crate::board::local_nets::{LocalNets, Row as LocalRow};
+
+    let (mut s, net, pads) = four_pad_net_fixture(2);
+    let board = view(&s).target.board;
+    let layer = copper_layer_ids(&s)[0];
+
+    run(
+        &mut s,
+        CREATE,
+        json!({
+            "name": "PowerBranch",
+            "net": net,
+            "pads": [pads[0].1, pads[1].1],
+            "min_width_nm": 500_000,
+            "preferred_width_nm": 800_000
+        }),
+    );
+
+    let p0 = pads[0].2;
+    let stub_end = Point { x_nm: p0.x_nm, y_nm: p0.y_nm - 2_000_000 };
+    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": layer, "points": [p0, stub_end], "width_nm": 800_000}));
+    let stub_id = view(&s).tracks()[0].id;
+
+    // Assign imported local net LOCAL_A to the track touching branch pad on PWR_MAIN.
+    let mut proj = (*s.snapshot().unwrap()).clone();
+    let local_table = LocalNets::from_rows(
+        vec![LocalRow::Net { id: 1, name: "LOCAL_A".into() }, LocalRow::Copper { object: stub_id, net: 1 }],
+        &proj.board,
+    )
+    .unwrap();
+    Arc::make_mut(&mut proj.board).local_nets = Arc::new(local_table);
+    let mut local_session = Session::default();
+    local_session.open_snapshot(Arc::new(proj));
+
+    let conflict = branches_for_copper(view(&local_session), stub_id, Some(layer)).unwrap();
+    assert_eq!(conflict.selected_source, SelectedSource::NetDefault);
+    assert_eq!(conflict.net, None);
+    assert!(conflict.candidates.is_empty());
+    assert!(conflict.warnings.iter().any(|w| w.code == "conflicting_nets"), "{:?}", conflict.warnings);
+
+    // Connect pin 2 of resistors 0 and 1 on the schematic WITHOUT updating PCB baseline so
+    // pad 2 has an assigned board membership lacking a persistent mapping (PendingUpdate).
+    let syms: Vec<String> = s.project().unwrap().symbols.iter().map(|sym| sym.id()).collect();
+    run(&mut s, CONNECT_PINS, json!({"from": {"symbol": syms[0], "terminal": "2"}, "to": {"symbol": syms[1], "terminal": "2"}}));
+    let fp0 = view(&s).footprint(pads[0].1["footprint"].as_str().unwrap()).unwrap();
+    let pad2_center = fp0.pads.iter().find(|p| p.number == "2").unwrap().center;
+
+    // Track touching ONLY the unmapped assigned pad 2 fails closed with unresolved_net.
+    let pad2_stub = Point { x_nm: pad2_center.x_nm, y_nm: pad2_center.y_nm + 2_000_000 };
+    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": layer, "points": [pad2_center, pad2_stub], "width_nm": 800_000}));
+    let pad2_track = view(&s).tracks().iter().find(|t| t.start == pad2_center || t.end == pad2_center).unwrap().id;
+    let unresolved = branches_for_copper(view(&s), pad2_track, Some(layer)).unwrap();
+    assert_eq!(unresolved.selected_source, SelectedSource::NetDefault);
+    assert_eq!(unresolved.net, None);
+    assert!(unresolved.warnings.iter().any(|w| w.code == "unresolved_net"), "{:?}", unresolved.warnings);
+
+    // Shorting pad 2 (unmapped membership) onto pad 1 (PWR_MAIN) detects distinct memberships
+    // before persistent mapping and refuses to choose PowerBranch.
+    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": layer, "points": [p0, pad2_center], "width_nm": 800_000}));
+    let short_conflict = branches_for_copper(view(&s), stub_id, Some(layer)).unwrap();
+    assert_eq!(short_conflict.selected_source, SelectedSource::NetDefault);
+    assert_eq!(short_conflict.net, None);
+    assert!(short_conflict.candidates.is_empty());
+    assert!(short_conflict.warnings.iter().any(|w| w.code == "conflicting_nets"), "{:?}", short_conflict.warnings);
+}
+
+#[test]
+fn f3_no_branch_fast_path_preserves_class_policy_for_copper_and_at() {
+    let (mut s, net, pads) = four_pad_net_fixture(2);
+    let board = view(&s).target.board;
+    let layer = copper_layer_ids(&s)[0];
+
+    run(
+        &mut s,
+        crate::net_classes::CREATE,
+        json!({"name": "HardClass", "rules": {"min_track_width_nm": 400_000, "preferred_track_width_nm": 650_000}}),
+    );
+    let class_id = s.project().unwrap().net_classes().definitions[0].id;
+    let target = json!({"kind": "persistent", "project": s.project().unwrap().id(), "scope": s.project().unwrap().net_scope(), "net": net});
+    run(&mut s, crate::nets::SET_CLASSES, json!({"target": target, "classes": [class_id]}));
+
+    let p0 = pads[0].2;
+    let mid = Point { x_nm: p0.x_nm + 3_000_000, y_nm: p0.y_nm };
+    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": layer, "points": [p0, mid], "width_nm": 650_000}));
+    run(&mut s, ADD_VIA, json!({"board": board, "at": mid, "via_diameter_nm": 800_000, "via_drill_nm": 400_000}));
+    let track_id = view(&s).tracks()[0].id;
+    let via_id = view(&s).vias()[0].id;
+
+    // Empty branch storage: copper (track & via) and point queries preserve hard class limits.
+    let before_track = s.execute(ROUTE_RULES, &json!({"board": board, "copper": track_id, "layer": layer})).unwrap();
+    let before_via = s.execute(ROUTE_RULES, &json!({"board": board, "copper": via_id, "layer": layer})).unwrap();
+    let before_at = s.execute(ROUTE_RULES, &json!({"board": board, "at": mid, "layer": layer})).unwrap();
+    for reply in [&before_track, &before_via, &before_at] {
+        assert_eq!(reply["route_rules"]["fast_path"], true);
+        assert_eq!(reply["route_rules"]["net"], json!(net));
+        assert_eq!(reply["route_rules"]["applied"]["resolution"]["values"]["min_track_width_nm"], 400_000);
+        assert_eq!(reply["route_rules"]["applied"]["resolution"]["values"]["preferred_track_width_nm"], 650_000);
+    }
+
+    // Adding an unrelated branch on another persistent net must not change the contacted net's
+    // applied class policy.
+    let syms: Vec<String> = s.project().unwrap().symbols.iter().map(|sym| sym.id()).collect();
+    run(&mut s, CONNECT_PINS, json!({"from": {"symbol": syms[2], "terminal": "2"}, "to": {"symbol": syms[3], "terminal": "2"}}));
+    let pin_other = crate::Terminal::parse(&json!({"symbol": syms[2], "terminal": "2"})).unwrap();
+    let at_other = s.project().unwrap().terminal_position(pin_other).unwrap();
+    run(&mut s, crate::net_labels::ADD, json!({"name": "OTHER_NET", "style": "local", "x_nm": at_other.x_nm, "y_nm": at_other.y_nm}));
+    run(&mut s, INITIALIZE_BASELINE, json!({}));
+
+    let info = s.execute(INSPECT, &json!({"include_uncovered_pads": true})).unwrap();
+    let mut other_net = None;
+    let mut other_pads = Vec::new();
+    for pad in info["uncovered_pads"].as_array().unwrap() {
+        let n: Uuid = serde_json::from_value(pad["actual_net"].clone()).unwrap();
+        if n != net {
+            other_net = Some(n);
+            other_pads.push(json!({"footprint": pad["footprint"], "pad": pad["pad"]}));
+        }
+    }
+    run(&mut s, CREATE, json!({"name": "OtherBranch", "net": other_net.unwrap(), "pads": [other_pads[0], other_pads[1]], "min_width_nm": 300_000}));
+
+    let after_track = s.execute(ROUTE_RULES, &json!({"board": board, "copper": track_id, "layer": layer})).unwrap();
+    let after_via = s.execute(ROUTE_RULES, &json!({"board": board, "copper": via_id, "layer": layer})).unwrap();
+    let after_at = s.execute(ROUTE_RULES, &json!({"board": board, "at": mid, "layer": layer})).unwrap();
+    assert_eq!(after_track["route_rules"]["applied"], before_track["route_rules"]["applied"]);
+    assert_eq!(after_via["route_rules"]["applied"], before_via["route_rules"]["applied"]);
+    assert_eq!(after_at["route_rules"]["applied"], before_at["route_rules"]["applied"]);
+}
+
+#[test]
+fn f4_rules_inspect_matches_effective_branch_resolution_at_every_level() {
+    let (mut s, net, pads) = four_pad_net_fixture(2);
+    let board = view(&s).target.board;
+    let layer = copper_layer_ids(&s)[0];
+
+    // Project floor 600 um > Net floor 300 um; Project clearance 900 um > Net clearance 500 um.
+    let proj_min_id: Uuid = serde_json::from_value(
+        run(
+            &mut s,
+            design_rules::CREATE,
+            json!({"definition":{"name":"ProjMin","kind":"min_track_width_nm","value_nm":600_000,"scope":{},"priority":1,"enabled":{"live":true,"full":true}}}),
+        )["id"]
+            .clone(),
+    )
+    .unwrap();
+    run(
+        &mut s,
+        design_rules::CREATE,
+        json!({"definition":{"name":"NetMin","kind":"min_track_width_nm","value_nm":300_000,"scope":{"nets":[net]},"priority":1,"enabled":{"live":true,"full":true}}}),
+    );
+    let proj_clr_id: Uuid = serde_json::from_value(
+        run(
+            &mut s,
+            design_rules::CREATE,
+            json!({"definition":{"name":"ProjClr","kind":"clearance_nm","value_nm":900_000,"scope":{},"priority":1,"enabled":{"live":true,"full":true}}}),
+        )["id"]
+            .clone(),
+    )
+    .unwrap();
+    run(
+        &mut s,
+        design_rules::CREATE,
+        json!({"definition":{"name":"NetClr","kind":"clearance_nm","value_nm":500_000,"scope":{"nets":[net]},"priority":1,"enabled":{"live":true,"full":true}}}),
+    );
+
+    // Two equal-rank Net preferences that disagree -> overridden cleanly by legal Branch preference.
+    run(
+        &mut s,
+        design_rules::CREATE,
+        json!({"definition":{"name":"NetPrefA","kind":"preferred_track_width_nm","value_nm":650_000,"scope":{"nets":[net]},"priority":1,"enabled":{"live":true,"full":true}}}),
+    );
+    run(
+        &mut s,
+        design_rules::CREATE,
+        json!({"definition":{"name":"NetPrefB","kind":"preferred_track_width_nm","value_nm":700_000,"scope":{"nets":[net]},"priority":1,"enabled":{"live":true,"full":true}}}),
+    );
+
+    let branch_id: Uuid = serde_json::from_value(
+        run(
+            &mut s,
+            CREATE,
+            json!({
+                "name": "Pref800",
+                "net": net,
+                "pads": [pads[0].1, pads[1].1],
+                "preferred_width_nm": 800_000
+            }),
+        )["id"]
+            .clone(),
+    )
+    .unwrap();
+
+    // Effective min width is 600,000 nm from Project floor (NOT 300,000 nm from Net).
+    let res = resolve_branch(view(&s), branch_id, Some(layer)).unwrap();
+    assert_eq!(res.layers[0].min_width_nm, 600_000);
+    let min_inspect = s
+        .execute(
+            design_rules::INSPECT,
+            &json!({"resolve":{"board":board,"net":net,"branch":branch_id,"layer":layer,"kind":"min_track_width_nm","mode":"live"}}),
+        )
+        .unwrap();
+    assert_eq!(min_inspect["level"], "project");
+    assert_eq!(min_inspect["winner"]["id"], json!(proj_min_id));
+    assert_eq!(min_inspect["winner"]["value_nm"], 600_000);
+    assert!(min_inspect.get("branch_winner").is_none());
+
+    // Legal branch preference overrides disagreeing base Net preferences with no stale conflict.
+    let pref_inspect = s
+        .execute(
+            design_rules::INSPECT,
+            &json!({"resolve":{"board":board,"net":net,"branch":branch_id,"layer":layer,"kind":"preferred_track_width_nm","mode":"live"}}),
+        )
+        .unwrap();
+    assert_eq!(pref_inspect["level"], "branch");
+    assert_eq!(pref_inspect["branch_winner"]["value_nm"], 800_000);
+    assert_eq!(pref_inspect["conflicts"], json!([]));
+
+    // Clearance stays net-scoped and enforces the stricter Project floor (900,000 nm).
+    let clr_inspect = s
+        .execute(
+            design_rules::INSPECT,
+            &json!({"resolve":{"board":board,"net":net,"branch":branch_id,"kind":"clearance_nm","mode":"live"}}),
+        )
+        .unwrap();
+    assert_eq!(clr_inspect["level"], "project");
+    assert_eq!(clr_inspect["winner"]["id"], json!(proj_clr_id));
+    assert_eq!(clr_inspect["winner"]["value_nm"], 900_000);
+    assert!(clr_inspect.get("branch_winner").is_none());
+
+    // Tighter board floor (700 um) beats both Project (600 um) and Net (300 um) and reports
+    // authored board Settings.id in contributors.
+    run(
+        &mut s,
+        SET_RULES,
+        json!({
+            "board": board,
+            "rules": RuleValues {
+                min_track_width_nm: 700_000,
+                preferred_track_width_nm: 700_000,
+                ..Default::default()
+            }
+        }),
+    );
+    let authored_id = view(&s).authored_rules().unwrap().id;
+    let board_inspect = s
+        .execute(
+            design_rules::INSPECT,
+            &json!({"resolve":{"board":board,"net":net,"branch":branch_id,"layer":layer,"kind":"min_track_width_nm","mode":"live"}}),
+        )
+        .unwrap();
+    assert_eq!(board_inspect["level"], "board");
+    assert!(board_inspect.get("winner").is_none());
+    assert_eq!(board_inspect["contributors"][0]["source"], "board_rule");
+    assert_eq!(board_inspect["contributors"][0]["id"], json!(authored_id));
+    assert_eq!(board_inspect["contributors"][0]["value_nm"], 700_000);
+}
+
+#[test]
+fn f5_board_provenance_uses_authored_settings_id_not_board_uuid() {
+    let (mut s, net, pads) = four_pad_net_fixture(2);
+    let board = view(&s).target.board;
+    let layer = copper_layer_ids(&s)[0];
+
+    run(
+        &mut s,
+        SET_RULES,
+        json!({
+            "board": board,
+            "rules": RuleValues {
+                clearance_nm: 320_000,
+                min_track_width_nm: 350_000,
+                preferred_track_width_nm: 450_000,
+                min_via_diameter_nm: 650_000,
+                preferred_via_diameter_nm: 750_000,
+                min_via_drill_nm: 300_000,
+                preferred_via_drill_nm: 350_000,
+                min_annular_ring_nm: 150_000,
+                ..Default::default()
+            }
+        }),
+    );
+    let authored_id = view(&s).authored_rules().unwrap().id;
+    assert_ne!(authored_id, board);
+
+    let branch_id: Uuid = serde_json::from_value(
+        run(&mut s, CREATE, json!({"name": "ViaCountOnly", "net": net, "pads": [pads[0].1, pads[1].1], "min_via_count": 2}))["id"].clone(),
+    )
+    .unwrap();
+    let res = resolve_branch(view(&s), branch_id, Some(layer)).unwrap();
+    assert_eq!(res.layers[0].min_provenance.rule_id, Some(authored_id));
+    assert_eq!(res.layers[0].preferred_provenance.as_ref().unwrap().rule_id, Some(authored_id));
+    assert_eq!(res.via.min_diameter_provenance.rule_id, Some(authored_id));
+    assert_eq!(res.via.preferred_diameter_provenance.as_ref().unwrap().rule_id, Some(authored_id));
+    assert_eq!(res.via.min_drill_provenance.rule_id, Some(authored_id));
+    assert_eq!(res.via.preferred_drill_provenance.as_ref().unwrap().rule_id, Some(authored_id));
+    assert_eq!(res.via.min_annular_ring_provenance.rule_id, Some(authored_id));
+    assert_eq!(res.clearance_provenance.rule_id, Some(authored_id));
+}
+
+#[test]
+fn f6_infeasible_candidates_are_excluded_from_automatic_selection() {
+    let (mut s, net, pads) = four_pad_net_fixture(2);
+    let board = view(&s).target.board;
+    let layer = copper_layer_ids(&s)[0];
+
+    let wide_id: Uuid = serde_json::from_value(
+        run(
+            &mut s,
+            CREATE,
+            json!({
+                "name": "WideInvalid",
+                "net": net,
+                "pads": [pads[0].1, pads[1].1],
+                "min_width_nm": 1_500_000,
+                "preferred_width_nm": 2_000_000,
+                "preferred_via_diameter_nm": 700_000,
+                "preferred_via_drill_nm": 300_000
+            }),
+        )["id"]
+            .clone(),
+    )
+    .unwrap();
+    let legal_id: Uuid = serde_json::from_value(
+        run(
+            &mut s,
+            CREATE,
+            json!({
+                "name": "LegalSibling",
+                "net": net,
+                "pads": [pads[0].1, pads[1].1],
+                "min_width_nm": 600_000,
+                "preferred_width_nm": 900_000,
+                "preferred_via_diameter_nm": 1_000_000,
+                "preferred_via_drill_nm": 300_000
+            }),
+        )["id"]
+            .clone(),
+    )
+    .unwrap();
+
+    // Tighten board annular ring to 300 um: WideInvalid (700/300 -> 200 um ring) becomes infeasible;
+    // LegalSibling (1000/300 -> 350 um ring) remains legal.
+    run(
+        &mut s,
+        SET_RULES,
+        json!({
+            "board": board,
+            "rules": RuleValues {
+                min_annular_ring_nm: 300_000,
+                preferred_via_diameter_nm: 1_000_000,
+                preferred_via_drill_nm: 300_000,
+                ..Default::default()
+            }
+        }),
+    );
+
+    let p0 = pads[0].2;
+    let mid = Point { x_nm: (p0.x_nm + pads[1].2.x_nm) / 2, y_nm: p0.y_nm };
+    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": layer, "points": [p0, mid], "width_nm": 2_000_000}));
+    let track_id = view(&s).tracks()[0].id;
+
+    for query in [
+        branches_for_pad(view(&s), pads[0].0, Some(layer)).unwrap(),
+        branches_for_pad_pair(view(&s), pads[0].0, pads[1].0, Some(layer)).unwrap(),
+        branches_for_copper(view(&s), track_id, Some(layer)).unwrap(),
+    ] {
+        assert_eq!(query.selected_source, SelectedSource::Branch { branch_id: legal_id, revision: 1, name: "LegalSibling".into() });
+        assert_eq!(query.selected.as_ref().unwrap().branch_id, legal_id);
+        let invalid = query.candidates.iter().find(|c| c.branch_id == wide_id).expect("invalid candidate remains visible");
+        assert!(!invalid.resolution.feasible);
+        assert!(invalid.resolution.conflicts.iter().any(|c| c.code == "incompatible_via_annular_ring"));
+    }
+
+    // Tighten annular ring to 400 um so BOTH candidates are infeasible -> NetDefault across all queries.
+    run(
+        &mut s,
+        SET_RULES,
+        json!({
+            "board": board,
+            "rules": RuleValues {
+                min_annular_ring_nm: 400_000,
+                preferred_via_diameter_nm: 1_200_000,
+                preferred_via_drill_nm: 300_000,
+                ..Default::default()
+            }
+        }),
+    );
+    for query in [
+        branches_for_pad(view(&s), pads[0].0, Some(layer)).unwrap(),
+        branches_for_pad_pair(view(&s), pads[0].0, pads[1].0, Some(layer)).unwrap(),
+        branches_for_copper(view(&s), track_id, Some(layer)).unwrap(),
+    ] {
+        assert_eq!(query.selected_source, SelectedSource::NetDefault);
+        assert!(query.selected.is_none());
+        assert_eq!(query.candidates.len(), 2);
+    }
+}
+
+#[test]
+fn f7_layerless_board_preserves_width_bounds_and_candidate_ordering() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    for i in 0..2 {
+        run(&mut s, PLACE_RESISTOR, json!({"x_nm": i * 10_000_000, "y_nm": 0}));
+    }
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|sym| (sym.id(), sym.component)).collect();
+    let def = crate::board::definition::basic_components("resistor-0402").unwrap();
+    for (i, (_, component)) in symbols.iter().enumerate() {
+        let part = format!("component-{component}");
+        run(
+            &mut s,
+            ASSIGN_FOOTPRINT,
+            json!({
+                "component": part,
+                "library": def.library,
+                "definition": def.id,
+                "definition_revision": def.revision,
+                "mapping": {"1": "1", "2": "2"}
+            }),
+        );
+        run(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component": part, "x_nm": i * 10_000_000, "y_nm": 5_000_000}));
+    }
+    run(&mut s, CONNECT_PINS, json!({"from": {"symbol": symbols[0].0, "terminal": "1"}, "to": {"symbol": symbols[1].0, "terminal": "1"}}));
+    let pin0 = crate::Terminal::parse(&json!({"symbol": symbols[0].0, "terminal": "1"})).unwrap();
+    let at0 = s.project().unwrap().terminal_position(pin0).unwrap();
+    run(&mut s, crate::net_labels::ADD, json!({"name": "NO_SETUP_NET", "style": "local", "x_nm": at0.x_nm, "y_nm": at0.y_nm}));
+    run(&mut s, INITIALIZE_BASELINE, json!({}));
+    assert!(view(&s).setup().is_none());
+
+    let info = s.execute(INSPECT, &json!({"include_uncovered_pads": true})).unwrap();
+    let uncovered = info["uncovered_pads"].as_array().unwrap();
+    let net: Uuid = serde_json::from_value(uncovered[0]["actual_net"].clone()).unwrap();
+    let pad0 = json!({"footprint": uncovered[0]["footprint"], "pad": uncovered[0]["pad"]});
+    let pad1 = json!({"footprint": uncovered[1]["footprint"], "pad": uncovered[1]["pad"]});
+    let pad0_ref: PadRef = serde_json::from_value(pad0.clone()).unwrap();
+
+    let alpha_id: Uuid = serde_json::from_value(
+        run(&mut s, CREATE, json!({"name":"AlphaNarrow","net":net,"pads":[pad0,pad1],"min_width_nm":300_000,"preferred_width_nm":400_000}))["id"]
+            .clone(),
+    )
+    .unwrap();
+    let zebra_id: Uuid = serde_json::from_value(
+        run(&mut s, CREATE, json!({"name":"ZebraWide","net":net,"pads":[pad0,pad1],"min_width_nm":600_000,"preferred_width_nm":1_200_000}))["id"]
+            .clone(),
+    )
+    .unwrap();
+
+    let zebra_res = resolve_branch(view(&s), zebra_id, None).unwrap();
+    assert!(zebra_res.layers.is_empty());
+    let dw = zebra_res.default_width.as_ref().expect("layerless board populates default_width");
+    assert_eq!(dw.min_width_nm, 600_000);
+    assert_eq!(dw.preferred_width_nm, Some(1_200_000));
+
+    let pad_q = branches_for_pad(view(&s), pad0_ref, None).unwrap();
+    assert_eq!(pad_q.selected_source, SelectedSource::Branch { branch_id: zebra_id, revision: 1, name: "ZebraWide".into() });
+    assert_eq!(pad_q.candidates.iter().map(|c| c.branch_id).collect::<Vec<_>>(), vec![zebra_id, alpha_id]);
+    assert_eq!(pad_q.candidates[0].effective_preferred_width_nm, Some(1_200_000));
+    assert_eq!(pad_q.candidates[1].effective_preferred_width_nm, Some(400_000));
+
+    let board = view(&s).target.board;
+    let ri = s
+        .execute(
+            design_rules::INSPECT,
+            &json!({"resolve":{"board":board,"net":net,"branch":zebra_id,"kind":"preferred_track_width_nm","mode":"live"}}),
+        )
+        .unwrap();
+    assert_eq!(ri["level"], "branch");
+    assert_eq!(ri["branch_winner"]["value_nm"], 1_200_000);
+}
+
+#[test]
+fn f8_point_query_reports_multi_layer_and_shorted_island_conflicts() {
+    let (mut s, net_a, pads_a) = four_pad_net_fixture(2);
+    let board = view(&s).target.board;
+    let layers = copper_layer_ids(&s);
+    let (top, bottom) = (layers[0], layers[1]);
+
+    // Add a second persistent net NET_B on pin 2 of resistors 2 & 3.
+    let syms: Vec<String> = s.project().unwrap().symbols.iter().map(|sym| sym.id()).collect();
+    run(&mut s, CONNECT_PINS, json!({"from": {"symbol": syms[2], "terminal": "2"}, "to": {"symbol": syms[3], "terminal": "2"}}));
+    let pin_b = crate::Terminal::parse(&json!({"symbol": syms[2], "terminal": "2"})).unwrap();
+    let at_b = s.project().unwrap().terminal_position(pin_b).unwrap();
+    run(&mut s, crate::net_labels::ADD, json!({"name": "NET_B", "style": "local", "x_nm": at_b.x_nm, "y_nm": at_b.y_nm}));
+    run(&mut s, INITIALIZE_BASELINE, json!({}));
+
+    let info = s.execute(INSPECT, &json!({"include_uncovered_pads": true})).unwrap();
+    let mut net_b = None;
+    let mut pads_b = Vec::new();
+    for pad in info["uncovered_pads"].as_array().unwrap() {
+        let n: Uuid = serde_json::from_value(pad["actual_net"].clone()).unwrap();
+        if n != net_a {
+            net_b = Some(n);
+            let fp = view(&s).footprint(pad["footprint"].as_str().unwrap()).unwrap();
+            let center = fp.pads.iter().find(|p| p.number == pad["pad"].as_str().unwrap()).unwrap().center;
+            pads_b.push((json!({"footprint": pad["footprint"], "pad": pad["pad"]}), center));
+        }
+    }
+    let net_b = net_b.expect("second persistent net");
+
+    let branch_a: Uuid = serde_json::from_value(
+        run(&mut s, CREATE, json!({"name":"BranchA","net":net_a,"pads":[pads_a[0].1,pads_a[1].1],"min_width_nm":500_000,"preferred_width_nm":800_000}))
+            ["id"]
+            .clone(),
+    )
+    .unwrap();
+    let branch_b: Uuid = serde_json::from_value(
+        run(&mut s, CREATE, json!({"name":"BranchB","net":net_b,"pads":[pads_b[0].0,pads_b[1].0],"min_width_nm":500_000,"preferred_width_nm":900_000}))
+            ["id"]
+            .clone(),
+    )
+    .unwrap();
+
+    // Route NET_A on top and NET_B on bottom crossing at `cross` (via on NET_B bridges to bottom).
+    let cross = Point { x_nm: pads_a[0].2.x_nm, y_nm: pads_a[0].2.y_nm + 4_000_000 };
+    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": top, "points": [pads_a[0].2, cross], "width_nm": 800_000}));
+    let b_via_at = Point { x_nm: pads_b[0].1.x_nm, y_nm: pads_b[0].1.y_nm + 4_000_000 };
+    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": top, "points": [pads_b[0].1, b_via_at], "width_nm": 900_000}));
+    run(&mut s, ADD_VIA, json!({"board": board, "at": b_via_at, "via_diameter_nm": 900_000, "via_drill_nm": 400_000}));
+    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": bottom, "points": [b_via_at, cross], "width_nm": 900_000}));
+
+    // Omitting `layer` sees both top (NET_A) and bottom (NET_B) -> conflict, NetDefault.
+    let all_layers = s.execute(ROUTE_RULES, &json!({"board": board, "at": cross})).unwrap();
+    assert_eq!(all_layers["route_rules"]["selected_source"]["kind"], "net_default");
+    assert!(all_layers["route_rules"].get("net").is_none());
+    assert!(all_layers["route_rules"]["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "conflicting_nets"));
+
+    // Pinning `layer` selects each layer's unambiguous branch cleanly.
+    let only_top = s.execute(ROUTE_RULES, &json!({"board": board, "at": cross, "layer": top})).unwrap();
+    assert_eq!(only_top["route_rules"]["selected_source"]["branch_id"], json!(branch_a));
+    let only_bottom = s.execute(ROUTE_RULES, &json!({"board": board, "at": cross, "layer": bottom})).unwrap();
+    assert_eq!(only_bottom["route_rules"]["selected_source"]["branch_id"], json!(branch_b));
+
+    // Short NET_A pad directly to NET_B pad on top: querying at pads_a[0].2 must NOT bypass
+    // the island conflict check by hitting the pad first.
+    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": top, "points": [pads_a[0].2, pads_b[0].1], "width_nm": 800_000}));
+    let shorted_pad = s.execute(ROUTE_RULES, &json!({"board": board, "at": pads_a[0].2, "layer": top})).unwrap();
+    assert_eq!(shorted_pad["route_rules"]["selected_source"]["kind"], "net_default");
+    assert!(shorted_pad["route_rules"].get("net").is_none());
+    assert!(shorted_pad["route_rules"]["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "conflicting_nets"));
+}
+
+#[test]
+fn f9_exact_decimal_ipc2221_boundaries_never_round_below_requirement() {
+    // 2540 nm = 0.1 mil thickness, 254_000 nm = 10 mil width -> exact 1.0 sq mil area.
+    // At rise = 1 K, outer capacity is exactly 0.048 A and inner capacity is exactly 0.024 A.
+    assert_eq!(power::ipc2221_min_width_nm_exact("0.048", 2_540, "1", CopperClass::Outer), Some(254_000));
+    assert_eq!(power::ipc2221_min_width_nm_exact("0.048000000000000001", 2_540, "1", CopperClass::Outer), Some(254_001));
+    assert_eq!(power::ipc2221_min_width_nm_exact("0.024", 2_540, "1", CopperClass::Inner), Some(254_000));
+    assert_eq!(power::ipc2221_min_width_nm_exact("0.024000000000000001", 2_540, "1", CopperClass::Inner), Some(254_001));
+
+    // End-to-end through stored NetBranch resolution (0.048000000000000001 A rounds to same f64 as 0.048).
+    let (mut s, net, pads) = four_pad_net_fixture(2);
+    configure_copper_strata(&mut s, |_, stratum| {
+        stratum["thickness_nm"] = json!(2_540);
+        stratum["thickness_basis"] = json!("nominal");
+    });
+    let id: Uuid = serde_json::from_value(
+        run(
+            &mut s,
+            CREATE,
+            json!({
+                "name": "ExactBoundary",
+                "net": net,
+                "pads": [pads[0].1, pads[1].1],
+                "current_a": "0.048000000000000001",
+                "temp_rise_k": "1"
+            }),
+        )["id"]
+            .clone(),
+    )
+    .unwrap();
+    let res = resolve_branch(view(&s), id, None).unwrap();
+    assert_eq!(res.layers[0].derivation.as_ref().unwrap().derived_min_width_nm, Some(254_001));
+    assert_eq!(res.layers[0].min_width_nm, 254_001);
+
+    // Exact conservative parallel via count: at 300 um drill and 10 K, exact pessimistic 20 um
+    // barrel capacity is 1.60009764902739832594... A. Both strings below parse to the same f64,
+    // yet exact verification keeps <= capacity at 1 via and pushes > capacity up to 2 vias.
+    let (c_below, _) = power::ipc2221_min_via_count_exact("1.600097649027398325", 300_000, "10").unwrap();
+    let (c_above, _) = power::ipc2221_min_via_count_exact("1.600097649027398326", 300_000, "10").unwrap();
+    assert_eq!(c_below, 1);
+    assert_eq!(c_above, 2);
+}
+
+#[test]
+fn f10_copper_selector_refuses_boards_with_teardrops() {
+    use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record, UNSUPPORTED, ViaTeardrop};
+
+    let (mut s, net, pads) = four_pad_net_fixture(2);
+    let board = view(&s).target.board;
+    let layer = copper_layer_ids(&s)[0];
+
+    let p0 = pads[0].2;
+    let via_at = Point { x_nm: p0.x_nm + 3_000_000, y_nm: p0.y_nm };
+    run(&mut s, ADD_VIA, json!({"board": board, "at": via_at, "via_diameter_nm": 800_000, "via_drill_nm": 400_000}));
+    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": layer, "points": [p0, via_at], "width_nm": 250_000}));
+    let via_id = view(&s).vias()[0].id;
+    let track_id = view(&s).tracks()[0].id;
+
+    let td = ViaTeardrop {
+        via: via_id,
+        track: track_id,
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 100, max_width_nm: None },
+    };
+    let record = Record::from(td);
+    run(&mut s, EDIT_TEARDROPS, json!({"board": board, "edits": {"add": [record], "remove": []}}));
+    assert_eq!(view(&s).teardrops().len(), 1);
+
+    let expected = crate::CommandError::Unavailable(UNSUPPORTED.into());
+    assert_eq!(branches_for_copper(view(&s), track_id, Some(layer)), Err(expected.clone()));
+    assert_eq!(s.execute(ROUTE_RULES, &json!({"board": board, "copper": track_id, "layer": layer})), Err(expected.clone()));
+    assert_eq!(s.execute(ROUTE_RULES, &json!({"board": board, "at": via_at, "layer": layer})), Err(expected));
+
+    // Removing the teardrop restores copper queries cleanly (with or without branches).
+    run(&mut s, EDIT_TEARDROPS, json!({"board": board, "edits": {"add": [], "remove": [record]}}));
+    run(&mut s, CREATE, json!({"name": "PostTeardrop", "net": net, "pads": [pads[0].1, pads[1].1], "min_width_nm": 200_000}));
+    let ok = s.execute(ROUTE_RULES, &json!({"board": board, "copper": track_id, "layer": layer})).unwrap();
+    assert_eq!(ok["route_rules"]["selected_source"]["kind"], "branch");
+}

@@ -800,6 +800,45 @@ impl<'a> BoardView<'a> {
         self.resolve_footprints(self.project.board.footprints().iter().filter(meets), ProjectionArtwork::All)
     }
 
+    /// Conservative union bounding box of a single placement's pad copper and pad-owned
+    /// copper artwork in board nanometres, or `None` if the placement has no copper pads.
+    pub(super) fn placement_copper_bounds(self, footprint: &super::Footprint) -> Option<[f64; 4]> {
+        let mut union: Option<[f64; 4]> = None;
+        let mut include = |b: [f64; 4]| {
+            union = Some(match union {
+                Some(u) => [u[0].min(b[0]), u[1].min(b[1]), u[2].max(b[2]), u[3].max(b[3])],
+                None => b,
+            });
+        };
+        let definition = self.project.board.definition_for(footprint);
+        use super::user_artwork::{Artwork, CopperOwner, LayerRef, copper_outline};
+        if let Some(definition) = definition {
+            for artwork in &definition.layer_artwork {
+                let Artwork::Shape { layer: LayerRef::Copper { owner: CopperOwner::Pad { .. }, .. }, shape } = artwork else { continue };
+                if let Some(points) = copper_outline(shape) {
+                    let points: std::sync::Arc<[_]> = points.into_iter().map(|p| footprint.point(p)).collect();
+                    include(super::geometry::Contour::polygon(points, 0).bounds());
+                }
+            }
+        }
+        for (_, _, physical) in footprint.projected_pads(definition) {
+            let Some(pad) = physical else { continue };
+            let default = pad.land().place_on(pad.center, footprint);
+            include(default.contour().bounds());
+            if pad.pad_stack.is_some() || pad.opposite_copper.is_some() {
+                let layers = CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom);
+                if let Some(stack) = resolve_pad_stack_with_artwork(footprint, pad, &layers, ProjectionArtwork::PadCopper) {
+                    for (_, land) in stack.copper {
+                        if let Some(land) = land {
+                            include(land.contour().bounds());
+                        }
+                    }
+                }
+            }
+        }
+        union
+    }
+
     /// Find a canonical placement without resolving geometry or accepted-net membership.
     pub(crate) fn placement(self, id: &str) -> Option<&'a super::Footprint> {
         let ordinal = crate::schematic::wiring::parse_id(id, "footprint-")?;

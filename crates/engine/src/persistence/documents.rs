@@ -2126,6 +2126,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         via_contacts: Arc::default(),
+        branch_index: Arc::default(),
         upgraded_from: None,
         layout: None,
         circuit_use: None,

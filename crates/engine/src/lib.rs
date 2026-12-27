@@ -8934,6 +8934,8 @@ pub struct Project {
     board_fill: Arc<std::sync::Mutex<board::fill::Cache>>,
     /// One retained physical via-contact report, keyed by the fill observation it came from.
     via_contacts: Arc<std::sync::Mutex<Option<board::via_nets::ViaContactCache>>>,
+    /// Snapshot-scoped spatial, membership and lineage index for Net Branch queries.
+    branch_index: Arc<std::sync::Mutex<Option<Arc<board::net_branches::resolve::BranchSnapshotIndex>>>>,
     /// The older format this snapshot was migrated from when it was opened, if any.
     upgraded_from: Option<u32>,
     /// Versioned project storage metadata; absent for untouched flat-board files.
@@ -11932,6 +11934,7 @@ impl Session {
                     board_graphics: Arc::default(),
                     board_fill: Arc::default(),
                     via_contacts: Arc::default(),
+                    branch_index: Arc::default(),
                     upgraded_from: None,
                     layout: Some(persistence::layout::Layout::default()),
                     circuit_use: Some(fresh_id()?),

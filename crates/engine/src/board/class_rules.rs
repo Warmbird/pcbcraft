@@ -387,6 +387,17 @@ fn applied_for_persistent_net(view: BoardView<'_>, net: Uuid) -> Result<Option<A
     }))
 }
 
+/// Resolve the ordinary net-class `Applied` policy for one copper object UUID independently
+/// of branch storage, preserving full class limits on the no-branch fast path and uniting
+/// classes on conflicting islands consistently with `route_rules_at`.
+fn applied_for_copper(view: BoardView<'_>, baseline: &rules::Effective, copper: Uuid, layer: Option<Uuid>) -> Result<Option<Applied>, CommandError> {
+    let Some(rules) = NetRules::new(view, baseline.clone())? else {
+        return Ok(None);
+    };
+    let members = super::net_branches::resolve::copper_component_memberships(view, copper, layer)?;
+    rules.resolve(view.project(), &members)
+}
+
 impl crate::Session {
     /// Read a scoped, current routing contact without changing revision, history or saved bytes.
     /// Query results remain available when MCP suppresses ordinary project inspection.
@@ -426,7 +437,7 @@ impl crate::Session {
             let applied = view.route_rules_at(at, layer)?;
             let query = if project.board.net_branches.is_empty() {
                 BranchQueryResult {
-                    net: applied.as_ref().and_then(|a| a.nets.first().map(|n| n.net)),
+                    net: applied.as_ref().and_then(|a| (a.nets.len() == 1).then(|| a.nets[0].net)),
                     selected_source: SelectedSource::NetDefault,
                     selected: None,
                     candidates: Vec::new(),
@@ -449,11 +460,11 @@ impl crate::Session {
         } else if has_copper {
             let copper: Uuid = serde_json::from_value(params["copper"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
             payload.insert("copper".into(), serde_json::json!(copper));
-            let query = branches_for_copper(view, copper, layer)?;
-            let applied = match query.net {
-                Some(net_id) => applied_for_persistent_net(view, net_id)?,
-                None => None,
-            };
+            let mut query = branches_for_copper(view, copper, layer)?;
+            let applied = applied_for_copper(view, &baseline, copper, layer)?;
+            if query.fast_path && query.net.is_none() {
+                query.net = applied.as_ref().and_then(|a| (a.nets.len() == 1).then(|| a.nets[0].net));
+            }
             (applied, query)
         } else {
             let branch: Uuid = serde_json::from_value(params["branch"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;

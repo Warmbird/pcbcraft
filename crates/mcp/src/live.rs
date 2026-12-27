@@ -89,6 +89,9 @@ fn report_reply_limit_guidance(id: &str) -> Option<&'static str> {
         pcbcraft_engine::board::net_branches::INSPECT => Some(
             "The net branch inspection exceeds the 16 MiB live reply limit. Narrow the query with `net`, omit `include_uncovered_pads`, or run `net_branches.inspect` in a headless session.",
         ),
+        pcbcraft_engine::board::class_rules::ROUTE_RULES => Some(
+            "The route rules reply exceeds the 16 MiB live reply limit. Narrow the query with `layer` or `branch`, or run `pcb.route_rules` in a headless session.",
+        ),
         _ => None,
     }
 }

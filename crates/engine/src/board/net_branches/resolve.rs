@@ -7,7 +7,7 @@
 
 use super::{
     NetBranch, PadRef,
-    membership::{Membership, local_ids, split_counts},
+    membership::{local_ids, split_counts},
 };
 use crate::{
     CommandError, Project,
@@ -15,12 +15,14 @@ use crate::{
         Pad,
         arc::geometry::ArcGeometry,
         clearance::index::Tree as BoundsIndex,
-        fill::FillObservation,
+        fill::{Fill, FillObservation, SlotStamp},
         geometry::Contour,
         power::{self, CopperClass, IPC2221_K_INNER, IPC2221_K_OUTER, voltage_drop::VIA_PLATING_RANGE_NM},
         route_length::signal_path::persistent_nets,
+        rules::{Effective as EffectiveBoardRules, Source as BoardRuleSource},
         setup::{LayerPurpose, ThicknessBasis},
         track,
+        via_nets::Memberships,
         view::BoardView,
     },
     design_rules::{Level, Mode, Rule},
@@ -29,10 +31,258 @@ use crate::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Weak},
+};
 use uuid::Uuid;
 
 const IPC2221_FORMULA: &str = "I = k * temp_rise_k^0.44 * area_mil2^0.725";
+
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static SNAPSHOT_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static COPPER_QUERY_CANDIDATE_SHAPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static COPPER_QUERY_BRANCHES_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reusable snapshot-scoped spatial, membership and lineage index for Net Branch queries.
+/// Keyed by immutable allocation identity so repeated queries on the same snapshot avoid
+/// rebuilding global indexes and touch only spatially overlapping copper and the contacted
+/// net's branches.
+pub(crate) struct BranchSnapshotIndex {
+    board: Weak<crate::Board>,
+    components: Weak<BTreeMap<u64, crate::PartInstance>>,
+    sheets: Weak<Vec<crate::sheets::SchematicSheet>>,
+    net_registry: Weak<crate::nets::Registry>,
+    fill_stamp: Option<SlotStamp>,
+
+    all_copper_layers: Vec<Uuid>,
+    track_bounds: Vec<[f64; 4]>,
+    track_by_layer: BTreeMap<Uuid, (Vec<usize>, BoundsIndex)>,
+    arc_bounds: Vec<[f64; 4]>,
+    arc_by_layer: BTreeMap<Uuid, (Vec<usize>, BoundsIndex)>,
+    via_bounds: Vec<[f64; 4]>,
+    via_index: BoundsIndex,
+    footprint_indices: Vec<usize>,
+    footprint_index: BoundsIndex,
+    zone_by_layer: BTreeMap<Uuid, (Vec<(usize, usize)>, BoundsIndex)>,
+
+    nets: BTreeMap<usize, Uuid>,
+    net_to_membership: BTreeMap<Uuid, usize>,
+    locals: BTreeSet<Uuid>,
+    splits: BTreeMap<Uuid, u32>,
+    accepted_intent: Memberships,
+    branches_by_net: BTreeMap<Uuid, Vec<usize>>,
+}
+
+impl std::fmt::Debug for BranchSnapshotIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BranchSnapshotIndex")
+            .field("tracks", &self.track_bounds.len())
+            .field("arcs", &self.arc_bounds.len())
+            .field("vias", &self.via_bounds.len())
+            .field("footprints", &self.footprint_indices.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl BranchSnapshotIndex {
+    fn matches(&self, project: &Project, fill_stamp: Option<&SlotStamp>) -> bool {
+        self.board.as_ptr() == Arc::as_ptr(&project.board)
+            && self.components.as_ptr() == Arc::as_ptr(&project.components)
+            && self.sheets.as_ptr() == Arc::as_ptr(&project.sheets)
+            && self.net_registry.as_ptr() == Arc::as_ptr(&project.net_registry)
+            && self.fill_stamp.as_ref() == fill_stamp
+    }
+
+    fn build(view: BoardView<'_>, fill_stamp: Option<SlotStamp>, ready_fill: Option<&Fill>) -> Result<Self, CommandError> {
+        #[cfg(test)]
+        SNAPSHOT_INDEX_BUILDS.with(|c| c.set(c.get() + 1));
+
+        let project = view.project();
+        let all_copper_layers: Vec<Uuid> =
+            view.layers().into_iter().filter(|record| record.purpose == LayerPurpose::Copper).map(|record| record.id).collect();
+
+        // Tracks grouped by copper layer.
+        let tracks = view.tracks();
+        let mut track_bounds = Vec::with_capacity(tracks.len());
+        let mut track_groups: BTreeMap<Uuid, (Vec<usize>, Vec<[f64; 4]>)> = BTreeMap::new();
+        for (i, t) in tracks.iter().enumerate() {
+            let half = t.width_nm as f64 / 2.0;
+            let b = [
+                t.start.x_nm.min(t.end.x_nm) as f64 - half,
+                t.start.y_nm.min(t.end.y_nm) as f64 - half,
+                t.start.x_nm.max(t.end.x_nm) as f64 + half,
+                t.start.y_nm.max(t.end.y_nm) as f64 + half,
+            ];
+            track_bounds.push(b);
+            let entry = track_groups.entry(t.layer).or_default();
+            entry.0.push(i);
+            entry.1.push(b);
+        }
+        let track_by_layer = track_groups.into_iter().map(|(l, (ids, b))| (l, (ids, BoundsIndex::new(b)))).collect();
+
+        // Arc tracks grouped by copper layer; contours are built lazily only for touched arcs.
+        let arcs = view.arc_tracks();
+        let mut arc_bounds = Vec::with_capacity(arcs.len());
+        let mut arc_groups: BTreeMap<Uuid, (Vec<usize>, Vec<[f64; 4]>)> = BTreeMap::new();
+        for (i, a) in arcs.iter().enumerate() {
+            let geom = ArcGeometry::from_track(a).map_err(CommandError::Unavailable)?;
+            let b = geom.bounds();
+            arc_bounds.push(b);
+            let entry = arc_groups.entry(a.layer).or_default();
+            entry.0.push(i);
+            entry.1.push(b);
+        }
+        let arc_by_layer = arc_groups.into_iter().map(|(l, (ids, b))| (l, (ids, BoundsIndex::new(b)))).collect();
+
+        // Vias (spanning layers).
+        let vias = view.vias();
+        let mut via_bounds = Vec::with_capacity(vias.len());
+        for v in vias {
+            let half = v.diameter_nm as f64 / 2.0;
+            via_bounds.push([v.at.x_nm as f64 - half, v.at.y_nm as f64 - half, v.at.x_nm as f64 + half, v.at.y_nm as f64 + half]);
+        }
+        let via_index = BoundsIndex::new(via_bounds.clone());
+
+        // Footprints indexed by conservative pad + pad-artwork copper bounding box.
+        let placements = project.board.footprints();
+        let mut footprint_indices = Vec::with_capacity(placements.len());
+        let mut fp_bounds = Vec::with_capacity(placements.len());
+        for (fp_idx, fp) in placements.iter().enumerate() {
+            if let Some(b) = view.placement_copper_bounds(fp) {
+                footprint_indices.push(fp_idx);
+                fp_bounds.push(b);
+            }
+        }
+        let footprint_index = BoundsIndex::new(fp_bounds);
+
+        // Ready zone fill islands grouped by copper layer.
+        let mut zone_groups: BTreeMap<Uuid, (Vec<(usize, usize)>, Vec<[f64; 4]>)> = BTreeMap::new();
+        if let Some(fill) = ready_fill {
+            for (z_idx, zone) in fill.zones.iter().enumerate() {
+                for (i_idx, island) in zone.islands.iter().enumerate() {
+                    if let Some(ib) = island.region.bounds_nm() {
+                        let entry = zone_groups.entry(zone.layer).or_default();
+                        entry.0.push((z_idx, i_idx));
+                        entry.1.push(ib);
+                    }
+                }
+            }
+        }
+        let zone_by_layer = zone_groups.into_iter().map(|(l, (ids, b))| (l, (ids, BoundsIndex::new(b)))).collect();
+
+        // Snapshot-wide membership, split lineage and per-net branch index (computed once).
+        let accepted_intent = project.accepted_net_memberships();
+        let mut nets = persistent_nets(project, &view.net_counterparts());
+        let locals_map = local_ids(project);
+        let locals: BTreeSet<Uuid> = locals_map.values().copied().collect();
+        nets.extend(locals_map);
+        let mut net_to_membership = BTreeMap::new();
+        for (&member, &net_id) in &nets {
+            net_to_membership.entry(net_id).or_insert(member);
+        }
+        let splits = split_counts(project);
+        let mut branches_by_net: BTreeMap<Uuid, Vec<usize>> = BTreeMap::new();
+        for (idx, branch) in project.board.net_branches.iter().enumerate() {
+            branches_by_net.entry(branch.net).or_default().push(idx);
+        }
+
+        Ok(Self {
+            board: Arc::downgrade(&project.board),
+            components: Arc::downgrade(&project.components),
+            sheets: Arc::downgrade(&project.sheets),
+            net_registry: Arc::downgrade(&project.net_registry),
+            fill_stamp,
+            all_copper_layers,
+            track_bounds,
+            track_by_layer,
+            arc_bounds,
+            arc_by_layer,
+            via_bounds,
+            via_index,
+            footprint_indices,
+            footprint_index,
+            zone_by_layer,
+            nets,
+            net_to_membership,
+            locals,
+            splits,
+            accepted_intent,
+            branches_by_net,
+        })
+    }
+
+    fn track_candidates(&self, bounds: [f64; 4], layers: &[Uuid], out: &mut Vec<usize>) {
+        out.clear();
+        for layer in layers {
+            if let Some((ids, tree)) = self.track_by_layer.get(layer) {
+                for pos in tree.candidates(bounds, 0.0) {
+                    out.push(ids[pos]);
+                }
+            }
+        }
+    }
+
+    fn arc_candidates(&self, bounds: [f64; 4], layers: &[Uuid], out: &mut Vec<usize>) {
+        out.clear();
+        for layer in layers {
+            if let Some((ids, tree)) = self.arc_by_layer.get(layer) {
+                for pos in tree.candidates(bounds, 0.0) {
+                    out.push(ids[pos]);
+                }
+            }
+        }
+    }
+
+    fn via_candidates(&self, bounds: [f64; 4]) -> Vec<usize> {
+        self.via_index.candidates(bounds, 0.0)
+    }
+
+    fn footprint_candidates(&self, bounds: [f64; 4]) -> Vec<usize> {
+        self.footprint_index.candidates(bounds, 0.0).into_iter().map(|pos| self.footprint_indices[pos]).collect()
+    }
+
+    fn zone_candidates(&self, bounds: [f64; 4], layers: &[Uuid], out: &mut Vec<(usize, usize)>) {
+        out.clear();
+        for layer in layers {
+            if let Some((ids, tree)) = self.zone_by_layer.get(layer) {
+                for pos in tree.candidates(bounds, 0.0) {
+                    out.push(ids[pos]);
+                }
+            }
+        }
+    }
+}
+
+/// Obtain or build the snapshot-scoped index without ever holding the index lock while
+/// observing zone fill or projecting geometry (avoiding lock ordering issues).
+fn snapshot_index_with_fill(view: BoardView<'_>) -> Result<(Arc<BranchSnapshotIndex>, Option<Arc<Fill>>), CommandError> {
+    let project = view.project();
+    let (fill_stamp, ready_fill) = if view.zones().is_empty() {
+        (None, None)
+    } else {
+        match view.observe_zone_fill().1 {
+            FillObservation::Ready { stamp, fill } => (Some(stamp), Some(fill)),
+            _ => (None, None),
+        }
+    };
+    {
+        let cache = project.branch_index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = cache.as_ref()
+            && existing.matches(project, fill_stamp.as_ref())
+        {
+            return Ok((Arc::clone(existing), ready_fill));
+        }
+    }
+    let built = Arc::new(BranchSnapshotIndex::build(view, fill_stamp, ready_fill.as_deref())?);
+    {
+        let mut cache = project.branch_index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *cache = Some(Arc::clone(&built));
+    }
+    Ok((built, ready_fill))
+}
 
 /// Health status of a stored branch after rechecking live board membership and split lineage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -140,6 +390,19 @@ pub struct LayerWidthResolution {
     pub derivation: Option<LayerWidthDerivation>,
 }
 
+/// Layer-independent track width resolution used when a board has no copper setup.
+/// Preserves explicit width bounds and preferences without fabricating layers or thickness.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WidthResolution {
+    pub min_width_nm: i64,
+    pub preferred_width_nm: Option<i64>,
+    pub max_width_nm: i64,
+    pub min_provenance: DimensionProvenance,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preferred_provenance: Option<DimensionProvenance>,
+    pub max_provenance: DimensionProvenance,
+}
+
 /// Conservative parallel via count derivation using pessimistic 20 um barrel plating.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ViaCountDerivation {
@@ -200,7 +463,12 @@ pub struct BranchResolution {
     /// Net-scoped clearance minimum; branches never override clearances.
     pub clearance_nm: i64,
     pub clearance_level: Level,
+    #[serde(skip)]
+    pub(crate) clearance_provenance: DimensionProvenance,
     pub layers: Vec<LayerWidthResolution>,
+    /// Layer-independent width resolution populated only when the board has no copper setup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_width: Option<WidthResolution>,
     pub via: ViaResolution,
     pub conflicts: Vec<BranchConflict>,
     pub warnings: Vec<BranchWarning>,
@@ -308,7 +576,7 @@ fn matching_design_rules<'a>(project: &'a Project, board: Uuid, net: Uuid, class
     project
         .design_rules()
         .iter()
-        .map(std::sync::Arc::as_ref)
+        .map(Arc::as_ref)
         .filter(|rule| {
             let enabled = match mode {
                 Mode::Live => rule.enabled.live,
@@ -320,6 +588,15 @@ fn matching_design_rules<'a>(project: &'a Project, board: Uuid, net: Uuid, class
                 && rule.scope.net_classes.as_ref().is_none_or(|ids| ids.iter().any(|id| classes.contains(id)))
         })
         .collect()
+}
+
+/// Extract the authored board rule UUID (`Settings.id`) for `property` from `effective_rules().sources`,
+/// matching baseline board provenance without substituting the board UUID.
+fn baseline_rule_id(baseline: &EffectiveBoardRules, property: Property) -> Option<Uuid> {
+    match baseline.sources.get(property.as_str()) {
+        Some(BoardRuleSource::Board { rule }) => Some(*rule),
+        _ => None,
+    }
 }
 
 /// Pick the tightest minimum bound across baseline, net classes, design rules and physical floor.
@@ -574,6 +851,104 @@ fn inherited_preference(
     })
 }
 
+/// Resolve interval feasibility and preferred track width for one layer (or layerless board).
+fn resolve_width_preference(
+    branch: &NetBranch,
+    eff_min: &DimensionProvenance,
+    eff_max: &DimensionProvenance,
+    inherited_width_pref: &InheritedPreference,
+    layer: Option<(Uuid, &str)>,
+    conflicts: &mut Vec<BranchConflict>,
+) -> (Option<i64>, Option<DimensionProvenance>) {
+    let layer_id = layer.map(|(id, _)| id);
+    let suffix = layer.map_or_else(String::new, |(_, name)| format!(" on layer '{name}'"));
+    let interval_ok = eff_min.value_nm <= eff_max.value_nm;
+    if !interval_ok {
+        conflicts.push(BranchConflict {
+            code: "infeasible_width_interval".into(),
+            properties: vec!["min_track_width_nm".into(), "max_track_width_nm".into()],
+            layer: layer_id,
+            message: format!("Effective minimum track width ({} nm) exceeds maximum ({} nm){suffix}.", eff_min.value_nm, eff_max.value_nm),
+        });
+        return (None, None);
+    }
+    if let Some(branch_pref) = branch.preferred_width_nm {
+        if branch_pref < eff_min.value_nm || branch_pref > eff_max.value_nm {
+            conflicts.push(BranchConflict {
+                code: "incompatible_width_preference".into(),
+                properties: vec!["preferred_track_width_nm".into(), "min_track_width_nm".into(), "max_track_width_nm".into()],
+                layer: layer_id,
+                message: format!(
+                    "Branch preferred width ({branch_pref} nm) lies outside effective [{}, {}] nm{suffix}.",
+                    eff_min.value_nm, eff_max.value_nm
+                ),
+            });
+            return (None, None);
+        }
+        return (
+            Some(branch_pref),
+            Some(DimensionProvenance {
+                level: Level::Branch,
+                source: "net_branch".into(),
+                rule_id: Some(branch.id),
+                revision: Some(branch.revision),
+                value_nm: branch_pref,
+            }),
+        );
+    }
+
+    let branch_raises_min = branch.min_width_nm.is_some() || branch.current_a.is_some();
+    match inherited_width_pref {
+        InheritedPreference::Conflict(msg) => {
+            conflicts.push(BranchConflict {
+                code: "conflicting_width_preference".into(),
+                properties: vec!["preferred_track_width_nm".into()],
+                layer: layer_id,
+                message: (*msg).into(),
+            });
+            (None, None)
+        }
+        InheritedPreference::Resolved(inh) => {
+            if branch_raises_min {
+                // With current or minimum width but no preferred width,
+                // choose max(inherited preferred, effective layer minimum), subject to ceiling.
+                if inh.value_nm >= eff_min.value_nm {
+                    if inh.value_nm <= eff_max.value_nm {
+                        (Some(inh.value_nm), Some(inh.clone()))
+                    } else {
+                        conflicts.push(BranchConflict {
+                            code: "incompatible_width_preference".into(),
+                            properties: vec!["preferred_track_width_nm".into(), "max_track_width_nm".into()],
+                            layer: layer_id,
+                            message: format!(
+                                "Inherited preferred width ({} nm) exceeds branch maximum ({} nm){suffix}.",
+                                inh.value_nm, eff_max.value_nm
+                            ),
+                        });
+                        (None, None)
+                    }
+                } else {
+                    // eff_min.value_nm <= eff_max.value_nm is guaranteed here because interval_ok is true.
+                    (Some(eff_min.value_nm), Some(eff_min.clone()))
+                }
+            } else if inh.value_nm < eff_min.value_nm || inh.value_nm > eff_max.value_nm {
+                conflicts.push(BranchConflict {
+                    code: "incompatible_width_preference".into(),
+                    properties: vec!["preferred_track_width_nm".into(), "min_track_width_nm".into(), "max_track_width_nm".into()],
+                    layer: layer_id,
+                    message: format!(
+                        "Inherited preferred width ({} nm) lies outside effective [{}, {}] nm{suffix}.",
+                        inh.value_nm, eff_min.value_nm, eff_max.value_nm
+                    ),
+                });
+                (None, None)
+            } else {
+                (Some(inh.value_nm), Some(inh.clone()))
+            }
+        }
+    }
+}
+
 /// Resolve one branch given pre-checked review reasons and an optional copper layer filter.
 pub(super) fn resolve_branch_with_reasons(
     view: BoardView<'_>,
@@ -609,7 +984,6 @@ fn resolve_branch_inner(
 ) -> BranchResolution {
     let project = view.project();
     let baseline = view.effective_rules();
-    let baseline_rule = project.board.rules.as_ref().map(|_| view.target.board);
     let classes_vec = view.net_class_ids(branch.net);
     let classes_set: BTreeSet<Uuid> = classes_vec.iter().copied().collect();
     let class_res =
@@ -637,13 +1011,26 @@ fn resolve_branch_inner(
     }
 
     // Clearance is ALWAYS net-scoped (never overridden by a branch).
-    let clearance_prov = strictest_min(Property::ClearanceNm, 0, baseline.values.clearance_nm, baseline_rule, &class_res, &dr);
+    let clearance_prov = strictest_min(
+        Property::ClearanceNm,
+        0,
+        baseline.values.clearance_nm,
+        baseline_rule_id(&baseline, Property::ClearanceNm),
+        &class_res,
+        &dr,
+    );
 
     let mut conflicts = Vec::new();
 
     // Base inherited track width limits & preference (before per-layer IPC-2221A derivation).
-    let base_min_width =
-        strictest_min(Property::MinTrackWidthNm, track::MIN_WIDTH_NM, baseline.values.min_track_width_nm, baseline_rule, &class_res, &dr);
+    let base_min_width = strictest_min(
+        Property::MinTrackWidthNm,
+        track::MIN_WIDTH_NM,
+        baseline.values.min_track_width_nm,
+        baseline_rule_id(&baseline, Property::MinTrackWidthNm),
+        &class_res,
+        &dr,
+    );
     let mut base_max_width = DimensionProvenance {
         level: Level::Project,
         source: "fabrication_ceiling".into(),
@@ -662,17 +1049,23 @@ fn resolve_branch_inner(
             value_nm: branch_max,
         };
     }
-    let inherited_width_pref =
-        inherited_preference(Property::PreferredTrackWidthNm, baseline.values.preferred_track_width_nm, baseline_rule, &class_res, &dr);
+    let inherited_width_pref = inherited_preference(
+        Property::PreferredTrackWidthNm,
+        baseline.values.preferred_track_width_nm,
+        baseline_rule_id(&baseline, Property::PreferredTrackWidthNm),
+        &class_res,
+        &dr,
+    );
 
-    let current_a_val = branch.current_a.as_ref().and_then(ExactDecimal::to_positive_f64);
     let temp_rise = resolve_temp_rise(project, branch);
-    let rise_k_val = temp_rise.as_ref().and_then(|(d, _)| d.to_positive_f64());
 
     let layer_facts = collect_layer_facts(view, layer_filter);
     let mut layers = Vec::with_capacity(layer_facts.len());
+    let mut default_width = None;
 
     if layer_facts.is_empty() {
+        // Layerless board (no stackup/setup): retain layer-independent width bounds and
+        // preferences without inventing a copper layer or copper thickness.
         let mut eff_min = base_min_width.clone();
         if let Some(branch_min) = branch.min_width_nm
             && (branch_min > eff_min.value_nm || (branch_min == eff_min.value_nm && Level::Branch >= eff_min.level))
@@ -685,26 +1078,9 @@ fn resolve_branch_inner(
                 value_nm: branch_min,
             };
         }
-        if eff_min.value_nm > base_max_width.value_nm {
-            conflicts.push(BranchConflict {
-                code: "infeasible_width_interval".into(),
-                properties: vec!["min_track_width_nm".into(), "max_track_width_nm".into()],
-                layer: None,
-                message: format!("Effective minimum track width ({} nm) exceeds maximum ({} nm).", eff_min.value_nm, base_max_width.value_nm),
-            });
-        } else if let Some(branch_pref) = branch.preferred_width_nm
-            && (branch_pref < eff_min.value_nm || branch_pref > base_max_width.value_nm)
-        {
-            conflicts.push(BranchConflict {
-                code: "incompatible_width_preference".into(),
-                properties: vec!["preferred_track_width_nm".into(), "min_track_width_nm".into(), "max_track_width_nm".into()],
-                layer: None,
-                message: format!(
-                    "Branch preferred width ({branch_pref} nm) lies outside effective [{}, {}] nm.",
-                    eff_min.value_nm, base_max_width.value_nm
-                ),
-            });
-        }
+        let eff_max = base_max_width.clone();
+        let (preferred_width_nm, preferred_provenance) =
+            resolve_width_preference(branch, &eff_min, &eff_max, &inherited_width_pref, None, &mut conflicts);
         if branch.current_a.is_some() {
             warnings.push(BranchWarning {
                 code: "incomplete_intent".into(),
@@ -715,6 +1091,14 @@ fn resolve_branch_inner(
                 reasons: vec![json!({"missing":"board_setup"})],
             });
         }
+        default_width = Some(WidthResolution {
+            min_width_nm: eff_min.value_nm,
+            preferred_width_nm,
+            max_width_nm: eff_max.value_nm,
+            min_provenance: eff_min,
+            preferred_provenance,
+            max_provenance: eff_max,
+        });
     }
 
     for fact in &layer_facts {
@@ -742,15 +1126,15 @@ fn resolve_branch_inner(
 
         let derivation = branch.current_a.as_ref().map(|current_dec| {
             let mut missing = Vec::new();
-            if rise_k_val.is_none() {
+            if temp_rise.is_none() {
                 missing.push("temp_rise_k");
             }
             if fact.thickness.is_none() {
                 missing.push("copper_thickness_nm");
             }
-            let derived = match (current_a_val, rise_k_val, fact.thickness) {
-                (Some(i_a), Some(dt_k), Some((t_nm, _))) => {
-                    let w = power::ipc2221_min_width_nm(i_a, t_nm, dt_k, fact.class);
+            let derived = match (&temp_rise, fact.thickness) {
+                (Some((rise_dec, _)), Some((t_nm, _))) => {
+                    let w = power::ipc2221_min_width_nm_exact(current_dec.as_str(), t_nm, rise_dec.as_str(), fact.class);
                     if w.is_none() {
                         conflicts.push(BranchConflict {
                             code: "infeasible_derived_width".into(),
@@ -805,98 +1189,8 @@ fn resolve_branch_inner(
         });
 
         let eff_max = base_max_width.clone();
-        let interval_ok = eff_min.value_nm <= eff_max.value_nm;
-        if !interval_ok {
-            conflicts.push(BranchConflict {
-                code: "infeasible_width_interval".into(),
-                properties: vec!["min_track_width_nm".into(), "max_track_width_nm".into()],
-                layer: Some(fact.id),
-                message: format!(
-                    "Effective minimum track width ({} nm) exceeds maximum ({} nm) on layer '{}'.",
-                    eff_min.value_nm, eff_max.value_nm, fact.name
-                ),
-            });
-        }
-
-        let (preferred_width_nm, preferred_provenance) = if !interval_ok {
-            (None, None)
-        } else if let Some(branch_pref) = branch.preferred_width_nm {
-            if branch_pref < eff_min.value_nm || branch_pref > eff_max.value_nm {
-                conflicts.push(BranchConflict {
-                    code: "incompatible_width_preference".into(),
-                    properties: vec!["preferred_track_width_nm".into(), "min_track_width_nm".into(), "max_track_width_nm".into()],
-                    layer: Some(fact.id),
-                    message: format!(
-                        "Branch preferred width ({branch_pref} nm) lies outside effective [{}, {}] nm on layer '{}'.",
-                        eff_min.value_nm, eff_max.value_nm, fact.name
-                    ),
-                });
-                (None, None)
-            } else {
-                (
-                    Some(branch_pref),
-                    Some(DimensionProvenance {
-                        level: Level::Branch,
-                        source: "net_branch".into(),
-                        rule_id: Some(branch.id),
-                        revision: Some(branch.revision),
-                        value_nm: branch_pref,
-                    }),
-                )
-            }
-        } else {
-            // No explicit branch preferred width.
-            let branch_raises_min = branch.min_width_nm.is_some() || branch.current_a.is_some();
-            match &inherited_width_pref {
-                InheritedPreference::Conflict(msg) => {
-                    conflicts.push(BranchConflict {
-                        code: "conflicting_width_preference".into(),
-                        properties: vec!["preferred_track_width_nm".into()],
-                        layer: Some(fact.id),
-                        message: (*msg).into(),
-                    });
-                    (None, None)
-                }
-                InheritedPreference::Resolved(inh) => {
-                    if branch_raises_min {
-                        // With current or minimum width but no preferred width,
-                        // choose max(inherited preferred, effective layer minimum), subject to ceiling.
-                        if inh.value_nm >= eff_min.value_nm {
-                            if inh.value_nm <= eff_max.value_nm {
-                                (Some(inh.value_nm), Some(inh.clone()))
-                            } else {
-                                conflicts.push(BranchConflict {
-                                    code: "incompatible_width_preference".into(),
-                                    properties: vec!["preferred_track_width_nm".into(), "max_track_width_nm".into()],
-                                    layer: Some(fact.id),
-                                    message: format!(
-                                        "Inherited preferred width ({} nm) exceeds branch maximum ({} nm) on layer '{}'.",
-                                        inh.value_nm, eff_max.value_nm, fact.name
-                                    ),
-                                });
-                                (None, None)
-                            }
-                        } else {
-                            // eff_min.value_nm <= eff_max.value_nm is guaranteed here because interval_ok is true.
-                            (Some(eff_min.value_nm), Some(eff_min.clone()))
-                        }
-                    } else if inh.value_nm < eff_min.value_nm || inh.value_nm > eff_max.value_nm {
-                        conflicts.push(BranchConflict {
-                            code: "incompatible_width_preference".into(),
-                            properties: vec!["preferred_track_width_nm".into(), "min_track_width_nm".into(), "max_track_width_nm".into()],
-                            layer: Some(fact.id),
-                            message: format!(
-                                "Inherited preferred width ({} nm) lies outside effective [{}, {}] nm on layer '{}'.",
-                                inh.value_nm, eff_min.value_nm, eff_max.value_nm, fact.name
-                            ),
-                        });
-                        (None, None)
-                    } else {
-                        (Some(inh.value_nm), Some(inh.clone()))
-                    }
-                }
-            }
-        };
+        let (preferred_width_nm, preferred_provenance) =
+            resolve_width_preference(branch, &eff_min, &eff_max, &inherited_width_pref, Some((fact.id, &fact.name)), &mut conflicts);
 
         layers.push(LayerWidthResolution {
             layer: fact.id,
@@ -913,8 +1207,14 @@ fn resolve_branch_inner(
     }
 
     // Via bounds & preferences.
-    let mut min_via_dia =
-        strictest_min(Property::MinViaDiameterNm, track::MIN_VIA_DRILL_NM + 1, baseline.values.min_via_diameter_nm, baseline_rule, &class_res, &dr);
+    let mut min_via_dia = strictest_min(
+        Property::MinViaDiameterNm,
+        track::MIN_VIA_DRILL_NM + 1,
+        baseline.values.min_via_diameter_nm,
+        baseline_rule_id(&baseline, Property::MinViaDiameterNm),
+        &class_res,
+        &dr,
+    );
     if let Some(d) = branch.min_via_diameter_nm
         && (d > min_via_dia.value_nm || (d == min_via_dia.value_nm && Level::Branch >= min_via_dia.level))
     {
@@ -930,12 +1230,18 @@ fn resolve_branch_inner(
         Property::MaxViaDiameterNm,
         track::MAX_VIA_DIAMETER_NM,
         Some(baseline.values.max_via_diameter_nm),
-        baseline_rule,
+        baseline_rule_id(&baseline, Property::MaxViaDiameterNm),
         &class_res,
         &dr,
     );
-    let mut min_via_drill =
-        strictest_min(Property::MinViaDrillNm, track::MIN_VIA_DRILL_NM, baseline.values.min_via_drill_nm, baseline_rule, &class_res, &dr);
+    let mut min_via_drill = strictest_min(
+        Property::MinViaDrillNm,
+        track::MIN_VIA_DRILL_NM,
+        baseline.values.min_via_drill_nm,
+        baseline_rule_id(&baseline, Property::MinViaDrillNm),
+        &class_res,
+        &dr,
+    );
     if let Some(h) = branch.min_via_drill_nm
         && (h > min_via_drill.value_nm || (h == min_via_drill.value_nm && Level::Branch >= min_via_drill.level))
     {
@@ -951,11 +1257,18 @@ fn resolve_branch_inner(
         Property::MaxViaDrillNm,
         track::MAX_VIA_DIAMETER_NM - 1,
         Some(baseline.values.max_via_drill_nm),
-        baseline_rule,
+        baseline_rule_id(&baseline, Property::MaxViaDrillNm),
         &class_res,
         &dr,
     );
-    let min_annular_ring = strictest_min(Property::MinAnnularRingNm, 0, baseline.values.min_annular_ring_nm, baseline_rule, &class_res, &dr);
+    let min_annular_ring = strictest_min(
+        Property::MinAnnularRingNm,
+        0,
+        baseline.values.min_annular_ring_nm,
+        baseline_rule_id(&baseline, Property::MinAnnularRingNm),
+        &class_res,
+        &dr,
+    );
 
     let ring_gap = (2 * min_annular_ring.value_nm).max(1);
     let via_dia_interval_ok = min_via_dia.value_nm <= max_via_dia.value_nm;
@@ -990,9 +1303,20 @@ fn resolve_branch_inner(
         });
     }
 
-    let inh_via_dia =
-        inherited_preference(Property::PreferredViaDiameterNm, baseline.values.preferred_via_diameter_nm, baseline_rule, &class_res, &dr);
-    let inh_via_drill = inherited_preference(Property::PreferredViaDrillNm, baseline.values.preferred_via_drill_nm, baseline_rule, &class_res, &dr);
+    let inh_via_dia = inherited_preference(
+        Property::PreferredViaDiameterNm,
+        baseline.values.preferred_via_diameter_nm,
+        baseline_rule_id(&baseline, Property::PreferredViaDiameterNm),
+        &class_res,
+        &dr,
+    );
+    let inh_via_drill = inherited_preference(
+        Property::PreferredViaDrillNm,
+        baseline.values.preferred_via_drill_nm,
+        baseline_rule_id(&baseline, Property::PreferredViaDrillNm),
+        &class_res,
+        &dr,
+    );
 
     let (mut pref_via_dia, mut pref_via_dia_prov) = if !via_dia_interval_ok {
         (None, None)
@@ -1133,7 +1457,7 @@ fn resolve_branch_inner(
     let mut derived_via_count: Option<u32> = None;
     let count_derivation = branch.current_a.as_ref().map(|current_dec| {
         let mut missing = Vec::new();
-        if rise_k_val.is_none() {
+        if temp_rise.is_none() {
             missing.push("temp_rise_k");
         }
         if effective_drill_for_count.is_none() {
@@ -1151,8 +1475,8 @@ fn resolve_branch_inner(
             });
         }
         let mut pessimistic_capacity_a = None;
-        if let (Some(i_a), Some(dt_k), Some(drill_nm)) = (current_a_val, rise_k_val, effective_drill_for_count) {
-            if let Some((count, cap_a)) = power::ipc2221_min_via_count(i_a, drill_nm, dt_k) {
+        if let (Some((rise_dec, _)), Some(drill_nm)) = (&temp_rise, effective_drill_for_count) {
+            if let Some((count, cap_a)) = power::ipc2221_min_via_count_exact(current_dec.as_str(), drill_nm, rise_dec.as_str()) {
                 derived_via_count = Some(count);
                 pessimistic_capacity_a = Some(cap_a);
             } else {
@@ -1231,7 +1555,9 @@ fn resolve_branch_inner(
         review_reasons,
         clearance_nm: clearance_prov.value_nm,
         clearance_level: clearance_prov.level,
+        clearance_provenance: clearance_prov,
         layers,
+        default_width,
         via,
         conflicts,
         warnings,
@@ -1239,9 +1565,12 @@ fn resolve_branch_inner(
     }
 }
 
-/// Recheck net liveness, split watermark and member pads for one branch using targeted
-/// footprint lookups rather than scanning the entire board.
+/// Recheck net liveness, split watermark and member pads for one branch using the reusable
+/// snapshot index and targeted footprint lookups rather than scanning the entire board.
 fn check_branch_review_reasons(view: BoardView<'_>, branch: &NetBranch) -> Vec<Value> {
+    if let Ok((snapshot, _)) = snapshot_index_with_fill(view) {
+        return check_branch_review_reasons_with_maps(view, branch, &snapshot.nets, &snapshot.locals, &snapshot.splits);
+    }
     let project = view.project();
     let mut nets = persistent_nets(project, &view.net_counterparts());
     let locals_map = local_ids(project);
@@ -1308,16 +1637,23 @@ fn validate_layer(view: BoardView<'_>, layer: Option<Uuid>) -> Result<(), Comman
 }
 
 /// Representative (preferred, min) widths for candidate sorting.
-/// Uses the requested layer when present, otherwise the most demanding copper layer.
+/// Uses the requested layer when present, otherwise the most demanding copper layer,
+/// or the layer-independent `default_width` when the board has no copper setup.
 fn candidate_sort_widths(resolution: &BranchResolution, layer: Option<Uuid>) -> (Option<i64>, i64) {
     if let Some(layer_id) = layer
         && let Some(row) = resolution.layers.iter().find(|r| r.layer == layer_id)
     {
         return (row.preferred_width_nm, row.min_width_nm);
     }
-    let min_w = resolution.layers.iter().map(|r| r.min_width_nm).max().unwrap_or(track::MIN_WIDTH_NM);
-    let pref_w = resolution.layers.iter().filter_map(|r| r.preferred_width_nm).max();
-    (pref_w, min_w)
+    if !resolution.layers.is_empty() {
+        let min_w = resolution.layers.iter().map(|r| r.min_width_nm).max().unwrap_or(track::MIN_WIDTH_NM);
+        let pref_w = resolution.layers.iter().filter_map(|r| r.preferred_width_nm).max();
+        return (pref_w, min_w);
+    }
+    if let Some(width) = &resolution.default_width {
+        return (width.preferred_width_nm, width.min_width_nm);
+    }
+    (None, track::MIN_WIDTH_NM)
 }
 
 /// Shared-pad candidate ordering:
@@ -1341,34 +1677,52 @@ fn empty_fast_path() -> BranchQueryResult {
     }
 }
 
-/// Look up the persistent net currently assigned to one pad without scanning the full board.
-fn pad_persistent_net(view: BoardView<'_>, pad: PadRef) -> Result<Option<Uuid>, CommandError> {
+/// Pick the first feasible candidate in already-sorted order; fall back to Net Default if none qualify.
+fn select_first_feasible(candidates: &[BranchCandidate]) -> (SelectedSource, Option<BranchResolution>) {
+    match candidates.iter().find(|c| c.resolution.feasible) {
+        Some(top) => {
+            (SelectedSource::Branch { branch_id: top.branch_id, revision: top.revision, name: top.name.clone() }, Some(top.resolution.clone()))
+        }
+        None => (SelectedSource::NetDefault, None),
+    }
+}
+
+/// Look up the board membership currently assigned to one pad without scanning the full board.
+fn pad_membership(view: BoardView<'_>, pad: PadRef) -> Result<Option<usize>, CommandError> {
     let fp_id = format!("footprint-{}", pad.footprint_id());
     let fp = view.footprint(&fp_id).ok_or_else(|| CommandError::NotFound(format!("Unknown footprint {fp_id}.")))?;
     let pad_num = pad_number_str(pad);
     let item =
         fp.pads.into_iter().find(|p| p.number == pad_num).ok_or_else(|| CommandError::NotFound(format!("Unknown pad {pad_num} on {fp_id}.")))?;
-    let Some(membership) = item.net_membership else {
-        return Ok(None);
-    };
-    let project = view.project();
-    let mut nets = persistent_nets(project, &view.net_counterparts());
-    nets.extend(local_ids(project));
-    Ok(nets.get(&membership).copied())
+    Ok(item.net_membership)
+}
+
+/// Look up the persistent net currently assigned to one pad without scanning the full board.
+fn pad_persistent_net_with(view: BoardView<'_>, pad: PadRef, nets: &BTreeMap<usize, Uuid>) -> Result<Option<Uuid>, CommandError> {
+    Ok(pad_membership(view, pad)?.and_then(|m| nets.get(&m).copied()))
 }
 
 /// Resolve active Net Branch candidates containing `pad`, ordered by descending effective
 /// preferred width, descending minimum width, ascending name then UUID.
-/// Excludes `needs_review` branches from automatic choices with warnings and reasons.
+/// Excludes `needs_review` branches from automatic choices with warnings and reasons,
+/// and never automatically recommends an infeasible branch.
 pub fn branches_for_pad(view: BoardView<'_>, pad: PadRef, layer: Option<Uuid>) -> Result<BranchQueryResult, CommandError> {
     validate_layer(view, layer)?;
-    let net = pad_persistent_net(view, pad)?;
     if view.project().board.net_branches.is_empty() {
+        let membership = pad_membership(view, pad)?;
+        let net = membership.and_then(|m| {
+            let project = view.project();
+            let mut nets = persistent_nets(project, &view.net_counterparts());
+            nets.extend(local_ids(project));
+            nets.get(&m).copied()
+        });
         let mut fast = empty_fast_path();
         fast.net = net;
         return Ok(fast);
     }
-    let Some(net_id) = net else {
+
+    let (snapshot, _) = snapshot_index_with_fill(view)?;
+    let Some(net_id) = pad_persistent_net_with(view, pad, &snapshot.nets)? else {
         return Ok(BranchQueryResult {
             net: None,
             selected_source: SelectedSource::NetDefault,
@@ -1380,49 +1734,44 @@ pub fn branches_for_pad(view: BoardView<'_>, pad: PadRef, layer: Option<Uuid>) -
     };
 
     let project = view.project();
-    let mut nets = persistent_nets(project, &view.net_counterparts());
-    let locals_map = local_ids(project);
-    let locals: BTreeSet<Uuid> = locals_map.values().copied().collect();
-    nets.extend(locals_map);
-    let splits = split_counts(project);
-
     let mut candidates = Vec::new();
     let mut warnings = Vec::new();
 
-    for branch in project.board.net_branches.iter().filter(|b| b.net == net_id && b.pads.binary_search(&pad).is_ok()) {
-        let reasons = check_branch_review_reasons_with_maps(view, branch, &nets, &locals, &splits);
-        if !reasons.is_empty() {
-            warnings.push(BranchWarning {
-                code: "needs_review".into(),
-                branch_id: Some(branch.id),
-                branch_name: Some(branch.name.clone()),
-                layer: None,
-                message: format!("Excluded net branch '{}' from automatic selection because it needs review.", branch.name),
-                reasons,
+    if let Some(indices) = snapshot.branches_by_net.get(&net_id) {
+        for &b_idx in indices {
+            let branch = &project.board.net_branches[b_idx];
+            if branch.pads.binary_search(&pad).is_err() {
+                continue;
+            }
+            let reasons = check_branch_review_reasons_with_maps(view, branch, &snapshot.nets, &snapshot.locals, &snapshot.splits);
+            if !reasons.is_empty() {
+                warnings.push(BranchWarning {
+                    code: "needs_review".into(),
+                    branch_id: Some(branch.id),
+                    branch_name: Some(branch.name.clone()),
+                    layer: None,
+                    message: format!("Excluded net branch '{}' from automatic selection because it needs review.", branch.name),
+                    reasons,
+                });
+                continue;
+            }
+            let resolution = resolve_branch_inner(view, branch, Vec::new(), layer, Mode::Live);
+            let (eff_pref, eff_min) = candidate_sort_widths(&resolution, layer);
+            candidates.push(BranchCandidate {
+                branch_id: branch.id,
+                revision: branch.revision,
+                name: branch.name.clone(),
+                net: branch.net,
+                status: CandidateStatus::PadCandidate,
+                effective_preferred_width_nm: eff_pref,
+                effective_min_width_nm: eff_min,
+                resolution,
             });
-            continue;
         }
-        let resolution = resolve_branch_inner(view, branch, Vec::new(), layer, Mode::Live);
-        let (eff_pref, eff_min) = candidate_sort_widths(&resolution, layer);
-        candidates.push(BranchCandidate {
-            branch_id: branch.id,
-            revision: branch.revision,
-            name: branch.name.clone(),
-            net: branch.net,
-            status: CandidateStatus::PadCandidate,
-            effective_preferred_width_nm: eff_pref,
-            effective_min_width_nm: eff_min,
-            resolution,
-        });
     }
 
     candidates.sort_by(compare_candidates);
-    let (selected_source, selected) = match candidates.first() {
-        Some(top) => {
-            (SelectedSource::Branch { branch_id: top.branch_id, revision: top.revision, name: top.name.clone() }, Some(top.resolution.clone()))
-        }
-        None => (SelectedSource::NetDefault, None),
-    };
+    let (selected_source, selected) = select_first_feasible(&candidates);
     if let Some(sel) = &selected {
         warnings.extend(sel.warnings.iter().cloned());
     }
@@ -1434,13 +1783,22 @@ pub fn branches_for_pad(view: BoardView<'_>, pad: PadRef, layer: Option<Uuid>) -
 /// ordered by descending effective preferred width, descending minimum, ascending name then UUID.
 pub fn branches_for_pad_pair(view: BoardView<'_>, pad_a: PadRef, pad_b: PadRef, layer: Option<Uuid>) -> Result<BranchQueryResult, CommandError> {
     validate_layer(view, layer)?;
-    let net_a = pad_persistent_net(view, pad_a)?;
-    let net_b = pad_persistent_net(view, pad_b)?;
     if view.project().board.net_branches.is_empty() {
+        let mem_a = pad_membership(view, pad_a)?;
+        let mem_b = pad_membership(view, pad_b)?;
         let mut fast = empty_fast_path();
-        fast.net = if net_a == net_b { net_a } else { None };
+        if mem_a.is_some() && mem_a == mem_b {
+            let project = view.project();
+            let mut nets = persistent_nets(project, &view.net_counterparts());
+            nets.extend(local_ids(project));
+            fast.net = mem_a.and_then(|m| nets.get(&m).copied());
+        }
         return Ok(fast);
     }
+
+    let (snapshot, _) = snapshot_index_with_fill(view)?;
+    let net_a = pad_persistent_net_with(view, pad_a, &snapshot.nets)?;
+    let net_b = pad_persistent_net_with(view, pad_b, &snapshot.nets)?;
     let (Some(net_id), Some(other_id)) = (net_a, net_b) else {
         return Ok(BranchQueryResult {
             net: None,
@@ -1463,51 +1821,44 @@ pub fn branches_for_pad_pair(view: BoardView<'_>, pad_a: PadRef, pad_b: PadRef, 
     }
 
     let project = view.project();
-    let mut nets = persistent_nets(project, &view.net_counterparts());
-    let locals_map = local_ids(project);
-    let locals: BTreeSet<Uuid> = locals_map.values().copied().collect();
-    nets.extend(locals_map);
-    let splits = split_counts(project);
-
     let mut candidates = Vec::new();
     let mut warnings = Vec::new();
 
-    for branch in
-        project.board.net_branches.iter().filter(|b| b.net == net_id && b.pads.binary_search(&pad_a).is_ok() && b.pads.binary_search(&pad_b).is_ok())
-    {
-        let reasons = check_branch_review_reasons_with_maps(view, branch, &nets, &locals, &splits);
-        if !reasons.is_empty() {
-            warnings.push(BranchWarning {
-                code: "needs_review".into(),
-                branch_id: Some(branch.id),
-                branch_name: Some(branch.name.clone()),
-                layer: None,
-                message: format!("Excluded net branch '{}' from automatic selection because it needs review.", branch.name),
-                reasons,
+    if let Some(indices) = snapshot.branches_by_net.get(&net_id) {
+        for &b_idx in indices {
+            let branch = &project.board.net_branches[b_idx];
+            if branch.pads.binary_search(&pad_a).is_err() || branch.pads.binary_search(&pad_b).is_err() {
+                continue;
+            }
+            let reasons = check_branch_review_reasons_with_maps(view, branch, &snapshot.nets, &snapshot.locals, &snapshot.splits);
+            if !reasons.is_empty() {
+                warnings.push(BranchWarning {
+                    code: "needs_review".into(),
+                    branch_id: Some(branch.id),
+                    branch_name: Some(branch.name.clone()),
+                    layer: None,
+                    message: format!("Excluded net branch '{}' from automatic selection because it needs review.", branch.name),
+                    reasons,
+                });
+                continue;
+            }
+            let resolution = resolve_branch_inner(view, branch, Vec::new(), layer, Mode::Live);
+            let (eff_pref, eff_min) = candidate_sort_widths(&resolution, layer);
+            candidates.push(BranchCandidate {
+                branch_id: branch.id,
+                revision: branch.revision,
+                name: branch.name.clone(),
+                net: branch.net,
+                status: CandidateStatus::PadCandidate,
+                effective_preferred_width_nm: eff_pref,
+                effective_min_width_nm: eff_min,
+                resolution,
             });
-            continue;
         }
-        let resolution = resolve_branch_inner(view, branch, Vec::new(), layer, Mode::Live);
-        let (eff_pref, eff_min) = candidate_sort_widths(&resolution, layer);
-        candidates.push(BranchCandidate {
-            branch_id: branch.id,
-            revision: branch.revision,
-            name: branch.name.clone(),
-            net: branch.net,
-            status: CandidateStatus::PadCandidate,
-            effective_preferred_width_nm: eff_pref,
-            effective_min_width_nm: eff_min,
-            resolution,
-        });
     }
 
     candidates.sort_by(compare_candidates);
-    let (selected_source, selected) = match candidates.first() {
-        Some(top) => {
-            (SelectedSource::Branch { branch_id: top.branch_id, revision: top.revision, name: top.name.clone() }, Some(top.resolution.clone()))
-        }
-        None => (SelectedSource::NetDefault, None),
-    };
+    let (selected_source, selected) = select_first_feasible(&candidates);
     if let Some(sel) = &selected {
         warnings.extend(sel.warnings.iter().cloned());
     }
@@ -1516,6 +1867,7 @@ pub fn branches_for_pad_pair(view: BoardView<'_>, pad_a: PadRef, pad_b: PadRef, 
 }
 
 /// Seed copper identity for `branches_for_copper`.
+#[derive(Clone, Copy)]
 enum CopperSeed {
     Track { index: usize, layer: Uuid, width_nm: i64 },
     Arc { index: usize, layer: Uuid, width_nm: i64 },
@@ -1527,15 +1879,23 @@ enum BfsNode {
     Track(usize),
     Arc(usize),
     Via(usize),
-    Pad(PadRef),
+    Pad(usize, usize),
     ZoneIsland(usize, usize),
 }
 
-struct CopperItem {
-    layers: Vec<Uuid>,
-    contour: Contour,
-    bounds: [f64; 4],
-    via_net: Option<Uuid>,
+type PadLandEntry = (Uuid, Contour, [f64; 4]);
+
+struct CachedPad {
+    pad_ref: PadRef,
+    lands: Vec<PadLandEntry>,
+    membership: Option<usize>,
+}
+
+struct ComponentTrace {
+    pads: BTreeSet<PadRef>,
+    memberships: BTreeSet<usize>,
+    unresolved_zone_nets: BTreeSet<Uuid>,
+    unresolved_via_intent: bool,
 }
 
 fn shares_layer(a: &[Uuid], b: &[Uuid]) -> bool {
@@ -1574,130 +1934,142 @@ fn find_copper_seed(view: BoardView<'_>, copper_id: Uuid, layer: Option<Uuid>) -
     Err(CommandError::NotFound("Unknown copper object.".into()))
 }
 
-type PadLandEntry = (Uuid, Contour, [f64; 4]);
-type PadCopperCache = BTreeMap<PadRef, (Vec<PadLandEntry>, Option<Uuid>)>;
-
-/// Bounded local BFS starting from `copper_id`, touching only copper spatially overlapping
-/// the expanding connected component. Returns all pads and persistent nets in that component.
-fn collect_connected_component(
+/// Resolve pad copper lands and intrinsic membership for one placement index, cached per query.
+fn resolve_footprint_pads<'a>(
     view: BoardView<'_>,
-    seed: &CopperSeed,
-    nets: &BTreeMap<usize, Uuid>,
-) -> Result<(BTreeSet<PadRef>, BTreeSet<Uuid>), CommandError> {
-    let project = view.project();
-    let all_copper_layers: Vec<Uuid> =
-        view.layers().into_iter().filter(|record| record.purpose == LayerPurpose::Copper).map(|record| record.id).collect();
+    snapshot: &BranchSnapshotIndex,
+    fp_cache: &'a mut BTreeMap<usize, Vec<CachedPad>>,
+    fp_idx: usize,
+) -> &'a [CachedPad] {
+    fp_cache.entry(fp_idx).or_insert_with(|| {
+        let placements = view.project().board.footprints();
+        let Some(fp) = placements.get(fp_idx) else { return Vec::new() };
+        let Some(placed) = view.copper_of(std::iter::once(fp)).next() else { return Vec::new() };
+        let mut pads = Vec::with_capacity(placed.pads.len());
+        for p in placed.pads {
+            let Some(pad) = Pad::parse(&placed.id, &p.number) else { continue };
+            let mut lands = Vec::new();
+            if snapshot.all_copper_layers.is_empty() {
+                if let Some(land) = p.default_copper_land() {
+                    let c = land.contour();
+                    let b = c.bounds();
+                    lands.push((Uuid::nil(), c, b));
+                }
+            } else {
+                for &l in &snapshot.all_copper_layers {
+                    if let Some(land) = p.copper_land_on(l) {
+                        let c = land.contour();
+                        let b = c.bounds();
+                        lands.push((l, c, b));
+                    }
+                }
+            }
+            pads.push(CachedPad { pad_ref: pad.into(), lands, membership: p.net_membership });
+        }
+        pads
+    })
+}
 
+/// Bounded local BFS starting from `seeds`, using the reusable snapshot spatial index so only
+/// spatially overlapping copper is inspected. Preserves intrinsic local track/arc/via, pad and
+/// active via-address memberships (matching `board/via_nets.rs`) before mapping to persistent IDs.
+fn collect_connected_component_from_nodes(
+    view: BoardView<'_>,
+    snapshot: &BranchSnapshotIndex,
+    ready_fill: Option<&Fill>,
+    seeds: &[BfsNode],
+    fp_cache: &mut BTreeMap<usize, Vec<CachedPad>>,
+) -> Result<ComponentTrace, CommandError> {
+    let project = view.project();
+    let local_nets = &project.board.local_nets;
     let tracks = view.tracks();
     let arcs = view.arc_tracks();
     let vias = view.vias();
 
-    // Build bounding boxes only for spatial indexing (lazy contour creation for visited nodes).
-    let mut track_bounds = Vec::with_capacity(tracks.len());
-    for t in tracks {
-        let half = t.width_nm as f64 / 2.0;
-        let min_x = t.start.x_nm.min(t.end.x_nm) as f64 - half;
-        let min_y = t.start.y_nm.min(t.end.y_nm) as f64 - half;
-        let max_x = t.start.x_nm.max(t.end.x_nm) as f64 + half;
-        let max_y = t.start.y_nm.max(t.end.y_nm) as f64 + half;
-        track_bounds.push([min_x, min_y, max_x, max_y]);
-    }
-    let mut arc_contours: Vec<Contour> = Vec::with_capacity(arcs.len());
-    let mut arc_bounds = Vec::with_capacity(arcs.len());
-    for a in arcs {
-        let geom = ArcGeometry::from_track(a).map_err(CommandError::Unavailable)?;
-        arc_bounds.push(geom.bounds());
-        arc_contours.push(Contour::circular(a)?);
-    }
-    let mut via_bounds = Vec::with_capacity(vias.len());
-    for v in vias {
-        let half = v.diameter_nm as f64 / 2.0;
-        via_bounds.push([v.at.x_nm as f64 - half, v.at.y_nm as f64 - half, v.at.x_nm as f64 + half, v.at.y_nm as f64 + half]);
-    }
-
-    let track_index = BoundsIndex::new(track_bounds.clone());
-    let arc_index = BoundsIndex::new(arc_bounds.clone());
-    let via_index = BoundsIndex::new(via_bounds.clone());
-
-    let ready_fill = if view.zones().is_empty() {
-        None
-    } else {
-        match view.observe_zone_fill().1 {
-            FillObservation::Ready { fill, .. } => Some(fill),
-            _ => None,
-        }
-    };
-
-    let build_track = |i: usize| -> CopperItem {
-        let t = &tracks[i];
-        let contour = Contour::capsule(t.start, t.end, t.width_nm as f64 / 2.0);
-        CopperItem { layers: vec![t.layer], contour, bounds: track_bounds[i], via_net: None }
-    };
-    let build_arc = |i: usize| -> CopperItem {
-        let a = &arcs[i];
-        CopperItem { layers: vec![a.layer], contour: arc_contours[i].clone(), bounds: arc_bounds[i], via_net: None }
-    };
-    let build_via = |i: usize| -> CopperItem {
-        let v = &vias[i];
-        let layers = v.span.as_ref().map_or_else(|| all_copper_layers.clone(), |s| s.layers());
-        let contour = Contour::capsule(v.at, v.at, v.diameter_nm as f64 / 2.0);
-        let via_net = v.net_assignment.filter(|a| a.project == project.id && a.scope == project.net_scope()).map(|a| a.net);
-        CopperItem { layers, contour, bounds: via_bounds[i], via_net }
-    };
-
-    // Cached pad copper per encountered PadRef: (layers+contours, persistent net).
-    let mut pad_cache: PadCopperCache = BTreeMap::new();
-    let mut visited_fps: BTreeSet<String> = BTreeSet::new();
-
+    let mut arc_contours: BTreeMap<usize, Contour> = BTreeMap::new();
     let mut visited: BTreeSet<BfsNode> = BTreeSet::new();
     let mut queue: VecDeque<BfsNode> = VecDeque::new();
     let mut component_pads: BTreeSet<PadRef> = BTreeSet::new();
-    let mut component_nets: BTreeSet<Uuid> = BTreeSet::new();
+    let mut component_memberships: BTreeSet<usize> = BTreeSet::new();
+    let mut unresolved_zone_nets: BTreeSet<Uuid> = BTreeSet::new();
+    let mut unresolved_via_intent = false;
 
-    let start_node = match *seed {
-        CopperSeed::Track { index, .. } => BfsNode::Track(index),
-        CopperSeed::Arc { index, .. } => BfsNode::Arc(index),
-        CopperSeed::Via { index } => BfsNode::Via(index),
-    };
-    visited.insert(start_node);
-    queue.push_back(start_node);
+    for &node in seeds {
+        if visited.insert(node) {
+            queue.push_back(node);
+        }
+    }
+
+    let mut cand_tracks = Vec::new();
+    let mut cand_arcs = Vec::new();
+    let mut cand_zones = Vec::new();
 
     while let Some(node) = queue.pop_front() {
         let shapes: Vec<(Vec<Uuid>, Contour, [f64; 4])> = match node {
             BfsNode::Track(i) => {
-                let item = build_track(i);
-                vec![(item.layers, item.contour, item.bounds)]
+                let t = &tracks[i];
+                if let Some(m) = local_nets.copper(t.id) {
+                    component_memberships.insert(m);
+                }
+                let contour = Contour::capsule(t.start, t.end, t.width_nm as f64 / 2.0);
+                vec![(vec![t.layer], contour, snapshot.track_bounds[i])]
             }
             BfsNode::Arc(i) => {
-                let item = build_arc(i);
-                vec![(item.layers, item.contour, item.bounds)]
+                let a = &arcs[i];
+                if let Some(m) = local_nets.copper(a.id) {
+                    component_memberships.insert(m);
+                }
+                let contour = match arc_contours.get(&i) {
+                    Some(c) => c.clone(),
+                    None => {
+                        let c = Contour::circular(a)?;
+                        arc_contours.insert(i, c.clone());
+                        c
+                    }
+                };
+                vec![(vec![a.layer], contour, snapshot.arc_bounds[i])]
             }
             BfsNode::Via(i) => {
-                let item = build_via(i);
-                if let Some(net) = item.via_net {
-                    component_nets.insert(net);
-                }
-                vec![(item.layers, item.contour, item.bounds)]
-            }
-            BfsNode::Pad(pad_ref) => {
-                component_pads.insert(pad_ref);
-                if let Some((lands, net)) = pad_cache.get(&pad_ref) {
-                    if let Some(net) = net {
-                        component_nets.insert(*net);
+                let v = &vias[i];
+                if let Some(address) = v.net_assignment {
+                    if project.via_net_state(address) == "active" {
+                        if let Some(&member) = snapshot.accepted_intent.ids.get(&address.net) {
+                            component_memberships.insert(member);
+                        } else {
+                            unresolved_via_intent = true;
+                        }
                     }
-                    lands.iter().map(|(l, c, b)| (vec![*l], c.clone(), *b)).collect()
+                } else if let Some(m) = local_nets.copper(v.id) {
+                    component_memberships.insert(m);
+                }
+                let layers = v.span.as_ref().map_or_else(|| snapshot.all_copper_layers.clone(), |s| s.layers());
+                let contour = Contour::capsule(v.at, v.at, v.diameter_nm as f64 / 2.0);
+                vec![(layers, contour, snapshot.via_bounds[i])]
+            }
+            BfsNode::Pad(fp_idx, pad_idx) => {
+                let pads = resolve_footprint_pads(view, snapshot, fp_cache, fp_idx);
+                if let Some(pad) = pads.get(pad_idx) {
+                    component_pads.insert(pad.pad_ref);
+                    if let Some(m) = pad.membership {
+                        component_memberships.insert(m);
+                    }
+                    pad.lands.iter().map(|(l, c, b)| (vec![*l], c.clone(), *b)).collect()
                 } else {
                     Vec::new()
                 }
             }
             BfsNode::ZoneIsland(z_idx, i_idx) => {
-                if let Some(fill) = &ready_fill {
+                if let Some(fill) = ready_fill {
                     let zone = &fill.zones[z_idx];
-                    component_nets.insert(zone.net);
+                    if let Some(&m) = snapshot.accepted_intent.ids.get(&zone.net).or_else(|| snapshot.net_to_membership.get(&zone.net)) {
+                        component_memberships.insert(m);
+                    } else {
+                        unresolved_zone_nets.insert(zone.net);
+                    }
                     let island = &zone.islands[i_idx];
                     if let Some(bounds) = island.region.bounds_nm() {
                         let anchor = crate::schematic::Point { x_nm: bounds[0].round() as i64, y_nm: bounds[1].round() as i64 };
-                        let contour = Contour::from_regions(std::sync::Arc::new(island.region.clone()), anchor);
+                        let contour = Contour::from_regions(Arc::new(island.region.clone()), anchor);
                         vec![(vec![zone.layer], contour, bounds)]
                     } else {
                         Vec::new()
@@ -1709,226 +2081,250 @@ fn collect_connected_component(
         };
 
         for (layers, contour, bounds) in shapes {
-            // 1. Touching tracks
-            for ti in track_index.candidates(bounds, 0.0) {
-                if visited.contains(&BfsNode::Track(ti)) || !layers.contains(&tracks[ti].layer) {
+            // 1. Touching tracks on matching layer(s) via layer-scoped spatial index.
+            snapshot.track_candidates(bounds, &layers, &mut cand_tracks);
+            for &ti in &cand_tracks {
+                if visited.contains(&BfsNode::Track(ti)) {
                     continue;
                 }
-                let cand = build_track(ti);
-                if contour.touches(&cand.contour) {
+                #[cfg(test)]
+                COPPER_QUERY_CANDIDATE_SHAPES.with(|c| c.set(c.get() + 1));
+                let t = &tracks[ti];
+                let cand = Contour::capsule(t.start, t.end, t.width_nm as f64 / 2.0);
+                if contour.touches(&cand) {
                     visited.insert(BfsNode::Track(ti));
                     queue.push_back(BfsNode::Track(ti));
                 }
             }
-            // 2. Touching arc tracks
-            for ai in arc_index.candidates(bounds, 0.0) {
-                if visited.contains(&BfsNode::Arc(ai)) || !layers.contains(&arcs[ai].layer) {
+
+            // 2. Touching arc tracks on matching layer(s), constructing circular contours lazily.
+            snapshot.arc_candidates(bounds, &layers, &mut cand_arcs);
+            for &ai in &cand_arcs {
+                if visited.contains(&BfsNode::Arc(ai)) {
                     continue;
                 }
-                let cand = build_arc(ai);
-                if contour.touches(&cand.contour) {
+                #[cfg(test)]
+                COPPER_QUERY_CANDIDATE_SHAPES.with(|c| c.set(c.get() + 1));
+                let cand = match arc_contours.get(&ai) {
+                    Some(c) => c.clone(),
+                    None => {
+                        let c = Contour::circular(&arcs[ai])?;
+                        arc_contours.insert(ai, c.clone());
+                        c
+                    }
+                };
+                if contour.touches(&cand) {
                     visited.insert(BfsNode::Arc(ai));
                     queue.push_back(BfsNode::Arc(ai));
                 }
             }
-            // 3. Touching vias
-            for vi in via_index.candidates(bounds, 0.0) {
+
+            // 3. Touching vias via spatial index.
+            for vi in snapshot.via_candidates(bounds) {
                 if visited.contains(&BfsNode::Via(vi)) {
                     continue;
                 }
-                let cand = build_via(vi);
-                if shares_layer(&layers, &cand.layers) && contour.touches(&cand.contour) {
+                #[cfg(test)]
+                COPPER_QUERY_CANDIDATE_SHAPES.with(|c| c.set(c.get() + 1));
+                let v = &vias[vi];
+                let layer_ok = match &v.span {
+                    Some(span) => shares_layer(&layers, &span.layers()),
+                    None => shares_layer(&layers, &snapshot.all_copper_layers),
+                };
+                if !layer_ok {
+                    continue;
+                }
+                let cand = Contour::capsule(v.at, v.at, v.diameter_nm as f64 / 2.0);
+                if contour.touches(&cand) {
                     visited.insert(BfsNode::Via(vi));
                     queue.push_back(BfsNode::Via(vi));
                 }
             }
-            // 4. Touching pads via spatially bounded footprint query
-            for fp in view.footprints_meeting(bounds) {
-                if visited_fps.insert(fp.id.clone()) {
-                    for p in fp.pads {
-                        let Some(pad) = Pad::parse(&fp.id, &p.number) else { continue };
-                        let pad_ref: PadRef = pad.into();
-                        let net = p.net_membership.and_then(|idx| nets.get(&idx).copied());
-                        let mut lands = Vec::new();
-                        for &l in &all_copper_layers {
-                            if let Some(land) = p.copper_land_on(l) {
-                                let c = land.contour();
-                                let b = c.bounds();
-                                lands.push((l, c, b));
-                            }
-                        }
-                        pad_cache.insert(pad_ref, (lands, net));
-                    }
-                }
-            }
-            for (&pad_ref, (lands, _)) in &pad_cache {
-                if visited.contains(&BfsNode::Pad(pad_ref)) {
-                    continue;
-                }
-                let touches_pad = lands.iter().any(|(l, c, b)| {
-                    layers.contains(l) && !(b[2] < bounds[0] || b[0] > bounds[2] || b[3] < bounds[1] || b[1] > bounds[3]) && contour.touches(c)
-                });
-                if touches_pad {
-                    visited.insert(BfsNode::Pad(pad_ref));
-                    queue.push_back(BfsNode::Pad(pad_ref));
-                }
-            }
-            // 5. Touching ready zone fill islands (only when zones exist and fill is Ready)
-            if let Some(fill) = &ready_fill {
-                for (z_idx, zone) in fill.zones.iter().enumerate() {
-                    if !layers.contains(&zone.layer) {
+
+            // 4. Touching pads strictly within spatially overlapping footprints.
+            for fp_idx in snapshot.footprint_candidates(bounds) {
+                #[cfg(test)]
+                COPPER_QUERY_CANDIDATE_SHAPES.with(|c| c.set(c.get() + 1));
+                let pads = resolve_footprint_pads(view, snapshot, fp_cache, fp_idx);
+                for (pad_idx, pad) in pads.iter().enumerate() {
+                    if visited.contains(&BfsNode::Pad(fp_idx, pad_idx)) {
                         continue;
                     }
-                    for (i_idx, island) in zone.islands.iter().enumerate() {
-                        if visited.contains(&BfsNode::ZoneIsland(z_idx, i_idx)) {
-                            continue;
-                        }
-                        let Some(ib) = island.region.bounds_nm() else { continue };
-                        if ib[2] < bounds[0] || ib[0] > bounds[2] || ib[3] < bounds[1] || ib[1] > bounds[3] {
-                            continue;
-                        }
-                        let anchor = crate::schematic::Point { x_nm: ib[0].round() as i64, y_nm: ib[1].round() as i64 };
-                        let ic = Contour::from_regions(std::sync::Arc::new(island.region.clone()), anchor);
-                        if contour.touches(&ic) {
-                            visited.insert(BfsNode::ZoneIsland(z_idx, i_idx));
-                            queue.push_back(BfsNode::ZoneIsland(z_idx, i_idx));
-                        }
+                    let touches_pad = pad.lands.iter().any(|(l, c, b)| {
+                        layers.contains(l) && !(b[2] < bounds[0] || b[0] > bounds[2] || b[3] < bounds[1] || b[1] > bounds[3]) && contour.touches(c)
+                    });
+                    if touches_pad {
+                        visited.insert(BfsNode::Pad(fp_idx, pad_idx));
+                        queue.push_back(BfsNode::Pad(fp_idx, pad_idx));
+                    }
+                }
+            }
+
+            // 5. Touching ready zone fill islands on matching layer(s) via spatial index.
+            if let Some(fill) = ready_fill {
+                snapshot.zone_candidates(bounds, &layers, &mut cand_zones);
+                for &(z_idx, i_idx) in &cand_zones {
+                    if visited.contains(&BfsNode::ZoneIsland(z_idx, i_idx)) {
+                        continue;
+                    }
+                    #[cfg(test)]
+                    COPPER_QUERY_CANDIDATE_SHAPES.with(|c| c.set(c.get() + 1));
+                    let island = &fill.zones[z_idx].islands[i_idx];
+                    let Some(ib) = island.region.bounds_nm() else { continue };
+                    let anchor = crate::schematic::Point { x_nm: ib[0].round() as i64, y_nm: ib[1].round() as i64 };
+                    let ic = Contour::from_regions(Arc::new(island.region.clone()), anchor);
+                    if contour.touches(&ic) {
+                        visited.insert(BfsNode::ZoneIsland(z_idx, i_idx));
+                        queue.push_back(BfsNode::ZoneIsland(z_idx, i_idx));
                     }
                 }
             }
         }
     }
 
-    Ok((component_pads, component_nets))
+    Ok(ComponentTrace { pads: component_pads, memberships: component_memberships, unresolved_zone_nets, unresolved_via_intent })
 }
 
-/// Contact-aware branch query for a routed track, arc track, or via UUID.
-///
-/// Work is bounded to the contacted net and connected copper component. Offers active
-/// branches on that net with at least one member pad in the component:
-/// 1. Widest unfinished branch (members both on and off the component) with a track
-///    at least its minimum width on that layer, or a via.
-/// 2. Widest completed branch (all members on the component) compatible with the contact.
-/// 3. Tracks below every candidate's minimum stay at Net Default while keeping offered
-///    candidates in `candidates` for deliberate promotion.
-pub fn branches_for_copper(view: BoardView<'_>, copper_id: Uuid, layer: Option<Uuid>) -> Result<BranchQueryResult, CommandError> {
+/// Resolve the connected component's board membership indices for one copper object UUID.
+/// Used by `pcb.route_rules` to resolve ordinary net/class policy independently of branch storage.
+pub(crate) fn copper_component_memberships(view: BoardView<'_>, copper_id: Uuid, layer: Option<Uuid>) -> Result<Vec<usize>, CommandError> {
+    view.require_no_teardrops().map_err(CommandError::Unavailable)?;
     validate_layer(view, layer)?;
     let seed = find_copper_seed(view, copper_id, layer)?;
-    if view.project().board.net_branches.is_empty() {
-        return Ok(empty_fast_path());
-    }
+    let (snapshot, ready_fill) = snapshot_index_with_fill(view)?;
+    let start_node = match seed {
+        CopperSeed::Track { index, .. } => BfsNode::Track(index),
+        CopperSeed::Arc { index, .. } => BfsNode::Arc(index),
+        CopperSeed::Via { index } => BfsNode::Via(index),
+    };
+    let mut fp_cache = BTreeMap::new();
+    let trace = collect_connected_component_from_nodes(view, &snapshot, ready_fill.as_deref(), &[start_node], &mut fp_cache)?;
+    Ok(trace.memberships.into_iter().collect())
+}
 
+/// Validate unambiguous net identity from a traced component, comparing distinct local/board
+/// memberships BEFORE mapping to persistent IDs and failing closed on conflicts or unmapped intent.
+enum ComponentNet {
+    Unassigned,
+    Conflicting { reasons: Vec<Value> },
+    Unresolved { reasons: Vec<Value> },
+    Resolved(Uuid),
+}
+
+fn classify_component_net(snapshot: &BranchSnapshotIndex, trace: &ComponentTrace) -> ComponentNet {
+    let total_sources = trace.memberships.len() + trace.unresolved_zone_nets.len() + usize::from(trace.unresolved_via_intent);
+    if total_sources == 0 {
+        return ComponentNet::Unassigned;
+    }
+    if total_sources > 1 {
+        let mut reasons: Vec<Value> = trace
+            .memberships
+            .iter()
+            .map(|&m| match snapshot.nets.get(&m) {
+                Some(&net_id) => json!({"net": net_id, "membership": m}),
+                None => json!({"membership": m}),
+            })
+            .collect();
+        for &z_net in &trace.unresolved_zone_nets {
+            reasons.push(json!({"net": z_net}));
+        }
+        if trace.unresolved_via_intent {
+            reasons.push(json!({"unresolved_via_intent": true}));
+        }
+        return ComponentNet::Conflicting { reasons };
+    }
+    if trace.unresolved_via_intent || !trace.unresolved_zone_nets.is_empty() {
+        let mut reasons: Vec<Value> = trace.unresolved_zone_nets.iter().map(|n| json!({"net": n})).collect();
+        if trace.unresolved_via_intent {
+            reasons.push(json!({"unresolved_via_intent": true}));
+        }
+        return ComponentNet::Unresolved { reasons };
+    }
+    let Some(&member) = trace.memberships.iter().next() else {
+        return ComponentNet::Unassigned;
+    };
+    match snapshot.nets.get(&member).copied() {
+        Some(net_id) => ComponentNet::Resolved(net_id),
+        None => ComponentNet::Unresolved { reasons: vec![json!({"membership": member})] },
+    }
+}
+
+/// Contact-aware branch selection for a single unambiguous net and connected component.
+/// `copper_contacts` lists `(layer, Option<width_nm>)` for each hit copper seed (`None` width = via).
+fn select_branches_for_component(
+    view: BoardView<'_>,
+    snapshot: &BranchSnapshotIndex,
+    net_id: Uuid,
+    component_pads: &BTreeSet<PadRef>,
+    copper_contacts: &[(Option<Uuid>, Option<i64>)],
+    query_layer: Option<Uuid>,
+) -> BranchQueryResult {
     let project = view.project();
-    let mut nets = persistent_nets(project, &view.net_counterparts());
-    let locals_map = local_ids(project);
-    let locals: BTreeSet<Uuid> = locals_map.values().copied().collect();
-    nets.extend(locals_map);
-
-    let (component_pads, component_nets) = collect_connected_component(view, &seed, &nets)?;
-
-    if component_nets.is_empty() {
-        return Ok(BranchQueryResult {
-            net: None,
-            selected_source: SelectedSource::NetDefault,
-            selected: None,
-            candidates: Vec::new(),
-            warnings: Vec::new(),
-            fast_path: false,
-        });
-    }
-    if component_nets.len() > 1 {
-        return Ok(BranchQueryResult {
-            net: None,
-            selected_source: SelectedSource::NetDefault,
-            selected: None,
-            candidates: Vec::new(),
-            warnings: vec![BranchWarning {
-                code: "conflicting_nets".into(),
-                branch_id: None,
-                branch_name: None,
-                layer,
-                message: "Connected copper joins multiple distinct persistent nets; staying at Net Default.".into(),
-                reasons: component_nets.iter().map(|n| json!({"net": n})).collect(),
-            }],
-            fast_path: false,
-        });
-    }
-
-    let Some(&net_id) = component_nets.iter().next() else {
-        return Ok(BranchQueryResult {
-            net: None,
-            selected_source: SelectedSource::NetDefault,
-            selected: None,
-            candidates: Vec::new(),
-            warnings: Vec::new(),
-            fast_path: false,
-        });
-    };
-    let splits = split_counts(project);
-
-    let (contact_layer, contact_width_nm, is_via) = match seed {
-        CopperSeed::Track { layer: l, width_nm, .. } | CopperSeed::Arc { layer: l, width_nm, .. } => (Some(l), Some(width_nm), false),
-        CopperSeed::Via { .. } => (layer, None, true),
-    };
-
     let mut unfinished_compat = Vec::new();
     let mut completed_compat = Vec::new();
     let mut below_min = Vec::new();
     let mut warnings = Vec::new();
 
-    for branch in project.board.net_branches.iter().filter(|b| b.net == net_id) {
-        let has_on = branch.pads.iter().any(|p| component_pads.contains(p));
-        if !has_on {
-            continue;
-        }
-        let reasons = check_branch_review_reasons_with_maps(view, branch, &nets, &locals, &splits);
-        if !reasons.is_empty() {
-            warnings.push(BranchWarning {
-                code: "needs_review".into(),
-                branch_id: Some(branch.id),
-                branch_name: Some(branch.name.clone()),
-                layer: None,
-                message: format!("Excluded net branch '{}' from automatic selection because it needs review.", branch.name),
-                reasons,
+    if let Some(indices) = snapshot.branches_by_net.get(&net_id) {
+        for &b_idx in indices {
+            let branch = &project.board.net_branches[b_idx];
+            let has_on = branch.pads.iter().any(|p| component_pads.contains(p));
+            if !has_on {
+                continue;
+            }
+            #[cfg(test)]
+            COPPER_QUERY_BRANCHES_CHECKED.with(|c| c.set(c.get() + 1));
+
+            let reasons = check_branch_review_reasons_with_maps(view, branch, &snapshot.nets, &snapshot.locals, &snapshot.splits);
+            if !reasons.is_empty() {
+                warnings.push(BranchWarning {
+                    code: "needs_review".into(),
+                    branch_id: Some(branch.id),
+                    branch_name: Some(branch.name.clone()),
+                    layer: None,
+                    message: format!("Excluded net branch '{}' from automatic selection because it needs review.", branch.name),
+                    reasons,
+                });
+                continue;
+            }
+
+            let resolution = resolve_branch_inner(view, branch, Vec::new(), query_layer, Mode::Live);
+            let (eff_pref, eff_min) = candidate_sort_widths(&resolution, query_layer);
+            let has_off = branch.pads.iter().any(|p| !component_pads.contains(p));
+            let compatible = copper_contacts.iter().any(|&(c_layer, c_width)| match c_width {
+                None => true, // Via or zone contact is width-exempt.
+                Some(width_nm) => {
+                    let layer_min =
+                        c_layer.and_then(|l| resolution.layers.iter().find(|r| r.layer == l).map(|r| r.min_width_nm)).unwrap_or(eff_min);
+                    width_nm >= layer_min
+                }
             });
-            continue;
-        }
 
-        let resolution = resolve_branch_inner(view, branch, Vec::new(), contact_layer, Mode::Live);
-        let (eff_pref, eff_min) = candidate_sort_widths(&resolution, contact_layer);
-        let has_off = branch.pads.iter().any(|p| !component_pads.contains(p));
-        let compatible = if is_via {
-            true
-        } else {
-            let width_nm = contact_width_nm.unwrap_or(0);
-            let layer_min = contact_layer.and_then(|l| resolution.layers.iter().find(|r| r.layer == l).map(|r| r.min_width_nm)).unwrap_or(eff_min);
-            width_nm >= layer_min
-        };
+            let status = if !compatible {
+                CandidateStatus::BelowMinimum
+            } else if has_off {
+                CandidateStatus::UnfinishedCompatible
+            } else {
+                CandidateStatus::CompletedCompatible
+            };
 
-        let status = if !compatible {
-            CandidateStatus::BelowMinimum
-        } else if has_off {
-            CandidateStatus::UnfinishedCompatible
-        } else {
-            CandidateStatus::CompletedCompatible
-        };
+            let cand = BranchCandidate {
+                branch_id: branch.id,
+                revision: branch.revision,
+                name: branch.name.clone(),
+                net: branch.net,
+                status,
+                effective_preferred_width_nm: eff_pref,
+                effective_min_width_nm: eff_min,
+                resolution,
+            };
 
-        let cand = BranchCandidate {
-            branch_id: branch.id,
-            revision: branch.revision,
-            name: branch.name.clone(),
-            net: branch.net,
-            status,
-            effective_preferred_width_nm: eff_pref,
-            effective_min_width_nm: eff_min,
-            resolution,
-        };
-
-        match status {
-            CandidateStatus::UnfinishedCompatible => unfinished_compat.push(cand),
-            CandidateStatus::CompletedCompatible => completed_compat.push(cand),
-            CandidateStatus::BelowMinimum => below_min.push(cand),
-            CandidateStatus::PadCandidate => {}
+            match status {
+                CandidateStatus::UnfinishedCompatible => unfinished_compat.push(cand),
+                CandidateStatus::CompletedCompatible => completed_compat.push(cand),
+                CandidateStatus::BelowMinimum => below_min.push(cand),
+                CandidateStatus::PadCandidate => {}
+            }
         }
     }
 
@@ -1936,9 +2332,10 @@ pub fn branches_for_copper(view: BoardView<'_>, copper_id: Uuid, layer: Option<U
     completed_compat.sort_by(compare_candidates);
     below_min.sort_by(compare_candidates);
 
-    let (selected_source, selected) = if let Some(top) = unfinished_compat.first() {
+    // Pick the first feasible compatible candidate: unfinished before completed, else Net Default.
+    let (selected_source, selected) = if let Some(top) = unfinished_compat.iter().find(|c| c.resolution.feasible) {
         (SelectedSource::Branch { branch_id: top.branch_id, revision: top.revision, name: top.name.clone() }, Some(top.resolution.clone()))
-    } else if let Some(top) = completed_compat.first() {
+    } else if let Some(top) = completed_compat.iter().find(|c| c.resolution.feasible) {
         (SelectedSource::Branch { branch_id: top.branch_id, revision: top.revision, name: top.name.clone() }, Some(top.resolution.clone()))
     } else {
         (SelectedSource::NetDefault, None)
@@ -1952,53 +2349,152 @@ pub fn branches_for_copper(view: BoardView<'_>, copper_id: Uuid, layer: Option<U
     candidates.extend(completed_compat);
     candidates.extend(below_min);
 
-    Ok(BranchQueryResult { net: Some(net_id), selected_source, selected, candidates, warnings, fast_path: false })
+    BranchQueryResult { net: Some(net_id), selected_source, selected, candidates, warnings, fast_path: false }
+}
+
+/// Contact-aware branch query for a routed track, arc track, or via UUID.
+///
+/// Refuses stored teardrops (matching `route_rules_at`), bounds traversal to the contacted
+/// net and connected copper component via the snapshot spatial index, compares distinct
+/// intrinsic memberships before persistent mapping, and selects the widest feasible
+/// unfinished branch before completed branches (never selecting an infeasible branch).
+pub fn branches_for_copper(view: BoardView<'_>, copper_id: Uuid, layer: Option<Uuid>) -> Result<BranchQueryResult, CommandError> {
+    view.require_no_teardrops().map_err(CommandError::Unavailable)?;
+    validate_layer(view, layer)?;
+    let seed = find_copper_seed(view, copper_id, layer)?;
+    if view.project().board.net_branches.is_empty() {
+        return Ok(empty_fast_path());
+    }
+
+    let (snapshot, ready_fill) = snapshot_index_with_fill(view)?;
+    let start_node = match seed {
+        CopperSeed::Track { index, .. } => BfsNode::Track(index),
+        CopperSeed::Arc { index, .. } => BfsNode::Arc(index),
+        CopperSeed::Via { index } => BfsNode::Via(index),
+    };
+    let mut fp_cache = BTreeMap::new();
+    let trace = collect_connected_component_from_nodes(view, &snapshot, ready_fill.as_deref(), &[start_node], &mut fp_cache)?;
+
+    let net_id = match classify_component_net(&snapshot, &trace) {
+        ComponentNet::Unassigned => {
+            return Ok(BranchQueryResult {
+                net: None,
+                selected_source: SelectedSource::NetDefault,
+                selected: None,
+                candidates: Vec::new(),
+                warnings: Vec::new(),
+                fast_path: false,
+            });
+        }
+        ComponentNet::Conflicting { reasons } => {
+            return Ok(BranchQueryResult {
+                net: None,
+                selected_source: SelectedSource::NetDefault,
+                selected: None,
+                candidates: Vec::new(),
+                warnings: vec![BranchWarning {
+                    code: "conflicting_nets".into(),
+                    branch_id: None,
+                    branch_name: None,
+                    layer,
+                    message: "Connected copper joins multiple distinct nets; staying at Net Default.".into(),
+                    reasons,
+                }],
+                fast_path: false,
+            });
+        }
+        ComponentNet::Unresolved { reasons } => {
+            return Ok(BranchQueryResult {
+                net: None,
+                selected_source: SelectedSource::NetDefault,
+                selected: None,
+                candidates: Vec::new(),
+                warnings: vec![BranchWarning {
+                    code: "unresolved_net".into(),
+                    branch_id: None,
+                    branch_name: None,
+                    layer,
+                    message: "Connected copper has assigned net intent without a resolved persistent net; staying at Net Default.".into(),
+                    reasons,
+                }],
+                fast_path: false,
+            });
+        }
+        ComponentNet::Resolved(net_id) => net_id,
+    };
+
+    let (contact_layer, contact_width_nm) = match seed {
+        CopperSeed::Track { layer: l, width_nm, .. } | CopperSeed::Arc { layer: l, width_nm, .. } => (Some(l), Some(width_nm)),
+        CopperSeed::Via { .. } => (layer, None),
+    };
+
+    Ok(select_branches_for_component(view, &snapshot, net_id, &trace.pads, &[(contact_layer, contact_width_nm)], contact_layer))
 }
 
 /// Contact-aware branch query at a point `at` (for `pcb.route_rules` `at` queries when the board
-/// has branches). Inspects the copper directly touching `at` on `layer` (or any copper layer if
-/// `layer` is omitted) and delegates to `branches_for_pad` or `branches_for_copper`.
+/// has branches). Gathers ALL contacts touching `at` on `layer` (or across all copper layers when
+/// `layer` is omitted), verifies unambiguous intended net membership across every contacted
+/// island, and returns Net Default plus a diagnostic on conflicts.
 pub(crate) fn branches_for_point(view: BoardView<'_>, at: crate::schematic::Point, layer: Option<Uuid>) -> Result<BranchQueryResult, CommandError> {
     if view.project().board.net_branches.is_empty() {
         return Ok(empty_fast_path());
     }
+    let (snapshot, ready_fill) = snapshot_index_with_fill(view)?;
     let contact = Contour::capsule(at, at, 0.0);
     let bounds = contact.bounds();
-    // 1. Check placed pads touching `at` first (pad contact at exact pad).
-    for fp in view.footprints_meeting(bounds) {
-        for p in fp.pads {
-            let Some(pad) = Pad::parse(&fp.id, &p.number) else { continue };
-            let hits = match layer {
-                Some(l) => p.copper_land_on(l).is_some_and(|land| land.contour().touches(&contact)),
-                None => p.copper_lands().any(|land| land.contour().touches(&contact)),
-            };
+    let query_layers: Vec<Uuid> = match layer {
+        Some(l) => vec![l],
+        None if snapshot.all_copper_layers.is_empty() => vec![Uuid::nil()],
+        None => snapshot.all_copper_layers.clone(),
+    };
+
+    let mut fp_cache: BTreeMap<usize, Vec<CachedPad>> = BTreeMap::new();
+    let mut hit_pads: Vec<PadRef> = Vec::new();
+    let mut hit_seeds: Vec<BfsNode> = Vec::new();
+    let mut copper_contacts: Vec<(Option<Uuid>, Option<i64>)> = Vec::new();
+
+    // 1. All pads touching `at` on matching layer(s).
+    for fp_idx in snapshot.footprint_candidates(bounds) {
+        let pads = resolve_footprint_pads(view, &snapshot, &mut fp_cache, fp_idx);
+        for (pad_idx, pad) in pads.iter().enumerate() {
+            let hits = pad.lands.iter().any(|(l, c, b)| {
+                query_layers.contains(l) && !(b[2] < bounds[0] || b[0] > bounds[2] || b[3] < bounds[1] || b[1] > bounds[3]) && c.touches(&contact)
+            });
             if hits {
-                return branches_for_pad(view, pad.into(), layer);
+                hit_pads.push(pad.pad_ref);
+                hit_seeds.push(BfsNode::Pad(fp_idx, pad_idx));
             }
         }
     }
-    // 2. Check tracks touching `at`.
-    for t in view.tracks() {
-        if layer.is_some_and(|l| l != t.layer) {
-            continue;
-        }
+
+    // 2. All tracks touching `at` on matching layer(s).
+    let tracks = view.tracks();
+    let mut cand_tracks = Vec::new();
+    snapshot.track_candidates(bounds, &query_layers, &mut cand_tracks);
+    for &ti in &cand_tracks {
+        let t = &tracks[ti];
         if Contour::capsule(t.start, t.end, t.width_nm as f64 / 2.0).touches(&contact) {
-            return branches_for_copper(view, t.id, Some(t.layer));
+            hit_seeds.push(BfsNode::Track(ti));
+            copper_contacts.push((Some(t.layer), Some(t.width_nm)));
         }
     }
-    // 3. Check arc tracks touching `at`.
-    for a in view.arc_tracks() {
-        if layer.is_some_and(|l| l != a.layer) {
-            continue;
-        }
-        if let Ok(contour) = Contour::circular(a)
-            && contour.touches(&contact)
-        {
-            return branches_for_copper(view, a.id, Some(a.layer));
+
+    // 3. All arc tracks touching `at` on matching layer(s).
+    let arcs = view.arc_tracks();
+    let mut cand_arcs = Vec::new();
+    snapshot.arc_candidates(bounds, &query_layers, &mut cand_arcs);
+    for &ai in &cand_arcs {
+        let a = &arcs[ai];
+        if Contour::circular(a)?.touches(&contact) {
+            hit_seeds.push(BfsNode::Arc(ai));
+            copper_contacts.push((Some(a.layer), Some(a.width_nm)));
         }
     }
-    // 4. Check vias touching `at`.
-    for v in view.vias() {
+
+    // 4. All vias touching `at` on matching layer(s).
+    let vias = view.vias();
+    for vi in snapshot.via_candidates(bounds) {
+        let v = &vias[vi];
         if let Some(l) = layer
             && let Some(span) = &v.span
             && !span.layers().contains(&l)
@@ -2006,17 +2502,146 @@ pub(crate) fn branches_for_point(view: BoardView<'_>, at: crate::schematic::Poin
             continue;
         }
         if Contour::capsule(v.at, v.at, v.diameter_nm as f64 / 2.0).touches(&contact) {
-            return branches_for_copper(view, v.id, layer);
+            hit_seeds.push(BfsNode::Via(vi));
+            copper_contacts.push((layer, None));
         }
     }
-    Ok(BranchQueryResult {
-        net: None,
-        selected_source: SelectedSource::NetDefault,
-        selected: None,
-        candidates: Vec::new(),
-        warnings: Vec::new(),
-        fast_path: false,
-    })
+
+    // 5. All ready zone fill islands touching `at` on matching layer(s).
+    if let Some(fill) = ready_fill.as_deref() {
+        let mut cand_zones = Vec::new();
+        snapshot.zone_candidates(bounds, &query_layers, &mut cand_zones);
+        for &(z_idx, i_idx) in &cand_zones {
+            let zone = &fill.zones[z_idx];
+            let island = &zone.islands[i_idx];
+            let Some(ib) = island.region.bounds_nm() else { continue };
+            let anchor = crate::schematic::Point { x_nm: ib[0].round() as i64, y_nm: ib[1].round() as i64 };
+            let ic = Contour::from_regions(Arc::new(island.region.clone()), anchor);
+            if ic.touches(&contact) {
+                hit_seeds.push(BfsNode::ZoneIsland(z_idx, i_idx));
+                copper_contacts.push((Some(zone.layer), None));
+            }
+        }
+    }
+
+    if hit_seeds.is_empty() {
+        return Ok(BranchQueryResult {
+            net: None,
+            selected_source: SelectedSource::NetDefault,
+            selected: None,
+            candidates: Vec::new(),
+            warnings: Vec::new(),
+            fast_path: false,
+        });
+    }
+
+    // Trace all contacted islands together so any conflicting net (across layers when `layer`
+    // is omitted, or along a shorted island connected to a hit pad) is always caught.
+    let trace = collect_connected_component_from_nodes(view, &snapshot, ready_fill.as_deref(), &hit_seeds, &mut fp_cache)?;
+    let net_id = match classify_component_net(&snapshot, &trace) {
+        ComponentNet::Unassigned => {
+            return Ok(BranchQueryResult {
+                net: None,
+                selected_source: SelectedSource::NetDefault,
+                selected: None,
+                candidates: Vec::new(),
+                warnings: Vec::new(),
+                fast_path: false,
+            });
+        }
+        ComponentNet::Conflicting { reasons } => {
+            return Ok(BranchQueryResult {
+                net: None,
+                selected_source: SelectedSource::NetDefault,
+                selected: None,
+                candidates: Vec::new(),
+                warnings: vec![BranchWarning {
+                    code: "conflicting_nets".into(),
+                    branch_id: None,
+                    branch_name: None,
+                    layer,
+                    message: "Contacts at point join multiple distinct nets; staying at Net Default.".into(),
+                    reasons,
+                }],
+                fast_path: false,
+            });
+        }
+        ComponentNet::Unresolved { reasons } => {
+            return Ok(BranchQueryResult {
+                net: None,
+                selected_source: SelectedSource::NetDefault,
+                selected: None,
+                candidates: Vec::new(),
+                warnings: vec![BranchWarning {
+                    code: "unresolved_net".into(),
+                    branch_id: None,
+                    branch_name: None,
+                    layer,
+                    message: "Contacts at point have assigned net intent without a resolved persistent net; staying at Net Default.".into(),
+                    reasons,
+                }],
+                fast_path: false,
+            });
+        }
+        ComponentNet::Resolved(net_id) => net_id,
+    };
+
+    // Unambiguous single net: if a pad is directly contacted at `at`, evaluate pad candidates
+    // across all hit pads on that net; otherwise evaluate copper contact candidates.
+    if !hit_pads.is_empty() {
+        hit_pads.sort_unstable();
+        hit_pads.dedup();
+        if hit_pads.len() == 1 {
+            return branches_for_pad(view, hit_pads[0], layer);
+        }
+        let project = view.project();
+        let mut candidates = Vec::new();
+        let mut warnings = Vec::new();
+        if let Some(indices) = snapshot.branches_by_net.get(&net_id) {
+            for &b_idx in indices {
+                let branch = &project.board.net_branches[b_idx];
+                if !hit_pads.iter().any(|p| branch.pads.binary_search(p).is_ok()) {
+                    continue;
+                }
+                let reasons = check_branch_review_reasons_with_maps(view, branch, &snapshot.nets, &snapshot.locals, &snapshot.splits);
+                if !reasons.is_empty() {
+                    warnings.push(BranchWarning {
+                        code: "needs_review".into(),
+                        branch_id: Some(branch.id),
+                        branch_name: Some(branch.name.clone()),
+                        layer: None,
+                        message: format!("Excluded net branch '{}' from automatic selection because it needs review.", branch.name),
+                        reasons,
+                    });
+                    continue;
+                }
+                let resolution = resolve_branch_inner(view, branch, Vec::new(), layer, Mode::Live);
+                let (eff_pref, eff_min) = candidate_sort_widths(&resolution, layer);
+                candidates.push(BranchCandidate {
+                    branch_id: branch.id,
+                    revision: branch.revision,
+                    name: branch.name.clone(),
+                    net: branch.net,
+                    status: CandidateStatus::PadCandidate,
+                    effective_preferred_width_nm: eff_pref,
+                    effective_min_width_nm: eff_min,
+                    resolution,
+                });
+            }
+        }
+        candidates.sort_by(compare_candidates);
+        let (selected_source, selected) = select_first_feasible(&candidates);
+        if let Some(sel) = &selected {
+            warnings.extend(sel.warnings.iter().cloned());
+        }
+        return Ok(BranchQueryResult { net: Some(net_id), selected_source, selected, candidates, warnings, fast_path: false });
+    }
+
+    let eff_layer = layer.or_else(|| {
+        let unique: BTreeSet<Uuid> = copper_contacts.iter().filter_map(|(l, _)| *l).collect();
+        (unique.len() == 1).then(|| *unique.iter().next().unwrap())
+    });
+    Ok(select_branches_for_component(view, &snapshot, net_id, &trace.pads, &copper_contacts, eff_layer))
 }
 
 /// Resolve a `BranchQueryResult` for an explicit `branch_id` query (e.g. `pcb.route_rules` with `branch`).
@@ -2044,16 +2669,17 @@ pub(crate) fn query_for_branch(view: BoardView<'_>, branch_id: Uuid, layer: Opti
         effective_min_width_nm: eff_min,
         resolution: resolution.clone(),
     };
+    let selected_source = if resolution.feasible {
+        SelectedSource::Branch { branch_id: resolution.branch_id, revision: resolution.revision, name: resolution.name.clone() }
+    } else {
+        SelectedSource::NetDefault
+    };
     Ok(BranchQueryResult {
         net: Some(resolution.net),
-        selected_source: SelectedSource::Branch { branch_id: resolution.branch_id, revision: resolution.revision, name: resolution.name.clone() },
+        selected_source,
         selected: Some(resolution),
         candidates: vec![candidate],
         warnings,
         fast_path: false,
     })
 }
-
-/// Unused helper guard so `Membership` import stays clean if refactored.
-#[allow(dead_code)]
-fn _membership_marker(_: &Membership) {}

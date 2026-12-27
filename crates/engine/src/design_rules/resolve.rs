@@ -161,20 +161,13 @@ impl Project {
         }
         let registry_net =
             self.net_registry.canonical_record(branch.net).filter(|r| matches!(r.state, crate::nets::State::Active {})).map(|_| branch.net);
-        let mut base = self.resolve_design_rule(board, registry_net, kind, mode)?;
         let branch_res = resolve_branch_with_mode(view, branch, layer, mode);
-
-        // Clearances remain strictly net-scoped; branches never override clearances.
-        if matches!(kind, Property::ClearanceNm | Property::EdgeClearanceNm) {
-            if !branch_res.warnings.is_empty() {
-                base.warnings = Some(branch_res.warnings);
-            }
-            return Ok(base);
-        }
+        let warnings = (!branch_res.warnings.is_empty()).then(|| branch_res.warnings.clone());
 
         // Exclude needs_review branches from automatic selection and return warnings with reasons.
         if branch_res.health == BranchHealth::NeedsReview {
-            base.warnings = Some(branch_res.warnings);
+            let mut base = self.resolve_design_rule(board, registry_net, kind, mode)?;
+            base.warnings = warnings;
             return Ok(base);
         }
 
@@ -182,9 +175,16 @@ impl Project {
             .and_then(|id| branch_res.layers.iter().find(|row| row.layer == id))
             .or_else(|| branch_res.layers.iter().max_by_key(|row| (row.min_width_nm, row.preferred_width_nm.unwrap_or(0))));
 
-        let branch_prov = match kind {
-            Property::MinTrackWidthNm => target_layer.map(|row| (row.min_provenance.clone(), Some(row.layer))),
-            Property::PreferredTrackWidthNm => target_layer.and_then(|row| row.preferred_provenance.clone().map(|p| (p, Some(row.layer)))),
+        let effective_prov = match kind {
+            // Clearances remain strictly net-scoped (never Level::Branch), still using the
+            // same strictest-bound effective resolution across Project/Board/Class/Net.
+            Property::ClearanceNm => Some((branch_res.clearance_provenance.clone(), None)),
+            Property::MinTrackWidthNm => target_layer
+                .map(|row| (row.min_provenance.clone(), Some(row.layer)))
+                .or_else(|| branch_res.default_width.as_ref().map(|w| (w.min_provenance.clone(), None))),
+            Property::PreferredTrackWidthNm => target_layer
+                .and_then(|row| row.preferred_provenance.clone().map(|p| (p, Some(row.layer))))
+                .or_else(|| branch_res.default_width.as_ref().and_then(|w| w.preferred_provenance.clone().map(|p| (p, None)))),
             Property::MinViaDiameterNm => Some((branch_res.via.min_diameter_provenance.clone(), None)),
             Property::MaxViaDiameterNm => Some((branch_res.via.max_diameter_provenance.clone(), None)),
             Property::MinViaDrillNm => Some((branch_res.via.min_drill_provenance.clone(), None)),
@@ -192,7 +192,13 @@ impl Project {
             Property::MinAnnularRingNm => Some((branch_res.via.min_annular_ring_provenance.clone(), None)),
             Property::PreferredViaDiameterNm => branch_res.via.preferred_diameter_provenance.clone().map(|p| (p, None)),
             Property::PreferredViaDrillNm => branch_res.via.preferred_drill_provenance.clone().map(|p| (p, None)),
-            _ => None,
+            // Dimensions outside Net Branch resolution (e.g. edge clearance, plated drill/slot)
+            // fall back to the non-branch design rule lookup.
+            _ => {
+                let mut base = self.resolve_design_rule(board, registry_net, kind, mode)?;
+                base.warnings = warnings;
+                return Ok(base);
+            }
         };
 
         let kind_name = kind.as_str();
@@ -202,47 +208,67 @@ impl Project {
             .filter(|c| c.properties.iter().any(|p| p == kind_name) && (layer.is_none() || c.layer.is_none() || c.layer == layer))
             .collect();
 
-        if !relevant_conflicts.is_empty() {
-            base.winner = None;
-            base.branch_winner = None;
-            base.level = Some(Level::Branch);
-            for c in relevant_conflicts {
+        let conflicts: Vec<Conflict> = relevant_conflicts
+            .iter()
+            .map(|c| {
                 let props: Vec<Property> = c.properties.iter().filter_map(|name| Property::ALL.into_iter().find(|p| p.as_str() == name)).collect();
-                base.conflicts.push(Conflict { properties: props, message: c.message.clone() });
-            }
-            if !branch_res.warnings.is_empty() {
-                base.warnings = Some(branch_res.warnings);
-            }
-            return Ok(base);
+                Conflict { properties: props, message: c.message.clone() }
+            })
+            .collect();
+
+        let invalidates_winner = !conflicts.is_empty()
+            && (kind.is_preference() || conflicts.iter().any(|c| !c.properties.iter().any(|p| p.is_preference())));
+
+        if invalidates_winner {
+            let level = effective_prov.as_ref().map(|(p, _)| p.level).or(Some(Level::Branch));
+            let contributors = effective_prov
+                .into_iter()
+                .map(|(prov, _)| Contributor {
+                    id: prov.rule_id.unwrap_or(Uuid::nil()),
+                    revision: prov.revision.unwrap_or(0),
+                    kind,
+                    value_nm: prov.value_nm,
+                    level: Some(prov.level),
+                    source: Some(prov.source),
+                })
+                .collect();
+            return Ok(Resolution { level, winner: None, branch_winner: None, contributors, conflicts, warnings });
         }
 
-        if let Some((prov, eff_layer)) = branch_prov
-            && prov.level == Level::Branch
-        {
-            base.level = Some(Level::Branch);
-            base.winner = None;
-            base.branch_winner = Some(BranchRuleWinner {
-                branch_id: branch.id,
-                revision: branch.revision,
-                name: branch.name.clone(),
-                kind,
-                value_nm: prov.value_nm,
-                source: prov.source.clone(),
-                layer: eff_layer,
-            });
-            base.contributors.push(Contributor {
-                id: branch.id,
-                revision: branch.revision,
-                kind,
-                value_nm: prov.value_nm,
-                level: Some(Level::Branch),
-                source: Some(prov.source),
-            });
-        }
-        if !branch_res.warnings.is_empty() {
-            base.warnings = Some(branch_res.warnings);
-        }
-        Ok(base)
+        let Some((prov, eff_layer)) = effective_prov else {
+            return Ok(Resolution { level: None, winner: None, branch_winner: None, contributors: Vec::new(), conflicts, warnings });
+        };
+
+        let (winner, branch_winner) = if prov.level == Level::Branch {
+            (
+                None,
+                Some(BranchRuleWinner {
+                    branch_id: branch.id,
+                    revision: branch.revision,
+                    name: branch.name.clone(),
+                    kind,
+                    value_nm: prov.value_nm,
+                    source: prov.source.clone(),
+                    layer: eff_layer,
+                }),
+            )
+        } else if prov.source == "design_rule" {
+            let matched = prov.rule_id.and_then(|id| self.design_rules().iter().map(std::sync::Arc::as_ref).find(|r| r.id == id));
+            (matched, None)
+        } else {
+            (None, None)
+        };
+
+        let contributors = vec![Contributor {
+            id: prov.rule_id.unwrap_or(Uuid::nil()),
+            revision: prov.revision.unwrap_or(0),
+            kind,
+            value_nm: prov.value_nm,
+            level: Some(prov.level),
+            source: Some(prov.source),
+        }];
+
+        Ok(Resolution { level: Some(prov.level), winner, branch_winner, contributors, conflicts, warnings })
     }
 }
 

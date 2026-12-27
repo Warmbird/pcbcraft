@@ -115,7 +115,10 @@ ladder: `Project < Board < NetClass < Net < Branch`.
   branch minimums and IPC-2221A derived minimums; effective maximums take the
   least applicable ceiling. Infeasible intervals (`min > max`), annular-ring
   violations and incompatible preferences are reported explicitly in
-  `conflicts`.
+  `conflicts`. Infeasible branches remain visible in `candidates` with their
+  conflicts but are never selected automatically. Boards without a configured
+  copper stackup report layer-independent bounds in `default_width` (omitted
+  when copper layers exist).
 - **Preferences.** A legal branch preference overrides inherited preferences.
   When a branch sets `current_a` or `min_width_nm` without `preferred_width_nm`,
   the resolver chooses `max(inherited_preferred, effective_layer_minimum)`,
@@ -144,6 +147,9 @@ ladder: `Project < Board < NetClass < Net < Branch`.
   (members both on and off the component, with a track at least the candidate
   minimum width, or a via) outrank completed compatible branches; a track below
   every candidate minimum stays at Net Default while keeping offered candidates
-  for deliberate promotion.
+  for deliberate promotion. In a live editor session, the complete
+  `pcb.route_rules` reply frame obeys the 16 MiB live reply limit and returns
+  `cap_exceeded` with guidance to narrow by `layer` or `branch` or run
+  headless rather than failing at the transport limit.
 
 See [native storage and compatibility](../formats/native-project-storage.md#net-branches).

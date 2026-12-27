@@ -142,6 +142,417 @@ pub(crate) fn ipc2221_capacity_a(width_nm: i64, thickness_nm: i64, rise_k: f64, 
     k * rise_k.powf(RISE_EXPONENT) * area_mil_sq.powf(AREA_EXPONENT)
 }
 
+/// Minimal unsigned big integer (base 2^32) for exact IPC-2221A rational boundary comparisons.
+/// Avoids floating-point underestimation when an exact decimal input lies near an integer
+/// nanometre or integer via-count threshold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BigUint(Vec<u32>);
+
+impl BigUint {
+    fn from_u128(mut value: u128) -> Self {
+        let mut limbs = Vec::new();
+        while value > 0 {
+            limbs.push(value as u32);
+            value >>= 32;
+        }
+        Self(limbs)
+    }
+
+    fn from_u64(value: u64) -> Self {
+        Self::from_u128(u128::from(value))
+    }
+
+    fn from_decimal_digits(digits: &str) -> Self {
+        let mut acc = Self(Vec::new());
+        for chunk in digits.as_bytes().chunks(9) {
+            let mut val = 0u64;
+            let mut scale = 1u64;
+            for &b in chunk {
+                val = val * 10 + u64::from(b - b'0');
+                scale *= 10;
+            }
+            acc = acc.mul_u64(scale).add_u64(val);
+        }
+        acc
+    }
+
+    fn trim(&mut self) {
+        while self.0.last() == Some(&0) {
+            self.0.pop();
+        }
+    }
+
+    fn mul_u64(&self, factor: u64) -> Self {
+        if self.0.is_empty() || factor == 0 {
+            return Self(Vec::new());
+        }
+        let mut out = Vec::with_capacity(self.0.len() + 2);
+        let mut carry = 0u128;
+        for &limb in &self.0 {
+            let prod = u128::from(limb) * u128::from(factor) + carry;
+            out.push(prod as u32);
+            carry = prod >> 32;
+        }
+        while carry > 0 {
+            out.push(carry as u32);
+            carry >>= 32;
+        }
+        let mut res = Self(out);
+        res.trim();
+        res
+    }
+
+    fn add_u64(&self, addend: u64) -> Self {
+        let mut out = self.0.clone();
+        let mut carry = u128::from(addend);
+        let mut i = 0;
+        while carry > 0 {
+            if i == out.len() {
+                out.push(0);
+            }
+            let sum = u128::from(out[i]) + carry;
+            out[i] = sum as u32;
+            carry = sum >> 32;
+            i += 1;
+        }
+        let mut res = Self(out);
+        res.trim();
+        res
+    }
+
+    fn mul(&self, other: &Self) -> Self {
+        if self.0.is_empty() || other.0.is_empty() {
+            return Self(Vec::new());
+        }
+        let mut out = vec![0u32; self.0.len() + other.0.len()];
+        for (i, &a) in self.0.iter().enumerate() {
+            let mut carry = 0u64;
+            let a = u64::from(a);
+            for (j, &b) in other.0.iter().enumerate() {
+                let prod = a * u64::from(b) + u64::from(out[i + j]) + carry;
+                out[i + j] = prod as u32;
+                carry = prod >> 32;
+            }
+            out[i + other.0.len()] = carry as u32;
+        }
+        let mut res = Self(out);
+        res.trim();
+        res
+    }
+
+    fn pow(&self, mut exp: u32) -> Self {
+        let mut result = Self::from_u64(1);
+        let mut base = self.clone();
+        while exp > 0 {
+            if exp & 1 == 1 {
+                result = result.mul(&base);
+            }
+            exp >>= 1;
+            if exp > 0 {
+                base = base.mul(&base);
+            }
+        }
+        result
+    }
+
+    fn pow10(exp: u32) -> Self {
+        Self::from_u64(10).pow(exp)
+    }
+}
+
+impl Ord for BigUint {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.len().cmp(&other.0.len()).then_with(|| {
+            for (&a, &b) in self.0.iter().rev().zip(other.0.iter().rev()) {
+                let ord = a.cmp(&b);
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            std::cmp::Ordering::Equal
+        })
+    }
+}
+
+impl PartialOrd for BigUint {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Parse a strictly positive canonical decimal string into exact `(mantissa, scale)` where
+/// `value = mantissa / 10^scale`. Canonical decimals have at most 36 digits (`10^36 < 2^128`).
+fn parse_positive_decimal(text: &str) -> Option<(u128, u32)> {
+    if text == "0" || text.starts_with('-') || !decimal(text) {
+        return None;
+    }
+    let (whole, frac) = text.split_once('.').map_or((text, ""), |(a, b)| (a, b));
+    let scale = u32::try_from(frac.len()).ok()?;
+    let mut mantissa = 0u128;
+    for b in whole.bytes().chain(frac.bytes()) {
+        mantissa = mantissa.checked_mul(10)?.checked_add(u128::from(b - b'0'))?;
+    }
+    (mantissa > 0).then_some((mantissa, scale))
+}
+
+/// Exact integer-power verification of `I <= k * rise^0.44 * ((w * t) / 25400^2)^0.725`,
+/// raised to the 200th power:
+/// `I^200 <= k^200 * rise^88 * ((w * t) / 25400^2)^145`.
+struct ExactWidthCheck {
+    lhs: BigUint,
+    rhs_base: BigUint,
+}
+
+impl ExactWidthCheck {
+    fn new(m_i: u128, s_i: u32, m_t: u128, s_t: u32, thickness_nm: i64, class: CopperClass) -> Self {
+        let k_num: u64 = match class {
+            CopperClass::Outer => 6,
+            CopperClass::Inner => 3,
+        };
+        let nm2_per_mil2 = (pcbcraft_units::NM_PER_MIL as u64) * (pcbcraft_units::NM_PER_MIL as u64);
+        let lhs_ten = 88 * s_t;
+        let rhs_ten = 200 * s_i;
+        let common = lhs_ten.min(rhs_ten);
+        let mut lhs = BigUint::from_u128(m_i).pow(200).mul(&BigUint::from_u64(125).pow(200)).mul(&BigUint::from_u64(nm2_per_mil2).pow(145));
+        if lhs_ten > common {
+            lhs = lhs.mul(&BigUint::pow10(lhs_ten - common));
+        }
+        let mut rhs_base = BigUint::from_u64(k_num).pow(200).mul(&BigUint::from_u128(m_t).pow(88)).mul(&BigUint::from_u64(thickness_nm as u64).pow(145));
+        if rhs_ten > common {
+            rhs_base = rhs_base.mul(&BigUint::pow10(rhs_ten - common));
+        }
+        Self { lhs, rhs_base }
+    }
+
+    fn sufficient(&self, width_nm: i64) -> bool {
+        if width_nm <= 0 {
+            return false;
+        }
+        self.lhs <= self.rhs_base.mul(&BigUint::from_u64(width_nm as u64).pow(145))
+    }
+}
+
+/// Conservative 50-decimal-digit lower bound on `pi`: `PI_LO_DIGITS / 10^50 < pi`.
+/// Strictly underestimates barrel cross-sectional area by `< 10^-50`, guaranteeing parallel
+/// via count never rounds below the exact requirement for any 36-digit decimal current.
+const PI_LO_DIGITS: &str = "314159265358979323846264338327950288419716939937510";
+const PI_LO_SCALE: u32 = 50;
+
+/// Exact conservative verification of
+/// `I <= n * 0.048 * rise^0.44 * ((pi_lo * wall * (drill + wall)) / 25400^2)^0.725`,
+/// raised to the 200th power.
+struct ExactViaCountCheck {
+    lhs: BigUint,
+    rhs_base: BigUint,
+}
+
+impl ExactViaCountCheck {
+    fn new(m_i: u128, s_i: u32, m_t: u128, s_t: u32, drill_nm: i64) -> Self {
+        let wall_nm = voltage_drop::VIA_PLATING_RANGE_NM.0 as u128;
+        let drill_plus_wall = (drill_nm as u128) + wall_nm;
+        let wall_term = wall_nm * drill_plus_wall;
+        let nm2_per_mil2 = (pcbcraft_units::NM_PER_MIL as u64) * (pcbcraft_units::NM_PER_MIL as u64);
+        let lhs_ten = 88 * s_t + PI_LO_SCALE * 145;
+        let rhs_ten = 200 * s_i;
+        let common = lhs_ten.min(rhs_ten);
+        let mut lhs = BigUint::from_u128(m_i).pow(200).mul(&BigUint::from_u64(125).pow(200)).mul(&BigUint::from_u64(nm2_per_mil2).pow(145));
+        if lhs_ten > common {
+            lhs = lhs.mul(&BigUint::pow10(lhs_ten - common));
+        }
+        let pi_lo = BigUint::from_decimal_digits(PI_LO_DIGITS);
+        let mut rhs_base = BigUint::from_u64(6)
+            .pow(200)
+            .mul(&BigUint::from_u128(m_t).pow(88))
+            .mul(&pi_lo.pow(145))
+            .mul(&BigUint::from_u128(wall_term).pow(145));
+        if rhs_ten > common {
+            rhs_base = rhs_base.mul(&BigUint::pow10(rhs_ten - common));
+        }
+        Self { lhs, rhs_base }
+    }
+
+    fn sufficient(&self, count: u32) -> bool {
+        if count == 0 {
+            return false;
+        }
+        self.lhs <= self.rhs_base.mul(&BigUint::from_u64(u64::from(count)).pow(200))
+    }
+}
+
+/// Invert IPC-2221A Figure 6-4 using exact authored decimal strings for current and temperature
+/// rise so `f64` conversion can never round a boundary current below the true requirement.
+pub(crate) fn ipc2221_min_width_nm_exact(current_a: &str, thickness_nm: i64, rise_k: &str, class: CopperClass) -> Option<i64> {
+    if thickness_nm <= 0 {
+        return None;
+    }
+    let (m_i, s_i) = parse_positive_decimal(current_a)?;
+    let (m_t, s_t) = parse_positive_decimal(rise_k)?;
+    let i_f64: f64 = current_a.parse().ok()?;
+    let t_f64: f64 = rise_k.parse().ok()?;
+    if !i_f64.is_finite() || i_f64 <= 0.0 || !t_f64.is_finite() || t_f64 <= 0.0 {
+        return None;
+    }
+    let k = match class {
+        CopperClass::Outer => IPC2221_K_OUTER,
+        CopperClass::Inner => IPC2221_K_INNER,
+    };
+    let denom = k * t_f64.powf(RISE_EXPONENT);
+    if !denom.is_finite() || denom <= 0.0 {
+        return None;
+    }
+    let area_mil_sq = (i_f64 / denom).powf(1.0 / AREA_EXPONENT);
+    let mils = pcbcraft_units::NM_PER_MIL as f64;
+    let thickness_mil = thickness_nm as f64 / mils;
+    let width_nm_exact = (area_mil_sq / thickness_mil) * mils;
+    if !width_nm_exact.is_finite() || width_nm_exact <= 0.0 || width_nm_exact > i64::MAX as f64 {
+        return None;
+    }
+    let w_est = (width_nm_exact.ceil() as i64).max(1);
+
+    // Fast path when f64 is well clear of the integer boundary (margin 1e-10 >> f64 ULP).
+    const MARGIN: f64 = 1e-10;
+    if w_est > 1
+        && ipc2221_capacity_a(w_est, thickness_nm, t_f64, class) >= i_f64 * (1.0 + MARGIN)
+        && ipc2221_capacity_a(w_est - 1, thickness_nm, t_f64, class) <= i_f64 * (1.0 - MARGIN)
+    {
+        return Some(w_est);
+    }
+
+    // Exact rational power verification around the estimated width.
+    let check = ExactWidthCheck::new(m_i, s_i, m_t, s_t, thickness_nm, class);
+    if check.sufficient(w_est) {
+        if w_est == 1 || !check.sufficient(w_est - 1) {
+            return Some(w_est);
+        }
+        let mut step = 1i64;
+        let mut hi = w_est;
+        let mut lo = (w_est - 1).max(1);
+        while lo > 1 && check.sufficient(lo) {
+            hi = lo;
+            step = step.saturating_mul(2);
+            lo = w_est.saturating_sub(step).max(1);
+        }
+        if lo == 1 && check.sufficient(1) {
+            return Some(1);
+        }
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if check.sufficient(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        Some(hi)
+    } else {
+        if w_est == i64::MAX {
+            return None;
+        }
+        let mut step = 1i64;
+        let mut lo = w_est;
+        let mut hi = w_est.saturating_add(1);
+        while !check.sufficient(hi) {
+            if hi == i64::MAX {
+                return None;
+            }
+            lo = hi;
+            step = step.saturating_mul(2);
+            hi = w_est.saturating_add(step);
+        }
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if check.sufficient(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        Some(hi)
+    }
+}
+
+/// Conservative parallel via count from exact authored decimal current and temperature rise,
+/// using pessimistic 20 um barrel capacity from [`voltage_drop::via_barrel_capacity_bounds_a`]
+/// and exact integer-power verification near integer via-count boundaries.
+pub(crate) fn ipc2221_min_via_count_exact(current_a: &str, drill_nm: i64, rise_k: &str) -> Option<(u32, f64)> {
+    let (m_i, s_i) = parse_positive_decimal(current_a)?;
+    let (m_t, s_t) = parse_positive_decimal(rise_k)?;
+    let i_f64: f64 = current_a.parse().ok()?;
+    let t_f64: f64 = rise_k.parse().ok()?;
+    if !i_f64.is_finite() || i_f64 <= 0.0 || !t_f64.is_finite() || t_f64 <= 0.0 {
+        return None;
+    }
+    let voltage_drop::BarrelCapacity::Range { pessimistic_a, .. } = voltage_drop::via_barrel_capacity_bounds_a(drill_nm, t_f64) else {
+        return None;
+    };
+    if !pessimistic_a.is_finite() || pessimistic_a <= 0.0 {
+        return None;
+    }
+    let ratio = i_f64 / pessimistic_a;
+    if !ratio.is_finite() || ratio <= 0.0 || ratio > u32::MAX as f64 {
+        return None;
+    }
+    let c_est = (ratio.ceil() as u32).max(1);
+
+    const MARGIN: f64 = 1e-10;
+    if f64::from(c_est) * pessimistic_a >= i_f64 * (1.0 + MARGIN)
+        && (c_est == 1 || f64::from(c_est - 1) * pessimistic_a <= i_f64 * (1.0 - MARGIN))
+    {
+        return Some((c_est, pessimistic_a));
+    }
+
+    let check = ExactViaCountCheck::new(m_i, s_i, m_t, s_t, drill_nm);
+    if check.sufficient(c_est) {
+        if c_est == 1 || !check.sufficient(c_est - 1) {
+            return Some((c_est, pessimistic_a));
+        }
+        let mut step = 1u32;
+        let mut hi = c_est;
+        let mut lo = c_est - 1;
+        while lo > 1 && check.sufficient(lo) {
+            hi = lo;
+            step = step.saturating_mul(2);
+            lo = c_est.saturating_sub(step).max(1);
+        }
+        if lo == 1 && check.sufficient(1) {
+            return Some((1, pessimistic_a));
+        }
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if check.sufficient(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        Some((hi, pessimistic_a))
+    } else {
+        if c_est == u32::MAX {
+            return None;
+        }
+        let mut step = 1u32;
+        let mut lo = c_est;
+        let mut hi = c_est.saturating_add(1);
+        while !check.sufficient(hi) {
+            if hi == u32::MAX {
+                return None;
+            }
+            lo = hi;
+            step = step.saturating_mul(2);
+            hi = c_est.saturating_add(step);
+        }
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if check.sufficient(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        Some((hi, pessimistic_a))
+    }
+}
+
 /// Invert the published IPC-2221A Figure 6-4 relationship `I = k · ΔT^0.44 · A^0.725`
 /// (area `A` in square mils, `k = 0.048` outer or `0.024` inner) for one rectangular copper
 /// layer thickness, rounding up to integer nanometres so the returned width never rounds
