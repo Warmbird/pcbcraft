@@ -994,11 +994,9 @@ fn f2_intrinsic_local_copper_and_unmapped_pad_conflict_detection() {
 
     // 1. Imported local net LOCAL_A assigned to a track touching branch pad on PWR_MAIN.
     let mut proj = (*s.snapshot().unwrap()).clone();
-    let local_table = LocalNets::from_rows(
-        vec![LocalRow::Net { id: 1, name: "LOCAL_A".into() }, LocalRow::Copper { object: stub_id, net: 1 }],
-        &proj.board,
-    )
-    .unwrap();
+    let local_table =
+        LocalNets::from_rows(vec![LocalRow::Net { id: 1, name: "LOCAL_A".into() }, LocalRow::Copper { object: stub_id, net: 1 }], &proj.board)
+            .unwrap();
     Arc::make_mut(&mut proj.board).local_nets = Arc::new(local_table);
     let mut local_session = Session::default();
     local_session.open_snapshot(Arc::new(proj));
@@ -1175,10 +1173,7 @@ fn f4_rules_inspect_matches_effective_branch_resolution_at_every_level() {
 
     // Clearance stays net-scoped and enforces the stricter Project floor (900,000 nm).
     let clr_inspect = s
-        .execute(
-            design_rules::INSPECT,
-            &json!({"resolve":{"board":board,"net":net,"branch":branch_id,"kind":"clearance_nm","mode":"live"}}),
-        )
+        .execute(design_rules::INSPECT, &json!({"resolve":{"board":board,"net":net,"branch":branch_id,"kind":"clearance_nm","mode":"live"}}))
         .unwrap();
     assert_eq!(clr_inspect["level"], "project");
     assert_eq!(clr_inspect["winner"]["id"], json!(proj_clr_id));
@@ -1435,14 +1430,20 @@ fn f8_point_query_reports_multi_layer_and_shorted_island_conflicts() {
     let net_b = net_b.expect("second persistent net");
 
     let branch_a: Uuid = serde_json::from_value(
-        run(&mut s, CREATE, json!({"name":"BranchA","net":net_a,"pads":[pads_a[0].1,pads_a[1].1],"min_width_nm":500_000,"preferred_width_nm":800_000}))
-            ["id"]
+        run(
+            &mut s,
+            CREATE,
+            json!({"name":"BranchA","net":net_a,"pads":[pads_a[0].1,pads_a[1].1],"min_width_nm":500_000,"preferred_width_nm":800_000}),
+        )["id"]
             .clone(),
     )
     .unwrap();
     let branch_b: Uuid = serde_json::from_value(
-        run(&mut s, CREATE, json!({"name":"BranchB","net":net_b,"pads":[pads_b[0].1,pads_b[1].1],"min_width_nm":500_000,"preferred_width_nm":900_000}))
-            ["id"]
+        run(
+            &mut s,
+            CREATE,
+            json!({"name":"BranchB","net":net_b,"pads":[pads_b[0].1,pads_b[1].1],"min_width_nm":500_000,"preferred_width_nm":900_000}),
+        )["id"]
             .clone(),
     )
     .unwrap();

@@ -1012,14 +1012,8 @@ fn resolve_branch_inner(
     }
 
     // Clearance is ALWAYS net-scoped (never overridden by a branch).
-    let clearance_prov = strictest_min(
-        Property::ClearanceNm,
-        0,
-        baseline.values.clearance_nm,
-        baseline_rule_id(&baseline, Property::ClearanceNm),
-        &class_res,
-        &dr,
-    );
+    let clearance_prov =
+        strictest_min(Property::ClearanceNm, 0, baseline.values.clearance_nm, baseline_rule_id(&baseline, Property::ClearanceNm), &class_res, &dr);
 
     let mut conflicts = Vec::new();
 
@@ -2295,8 +2289,7 @@ fn select_branches_for_component(
             let compatible = copper_contacts.iter().any(|&(c_layer, c_width)| match c_width {
                 None => true, // Via or zone contact is width-exempt.
                 Some(width_nm) => {
-                    let layer_min =
-                        c_layer.and_then(|l| resolution.layers.iter().find(|r| r.layer == l).map(|r| r.min_width_nm)).unwrap_or(eff_min);
+                    let layer_min = c_layer.and_then(|l| resolution.layers.iter().find(|r| r.layer == l).map(|r| r.min_width_nm)).unwrap_or(eff_min);
                     width_nm >= layer_min
                 }
             });

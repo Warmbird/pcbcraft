@@ -317,7 +317,8 @@ impl ExactWidthCheck {
         if lhs_ten > common {
             lhs = lhs.mul(&BigUint::pow10(lhs_ten - common));
         }
-        let mut rhs_base = BigUint::from_u64(k_num).pow(200).mul(&BigUint::from_u128(m_t).pow(88)).mul(&BigUint::from_u64(thickness_nm as u64).pow(145));
+        let mut rhs_base =
+            BigUint::from_u64(k_num).pow(200).mul(&BigUint::from_u128(m_t).pow(88)).mul(&BigUint::from_u64(thickness_nm as u64).pow(145));
         if rhs_ten > common {
             rhs_base = rhs_base.mul(&BigUint::pow10(rhs_ten - common));
         }
@@ -360,11 +361,8 @@ impl ExactViaCountCheck {
             lhs = lhs.mul(&BigUint::pow10(lhs_ten - common));
         }
         let pi_lo = BigUint::from_decimal_digits(PI_LO_DIGITS);
-        let mut rhs_base = BigUint::from_u64(6)
-            .pow(200)
-            .mul(&BigUint::from_u128(m_t).pow(88))
-            .mul(&pi_lo.pow(145))
-            .mul(&BigUint::from_u128(wall_term).pow(145));
+        let mut rhs_base =
+            BigUint::from_u64(6).pow(200).mul(&BigUint::from_u128(m_t).pow(88)).mul(&pi_lo.pow(145)).mul(&BigUint::from_u128(wall_term).pow(145));
         if rhs_ten > common {
             rhs_base = rhs_base.mul(&BigUint::pow10(rhs_ten - common));
         }
@@ -495,9 +493,7 @@ pub(crate) fn ipc2221_min_via_count_exact(current_a: &str, drill_nm: i64, rise_k
     let c_est = (ratio.ceil() as u32).max(1);
 
     const MARGIN: f64 = 1e-10;
-    if f64::from(c_est) * pessimistic_a >= i_f64 * (1.0 + MARGIN)
-        && (c_est == 1 || f64::from(c_est - 1) * pessimistic_a <= i_f64 * (1.0 - MARGIN))
-    {
+    if f64::from(c_est) * pessimistic_a >= i_f64 * (1.0 + MARGIN) && (c_est == 1 || f64::from(c_est - 1) * pessimistic_a <= i_f64 * (1.0 - MARGIN)) {
         return Some((c_est, pessimistic_a));
     }
 

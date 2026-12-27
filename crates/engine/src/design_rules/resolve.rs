@@ -216,8 +216,8 @@ impl Project {
             })
             .collect();
 
-        let invalidates_winner = !conflicts.is_empty()
-            && (kind.is_preference() || conflicts.iter().any(|c| !c.properties.iter().any(|p| p.is_preference())));
+        let invalidates_winner =
+            !conflicts.is_empty() && (kind.is_preference() || conflicts.iter().any(|c| !c.properties.iter().any(|p| p.is_preference())));
 
         if invalidates_winner {
             let level = effective_prov.as_ref().map(|(p, _)| p.level).or(Some(Level::Branch));
