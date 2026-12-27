@@ -356,6 +356,81 @@ fn unplaced_unit_is_listed_at_the_placed_drawing() {
     assert_eq!(fs::read(dir.path().join("board.pc")).unwrap(), saved);
 }
 
+/// The CLI lists both retained parameter warnings at the same locations as the read-only report.
+#[test]
+fn parameter_warnings_show_the_first_drawing_and_title_block_anchor() {
+    use pcbcraft_engine::{
+        SET_SYMBOL_FIELDS, parameters,
+        schematic::fields::{Field, Metadata},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": false})).unwrap();
+    let sheet = s.project().unwrap().sheet_target();
+    let revision = json!({"scope":"sheet","sheet":sheet.id(),"name":"Revision","value":"@project.REV","expected_revision":s.revision()});
+    s.apply(parameters::SET, &revision).unwrap();
+    let frame = s.project().unwrap().frame().unwrap();
+    let anchor = frame.texts.iter().find(|text| text.text == "@project.REV").unwrap().at;
+    for (x_nm, reference, value) in [(0, "R1", "tight"), (25_400_000, "R2", "1 %")] {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x_nm,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        let mut metadata = Metadata::default();
+        metadata.fields.insert("2b6f0c1e-4a57-4d3e-9a51-0c8e2f7d1a01".into(), Field { name: "Tolerance".into(), value: value.into() });
+        let fields = json!({"symbol":symbol,"reference":reference,"value":"10k","metadata":metadata,"expected_revision":s.revision()});
+        s.apply(SET_SYMBOL_FIELDS, &fields).unwrap();
+    }
+    let saved = save(&s, dir.path());
+    let output = run(dir.path(), &["check", "board.pc", "--erc", "--json", "-"]);
+    let summary = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{summary}");
+    let cli: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let path = dir.path().join("board.pc");
+    assert_eq!(cli["erc"], reader(&path).execute(erc::RUN, &json!({})).unwrap()["erc_report"]);
+    let rule = cli["erc"]["rules"].as_array().unwrap().iter().find(|r| r["rule"] == erc::PARAMETERS.id).unwrap();
+    let findings = rule["result"]["parameters"]["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2);
+    let definition = findings[0]["definition"].as_str().unwrap();
+    assert!(definition.ends_with("/resistor"));
+    assert_eq!(findings[0]["field"], "Tolerance");
+    assert_eq!(findings[0]["appearances"][0]["at"], json!({"x_nm":0,"y_nm":0}));
+    assert!(summary.contains(&format!("  warning: parameter type mismatch · Tolerance ({definition}), sheet Main at (0, 0) mm\n")), "{summary}");
+    assert_eq!(findings[1]["reference"], "@project.REV");
+    assert_eq!(findings[1]["sheet"], json!(sheet));
+    assert_eq!(findings[1]["at"], json!(anchor));
+    let (x, y) = (anchor.x_nm as f64 / MM as f64, anchor.y_nm as f64 / MM as f64);
+    assert!(summary.contains(&format!("  warning: unresolved reference · @project.REV, sheet Main at ({x}, {y}) mm\n")), "{summary}");
+    assert!(!summary.contains("not listed in detail"), "{summary}");
+    assert_eq!(fs::read(path).unwrap(), saved);
+}
+
+/// Of 260 warnings, 50 print, 206 more are in JSON and only four lack detail.
+#[test]
+fn parameter_warnings_count_only_truly_omitted_detail() {
+    use pcbcraft_engine::{parameters, sheets};
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": false})).unwrap();
+    let refs = (0..65).map(|i| format!("@project.M{i}")).collect::<Vec<_>>().join(" ");
+    for i in 0..4 {
+        if i > 0 {
+            s.apply(sheets::CREATE_SHEET, &json!({"name":format!("S{i}"),"expected_revision":s.revision()})).unwrap();
+        }
+        let sheet = s.project().unwrap().sheets().last().unwrap().target;
+        let revision = json!({"scope":"sheet","sheet":sheet.id(),"name":"Revision","value":refs,"expected_revision":s.revision()});
+        s.apply(parameters::SET, &revision).unwrap();
+    }
+    save(&s, dir.path());
+    let output = run(dir.path(), &["check", "board.pc", "--erc", "--json", "-"]);
+    let summary = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{summary}");
+    let cli: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(cli["warnings"], 260);
+    let rule = cli["erc"]["rules"].as_array().unwrap().iter().find(|r| r["rule"] == erc::PARAMETERS.id).unwrap();
+    assert_eq!(rule["result"]["parameters"]["findings"].as_array().unwrap().len(), 256);
+    assert_eq!(summary.matches("  warning: unresolved reference · ").count(), 50);
+    assert!(summary.ends_with("  206 more; use --json to list them\n  4 more not listed in detail, even with --json\n"), "{summary}");
+}
+
 /// Multi-unit consistency findings are listed in `pcbcraft-cli check` output with exit status 3
 /// and without a spurious "not listed in detail" line.
 #[test]
