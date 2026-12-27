@@ -1148,6 +1148,25 @@ fn polarity_fanout_indexes_one_unit_once_and_yields_within_the_member() {
     assert!(dp.polarity_findings.iter().all(|f| f.appearances.len() == 1 && f.appearances[0].at == at));
     let sync = run(s.project().unwrap(), s.revision());
     assert_eq!(serde_json::to_vec(&report).unwrap(), serde_json::to_vec(&sync).unwrap());
+
+    // Waiving a finding beyond MAX_FINDINGS still populates its placed appearances independently of truncation.
+    let part = s.project().unwrap().components().next().unwrap().id();
+    let mut all_terminals: Vec<_> = (1..=MAX_FINDINGS + 1).map(|id| id.to_string()).collect();
+    all_terminals.sort();
+    let truncated_terminal = all_terminals.pop().unwrap();
+    let pair_id = s.project().unwrap().net_registry.pairs[0].id;
+    let truncated_key = format!("polarity_swapped/{pair_id}/positive/{part}/{truncated_terminal}");
+    s.apply(waivers::WAIVE, &json!({"finding":{"key":truncated_key},"reason":"Beyond list cap","expected_revision":s.revision()})).unwrap();
+    let waived_sync = run(s.project().unwrap(), s.revision());
+    assert_eq!(waived_sync.differential_pair().unwrap().polarity_findings.len(), MAX_FINDINGS);
+    assert_eq!(waived_sync.waived.len(), 1);
+    assert!(matches!(
+        &waived_sync.waived[0].finding,
+        waivers::Finding::DifferentialPairPolarity(f) if f.key == truncated_key && f.appearances.len() == 1 && f.appearances[0].at == at
+    ));
+    let mut waived_job = s.prepare_erc_job(&json!({})).unwrap();
+    while !waived_job.step(1) {}
+    assert_eq!(serde_json::to_vec(&waived_job.take_report().unwrap()).unwrap(), serde_json::to_vec(&waived_sync).unwrap());
 }
 
 /// Done test under Polarity required: USB_P wired to a D- pin of a USB part reports one
@@ -1293,13 +1312,21 @@ fn polarity_policies_and_independent_erc_waivers() {
     );
     assert_eq!(ran["erc_report"]["rules"][8]["result"]["differential_pair_check"]["polarity_findings"][0]["severity"], "information");
 
-    // 4. Individual ERC waiver suppresses the finding independently of policy, and removing it restores it.
+    // 4. Individual ERC waiver suppresses the finding independently of policy, keeps placed
+    // appearances on the waived finding, and removing the waiver restores the finding.
     set_policy(&mut s, "required");
+    let unwaived = run(s.project().unwrap(), s.revision());
+    let expected_appearances = unwaived.differential_pair().unwrap().polarity_findings[0].appearances.clone();
+    assert_eq!(expected_appearances.len(), 1);
+    assert_eq!(expected_appearances[0].at, d_minus);
     s.apply(waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Intentional lane swap on rev A","expected_revision":s.revision()})).unwrap();
     let waived_report = run(s.project().unwrap(), s.revision());
     assert_eq!(waived_report.differential_pair().unwrap().total_findings, 0);
     assert_eq!(waived_report.waived.len(), 1);
-    assert!(matches!(&waived_report.waived[0].finding, waivers::Finding::DifferentialPairPolarity(f) if f.key == key));
+    assert!(matches!(
+        &waived_report.waived[0].finding,
+        waivers::Finding::DifferentialPairPolarity(f) if f.key == key && f.appearances == expected_appearances
+    ));
 
     let mut job = s.prepare_erc_job(&json!({})).unwrap();
     while !job.step(1) {}
@@ -1316,6 +1343,128 @@ fn polarity_policies_and_independent_erc_waivers() {
     let reset = run(s.project().unwrap(), s.revision());
     assert_eq!(reset.differential_pair().unwrap().polarity_findings[0].severity, "warning");
     assert_eq!(reset.differential_pair().unwrap().total_errors, 0);
+}
+
+/// Waived `polarity_swapped` and `wrong_physical_partner` findings populate the exact same placed
+/// `appearances` in unit-ID order as unwaived findings across both `erc::run` and `CheckJob`,
+/// including when a shared terminal appears on multiple units placed out of unit-ID order.
+#[test]
+fn waived_differential_pair_findings_populate_appearances_in_unit_order() {
+    let manifest = json!({
+        "format": "pcbcraft-library/1",
+        "id": "multi-unit-diff",
+        "name": "Multi Unit Diff",
+        "license": "MIT OR Apache-2.0",
+    });
+    let symbol = json!({
+        "format": library::SYMBOL_FORMAT_V14,
+        "id": "dual-lane",
+        "revision": 1,
+        "name": "Dual Lane",
+        "reference_prefix": "U",
+        "default_value": "DUAL",
+        "terminals": [
+            {"id": "1", "name": "D+", "electrical_type": "bidirectional", "partner_terminal_id": "2", "role": "positive"},
+            {"id": "2", "name": "D-", "electrical_type": "bidirectional", "partner_terminal_id": "1", "role": "negative"},
+            {"id": "3", "name": "L1+", "electrical_type": "bidirectional", "partner_terminal_id": "4", "role": "positive"},
+            {"id": "4", "name": "L1-", "electrical_type": "bidirectional", "partner_terminal_id": "3", "role": "negative"}
+        ],
+        "units": [
+            {
+                "id": "a",
+                "drawing": [{"type": "rect", "min_nm": [-2_540_000, -5_080_000], "max_nm": [2_540_000, 5_080_000]}],
+                "pins": [
+                    {"terminal": "1", "at_nm": [-5_080_000, -3_810_000]},
+                    {"terminal": "2", "at_nm": [-5_080_000, -1_270_000]},
+                    {"terminal": "3", "at_nm": [-5_080_000, 1_270_000]},
+                    {"terminal": "4", "at_nm": [-5_080_000, 3_810_000]}
+                ]
+            },
+            {
+                "id": "b",
+                "drawing": [{"type": "rect", "min_nm": [-2_540_000, -2_540_000], "max_nm": [2_540_000, 2_540_000]}],
+                "pins": [
+                    {"terminal": "2", "at_nm": [-5_080_000, 0]}
+                ]
+            }
+        ]
+    });
+    let docs = Documents::from([("library.json".into(), manifest.to_string()), ("symbols/dual-lane.json".into(), symbol.to_string())]);
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "multi-unit-diff", "documents": docs})).unwrap();
+    let definition = s.libraries().symbol("multi-unit-diff", "dual-lane", 1).unwrap().clone();
+    let digest = symbol_digest(&definition).unwrap();
+
+    // Place unit "b" before unit "a" to verify canonical unit-ID ordering ("a" before "b").
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({
+            "library": "multi-unit-diff", "definition": "dual-lane", "definition_revision": 1,
+            "definition_digest": digest, "unit": "b", "x_nm": 25_400_000, "y_nm": 0, "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let part = s.project().unwrap().components().next().unwrap().id();
+    s.apply(crate::PLACE_UNIT, &json!({"component": part, "unit": "a", "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+
+    let symbol_b = s.project().unwrap().symbols()[0].id();
+    let pin2_b = s.project().unwrap().symbols()[0].pins()[0];
+    let symbol_a = s.project().unwrap().symbols()[1].id();
+    let pin2_a = s.project().unwrap().symbols()[1].pins()[1];
+    let pin3_a = s.project().unwrap().symbols()[1].pins()[2];
+
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"name": "USB_P", "style": "local", "x_nm": pin2_a.x_nm, "y_nm": pin2_a.y_nm, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"name": "USB_N", "style": "local", "x_nm": pin3_a.x_nm, "y_nm": pin3_a.y_nm, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let pair = declare_pair_with_policy(&mut s, 9106, "USB", "USB_P", "USB_N", Some(crate::nets::PolarityPolicy::Required));
+
+    let swap_key = format!("polarity_swapped/{}/positive/{part}/2", pair.id);
+    let partner_key = format!("wrong_physical_partner/{}/positive/{part}/2", pair.id);
+
+    let unwaived = run(s.project().unwrap(), s.revision());
+    let unwaived_dp = unwaived.differential_pair().unwrap();
+    assert_eq!(unwaived_dp.polarity_findings.len(), 4);
+    let expected_pin2 = unwaived_dp.polarity_findings.iter().find(|f| f.key == swap_key).unwrap().appearances.clone();
+    assert_eq!(expected_pin2.len(), 2);
+    assert_eq!((expected_pin2[0].symbol.as_str(), expected_pin2[0].at), (symbol_a.as_str(), pin2_a));
+    assert_eq!((expected_pin2[1].symbol.as_str(), expected_pin2[1].at), (symbol_b.as_str(), pin2_b));
+    assert_eq!(unwaived_dp.polarity_findings.iter().find(|f| f.key == partner_key).unwrap().appearances, expected_pin2);
+
+    // Waive both pin-2 findings (`polarity_swapped` and `wrong_physical_partner`), leaving pin-3 findings active.
+    s.apply(waivers::WAIVE, &json!({"finding":{"key":swap_key},"reason":"Swap accepted on rev A","expected_revision":s.revision()})).unwrap();
+    s.apply(waivers::WAIVE, &json!({"finding":{"key":partner_key},"reason":"Partner accepted on rev A","expected_revision":s.revision()})).unwrap();
+
+    let ran = s.execute(RUN, &json!({})).unwrap();
+    let (waived_report, _) = s.erc_report().unwrap();
+    let mut job = s.prepare_erc_job(&json!({})).unwrap();
+    while !job.step(1) {}
+    assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), serde_json::to_vec(&*waived_report).unwrap());
+
+    let dp = waived_report.differential_pair().unwrap();
+    assert_eq!((dp.total_findings, dp.total_errors, dp.polarity_findings.len()), (2, 2, 2));
+    assert!(dp.polarity_findings.iter().all(|f| f.target.terminal == "3" && f.appearances.len() == 1 && f.appearances[0].at == pin3_a));
+
+    assert_eq!(waived_report.waived.len(), 2);
+    for expected_key in [&swap_key, &partner_key] {
+        let entry = waived_report.waived.iter().find(|w| w.id.key == *expected_key).unwrap();
+        assert!(matches!(
+            &entry.finding,
+            waivers::Finding::DifferentialPairPolarity(f) if f.key == *expected_key && f.appearances == expected_pin2
+        ));
+    }
+    let expected_json = serde_json::to_value(&expected_pin2).unwrap();
+    let waived_json = ran["erc_report"]["waived"].as_array().unwrap();
+    assert_eq!(waived_json.len(), 2);
+    assert!(waived_json.iter().all(|entry| entry["finding"]["appearances"] == expected_json));
 }
 
 /// A known wrong fixed-function physical partner is an independent error under all three policies;

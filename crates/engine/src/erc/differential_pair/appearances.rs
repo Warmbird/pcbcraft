@@ -1,13 +1,19 @@
-//! Join only retained logical-terminal findings to their placed pins. Walk placements once,
+//! Join retained and waived logical-terminal findings to their placed pins. Walk placements once,
 //! then walk each relevant unit once in unit-ID order (the cross-probing contract).
 
 use super::PolarityFinding;
-use crate::{Project, SheetTarget, no_connect::Appearance};
+use crate::{Project, SheetTarget, erc::waivers, no_connect::Appearance};
 use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Target {
+    Report(usize),
+    Waived(usize),
+}
 
 #[derive(Default)]
 pub(super) struct Collector {
-    rows: BTreeMap<u64, BTreeMap<String, Vec<usize>>>,
+    rows: BTreeMap<u64, BTreeMap<String, Vec<Target>>>,
     sheet: usize,
     symbol: usize,
     units: BTreeMap<(u64, String), (usize, usize)>,
@@ -22,11 +28,11 @@ pub(super) struct Collector {
 }
 
 impl Collector {
-    pub(super) fn request(&mut self, component: u64, terminal: &str, row: usize) {
-        self.rows.entry(component).or_default().entry(terminal.to_owned()).or_default().push(row);
+    pub(super) fn request(&mut self, component: u64, terminal: &str, target: Target) {
+        self.rows.entry(component).or_default().entry(terminal.to_owned()).or_default().push(target);
     }
 
-    pub(super) fn step(&mut self, project: &Project, findings: &mut [PolarityFinding]) -> bool {
+    pub(super) fn step(&mut self, project: &Project, findings: &mut [PolarityFinding], waived: &mut [waivers::Waived]) -> bool {
         if self.rows.is_empty() {
             return true;
         }
@@ -72,7 +78,16 @@ impl Collector {
                     0,
                 )
             });
-            findings[rows[*next]].appearances.push(appearance.clone());
+            match rows[*next] {
+                Target::Report(row) => findings[row].appearances.push(appearance.clone()),
+                Target::Waived(row) => {
+                    if let waivers::Finding::DifferentialPairPolarity(finding) = &mut waived[row].finding {
+                        finding.appearances.push(appearance.clone());
+                    } else {
+                        debug_assert!(false, "waived appearance target must be DifferentialPairPolarity");
+                    }
+                }
+            }
             *next += 1;
             if *next < rows.len() {
                 return false;

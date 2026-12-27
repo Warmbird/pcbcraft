@@ -168,6 +168,16 @@ impl Screen {
         covered
     }
 
+    /// Number of covered findings collected so far.
+    pub(crate) fn waived_len(&self) -> usize {
+        self.waived.len()
+    }
+
+    /// Covered findings collected so far, for rules that populate deferred locations in one pass.
+    pub(crate) fn waived_mut(&mut self) -> &mut [Waived] {
+        &mut self.waived
+    }
+
     /// The covered findings in rule order, and the waivers left without one.
     pub(crate) fn finish(self) -> (Vec<Waived>, Vec<StaleWaiver>) {
         let stale = self

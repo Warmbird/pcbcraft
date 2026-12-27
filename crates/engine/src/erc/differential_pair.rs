@@ -255,7 +255,7 @@ impl CheckState {
         let pairs = &project.net_registry.pairs;
         for _ in 0..budget.max(1) {
             if self.cursor == pairs.len() {
-                if self.appearances.step(project, &mut self.report.polarity_findings) {
+                if self.appearances.step(project, &mut self.report.polarity_findings, screen.waived_mut()) {
                     return true;
                 }
                 continue;
@@ -438,13 +438,15 @@ impl CheckState {
             } else {
                 false
             };
-            if !waived {
+            if waived {
+                self.appearances.request(component, &pin.number, appearances::Target::Waived(screen.waived_len() - 1));
+            } else {
                 self.report.total_findings += 1;
                 self.report.total_errors += usize::from(severity == "error");
                 if self.report.retained() == MAX_FINDINGS {
                     self.report.truncated = true;
                 } else {
-                    self.appearances.request(component, &pin.number, self.report.polarity_findings.len());
+                    self.appearances.request(component, &pin.number, appearances::Target::Report(self.report.polarity_findings.len()));
                     let net_name =
                         member.name.get_or_insert_with(|| self.resolver.active_name(project, member.network, member.generated_number)).clone();
                     self.report.polarity_findings.push(Self::polarity_finding(pair, member, part, pin, declared, net_name, policy, severity));
@@ -498,13 +500,15 @@ impl CheckState {
             } else {
                 false
             };
-            if !waived {
+            if waived {
+                self.appearances.request(component, &pin.number, appearances::Target::Waived(screen.waived_len() - 1));
+            } else {
                 self.report.total_findings += 1;
                 self.report.total_errors += 1;
                 if self.report.retained() == MAX_FINDINGS {
                     self.report.truncated = true;
                 } else {
-                    self.appearances.request(component, &pin.number, self.report.polarity_findings.len());
+                    self.appearances.request(component, &pin.number, appearances::Target::Report(self.report.polarity_findings.len()));
                     let net_name =
                         member.name.get_or_insert_with(|| self.resolver.active_name(project, member.network, member.generated_number)).clone();
                     let other_net_name = other_member

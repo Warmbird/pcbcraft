@@ -1845,6 +1845,153 @@ fn erc_dialog_and_live_mcp_show_differential_pair_polarity_swap_and_navigate() {
     assert!(h.state().views.active.schematic.selection.symbols.contains(&symbol_id));
 }
 
+/// Waiving differential-pair `polarity_swapped` and `wrong_physical_partner` findings in the ERC
+/// dialog preserves their placed appearances so `"Show U1 pin 2"` stays enabled and navigates to
+/// the pin, and live MCP reports the same populated `appearances`.
+#[test]
+fn erc_dialog_waived_differential_pair_findings_enable_show_and_navigate() {
+    use pcbcraft_engine::{
+        erc,
+        library::sources::{Documents, LOAD as LOAD_LIBRARY_SOURCE, symbol_digest},
+        net_labels, nets,
+    };
+    let manifest = json!({
+        "format": "pcbcraft-library/1",
+        "id": "dual-diff",
+        "name": "Dual Diff",
+        "license": "MIT OR Apache-2.0",
+    });
+    let symbol = json!({
+        "format": pcbcraft_engine::library::SYMBOL_FORMAT_V14,
+        "id": "dual-lane",
+        "revision": 1,
+        "name": "Dual Lane",
+        "reference_prefix": "U",
+        "default_value": "DUAL",
+        "terminals": [
+            {"id": "1", "name": "D+", "electrical_type": "bidirectional", "partner_terminal_id": "2", "role": "positive"},
+            {"id": "2", "name": "D-", "electrical_type": "bidirectional", "partner_terminal_id": "1", "role": "negative"},
+            {"id": "3", "name": "L1+", "electrical_type": "bidirectional", "partner_terminal_id": "4", "role": "positive"},
+            {"id": "4", "name": "L1-", "electrical_type": "bidirectional", "partner_terminal_id": "3", "role": "negative"}
+        ],
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "rect", "min_nm": [-2_540_000, -5_080_000], "max_nm": [2_540_000, 5_080_000]}],
+            "pins": [
+                {"terminal": "1", "at_nm": [-5_080_000, -3_810_000]},
+                {"terminal": "2", "at_nm": [-5_080_000, -1_270_000]},
+                {"terminal": "3", "at_nm": [-5_080_000, 1_270_000]},
+                {"terminal": "4", "at_nm": [-5_080_000, 3_810_000]}
+            ]
+        }]
+    });
+    let lib_docs = Documents::from([("library.json".into(), manifest.to_string()), ("symbols/dual-lane.json".into(), symbol.to_string())]);
+
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.session.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "dual-diff", "documents": lib_docs})).unwrap();
+    let definition = app.session.libraries().symbol("dual-diff", "dual-lane", 1).unwrap().clone();
+    let digest = symbol_digest(&definition).unwrap();
+    let rev = app.session.revision();
+    app.run(
+        PLACE_SYMBOL,
+        &json!({
+            "library": "dual-diff",
+            "definition": "dual-lane",
+            "definition_revision": 1,
+            "definition_digest": digest,
+            "x_nm": 0,
+            "y_nm": 0,
+            "expected_revision": rev
+        }),
+    );
+    let symbol_id = app.session.project().unwrap().symbols()[0].id();
+    let pin1 = app.session.project().unwrap().symbols()[0].pins()[0];
+    let pin2 = app.session.project().unwrap().symbols()[0].pins()[1];
+    let pin3 = app.session.project().unwrap().symbols()[0].pins()[2];
+    let pin4 = app.session.project().unwrap().symbols()[0].pins()[3];
+    for (name, at) in [("IDLE", pin1), ("IDLE", pin4), ("USB_P", pin2), ("USB_N", pin3)] {
+        let rev = app.session.revision();
+        app.run(net_labels::ADD, &json!({"name": name, "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": rev}));
+    }
+
+    let inspected = app.session.project().unwrap().inspect_net_registry().unwrap();
+    let net_id = |name: &str| {
+        inspected["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let pair = nets::new_pair_id().unwrap();
+    app.session
+        .apply(
+            nets::CREATE_PAIR,
+            &json!({
+                "pair": pair,
+                "name": "USB",
+                "positive": net_id("USB_P"),
+                "negative": net_id("USB_N"),
+                "polarity_policy": "required",
+                "expected_revision": app.session.revision()
+            }),
+        )
+        .unwrap();
+
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    open_erc(&mut h);
+
+    let findings = h.state().session.erc_report().unwrap().0.differential_pair().unwrap().polarity_findings.clone();
+    let swap_key = findings.iter().find(|f| f.rule == "polarity_swapped" && f.target.terminal == "2").unwrap().key.clone();
+    let partner_key = findings.iter().find(|f| f.rule == "wrong_physical_partner" && f.target.terminal == "2").unwrap().key.clone();
+
+    for (key, reason) in [(&swap_key, "Swap accepted on rev A"), (&partner_key, "Partner accepted on rev A")] {
+        live_click(&mut h, &format!("dialog:no_connect_check:waive:{key}"));
+        h.event(egui::Event::Text(reason.into()));
+        h.run();
+        live_click(&mut h, "dialog:waive_erc_finding:waive");
+    }
+
+    h.get_by_label("Waived: 2 · Stale waivers: 0");
+    h.get_by_label("Swap accepted on rev A");
+    h.get_by_label("Partner accepted on rev A");
+
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    assert_eq!(shown.waived.len(), 2);
+    assert!(shown.waived.iter().all(|w| matches!(
+        &w.finding,
+        erc::waivers::Finding::DifferentialPairPolarity(f) if f.appearances.len() == 1 && f.appearances[0].at == pin2
+    )));
+    let mcp_ctx = egui::Context::default();
+    let request = json!({"method":"engine.execute","params":{"command":erc::REPORT,"params":{},"inspect":false}});
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &mcp_ctx };
+    let read = pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
+    assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
+
+    // Only the two waived pin-2 findings have "Show U1 pin 2"; both must stay enabled and cross-probe to U1.
+    for index in 0..2 {
+        h.state_mut().views.active.schematic.selection.clear();
+        let button = h.get_all_by_label("Show U1 pin 2").nth(index).expect("waived Show U1 pin 2 button");
+        assert!(!button.accesskit_node().is_disabled(), "waived Show U1 pin 2 button #{index} must be enabled");
+        button.click();
+        h.run();
+        assert!(h.state().views.active.schematic.selection.symbols.contains(&symbol_id));
+        if index == 0 {
+            open_erc(&mut h);
+        }
+    }
+}
+
 /// A run whose only finding a waiver accepts says how many findings were waived instead of
 /// claiming that nothing was found.
 #[test]
