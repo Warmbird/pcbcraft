@@ -8,8 +8,9 @@
 //! - A component removed by opening that bridges two or more contacts on the opened body (or
 //!   connects an otherwise-detached pad or via to that body) is a connection narrowing. Its
 //!   exact minimum width is the shortest distance between its opposite free copper walls, and
-//!   its marker sits at the midpoint of that narrowest throat. Grazing joins can survive
-//!   opening intact; also check local constrictions between opposing boundary corners.
+//!   its marker sits at the midpoint of that narrowest throat. Grazing joins and short
+//!   parallel-sided runs can survive opening intact; also check local constrictions between
+//!   opposing boundary corners and opposing straight walls.
 //! - An isolated copper island with no part as wide as the sliver limit, or a single-contact
 //!   protruding copper wedge/finger extending further than the sliver limit beyond the opened
 //!   body, is a copper sliver. Normal rectangular (90°), chamfered (135°) and 45° corners
@@ -432,8 +433,6 @@ async fn inspect_island(
     let mut conn_primary_empty = false;
     let mut conn_primary_large_diff = false;
     let mut conn_fallback_non_empty = false;
-    let mut conn_probe_failed = false;
-    let mut conn_inner_failed = false;
 
     // Run primary and standard recovery openings first. Suppress duplicates locally,
     // not across the island: another bridge on the same island may need a smaller probe.
@@ -444,9 +443,6 @@ async fn inspect_island(
         let primary_radius = opening_radius(limit);
         let radius = if recover_contacts { primary_radius - OPENING_RETRY_STEP_NM.min(primary_radius / 2) } else { primary_radius };
         let Some(mut result) = open_and_diff(island, radius, OPENING_RETRIES).await else {
-            if conn == Some(limit) {
-                conn_probe_failed = true;
-            }
             continue;
         };
         let opened = &result.opened;
@@ -524,7 +520,6 @@ async fn inspect_island(
                 prev = radius;
                 yield_unit().await;
                 let Some(mut result) = open_and_diff(island, radius, 0).await else {
-                    conn_inner_failed = true;
                     continue;
                 };
                 let opened = &result.opened;
@@ -561,18 +556,12 @@ async fn inspect_island(
             publish(found, width_finding(Kind::ConnectionWidth, layer, width, limit, point_round(mid), items)).await;
         }
 
-        // Sub-nanometre shortfalls (e.g. 149999 nm under 150000 nm) or cores near kernel tolerance
-        // cannot be separated by a whole-nanometre opening; inspect opposing straight walls
-        // directly while requiring continuous copper into legal shoulders at both ends.
-        let maybe_collapsed = conn_probe_failed
-            || conn_inner_failed
-            || conn_primary_large_diff
-            || (conn_primary_empty && (conn_fallback_non_empty || fallback_radius >= limit / 2 || fallback_radius <= 0));
-        if maybe_collapsed {
-            let min_width = if conn_probe_failed { WIDTH_TOL_NM } else { (2 * fallback_radius).max(0) as f64 };
-            let ctx = StraightNeckContext { island, members, limit, min_width, layer, reported_regions: &reported_regions };
-            straight_necks(&ctx, found, &mut markers).await;
-        }
+        // Sub-nanometre shortfalls (e.g. 149999 nm under 150000 nm), cores near kernel tolerance,
+        // and short parallel-sided runs whose morphological regrowth spans across the throat
+        // cannot always be separated by opening; inspect opposing straight walls directly while
+        // requiring continuous copper into legal shoulders at both ends.
+        let ctx = StraightNeckContext { island, members, limit, layer, reported_regions: &reported_regions };
+        straight_necks(&ctx, found, &mut markers).await;
     }
 
     while reported_regions.pop().is_some() {
@@ -686,7 +675,6 @@ struct StraightNeckContext<'a> {
     island: &'a Regions,
     members: &'a [MemberRegion],
     limit: i64,
-    min_width: f64,
     layer: &'a Layer,
     reported_regions: &'a [Regions],
 }
@@ -699,38 +687,39 @@ struct ShoulderProbe {
     travel: f64,
 }
 
-/// Test opposing straight walls when whole-nanometre openings cannot separate a near-limit
-/// bridge from legal-width shoulders. Each end must connect continuously through island copper
-/// to a legal shoulder disk on the outgoing side of the throat, rejecting dead-end stubs,
-/// air-gap jumps, and free tips.
-async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_>, markers: &mut Vec<[f64; 2]>) {
-    yield_unit().await;
-    let Ok(boundaries) = ctx.island.boundaries() else { return };
-    let limit = ctx.limit as f64;
+fn collinear_continue(prev: ([f64; 2], [f64; 2]), next: ([f64; 2], [f64; 2])) -> bool {
+    if dist(prev.1, next.0) > 1e-6 {
+        return false;
+    }
+    let ab = sub(prev.1, prev.0);
+    let bc = sub(next.1, next.0);
+    let len_ab = hypot(ab);
+    let len_bc = hypot(bc);
+    len_ab > 1e-9 && len_bc > 1e-9 && dot(ab, bc) > 0.0 && cross(ab, bc).abs() <= 1e-9 * len_ab * len_bc
+}
+
+/// Pre-collect legal shoulder disk centers from arcs and opposing parallel walls (handles rotated
+/// tracks, beveled pours and stepped shoulders without re-scanning per throat).
+async fn collect_shoulder_centers(island: &Regions, boundaries: &[Boundary], lines: &[([f64; 2], [f64; 2])], limit: f64) -> Vec<[f64; 2]> {
     let radius = limit / 2.0;
-    let mut lines = Vec::new();
     let mut shoulder_centers = Vec::new();
-    for boundary in &boundaries {
+    for boundary in boundaries {
         yield_unit().await;
         for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
             yield_unit().await;
             for edge in GeomEdge::from_boundary_loop(edges) {
                 yield_unit().await;
-                match edge {
-                    GeomEdge::Line(a, b) => lines.push((a, b)),
-                    GeomEdge::Arc { center, radius: r, .. } if r + 1e-6 >= radius => {
-                        yield_unit().await;
-                        if ctx.island.signed_point_margin_nm(center).ok().flatten().is_some_and(|m| -m + 1e-6 >= radius) {
-                            shoulder_centers.push(center);
-                        }
+                if let GeomEdge::Arc { center, radius: r, .. } = edge
+                    && r + 1e-6 >= radius
+                {
+                    yield_unit().await;
+                    if island.signed_point_margin_nm(center).ok().flatten().is_some_and(|m| -m + 1e-6 >= radius) {
+                        shoulder_centers.push(center);
                     }
-                    GeomEdge::Arc { .. } => {}
                 }
             }
         }
     }
-    // Pre-collect legal shoulder disk centers from opposing parallel walls (handles rotated
-    // tracks, beveled pours and stepped shoulders without re-scanning per throat).
     for i in 0..lines.len() {
         yield_unit().await;
         let (a, b) = lines[i];
@@ -751,7 +740,7 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
             let lo = dot(sub(d, a), u).max(0.0);
             let hi = dot(sub(c, a), u).min(len);
             let gap = cross(u, sub(c, a));
-            if hi <= lo || (hi - lo) * sin_theta > 0.05 || gap.abs() + 1e-6 < limit {
+            if hi <= lo || (hi - lo) * sin_theta > 0.05 || gap + 1e-6 < limit {
                 continue;
             }
             let at = |along: f64| [a[0] + u[0] * along - u[1] * (gap * 0.5), a[1] + u[1] * along + u[0] * (gap * 0.5)];
@@ -762,25 +751,70 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
             };
             for cand in candidates.into_iter().flatten() {
                 yield_unit().await;
-                if ctx.island.signed_point_margin_nm(cand).ok().flatten().is_some_and(|m| -m + 1e-6 >= radius) {
+                if island.signed_point_margin_nm(cand).ok().flatten().is_some_and(|m| -m + 1e-6 >= radius) {
                     shoulder_centers.push(cand);
                 }
             }
         }
     }
+    shoulder_centers
+}
+
+/// Test opposing straight walls directly for sub-limit parallel-sided runs (including short
+/// bridges bridged by morphological regrowth and near-limit bridges below kernel tolerance).
+/// Each end must connect continuously through island copper to a legal shoulder disk on the
+/// outgoing side of the throat, rejecting dead-end stubs, air-gap jumps, and free tips.
+async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_>, markers: &mut Vec<[f64; 2]>) {
+    yield_unit().await;
+    let Ok(boundaries) = ctx.island.boundaries() else { return };
+    let mut lines = Vec::new();
+    for boundary in &boundaries {
+        yield_unit().await;
+        for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
+            yield_unit().await;
+            let mut loop_lines: Vec<([f64; 2], [f64; 2])> = Vec::new();
+            for edge in GeomEdge::from_boundary_loop(edges) {
+                yield_unit().await;
+                if let GeomEdge::Line(a, b) = edge
+                    && dist(a, b) > 1e-9
+                {
+                    if let Some(prev) = loop_lines.last_mut()
+                        && collinear_continue(*prev, (a, b))
+                    {
+                        prev.1 = b;
+                    } else {
+                        loop_lines.push((a, b));
+                    }
+                }
+            }
+            if loop_lines.len() >= 2 && collinear_continue(*loop_lines.last().unwrap(), loop_lines[0]) {
+                let tail = loop_lines.pop().unwrap();
+                loop_lines[0].0 = tail.0;
+            }
+            for seg in loop_lines {
+                yield_unit().await;
+                lines.push(seg);
+            }
+        }
+    }
+    let mut shoulder_centers: Option<Vec<[f64; 2]>> = None;
     for i in 0..lines.len() {
         yield_unit().await;
         let (a, b) = lines[i];
         for &(c, d) in &lines[i + 1..] {
             yield_unit().await;
-            let Some((width, mid)) = straight_throat(ctx, &boundaries, &shoulder_centers, (a, b), (c, d), markers).await else { continue };
+            let Some((width, mid)) = straight_throat(ctx, &boundaries, &lines, &mut shoulder_centers, (a, b), (c, d), markers).await else {
+                continue;
+            };
             let items = items_at(mid, ctx.members).await;
             markers.push(mid);
             publish(found, width_finding(Kind::ConnectionWidth, ctx.layer, width, ctx.limit, point_round(mid), items)).await;
         }
     }
-    while shoulder_centers.pop().is_some() {
-        yield_unit().await;
+    if let Some(mut centers) = shoulder_centers {
+        while centers.pop().is_some() {
+            yield_unit().await;
+        }
     }
     while lines.pop().is_some() {
         yield_unit().await;
@@ -791,7 +825,8 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
 async fn straight_throat(
     ctx: &StraightNeckContext<'_>,
     boundaries: &[Boundary],
-    shoulder_centers: &[[f64; 2]],
+    lines: &[([f64; 2], [f64; 2])],
+    shoulder_centers: &mut Option<Vec<[f64; 2]>>,
     (a, b): ([f64; 2], [f64; 2]),
     (c, d): ([f64; 2], [f64; 2]),
     markers: &[[f64; 2]],
@@ -809,10 +844,10 @@ async fn straight_throat(
     let lo = dot(sub(d, a), u).max(0.0);
     let hi = dot(sub(c, a), u).min(len);
     let gap = cross(u, sub(c, a));
-    let width = gap.abs();
-    if hi <= lo || (hi - lo) * sin_theta > 0.05 || width <= ctx.min_width || width <= WIDTH_TOL_NM || width + WIDTH_TOL_NM >= limit {
+    if hi <= lo || (hi - lo) * sin_theta > 0.05 || gap <= WIDTH_TOL_NM || gap + WIDTH_TOL_NM >= limit {
         return None;
     }
+    let width = gap;
     let point = |along: f64, across: f64| [a[0] + u[0] * along - u[1] * across, a[1] + u[1] * along + u[0] * across];
     let mid = point((lo + hi) / 2.0, gap / 2.0);
     for &marker in markers {
@@ -833,12 +868,16 @@ async fn straight_throat(
     if -ctx.island.signed_point_margin_nm(mid).ok()?? + 1e-6 < width / 2.0 {
         return None;
     }
+    let centers = match shoulder_centers {
+        Some(centers) => centers.as_slice(),
+        None => shoulder_centers.insert(collect_shoulder_centers(ctx.island, boundaries, lines, limit).await).as_slice(),
+    };
     let radius = limit / 2.0;
     let axis = [-u[1], u[0]];
     let ends = [(point(lo, gap / 2.0), [-u[0], -u[1]]), (point(hi, gap / 2.0), u)];
     for (end, dir) in ends {
         let probe = ShoulderProbe { end, dir, axis, radius, travel: radius - width / 2.0 };
-        if !connected_shoulder_fits(ctx.island, boundaries, shoulder_centers, &probe).await {
+        if !connected_shoulder_fits(ctx.island, boundaries, centers, &probe).await {
             return None;
         }
     }

@@ -158,6 +158,81 @@ fn pour_neck_flags_connection_width_and_accepts_equality() {
     assert!(findings(&check(&s, json!({"min_connection_width_nm":80_000})), "connection_width").is_empty());
 }
 
+/// A short 0.020 mm × 0.100 mm parallel-sided neck between wide shoulders is bridged by
+/// morphological regrowth under a 0.150 mm opening, yet must still report one 0.100 mm
+/// `connection_width` finding at its center (none at 0.100 mm equality), matching a
+/// long-bridge control without duplicating it and keeping a separated short stub quiet.
+#[test]
+fn short_parallel_neck_between_wide_shoulders_flags_connection_width() {
+    let solid = || Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() };
+    for (bridge_len, expected_x) in [(20_000_i64, 6_010_000_i64), (MM, 6_500_000_i64)] {
+        let (mut s, target) = board_with_net();
+        let top = copper_layers(&s)[0];
+        let dumbbell = [
+            [5 * MM, 5 * MM],
+            [6 * MM, 5 * MM],
+            [6 * MM, 5_200_000],
+            [6 * MM + bridge_len, 5_200_000],
+            [6 * MM + bridge_len, 5 * MM],
+            [7 * MM + bridge_len, 5 * MM],
+            [7 * MM + bridge_len, 5_500_000],
+            [6 * MM + bridge_len, 5_500_000],
+            [6 * MM + bridge_len, 5_300_000],
+            [6 * MM, 5_300_000],
+            [6 * MM, 5_500_000],
+            [5 * MM, 5_500_000],
+        ];
+        let zone_id = add_zone(&mut s, top, &target, &dumbbell, &[], solid());
+
+        for (limit, count) in [(150_000_i64, 1_usize), (100_001, 1), (100_000, 0)] {
+            let params = json!({"min_connection_width_nm":limit});
+            let report = check(&s, params.clone());
+            let found = findings(&report, "connection_width");
+            assert_eq!(found.len(), count, "bridge_len={bridge_len}, limit={limit}: {report:#}");
+            if let Some(v) = found.first() {
+                assert_eq!(v["items"], json!([zone_id]), "bridge_len={bridge_len}, limit={limit}");
+                assert_eq!(v["measure"], json!({"value":100_000,"limit":limit,"layer":top}), "bridge_len={bridge_len}, limit={limit}");
+                let at_x = v["at"]["x_nm"].as_i64().unwrap();
+                let at_y = v["at"]["y_nm"].as_i64().unwrap();
+                assert!((at_x - expected_x).abs() <= 1_000, "bridge_len={bridge_len}: x={at_x} vs {expected_x}");
+                assert!((at_y - 5_250_000).abs() <= 1_000, "bridge_len={bridge_len}: y={at_y} vs 5250000");
+            }
+            let mut job = s.design_check_job(&params).unwrap();
+            while !job.step(1) {}
+            assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report, "bridge_len={bridge_len}, limit={limit}");
+        }
+        let both = check(&s, json!({"min_connection_width_nm":150_000,"min_copper_sliver_nm":150_000}));
+        assert_eq!(findings(&both, "connection_width").len(), 1, "bridge_len={bridge_len}: {both:#}");
+        assert!(findings(&both, "copper_sliver").is_empty(), "bridge_len={bridge_len}: {both:#}");
+    }
+
+    // Short 0.020 mm × 0.100 mm stub on the same island facing a legal shoulder across a
+    // 0.010 mm air gap must stay quiet (no air-gap jump into the opposite lobe).
+    let (mut s, target) = board_with_net();
+    let top = copper_layers(&s)[0];
+    let stub_across_gap = [
+        [5 * MM, 5 * MM],
+        [6 * MM, 5 * MM],
+        [6 * MM, 5_200_000],
+        [6_020_000, 5_200_000],
+        [6_020_000, 5_300_000],
+        [6 * MM, 5_300_000],
+        [6 * MM, 5_500_000],
+        [6_030_000, 5_500_000],
+        [6_030_000, 5 * MM],
+        [7_030_000, 5 * MM],
+        [7_030_000, 5_800_000],
+        [5 * MM, 5_800_000],
+    ];
+    add_zone(&mut s, top, &target, &stub_across_gap, &[], solid());
+    let params = json!({"min_connection_width_nm":150_000});
+    let report = check(&s, params.clone());
+    assert!(findings(&report, "connection_width").is_empty(), "short separated stub should not flag: {report:#}");
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(1) {}
+    assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+}
+
 #[test]
 fn limit_width_shoulders_still_anchor_a_narrow_connection() {
     let (mut s, target) = board_with_net();
