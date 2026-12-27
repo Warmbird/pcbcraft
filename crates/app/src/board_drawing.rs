@@ -260,6 +260,8 @@ pub(super) struct Command {
     pub(super) source: ViewInput,
     pub(super) id: &'static str,
     pub(super) params: Value,
+    /// Interactive-only cleanup policy for accepted legs and vias.
+    pub(super) history: pcbcraft_engine::board::track::preparation::RouteHistory,
     /// Keep the original gesture until the engine accepts its creation transaction.
     retry: Option<Draft>,
     /// Explicit actor captured when a deferred canvas gesture commits; `None` uses the current
@@ -270,7 +272,7 @@ pub(super) struct Command {
 impl Command {
     /// Capture a canvas transaction without attaching a drawing creation gesture.
     pub(super) fn new(source: ViewInput, id: &'static str, params: Value) -> Self {
-        Self { source, id, params, retry: None, actor: None }
+        Self { source, id, params, history: Default::default(), retry: None, actor: None }
     }
 
     /// Attach the initiating actor of a deferred canvas commit (including `None` for manual
@@ -426,6 +428,19 @@ impl State {
             .or_else(|| self.edit.as_ref().map(|edit| edit.source))
             .or(self.tool.and(self.zone_source))
             .or(self.code.as_ref().map(|placement| placement.source))
+    }
+
+    /// Whether a drawing or zone edit holds uncommitted points, an active drag/edit,
+    /// an in-progress pointer press, or captured revision authority that a board edit would cancel.
+    /// Merely arming a drawing tool without points returns `false`.
+    pub(super) fn has_pending_edit(&self) -> bool {
+        self.source().is_some() || self.press.is_some()
+    }
+    /// Drop frame-only key requests while an unrelated last-route cleanup briefly owns the canvas.
+    pub(super) fn clear_key_requests(&mut self) {
+        self.delete_requested = false;
+        self.finish_requested = false;
+        self.backspace_requested = false;
     }
 }
 
