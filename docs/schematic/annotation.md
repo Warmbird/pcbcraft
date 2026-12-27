@@ -239,7 +239,10 @@ returns up to 128 detailed overlaps in sheet and prefix order. It stops
 at the first additional overlap and reports that more exist, without counting
 them. Fix the listed ranges and preview again.
 It reports kept references outside their range and refuses Apply until
-the errors are resolved. Renumbering may fix unlocked references;
+the errors are resolved. A placeholder matching the part's prefix, such as
+`R?` on a resistor, occupies no number. It can stay unnumbered when locked
+or left unchanged by **Reset duplicates only**. Identical placeholders still
+count as duplicate references. Renumbering may fix unlocked references;
 locked references are never changed. A temporary start must fit the usable
 range and exhaustion never spills into the next interval. A suffix for a
 ranged reference must not start with a digit, so the reference number stays

@@ -146,28 +146,64 @@ fn duplicate_merge_opens_repairs_only_duplicate_undoes_and_round_trips() {
     assert_eq!(session.project().unwrap().duplicate_references().len(), 1);
 }
 
-/// A locked keeper reserves the first number of the saved prefix range during repair.
+/// A locked placeholder occupies no number. Two identical placeholders from a merge
+/// still require duplicate repair, just like other duplicate displayed references.
+#[test]
+fn ranged_annotation_keeps_locked_placeholders_without_blocking_other_changes() {
+    for (definition, pending, options, expected) in [
+        ("capacitor", "C?", json!({}), "C100"),
+        ("capacitor", "C?", json!({"renumber_unlocked":true}), "C100"),
+        ("resistor", "R?", json!({"reset_duplicates":true}), "R100"),
+    ] {
+        let mut base = Session::default();
+        base.apply("project.new", &json!({})).unwrap();
+        let sheet = base.project().unwrap().sheet_target().id();
+        let locked = place(&mut base, PLACE_RESISTOR, json!({"sheet":sheet,"x_nm":0,"y_nm":0}));
+        let other = place(&mut base, PLACE_SYMBOL, json!({"sheet":sheet,"definition":definition,"x_nm":6_000_000,"y_nm":0}));
+        set_ref(&mut base, &locked, "R?", true, sheet);
+        base.apply(ranges::SET, &json!({"sheet":sheet,"ranges":[{"start":100,"end":100}],"expected_revision":base.revision()})).unwrap();
+        let ordinal = base.project().unwrap().all_symbols().find(|unit| unit.id() == other).unwrap().component;
+        let mut session = open_docs(&merge_duplicate_references(&base, &[(ordinal, pending)]));
+        let preview = session.execute(PREVIEW, &json!({"options":options})).unwrap();
+        assert_eq!(preview["annotation_preview"]["errors"], json!([]));
+        let rows = preview["annotation_preview"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["locked"], true);
+        assert_eq!(rows[0]["proposed"], "R?");
+        assert_eq!(rows[1]["current"], pending);
+        assert_eq!(rows[1]["proposed"], expected);
+        session.apply(APPLY, &json!({"token":preview["token"]})).unwrap();
+        let after: Vec<_> = session.project().unwrap().components().map(|part| (part.reference(), part.designator_locked())).collect();
+        assert_eq!(after, [("R?", true), (expected, false)]);
+    }
+}
+
+/// A locked keeper reserves the first number during repair; an unrelated placeholder stays unnumbered.
 #[test]
 fn ranged_duplicate_repair_reserves_the_locked_slot_and_reopens() {
     let mut base = Session::default();
     base.apply("project.new", &json!({})).unwrap();
     let sheet = base.project().unwrap().sheet_target().id();
-    base.apply(ranges::SET, &json!({"sheet":sheet,"ranges":[{"prefix":"R","start":100,"end":101}],"expected_revision":base.revision()})).unwrap();
+    base.apply(ranges::SET, &json!({"sheet":sheet,"ranges":[{"prefix":"R","start":100,"end":102}],"expected_revision":base.revision()})).unwrap();
     let first = place(&mut base, PLACE_RESISTOR, json!({"sheet":sheet,"x_nm":0,"y_nm":0}));
     let second = place(&mut base, PLACE_RESISTOR, json!({"sheet":sheet,"x_nm":6_000_000,"y_nm":0}));
+    let pending = place(&mut base, PLACE_RESISTOR, json!({"sheet":sheet,"x_nm":12_000_000,"y_nm":0}));
     set_ref(&mut base, &first, "R100", true, sheet);
+    set_ref(&mut base, &pending, "R?", false, sheet);
     let ordinal = base.project().unwrap().all_symbols().find(|unit| unit.id() == second).unwrap().component;
     let mut session = open_docs(&merge_duplicate_references(&base, &[(ordinal, "R100")]));
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
     let preview = session.execute(PREVIEW, &json!({"sheet":sheet,"options":{"reset_duplicates":true}})).unwrap();
     assert_eq!(preview["annotation_preview"]["errors"], json!([]));
     let rows = preview["annotation_preview"]["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert_eq!(rows[0]["proposed"], "R100");
     assert_eq!(rows[1]["proposed"], "R101");
+    assert_eq!(rows[2]["current"], "R?");
+    assert_eq!(rows[2]["proposed"], "R?");
     session.apply(APPLY, &json!({"token":preview["token"]})).unwrap();
     let reopened = open_docs(&encode_documents(session.snapshot().unwrap()).unwrap());
-    assert_eq!(reopened.project().unwrap().components().map(|part| part.reference()).collect::<Vec<_>>(), ["R100", "R101"]);
+    assert_eq!(reopened.project().unwrap().components().map(|part| part.reference()).collect::<Vec<_>>(), ["R100", "R101", "R?"]);
     assert_eq!(reopened.project().unwrap().annotation_ranges()[0].start, 100);
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);

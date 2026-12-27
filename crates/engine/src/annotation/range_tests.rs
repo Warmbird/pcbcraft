@@ -61,6 +61,39 @@ fn saved_sheet_ranges_preview_overlaps_and_outside_references() {
     assert_eq!(encode_documents(decode_packed(&packed).unwrap().project).unwrap(), documents);
 }
 
+/// Only an exact placeholder for the part's own prefix can stay unnumbered without a range finding.
+#[test]
+fn ranged_annotation_still_rejects_invalid_kept_references() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let parent = session.project().unwrap().sheet_target().id();
+    session
+        .apply(
+            crate::hierarchy::CREATE_CHILD,
+            &json!({"sheet":parent,"name":"Child","x_nm":0,"y_nm":-100_000_000,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let child = session.project().unwrap().sheets().find(|sheet| sheet.name == "Child").unwrap().target.id();
+    set(&mut session, parent, json!([{"prefix":"R","start":100,"end":199}]));
+    set(&mut session, child, json!([{"prefix":"R","start":150,"end":159}]));
+    place(&mut session, parent, 0).unwrap();
+    let symbol = session.project().unwrap().all_symbols().next().unwrap().id();
+    for reference in ["C?", "R??", "C100", "R50", "R150"] {
+        session
+            .apply(
+                SET_SYMBOL_FIELDS,
+                &json!({"sheet":parent,"symbol":symbol,"reference":reference,"value":"fixture","expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let preview = session.execute(PREVIEW, &json!({"sheet":parent})).unwrap();
+        let errors = preview["annotation_preview"]["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["code"], "outside_range");
+        assert_eq!(errors[0]["reference"], reference);
+        assert!(matches!(session.apply(APPLY, &json!({"token":preview["token"]})), Err(CommandError::Unavailable(_))));
+    }
+}
+
 /// Child rules reserve their interval from the parent, and other children inherit the parent pool.
 #[test]
 fn annotation_inherits_rules_and_reserves_nested_prefix_intervals() {
