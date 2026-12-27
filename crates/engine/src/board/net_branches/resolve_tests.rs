@@ -797,7 +797,7 @@ fn two_net_fixture(
     };
     let (net_a, pads_a_json) = by_net.iter().find(|(_, p)| p.len() == 4).map(|(&n, p)| (n, p.clone())).expect("4-pad persistent net");
     let pads_a = to_pads(pads_a_json);
-    let (net_b, pads_b) = if let Some((&nb, pb)) = by_net.iter().find(|(&n, _)| n != net_a) {
+    let (net_b, pads_b) = if let Some((&nb, pb)) = by_net.iter().find(|(n, _)| **n != net_a) {
         (Some(nb), to_pads(pb.clone()))
     } else {
         // Derived unmapped net on pin 2 of footprints 2 and 3.
