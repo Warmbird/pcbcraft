@@ -546,9 +546,15 @@ fn parameter_reference_checks_share_batched_index_and_match_renderer() {
     for i in 0..162 {
         apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":(i as i64) * 5_000_000,"y_nm":0}));
     }
-    let symbols: Vec<String> = s.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
-    for (index, symbol) in symbols.iter().enumerate() {
-        let reference = if index < 160 { format!("R{}", index + 1) } else { "RDUP".to_owned() };
+    let symbols: Vec<(String, u64)> = s.project().unwrap().symbols().iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    for (index, (symbol, _)) in symbols.iter().enumerate() {
+        let reference = if index < 160 {
+            format!("R{}", index + 1)
+        } else if index == 160 {
+            "RDUP".to_owned()
+        } else {
+            "RDUP2".to_owned()
+        };
         let mut metadata = Metadata::default();
         if index == 1 {
             metadata.fields.insert("2b6f0c1e-4a57-4d3e-9a51-0c8e2f7d1a99".into(), Field { name: "Tolerance".into(), value: "1 %".into() });
@@ -556,6 +562,11 @@ fn parameter_reference_checks_share_batched_index_and_match_renderer() {
         let value = if index == 0 { "4k7" } else { "10k" };
         apply(&mut s, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":reference,"value":value,"metadata":metadata}));
     }
+    // Native edits refuse creating duplicates directly; model an imported snapshot with two
+    // components sharing native designator `RDUP`.
+    let mut duplicated = (*s.snapshot().unwrap()).clone();
+    std::sync::Arc::make_mut(&mut duplicated.components).get_mut(&symbols[161].1).unwrap().reference = "RDUP".to_owned();
+    s.open_snapshot(std::sync::Arc::new(duplicated));
 
     apply(&mut s, crate::sheets::CREATE_SHEET, json!({"name":"Second"}));
     let sheets = s.project().unwrap().page_order();
