@@ -1144,9 +1144,9 @@ fn progress_transport_ignores_non_jsonrpc_2_0_cancellations_and_honors_2_0() {
         let bytes = out.0.lock().unwrap().clone();
         let replies: Vec<Value> = serde_json::Deserializer::from_slice(&bytes).into_iter::<Value>().map(Result::unwrap).collect();
         assert_eq!(replies.len(), 4, "timed={timed} {replies:?}");
-        for idx in 0..3 {
-            assert_ne!(replies[idx]["result"]["isError"], true, "timed={timed} reply[{idx}]={}", replies[idx]);
-            assert_eq!(body(&replies[idx]["result"])["committed"], true, "timed={timed} reply[{idx}]={}", replies[idx]);
+        for (idx, reply) in replies.iter().enumerate().take(3) {
+            assert_ne!(reply["result"]["isError"], true, "timed={timed} reply[{idx}]={reply}");
+            assert_eq!(body(&reply["result"])["committed"], true, "timed={timed} reply[{idx}]={reply}");
         }
         assert_eq!(body(&replies[3]["result"])["project"]["name"], "CommittedReused", "timed={timed} {}", replies[3]);
 
