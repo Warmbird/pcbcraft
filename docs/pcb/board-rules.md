@@ -233,8 +233,8 @@ For example, set 100000 nm in a BGA field on a board with a 300000 nm
 minimum. A pair with only one member inside still needs 300000 nm or its
 stricter class or class-pair minimum. An explicit pad minimum still applies
 on either side. Pour cuts are conservative: an area can enlarge a cut but
-cannot shrink the inherited cut. An explicit diagnostic clearance ignores
-areas below the requested minimum without changing the saved rules.
+cannot shrink the inherited cut. An explicit diagnostic clearance or fabrication profile copper spacing ignores
+areas below that minimum without changing the saved rules.
 Of overlapping areas the largest clearance wins, then the lowest UUID.
 These areas are not footprint keepouts or placement groups.
 

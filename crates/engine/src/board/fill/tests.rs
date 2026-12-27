@@ -1553,9 +1553,19 @@ fn browser_zone_diagnostics_respect_fabrication_profile_inside_a_relaxing_rule_a
     let rules = super::super::rules::Values::default();
     s.apply(crate::SET_RULES, &json!({"board":board,"rules":rules,"rule_areas":[area],"expected_revision":s.revision()})).unwrap();
 
-    let profile = json!({"format":crate::board::fabrication_profile::CURRENT_FORMAT,"id":Uuid::from_u128(45),"revision":1,"name":"Fab",
-        "constraints":{"copper":{"min_copper_spacing_nm":500_000}}});
-    let params = json!({"board":board,"fabrication_profile":profile});
+    let profile_with = |min_spacing: i64| {
+        json!({"format":crate::board::fabrication_profile::CURRENT_FORMAT,"id":Uuid::from_u128(45),"revision":1,"name":"Fab",
+            "version_date":"2026-12-13","provenance":{"document":"Synthetic capability table"},"units":{"length":"nm","ratio":"1"},
+            "constraints":{"copper":{"min_copper_spacing_nm":min_spacing}}})
+    };
+    let mut normal = s.design_check_job(&json!({"board":board})).unwrap();
+    let normal_request = normal.browser_zone_request().unwrap().unwrap();
+    let mut with_floor = s.design_check_job(&json!({"board":board,"fabrication_profile":profile_with(rules.clearance_nm)})).unwrap();
+    with_floor.browser_zone_request().unwrap().unwrap();
+    // Equal resolved values do not make a profile-floored request interchangeable with an unfloored one.
+    assert!(with_floor.accept_browser_zones(&super::worker::execute(&normal_request)).is_err());
+
+    let params = json!({"board":board,"fabrication_profile":profile_with(500_000)});
     let mut job = s.design_check_job(&params).unwrap();
     let request = job.browser_zone_request().unwrap().unwrap();
     job.accept_browser_zones(&super::worker::execute(&request)).unwrap();

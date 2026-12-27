@@ -729,6 +729,12 @@ impl Effective {
             (a, b) => a.or(b),
         }
     }
+
+    /// Whether an attached fabrication profile's copper spacing minimum strips at least one
+    /// relaxing board rule area, even if the board default itself was not raised.
+    pub(super) fn profile_strips_relaxing_area(&self) -> bool {
+        self.profile_clearance_nm.is_some_and(|minimum| self.rule_areas.iter().any(|area| area.clearance_nm < minimum))
+    }
 }
 
 impl<'a> BoardView<'a> {
