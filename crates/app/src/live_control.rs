@@ -1815,6 +1815,15 @@ impl PcbApp {
                     if let (Some(created), Some(fields)) = (created, reply.as_object_mut()) {
                         fields.extend(created);
                     }
+                    if command == pcbcraft_engine::board::net_branches::APPLY
+                        && reply["dry_run"] == true
+                        && pcbcraft_mcp::live::check_reply_size(&reply).is_err()
+                    {
+                        return Err(Failure::new(
+                            ErrorCode::CapExceeded,
+                            "The net branch apply dry-run preview exceeds the 16 MiB live reply limit; no edit was applied. Use fewer operations or run `net_branches.apply` in a headless session.",
+                        ));
+                    }
                     Ok(reply)
                 })
             };

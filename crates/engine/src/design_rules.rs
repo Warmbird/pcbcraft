@@ -560,8 +560,8 @@ impl Session {
             };
             let mut result = json!(resolution);
             result["revision"] = json!(self.revision());
-            // Preserve the existing response for objects without a net or for unrelated dimensions.
-            if query.kind == Property::MinTrackWidthNm && query.net.is_some() {
+            // Preserve the existing response for objects without a net/branch or for unrelated dimensions.
+            if query.kind == Property::MinTrackWidthNm && (query.net.is_some() || query.branch.is_some()) {
                 result["value_nm"] = json!(resolution.value_nm);
                 result["derived"] = json!(resolution.derived);
             }

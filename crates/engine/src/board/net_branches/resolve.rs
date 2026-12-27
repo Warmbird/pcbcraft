@@ -1902,7 +1902,8 @@ struct ComponentTrace {
     pads: BTreeSet<PadRef>,
     memberships: BTreeSet<usize>,
     unresolved_zone_nets: BTreeSet<Uuid>,
-    unresolved_via_intent: bool,
+    active_unprojected_via_nets: BTreeSet<Uuid>,
+    inactive_via_intent: bool,
 }
 
 fn shares_layer(a: &[Uuid], b: &[Uuid]) -> bool {
@@ -1999,7 +2000,8 @@ fn collect_connected_component_from_nodes(
     let mut component_pads: BTreeSet<PadRef> = BTreeSet::new();
     let mut component_memberships: BTreeSet<usize> = BTreeSet::new();
     let mut unresolved_zone_nets: BTreeSet<Uuid> = BTreeSet::new();
-    let mut unresolved_via_intent = false;
+    let mut active_unprojected_via_nets: BTreeSet<Uuid> = BTreeSet::new();
+    let mut inactive_via_intent = false;
 
     for &node in seeds {
         if visited.insert(node) {
@@ -2043,8 +2045,10 @@ fn collect_connected_component_from_nodes(
                         if let Some(&member) = snapshot.accepted_intent.ids.get(&address.net) {
                             component_memberships.insert(member);
                         } else {
-                            unresolved_via_intent = true;
+                            active_unprojected_via_nets.insert(address.net);
                         }
+                    } else {
+                        inactive_via_intent = true;
                     }
                 } else if let Some(m) = local_nets.copper(v.id) {
                     component_memberships.insert(m);
@@ -2189,11 +2193,18 @@ fn collect_connected_component_from_nodes(
         }
     }
 
-    Ok(ComponentTrace { pads: component_pads, memberships: component_memberships, unresolved_zone_nets, unresolved_via_intent })
+    Ok(ComponentTrace {
+        pads: component_pads,
+        memberships: component_memberships,
+        unresolved_zone_nets,
+        active_unprojected_via_nets,
+        inactive_via_intent,
+    })
 }
 
 /// Resolve the connected component's board membership indices for one copper object UUID.
 /// Used by `pcb.route_rules` to resolve ordinary net/class policy independently of branch storage.
+/// Fails closed when inactive or unprojected via/zone intent prevents unambiguous attribution.
 pub(crate) fn copper_component_memberships(view: BoardView<'_>, copper_id: Uuid, layer: Option<Uuid>) -> Result<Vec<usize>, CommandError> {
     view.require_no_teardrops().map_err(CommandError::Unavailable)?;
     validate_layer(view, layer)?;
@@ -2206,6 +2217,11 @@ pub(crate) fn copper_component_memberships(view: BoardView<'_>, copper_id: Uuid,
     };
     let mut fp_cache = BTreeMap::new();
     let trace = collect_connected_component_from_nodes(view, &snapshot, ready_fill.as_deref(), &[start_node], &mut fp_cache)?;
+    let has_unresolved =
+        trace.inactive_via_intent || !trace.active_unprojected_via_nets.is_empty() || !trace.unresolved_zone_nets.is_empty();
+    if has_unresolved && trace.memberships.len() <= 1 {
+        return Ok(Vec::new());
+    }
     Ok(trace.memberships.into_iter().collect())
 }
 
@@ -2219,11 +2235,13 @@ enum ComponentNet {
 }
 
 fn classify_component_net(snapshot: &BranchSnapshotIndex, trace: &ComponentTrace) -> ComponentNet {
-    let total_sources = trace.memberships.len() + trace.unresolved_zone_nets.len() + usize::from(trace.unresolved_via_intent);
-    if total_sources == 0 {
+    let distinct_named_sources =
+        trace.memberships.len() + trace.unresolved_zone_nets.len() + trace.active_unprojected_via_nets.len();
+    if distinct_named_sources == 0 && !trace.inactive_via_intent {
         return ComponentNet::Unassigned;
     }
-    if total_sources > 1 {
+    // Two named nets outrank an inactive target: the copper is shorted either way (matches board/track.rs).
+    if distinct_named_sources > 1 {
         let mut reasons: Vec<Value> = trace
             .memberships
             .iter()
@@ -2235,15 +2253,21 @@ fn classify_component_net(snapshot: &BranchSnapshotIndex, trace: &ComponentTrace
         for &z_net in &trace.unresolved_zone_nets {
             reasons.push(json!({"net": z_net}));
         }
-        if trace.unresolved_via_intent {
-            reasons.push(json!({"unresolved_via_intent": true}));
+        for &v_net in &trace.active_unprojected_via_nets {
+            reasons.push(json!({"net": v_net, "unresolved_via_intent": true}));
+        }
+        if trace.inactive_via_intent {
+            reasons.push(json!({"inactive_via_intent": true}));
         }
         return ComponentNet::Conflicting { reasons };
     }
-    if trace.unresolved_via_intent || !trace.unresolved_zone_nets.is_empty() {
+    if trace.inactive_via_intent || !trace.active_unprojected_via_nets.is_empty() || !trace.unresolved_zone_nets.is_empty() {
         let mut reasons: Vec<Value> = trace.unresolved_zone_nets.iter().map(|n| json!({"net": n})).collect();
-        if trace.unresolved_via_intent {
-            reasons.push(json!({"unresolved_via_intent": true}));
+        for &v_net in &trace.active_unprojected_via_nets {
+            reasons.push(json!({"net": v_net, "unresolved_via_intent": true}));
+        }
+        if trace.inactive_via_intent {
+            reasons.push(json!({"inactive_via_intent": true}));
         }
         return ComponentNet::Unresolved { reasons };
     }

@@ -115,6 +115,9 @@ fn report_reply_limit_guidance(id: &str, reply: &Value) -> Option<&'static str> 
         pcbcraft_engine::board::net_branches::INSPECT => Some(
             "The net branch inspection exceeds the 16 MiB live reply limit. Narrow the query with `net`, omit `include_uncovered_pads`, or run `net_branches.inspect` in a headless session.",
         ),
+        pcbcraft_engine::board::net_branches::APPLY if reply["dry_run"] == true => Some(
+            "The net branch apply dry-run preview exceeds the 16 MiB live reply limit; no edit was applied. Use fewer operations or run `net_branches.apply` in a headless session.",
+        ),
         pcbcraft_engine::board::class_rules::ROUTE_RULES => Some(
             "The route rules reply exceeds the 16 MiB live reply limit. Narrow the query with `layer` or `branch`, or run `pcb.route_rules` in a headless session.",
         ),
@@ -1645,6 +1648,22 @@ mod tests {
         let preview = json!({"revision":6,"dry_run":true,"placement":"x".repeat(512)});
         let mut response = json!({"result":preview});
         assert!(inspected_edit_frame("engine.execute", Some(id), &mut response).is_none());
+        let size = serde_json::to_vec(&response).unwrap().len();
+        check_report_reply_size(id, &request, &preview, size).unwrap();
+        let error = check_report_reply_size(id, &request, &preview, size - 1).unwrap_err();
+        assert_eq!(error.code(), "cap_exceeded");
+    }
+
+    /// `net_branches.apply` dry-run previews enforce the live reply limit and return `cap_exceeded`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn net_branches_apply_dry_run_reply_budget_enforces_cap_exceeded() {
+        let id = pcbcraft_engine::board::net_branches::APPLY;
+        let request = json!({"method":"engine.execute","params":{"command":id,"params":{"dry_run":true,"operations":[]}}});
+        let applied = json!({"revision":7,"dry_run":false,"results":"x".repeat(512)});
+        check_report_reply_size(id, &request, &applied, 256).unwrap();
+        let preview = json!({"revision":6,"dry_run":true,"results":"x".repeat(512)});
+        let response = json!({"result":preview});
         let size = serde_json::to_vec(&response).unwrap().len();
         check_report_reply_size(id, &request, &preview, size).unwrap();
         let error = check_report_reply_size(id, &request, &preview, size - 1).unwrap_err();

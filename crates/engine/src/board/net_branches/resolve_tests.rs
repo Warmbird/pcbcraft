@@ -1655,3 +1655,102 @@ fn temp_rise_falls_back_to_authored_net_then_net_class_without_guessing_conflict
     assert_eq!(d_branch.temp_rise_source, Some(TempRiseSource::Branch));
     assert!(d_branch.derived_min_width_nm.unwrap() < d_net.derived_min_width_nm.unwrap());
 }
+
+#[test]
+fn rules_inspect_branch_min_track_width_without_net_returns_value_and_derived() {
+    let (mut s, board, net, pads) = setup_board_with_net(4);
+    let layer = view(&s).copper_layers()[0].id;
+    let branch_id: Uuid = serde_json::from_value(
+        run(
+            &mut s,
+            CREATE,
+            json!({
+                "name": "PowerBranch",
+                "net": net,
+                "pads": [pads[0].1, pads[1].1],
+                "current_a": "5",
+                "temp_rise_k": "10"
+            }),
+        )["id"]
+            .clone(),
+    )
+    .unwrap();
+
+    let expected = resolve_branch(view(&s), branch_id, Some(layer)).unwrap();
+    let inspected = s
+        .execute(
+            design_rules::INSPECT,
+            &json!({"resolve": {"board": board, "branch": branch_id, "layer": layer, "kind": "min_track_width_nm", "mode": "live"}}),
+        )
+        .unwrap();
+
+    assert_eq!(inspected["level"], "branch");
+    assert_eq!(inspected["value_nm"], json!(expected.layers[0].min_width_nm));
+    assert!(inspected["derived"].is_object());
+    assert_eq!(inspected["derived"]["derived_min_width_nm"], json!(expected.layers[0].derivation.as_ref().unwrap().derived_min_width_nm));
+}
+
+#[test]
+fn inactive_explicit_via_net_assignment_fails_closed_as_unresolved() {
+    let (mut s, board, net, pads) = setup_board_with_net(4);
+    let layer = view(&s).copper_layers()[0].id;
+    let p0 = pads[0].2;
+    let mid = Point { x_nm: p0.x_nm + 3_000_000, y_nm: p0.y_nm };
+    let isolated_at = Point { x_nm: p0.x_nm + 15_000_000, y_nm: p0.y_nm + 15_000_000 };
+
+    run(
+        &mut s,
+        CREATE,
+        json!({
+            "name": "MainTrunk",
+            "net": net,
+            "pads": [pads[0].1, pads[1].1],
+            "preferred_width_nm": 2_000_000,
+            "min_width_nm": 1_500_000
+        }),
+    );
+    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": layer, "points": [p0, mid], "width_nm": 2_000_000}));
+    run(&mut s, ADD_VIA, json!({"board": board, "at": mid, "via_diameter_nm": 800_000, "via_drill_nm": 400_000}));
+    run(&mut s, ADD_VIA, json!({"board": board, "at": isolated_at, "via_diameter_nm": 800_000, "via_drill_nm": 400_000}));
+
+    let track_id = view(&s).tracks()[0].id;
+    let touching_via_id = view(&s).vias().iter().find(|v| v.at == mid).unwrap().id;
+    let isolated_via_id = view(&s).vias().iter().find(|v| v.at == isolated_at).unwrap().id;
+
+    // Assign an inactive (non-existent) explicit NetAddress to both vias.
+    let inactive_addr = crate::nets::NetAddress {
+        project: s.open_project().unwrap().id,
+        scope: crate::nets::NetScope::Root,
+        net: Uuid::new_v4(),
+    };
+    {
+        let project = s.open_project_mut().unwrap();
+        let board_mut = std::sync::Arc::make_mut(&mut project.board);
+        for v in &mut board_mut.vias {
+            if v.id == touching_via_id || v.id == isolated_via_id {
+                v.net_assignment = Some(inactive_addr);
+            }
+        }
+    }
+
+    // 1. Touching via + branch pad/track must fail closed as unresolved (not select MainTrunk).
+    let res_track = branches_for_copper(view(&s), track_id, Some(layer)).unwrap();
+    assert_eq!(res_track.selected_source, SelectedSource::NetDefault);
+    assert!(res_track.candidates.is_empty());
+    assert!(res_track.warnings.iter().any(|w| w.code == "unresolved_net"));
+
+    let res_point = branches_for_point(view(&s), mid, Some(layer)).unwrap();
+    assert_eq!(res_point.selected_source, SelectedSource::NetDefault);
+    assert!(res_point.candidates.is_empty());
+    assert!(res_point.warnings.iter().any(|w| w.code == "unresolved_net"));
+
+    // 2. copper_component_memberships also fails closed for the unresolved island.
+    let members = copper_component_memberships(view(&s), track_id, Some(layer)).unwrap();
+    assert!(members.is_empty());
+
+    // 3. Isolated inactive-assigned via fails closed as unresolved (not silent Unassigned).
+    let res_isolated = branches_for_copper(view(&s), isolated_via_id, None).unwrap();
+    assert_eq!(res_isolated.selected_source, SelectedSource::NetDefault);
+    assert!(res_isolated.candidates.is_empty());
+    assert!(res_isolated.warnings.iter().any(|w| w.code == "unresolved_net"));
+}
