@@ -1377,7 +1377,7 @@ mod tests {
     /// whitespace and trailing spaces, while plain-text fallback still trims surrounding space.
     #[test]
     fn strict_query_diagnostics_preserve_original_utf8_byte_offsets() {
-        let session = multi_sheet_fixture();
+        let mut session = multi_sheet_fixture();
 
         // Missing quoted text after two leading spaces and one trailing space reports EOF byte 10.
         let trailing = "  value = ";
