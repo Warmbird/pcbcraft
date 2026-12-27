@@ -785,7 +785,7 @@ fn channel_unit_placement_waivers_retain_scope_isolate_channels_and_reject_reuse
     assert!(after_remove.waived.is_empty());
 
     // An unrelated edit returns to native single-use scope.
-    s.apply("project.rename", &json!({"name":"Back to native","expected_revision":s.revision()})).unwrap();
+    s.apply("project.rename", &json!({"name":"Back to native"})).unwrap();
     s.execute(erc::RUN, &json!({})).unwrap();
     let (native, _) = s.erc_report().unwrap();
     assert_eq!(native.unit_placement().unwrap().total_findings, 1);

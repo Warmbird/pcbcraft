@@ -2364,7 +2364,7 @@ fn named_channel_shared_pin_conflict_reports_local_suffixes_keeps_global_and_sco
     assert!(after_remove.stale_waivers.is_empty());
 
     // An unrelated project edit invalidates the channel expansion back to native scope.
-    s.apply("project.rename", &json!({"name":"Edited","expected_revision":s.revision()})).unwrap();
+    s.apply("project.rename", &json!({"name":"Edited"})).unwrap();
     s.execute(RUN, &json!({})).unwrap();
     let (native, _) = s.erc_report().unwrap();
     assert_eq!(native.multi_unit_consistency().unwrap().total_findings, 2);
@@ -2434,7 +2434,7 @@ fn channel_reference_waivers_probe_retain_scope_and_reject_reused_numeric_ids() 
     assert!(after_remove.waived.is_empty());
 
     // Unrelated edits drop the channel expansion back to native scope.
-    s.apply("project.rename", &json!({"name":"Native again","expected_revision":s.revision()})).unwrap();
+    s.apply("project.rename", &json!({"name":"Native again"})).unwrap();
     s.execute(RUN, &json!({})).unwrap();
     assert_eq!(s.erc_report().unwrap().0.reference_designators().unwrap().total_findings, 0);
 }

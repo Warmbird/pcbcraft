@@ -8117,12 +8117,7 @@ fn erc_channel_appearance_is_shared_with_mcp() {
     );
 
     // An unrelated edit returns the headless MCP session to native single-use scope.
-    let after_remove_rev = after_remove["revision"].as_u64().unwrap();
-    let renamed = call(
-        &mut server,
-        "execute",
-        json!({"command":"project.rename","params":{"name":"Native scope","expected_revision":after_remove_rev},"inspect":false}),
-    );
+    let renamed = call(&mut server, "execute", json!({"command":"project.rename","params":{"name":"Native scope"},"inspect":false}));
     assert_ne!(renamed["isError"], true, "{renamed}");
     let native = body(&call(&mut server, "execute", json!({"command":erc::RUN,"params":{},"inspect":false})));
     assert_eq!(native["erc_report"]["rules"][8]["total_findings"], 0);
