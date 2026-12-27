@@ -181,10 +181,32 @@ fn conflicts(
 /// with the measured gap for the candidate's pairwise clearance findings.
 fn locate_clearances(after: BoardView<'_>, findings: &mut [Violation]) -> Result<(), CommandError> {
     let geometry = BoardGeometry::try_with_arcs(after).map_err(invalid)?;
-    let contours: BTreeMap<_, _> = geometry.items.iter().map(|item| (item.name.as_str(), &item.contour)).collect();
-    for issue in findings.iter_mut().filter(|issue| issue.clearance.is_some()) {
+    let mut by_name = BTreeMap::<&str, Vec<&crate::board::clearance::Object>>::new();
+    for item in &geometry.items {
+        by_name.entry(item.name.as_str()).or_default().push(item);
+    }
+    for issue in findings.iter_mut() {
+        let Some(measurement) = issue.clearance else { continue };
         let [first, second] = issue.items.as_slice() else { continue };
-        let (Some(&a), Some(&b)) = (contours.get(first.as_str()), contours.get(second.as_str())) else { continue };
+        let (Some(first_items), Some(second_items)) = (by_name.get(first.as_str()), by_name.get(second.as_str())) else { continue };
+        let mut best: Option<(bool, f64, &CopperContour, &CopperContour)> = None;
+        for &a in first_items {
+            for &b in second_items {
+                if (a.mechanical && b.mechanical) || !a.layers.iter().any(|layer| b.layers.contains(layer)) {
+                    continue;
+                }
+                let gap = a.contour.clearance_gap(&b.contour, a.contour.gap(&b.contour), measurement.required_nm as f64);
+                let exact = gap.to_bits() == measurement.gap_nm_bits;
+                let better = match best {
+                    None => true,
+                    Some((best_exact, best_gap, ..)) => (exact && !best_exact) || (exact == best_exact && gap.total_cmp(&best_gap).is_lt()),
+                };
+                if better {
+                    best = Some((exact, gap, &a.contour, &b.contour));
+                }
+            }
+        }
+        let Some((_, _, a, b)) = best else { continue };
         if let Some(point) = a.nearest_boundary_midpoint(b) {
             issue.at = point;
         } else if a.touches(b)

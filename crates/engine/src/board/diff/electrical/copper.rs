@@ -12,6 +12,7 @@ use crate::{
 };
 use pcbcraft_units::NM_PER_MM;
 use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct LandKey {
@@ -57,6 +58,7 @@ impl Metrics {
 enum Membership {
     Projected(usize),
     BoardLocal(usize),
+    PersistentTrack(Uuid),
 }
 
 /// Resolve a verified set through its mapped members, not the baseline's transient net ordinal.
@@ -144,6 +146,16 @@ pub(super) fn measure(
             let object = tracks.get(index).map(|track| track.id).or_else(|| via.map(|via| via.id));
             if let Some(net) = object.and_then(|id| board.local_nets.copper(id)) {
                 local.insert(Membership::BoardLocal(net));
+            }
+            if let Some(&net_id) = tracks.get(index).and_then(|track| board.local_nets.track_assignments().get(&track.id)) {
+                match by_id.get(&net_id).copied() {
+                    Some(net) => {
+                        local.insert(Membership::Projected(net));
+                    }
+                    None => {
+                        local.insert(Membership::PersistentTrack(net_id));
+                    }
+                }
             }
             if let Some(address) = via.and_then(|via| via.net_assignment) {
                 match by_id.get(&address.net).copied().filter(|net| nets.get(*net).is_some_and(|row| row.address == Some(address))) {

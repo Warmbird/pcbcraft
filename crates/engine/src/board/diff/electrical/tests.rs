@@ -815,3 +815,96 @@ fn board_excluded_components_never_leak_into_unbaselined_intent() {
     );
     assert!(report.unmatched.is_empty() && report.physical_only.is_empty(), "{report:?}");
 }
+
+/// Persistent track net assignments (`Row::Track`, used by imported copper artwork) attribute
+/// isolated tracks to their projected net, flag foreign-pad contact as `ConflictingNetIntent`,
+/// and classify unprojected persistent track UUIDs as `UnmatchedNet` alone or
+/// `ConflictingNetIntent` when touching another net.
+#[test]
+fn persistent_track_assignments_attribute_isolated_and_conflicting_copper() {
+    use crate::board::local_nets::{LocalNets, Row};
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let board = view(&session).target;
+    let projected = intent::project_intent(view(&session));
+    let mut addresses = projected.iter().filter_map(|row| row.address);
+    let net_a = addresses.next().unwrap();
+    let net_b = addresses.next().unwrap();
+    assert_ne!(net_a, net_b);
+
+    // 1. Isolated DXF copper antenna assigned to an active persistent net.
+    let before = session.snapshot().unwrap();
+    let dxf = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n5\n21\n0\n0\nENDSEC\n0\nEOF\n";
+    let reply = session
+        .apply(
+            "pcb.import_artwork",
+            &json!({"format":"dxf","layer":layer,"net":net_a.net,"text":dxf,"stroke_nm":250_000,"origin":{"x_nm":0,"y_nm":-30_000_000},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let imported_id: Uuid = serde_json::from_value(reply["artwork_import"]["track_ids"][0].clone()).unwrap();
+    let after_import = session.snapshot().unwrap();
+    let report = compare(&before, &after_import, board).unwrap();
+    assert!(report.physical_only.is_empty(), "{report:?}");
+    assert_eq!(
+        report.changes,
+        [NetChange { net: net_a, before_length_mm: 0., after_length_mm: 5., length_delta_mm: 5., split_islands: 0, joined_islands: 0 }]
+    );
+
+    // 2. Persistent track assigned to net_a contacting a pad of net_b -> ConflictingNetIntent.
+    let pad_b = view(&session)
+        .ratsnest()
+        .unwrap()
+        .lines
+        .into_iter()
+        .find(|line| {
+            let terminal = after_import.component_terminal(line.from.terminal.component, &line.from.terminal.terminal).unwrap();
+            let row = after_import.electrical_connectivity().net_index_for(terminal).unwrap();
+            after_import.persistent_net_ids().unwrap()[row] == Some(net_b.net)
+        })
+        .unwrap()
+        .from
+        .position;
+    let before_conflict = session.snapshot().unwrap();
+    route(&mut session, layer, &[pad_b, Point { y_nm: pad_b.y_nm + 3_000_000, ..pad_b }]).unwrap();
+    let foreign_track_id = view(&session).tracks().iter().find(|t| t.id != imported_id).unwrap().id;
+    let mut after_conflict = session.snapshot().unwrap();
+    {
+        let board_mut = Arc::make_mut(&mut Arc::make_mut(&mut after_conflict).board);
+        let mut rows = board_mut.local_nets.rows().to_vec();
+        rows.push(Row::Track { object: foreign_track_id, net: net_a.net });
+        board_mut.local_nets = Arc::new(LocalNets::from_rows(rows, board_mut).unwrap());
+    }
+    let conflict_report = compare(&before_conflict, &after_conflict, board).unwrap();
+    assert!(conflict_report.changes.is_empty(), "{conflict_report:?}");
+    assert_eq!(
+        conflict_report.physical_only,
+        [PhysicalOnlyCopper { side: RevisionSide::After, id: foreign_track_id, reason: PhysicalOnlyReason::ConflictingNetIntent, length_mm: Some(3.) }]
+    );
+
+    // 3. Unprojected persistent track UUID alone -> UnmatchedNet; touching net_b pad -> ConflictingNetIntent.
+    let orphan_net = Uuid::from_u128(0xdead_beef);
+    let mut unmatched_alone = after_import.clone();
+    {
+        let board_mut = Arc::make_mut(&mut Arc::make_mut(&mut unmatched_alone).board);
+        board_mut.local_nets = Arc::new(LocalNets::from_rows(vec![Row::Track { object: imported_id, net: orphan_net }], board_mut).unwrap());
+    }
+    let alone_report = compare(&before, &unmatched_alone, board).unwrap();
+    assert!(alone_report.changes.is_empty(), "{alone_report:?}");
+    assert_eq!(
+        alone_report.physical_only,
+        [PhysicalOnlyCopper { side: RevisionSide::After, id: imported_id, reason: PhysicalOnlyReason::UnmatchedNet, length_mm: Some(5.) }]
+    );
+
+    let mut unmatched_touch = after_conflict.clone();
+    {
+        let board_mut = Arc::make_mut(&mut Arc::make_mut(&mut unmatched_touch).board);
+        let rows = vec![Row::Track { object: imported_id, net: net_a.net }, Row::Track { object: foreign_track_id, net: orphan_net }];
+        board_mut.local_nets = Arc::new(LocalNets::from_rows(rows, board_mut).unwrap());
+    }
+    let touch_report = compare(&before_conflict, &unmatched_touch, board).unwrap();
+    assert!(touch_report.changes.is_empty(), "{touch_report:?}");
+    assert_eq!(
+        touch_report.physical_only,
+        [PhysicalOnlyCopper { side: RevisionSide::After, id: foreign_track_id, reason: PhysicalOnlyReason::ConflictingNetIntent, length_mm: Some(3.) }]
+    );
+}

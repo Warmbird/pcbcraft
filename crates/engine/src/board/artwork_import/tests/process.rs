@@ -1348,3 +1348,71 @@ fn outline_tied_plane_and_imported_artwork_work_together() {
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), with_tied);
 }
+
+/// A through-hole pad with an omitted Bottom copper override emits two `BoardGeometry::items`
+/// entries under the same `footprint:pad` name (Top land first, Bottom drill barrel second).
+/// Pairwise clearance relocation must match the shared-layer Top land rather than overwriting it
+/// with the Bottom barrel.
+#[test]
+fn clearance_marks_shared_layer_land_for_pad_with_bottom_copper_omitted() {
+    use crate::board::{
+        definition::PadShape,
+        padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack, SET_PAD_PROPERTIES},
+    };
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    run(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2})).unwrap();
+    drc::tests::outline(&mut s);
+    let definition = crate::board::definition::basic_components("header-1x02-254").unwrap();
+    run(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0})).unwrap();
+    let (comp, pins) = {
+        let symbol = &s.project().unwrap().symbols[0];
+        (symbol.component_id(), symbol.pins())
+    };
+    for (name, pin) in ["NET_A", "NET_B"].iter().zip(&pins) {
+        run(&mut s, crate::net_labels::ADD, json!({"name":name,"style":"global","x_nm":pin.x_nm,"y_nm":pin.y_nm})).unwrap();
+    }
+    run(
+        &mut s,
+        crate::ASSIGN_FOOTPRINT,
+        json!({"component":comp,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}}),
+    )
+    .unwrap();
+    run(&mut s, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":comp,"x_nm":10 * MM,"y_nm":10 * MM})).unwrap();
+    run(&mut s, crate::board::update::INITIALIZE_BASELINE, json!({})).unwrap();
+
+    let footprint = view(&s).footprints().next().unwrap().id;
+    let pad1_center = view(&s).footprint(&footprint).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().center;
+    let mut properties = view(&s).pad_properties(&footprint, "1").unwrap().effective.clone();
+    properties.width_nm = 4 * MM;
+    properties.height_nm = 4 * MM;
+    properties.shape = PadShape::Circle;
+    properties.drill_nm = Some(500_000);
+    properties.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Omitted }],
+        ..PadStack::default()
+    }));
+    run(&mut s, SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":"1","properties":properties})).unwrap();
+
+    let top = copper_layers(&s)[0];
+    let target = view(&s).net_class_target_for_copper(&format!("{footprint}:2")).unwrap().unwrap();
+    let (next, net_b) = s.project().unwrap().with_promoted_net(&target).unwrap();
+    s.change(next).unwrap();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+
+    // Pad 1 Top land radius is 2.000 mm (edge at x = center + 2.000 mm).
+    // Place a 0.250 mm wide Top DXF LINE starting at x = center + 2.225 mm (edge at center + 2.100 mm).
+    // Actual Top gap is 0.100 mm with midpoint at x = center + 2.050 mm (below the 0.200 mm rule).
+    let text = dxf_text(&[&[(0, "LINE"), (10, "2.225"), (20, "0"), (11, "5"), (21, "0")]], Some("4"));
+    let mut params = json!({"format":"dxf","layer":top,"net":net_b,"text":text,"stroke_nm":250_000,"origin":pad1_center,"dry_run":true});
+    let preview = import(&mut s, params.clone()).unwrap();
+    let issue = &preview["artwork_import"]["conflicts"][0];
+    assert_eq!(issue["kind"], "clearance", "{preview}");
+    let expected = pt(pad1_center.x_nm + 2_050_000, pad1_center.y_nm);
+    assert_eq!(issue["at"], json!(expected), "{preview}");
+
+    params["dry_run"] = json!(false);
+    let refusal = message(import(&mut s, params).unwrap_err());
+    assert!(refusal.contains(&issue["at"].to_string()), "{refusal}");
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
