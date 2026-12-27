@@ -353,10 +353,11 @@ fn document_role(path: &str) -> String {
 /// Classify a record at a path by its own `id` and `uuid` fields.
 fn form(path: &str, record: &Map<String, Value>) -> Form {
     let canonical = |value: Option<&Value>| {
-        value.and_then(Value::as_str).is_some_and(|text| uuid::Uuid::parse_str(text).is_ok_and(|id| id.hyphenated().to_string() == text))
+        let Some(text) = value.and_then(Value::as_str) else { return false };
+        uuid::Uuid::parse_str(text).is_ok_and(|id| !id.is_nil() && id.hyphenated().to_string() == text)
     };
     let identified = IDENTIFIED.iter().any(|(identified, _)| *identified == path);
-    if identified && record.get("id").is_some_and(Value::is_u64) && (canonical(record.get("uuid")) || !record.contains_key("uuid")) {
+    if identified && record.get("id").is_some_and(Value::is_u64) && canonical(record.get("uuid")) {
         return Form::Identified;
     }
     match record.get("id") {
@@ -512,6 +513,18 @@ fn every_saved_object_kind_has_a_stable_identity_or_is_a_listed_gap() {
         let documents = encode_documents(project).unwrap();
         let (problems, saved) = inventory_problems(&documents);
         assert!(problems.is_empty(), "{}\nsaved records:\n{saved}", problems.join("\n"));
+    }
+}
+
+/// A legacy record has a handle, not a permanent identity. The current-writer audit must
+/// catch the omission even if the writer drops the UUID from an entire collection.
+#[test]
+fn identity_audit_reports_missing_schematic_uuids() {
+    let documents = legacy(&fixture().snapshot().unwrap());
+    let (problems, _) = inventory_problems(&documents);
+    for (path, _) in IDENTIFIED {
+        let expected = format!("record {path} shows {{Counter}}");
+        assert!(problems.iter().any(|problem| problem.starts_with(&expected)), "{path}: {problems:?}");
     }
 }
 

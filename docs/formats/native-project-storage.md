@@ -152,8 +152,9 @@ has simulation source settings, `pcbcraft-project/72` while the
 when scalar electrical names contain the reserved `${` prefix, `pcbcraft-project/74`
 when a sheet has a saved Simulation setup, `pcbcraft-project/75` while a net class has
 [thermal settings](net-classes.md#class-thermal-settings), with every earlier record optional,
-`pcbcraft-project/78` while the project shows
-[page references](../schematic/page-references.md), with the thermal settings optional too and a
+`pcbcraft-project/76` while a component has [alternate parts](#alternate-part-records),
+with thermal settings optional, `pcbcraft-project/78` while the project shows
+[page references](../schematic/page-references.md), with alternate parts optional too and a
 required `page_references` object holding `limit`, 1 to 20, `pcbcraft-project/79` once the
 project has had [review comments](../review-comments.md#storage), with every earlier record optional,
 `pcbcraft-project/80` while it has [decoupling ties](../pcb/decoupling.md) or a default distance
