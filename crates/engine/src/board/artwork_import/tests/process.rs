@@ -1384,8 +1384,8 @@ fn clearance_marks_shared_layer_land_for_pad_with_bottom_copper_omitted() {
     let footprint = view(&s).footprints().next().unwrap().id;
     let pad1_center = view(&s).footprint(&footprint).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().center;
     let mut properties = view(&s).pad_properties(&footprint, "1").unwrap().effective.clone();
-    properties.width_nm = 4 * MM;
-    properties.height_nm = 4 * MM;
+    properties.width_nm = 2 * MM;
+    properties.height_nm = 2 * MM;
     properties.shape = PadShape::Circle;
     properties.drill_nm = Some(500_000);
     properties.pad_stack = Some(Box::new(PadStack {
@@ -1400,15 +1400,15 @@ fn clearance_marks_shared_layer_land_for_pad_with_bottom_copper_omitted() {
     s.change(next).unwrap();
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
 
-    // Pad 1 Top land radius is 2.000 mm (edge at x = center + 2.000 mm).
-    // Place a 0.250 mm wide Top DXF LINE starting at x = center + 2.225 mm (edge at center + 2.100 mm).
-    // Actual Top gap is 0.100 mm with midpoint at x = center + 2.050 mm (below the 0.200 mm rule).
-    let text = dxf_text(&[&[(0, "LINE"), (10, "2.225"), (20, "0"), (11, "5"), (21, "0")]], Some("4"));
+    // Pad 1 Top land radius is 1.000 mm (left edge at x = center - 1.000 mm).
+    // Place a 0.250 mm wide Top DXF LINE ending at x = center - 1.225 mm (right edge at center - 1.100 mm).
+    // Actual Top gap is 0.100 mm with midpoint at x = center - 1.050 mm (below the 0.200 mm rule).
+    let text = dxf_text(&[&[(0, "LINE"), (10, "-5"), (20, "0"), (11, "-1.225"), (21, "0")]], Some("4"));
     let mut params = json!({"format":"dxf","layer":top,"net":net_b,"text":text,"stroke_nm":250_000,"origin":pad1_center,"dry_run":true});
     let preview = import(&mut s, params.clone()).unwrap();
     let issue = &preview["artwork_import"]["conflicts"][0];
     assert_eq!(issue["kind"], "clearance", "{preview}");
-    let expected = pt(pad1_center.x_nm + 2_050_000, pad1_center.y_nm);
+    let expected = pt(pad1_center.x_nm - 1_050_000, pad1_center.y_nm);
     assert_eq!(issue["at"], json!(expected), "{preview}");
 
     params["dry_run"] = json!(false);

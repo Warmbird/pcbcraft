@@ -836,7 +836,7 @@ fn persistent_track_assignments_attribute_isolated_and_conflicting_copper() {
     let before = session.snapshot().unwrap();
     let dxf = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n5\n21\n0\n0\nENDSEC\n0\nEOF\n";
     let reply = session
-        .apply(
+        .execute(
             "pcb.import_artwork",
             &json!({"format":"dxf","layer":layer,"net":net_a.net,"text":dxf,"stroke_nm":250_000,"origin":{"x_nm":0,"y_nm":-30_000_000},"expected_revision":session.revision()}),
         )
