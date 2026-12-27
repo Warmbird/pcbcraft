@@ -313,7 +313,16 @@ impl Project {
         }
 
         let Some((prov, eff_layer)) = effective_prov else {
-            return Ok(Resolution { level: None, winner: None, branch_winner: None, contributors: Vec::new(), conflicts, warnings, value_nm: None, derived });
+            return Ok(Resolution {
+                level: None,
+                winner: None,
+                branch_winner: None,
+                contributors: Vec::new(),
+                conflicts,
+                warnings,
+                value_nm: None,
+                derived,
+            });
         };
 
         let (winner, branch_winner) = if prov.level == Level::Branch {
