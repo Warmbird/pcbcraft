@@ -1337,11 +1337,8 @@ fn cached_fill_with_rule_areas_steps_incrementally_without_whole_board_contacts(
         "containment": "entire",
         "clearance_nm": 500_000
     });
-    s.apply(
-        crate::SET_RULES,
-        &json!({"board": board_id, "rules": Rules::default(), "rule_areas": [area], "expected_revision": s.revision()}),
-    )
-    .unwrap();
+    s.apply(crate::SET_RULES, &json!({"board": board_id, "rules": Rules::default(), "rule_areas": [area], "expected_revision": s.revision()}))
+        .unwrap();
 
     // Verify diagnostic parity and bounded, zero-whole-board-contact polling on the stale fill.
     let v = view(&s);
