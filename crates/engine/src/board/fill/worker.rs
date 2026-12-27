@@ -390,5 +390,5 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
     }
     // v1 carries canonical copper membership and direct contacts, not the retained-island
     // partition. Do not infer groups from zone IDs, contact emptiness or wire order.
-    Ok(Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members, island_components: Vec::new() })
+    Ok(Fill { zones, problems: wire.problems, ..Fill::new(wire.board, copper, wire.members) })
 }

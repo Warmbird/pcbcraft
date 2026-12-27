@@ -1176,7 +1176,7 @@ impl BoardGeometry {
     }
 
     /// Use the original straight-copper projection unless curved copper or authored analytic pad lands require the physical path.
-    pub(super) fn uses_linear_projection(view: BoardView<'_>) -> bool {
+    fn uses_linear_projection(view: BoardView<'_>) -> bool {
         view.arc_tracks().is_empty()
             && !view.project().board.definitions.values().any(|definition| definition.pads.iter().any(|pad| pad.has_analytic_lands()))
     }

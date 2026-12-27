@@ -566,16 +566,17 @@ async fn prepare(project: Arc<Project>, target: BoardTarget, params: &Value, can
         )));
     }
 
-    // Obtain baseline retained copper fill (reuse ready cache when present, else compute).
+    // The browser wire fill carries no obstacle projection. Keep area-bearing baseline
+    // diagnostics with their fill in the worker, even when a display fill is ready.
     let (baseline_fill, baseline_problems) = match view.filled_zones() {
-        Some(Ok(fill)) => {
+        Some(Ok(fill)) if effective.rule_areas.is_empty() || (browser.is_none() && fill.has_area_obstacles()) => {
             let problems = diagnostics_for_fill_incremental(view, &fill, &canceled)
                 .await
                 .map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?;
             (fill, problems)
         }
         Some(Err(msg)) => return Err(CommandError::Unavailable(format!("cannot verify stitching vias: zone fill is unavailable: {msg}"))),
-        None => {
+        Some(Ok(_)) | None => {
             let (fill, problems) = compute_fill_and_diagnostics(&project, target, &effective, &canceled, browser.as_ref()).await?;
             let Some(fill) = fill else {
                 let detail = problems.first().map(|p| p.message.as_str()).unwrap_or("zone fill is unavailable");

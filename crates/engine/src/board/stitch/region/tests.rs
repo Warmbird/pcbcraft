@@ -41,10 +41,16 @@ fn two_zone_fixture() -> (Session, [Uuid; 2], Uuid) {
 /// A 4-layer board with two resistors on net A (front and back overlapping zones) and two
 /// resistors on net B so inner-layer obstacles or narrow foreign pours can be placed cleanly.
 fn four_layer_fixture() -> (Session, [Uuid; 2], Vec<Uuid>, Value) {
+    four_layer_fixture_with_extra(0)
+}
+
+fn four_layer_fixture_with_extra(extra: i64) -> (Session, [Uuid; 2], Vec<Uuid>, Value) {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"expected_revision":s.revision()})).unwrap();
-    for (x, y) in [(0, 0), (10_000_000, 0), (4_000_000, 6_000_000), (16_000_000, 6_000_000)] {
+    let positions = [(0, 0), (10_000_000, 0), (4_000_000, 6_000_000), (16_000_000, 6_000_000)];
+    let additional = (0..extra).map(|i| ((i % 6) * 4_000_000, 10_000_000 + (i / 6) * 4_000_000));
+    for (x, y) in positions.into_iter().chain(additional) {
         s.apply("schematic.place_symbol", &json!({"definition":"resistor","x_nm":x,"y_nm":y,"expected_revision":s.revision()})).unwrap();
         let symbol = s.project().unwrap().symbols().last().unwrap().id();
         s.apply(
@@ -1289,9 +1295,68 @@ fn incremental_fill_and_diagnostics_enforce_curved_and_open_outline_clearance() 
     }
 }
 
-/// With a ready cached fill and nonempty board rule areas, incremental diagnostics and cached-fill
-/// stitching step in bounded, cancellable polls without invoking synchronous whole-board geometry
-/// or draining contacts in one poll, and match synchronous fill diagnostics.
+/// Cross the former 32-placement batch size with both direct ties and process overrides.
+/// The first browser step must request the baseline, not start rebuilding contacts locally.
+#[test]
+fn cached_fill_with_rule_areas_dispatches_tied_baseline_on_first_step() {
+    use crate::board::{definition::CURRENT_FORMAT, pad_groups::Group, pad_process::Process};
+
+    let (mut s, zones, layers, _) = four_layer_fixture_with_extra(29);
+    let mut snapshot = s.snapshot().unwrap();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+    assert_eq!(board.footprints().len(), 33);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = CURRENT_FORMAT.into();
+    definition.net_ties = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+    definition.pads[1].center = definition.pads[0].center;
+    definition.process = Some(Process { thermal_gap_nm: Some(250_000), ..Default::default() });
+    s.open_snapshot(snapshot);
+    let board = view(&s).target.board;
+    let area = json!({
+        "id": Uuid::from_u128(0xBEEF), "name": "Tied pads", "layers": [layers[0]],
+        "outline": {"min": {"x_nm": -5_000_000, "y_nm": -5_000_000}, "max": {"x_nm": 25_000_000, "y_nm": 35_000_000}},
+        "containment": "center", "clearance_nm": 500_000
+    });
+    s.apply(crate::SET_RULES, &json!({"board": board, "rules": Rules::default(), "rule_areas": [area], "expected_revision": s.revision()})).unwrap();
+    let v = view(&s);
+    let fill = v.fill_for_check().unwrap();
+    assert!(fill.has_area_obstacles());
+    assert!(matches!(v.filled_zones(), Some(Ok(_))));
+    let params = json!({
+        "zones": zones, "board": board, "expected_revision": s.revision(),
+        "pitch_nm": 2_000_000, "group": Uuid::from_u128(0xCACE), "dry_run": true
+    });
+    let mut job = s.prepare_copper_edit(STITCH_ZONES, &params).unwrap().with_browser_fill(true);
+    assert!(!job.step(1));
+    let request = job.next_browser_fill_request().expect("cached area baseline must dispatch immediately");
+    let snapshot = s.snapshot().unwrap();
+    let (source, expected) = worker::encode_snapshot_request(&snapshot, v.target, Some(&v.effective_rules())).unwrap();
+    assert_eq!(request, expected);
+    let response = worker::execute(&request);
+    let (wire, problems) = worker::decode_snapshot_response(&snapshot, v.target, &source, &response, None).unwrap();
+    assert!(!wire.unwrap().has_area_obstacles());
+    let canceled = AtomicBool::new(false);
+    let mut work = std::pin::pin!(diagnostics_for_fill_incremental(v, &fill, &canceled));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut polls = 0;
+    loop {
+        if let Poll::Ready(result) = Future::poll(work.as_mut(), &mut cx) {
+            assert_eq!(result.unwrap(), problems);
+            break;
+        }
+        polls += 1;
+        assert!(polls < 100_000);
+    }
+    assert!(polls >= 66, "expected a yield per projected pad, including skipped candidates");
+    job.cancellation().store(true, Ordering::Release);
+    assert!(job.step(1));
+    assert!(job.take_result().unwrap().is_none());
+    assert!(Arc::ptr_eq(&fill, &v.filled_zones().unwrap().unwrap()));
+}
+
+/// Cached native diagnostics reuse the pour projection; browser isolation requests baseline
+/// and candidate fill diagnostics. Both paths match synchronous results and honor cancellation.
 #[test]
 fn cached_fill_with_rule_areas_steps_incrementally_without_whole_board_contacts() {
     use crate::board::{
@@ -1340,16 +1405,22 @@ fn cached_fill_with_rule_areas_steps_incrementally_without_whole_board_contacts(
     s.apply(crate::SET_RULES, &json!({"board": board_id, "rules": Rules::default(), "rule_areas": [area], "expected_revision": s.revision()}))
         .unwrap();
 
-    // Verify diagnostic parity and bounded, zero-whole-board-contact polling on the stale fill.
+    // Pair the stale island shapes with the current source's obstacle projection. A real
+    // cache lookup rejects the old board allocation after the rules edit.
     let v = view(&s);
-    let expected = diagnostics_for_fill(v, &BoardGeometry::try_with_arcs(v).unwrap(), v.effective_rules().values, &cached_before_area);
+    assert!(!cached_before_area.has_area_obstacles());
+    let mut material = (*v.fill_for_check().unwrap()).clone();
+    assert!(material.has_area_obstacles());
+    material.zones.clone_from(&cached_before_area.zones);
+    material.problems.clone_from(&cached_before_area.problems);
+    let expected = diagnostics_for_fill(v, &BoardGeometry::try_with_arcs(v).unwrap(), v.effective_rules().values, &material);
     assert!(expected.iter().any(|p| p.kind == ProblemKind::Clearance && p.rule_area), "expected rule-area clearance problem: {expected:?}");
 
     let (inc_problems, polls) = {
         let _guard = ForbidGuard::enter();
         let before_islands = WHOLE_BOARD_ISLANDS.get();
         let canceled = AtomicBool::new(false);
-        let mut work = std::pin::pin!(diagnostics_for_fill_incremental(v, &cached_before_area, &canceled));
+        let mut work = std::pin::pin!(diagnostics_for_fill_incremental(v, &material, &canceled));
         let mut cx = Context::from_waker(Waker::noop());
         let mut polls = 0usize;
         let result = loop {
@@ -1362,15 +1433,15 @@ fn cached_fill_with_rule_areas_steps_incrementally_without_whole_board_contacts(
         assert_eq!(WHOLE_BOARD_ISLANDS.get(), before_islands, "incremental diagnostics must not trigger synchronous whole-board contacts");
         (result, polls)
     };
-    assert!(polls > 5, "expected multi-step incremental preparation + island checks, got {polls}");
+    assert!(polls > 5, "expected incremental island and obstacle checks, got {polls}");
     assert_eq!(inc_problems, expected);
 
-    // Mid-preparation cancellation stops on the next poll without synchronous contact builds.
+    // Mid-diagnostic cancellation stops on the next poll without synchronous contact builds.
     {
         let _guard = ForbidGuard::enter();
         let before_islands = WHOLE_BOARD_ISLANDS.get();
         let canceled = AtomicBool::new(false);
-        let mut work = std::pin::pin!(diagnostics_for_fill_incremental(v, &cached_before_area, &canceled));
+        let mut work = std::pin::pin!(diagnostics_for_fill_incremental(v, &material, &canceled));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(matches!(Future::poll(work.as_mut(), &mut cx), Poll::Pending));
         assert!(matches!(Future::poll(work.as_mut(), &mut cx), Poll::Pending));
@@ -1379,9 +1450,7 @@ fn cached_fill_with_rule_areas_steps_incrementally_without_whole_board_contacts(
         assert_eq!(WHOLE_BOARD_ISLANDS.get(), before_islands);
     }
 
-    // Now populate the live board's cached fill under the rule area and run cached-fill stitching
-    // with browser isolation and step(1) under the synchronous-geometry guard.
-    assert!(view(&s).fill_for_check().is_ok());
+    // The unmodified live fill is still cached under the rule area.
     assert!(matches!(view(&s).filled_zones(), Some(Ok(_))));
     let params = json!({
         "zones": zones,
@@ -1430,8 +1499,8 @@ fn cached_fill_with_rule_areas_steps_incrementally_without_whole_board_contacts(
             worker_calls += 1;
         }
     }
-    assert!(browser_steps > 20, "expected bounded incremental stepping on cached fill, got {browser_steps}");
-    assert!(worker_calls >= 1, "expected isolated worker for candidate trial");
+    assert!(browser_steps > 20, "expected incremental stepping on cached fill, got {browser_steps}");
+    assert!(worker_calls >= 2, "expected isolated baseline and candidate fills");
     let browser_prepared = browser_job.take_result().unwrap().unwrap();
     let (_, browser_report) = s.commit_copper_edit_with_report(browser_prepared).unwrap();
     let native_report = s.stitch_zones(&params).unwrap();
