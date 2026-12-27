@@ -1259,6 +1259,10 @@ fn search_jump_and_live_reveal_clear_selected_bus_and_inspection() {
             &json!({"method":"engine.execute","params":{"command":command,"params":params}}),
         )
     };
+    let inspect_editor = |app: &mut PcbApp| {
+        pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &json!({"method":"editor.inspect","params":{}}))
+            .unwrap()
+    };
 
     let seed_bus_and_inspection = |h: &mut Harness<'_, PcbApp>| {
         h.state_mut().views.active.schematic.selected_bus = Some(bus_item);
@@ -1284,7 +1288,7 @@ fn search_jump_and_live_reveal_clear_selected_bus_and_inspection() {
     assert!(h.state().views.active.schematic.selected_bus.is_none());
     assert!(h.state().views.active.inspection.is_empty());
     assert_eq!(h.state().views.active.schematic.selection.symbols, BTreeSet::from([target_symbol.id.clone()]));
-    let inspected = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
+    let inspected = inspect_editor(h.state_mut());
     assert!(inspected["views"].as_array().unwrap().iter().find(|v| v["id"] == view_id.0).unwrap()["selected_bus"].is_null());
 
     // 2. Live MCP `view.reveal_schematic_note` clears `selected_bus` and `inspection` without editing.
@@ -1308,7 +1312,7 @@ fn search_jump_and_live_reveal_clear_selected_bus_and_inspection() {
     assert!(h.state().views.active.schematic.selected_bus.is_none());
     assert!(h.state().views.active.inspection.is_empty());
     assert_eq!(h.state().views.active.schematic.selection.texts, BTreeSet::from([note_id]));
-    let inspected = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
+    let inspected = inspect_editor(h.state_mut());
     assert!(inspected["views"].as_array().unwrap().iter().find(|v| v["id"] == view_id.0).unwrap()["selected_bus"].is_null());
 
     // 3. GUI Find (`Ctrl+F` -> Enter) clears `selected_bus` and `inspection` without editing,
@@ -1325,7 +1329,7 @@ fn search_jump_and_live_reveal_clear_selected_bus_and_inspection() {
     assert!(h.state().views.active.schematic.selected_bus.is_none());
     assert!(h.state().views.active.inspection.is_empty());
     assert_eq!(h.state().views.active.schematic.selection.symbols, BTreeSet::from([target_symbol.id.clone()]));
-    let inspected = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
+    let inspected = inspect_editor(h.state_mut());
     assert!(inspected["views"].as_array().unwrap().iter().find(|v| v["id"] == view_id.0).unwrap()["selected_bus"].is_null());
 
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
