@@ -2346,6 +2346,28 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::hierarchy::MOVE_SHEET | crate::hierarchy::RESIZE_SHEET => {
                 assert_eq!(props.remove("join_nets"), Some(json!({"type": "boolean"})), "{name}");
             }
+            // Optional Net Branch target selectors on `pcb.route_rules`: `pad`, `copper`, or `branch`
+            // may be sent in place of `at`, with `oneOf` requiring exactly one target.
+            board::class_rules::ROUTE_RULES => {
+                let pad = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["footprint", "pad"],
+                    "properties": {
+                        "footprint": {"type": "string", "pattern": "^footprint-[1-9][0-9]*$"},
+                        "pad": {"type": "string", "pattern": "^[A-Za-z0-9+_-]{1,8}$"},
+                    },
+                });
+                assert_eq!(props.remove("pad"), Some(pad), "{name}");
+                assert_eq!(props.remove("copper"), Some(json!({"type": "string", "format": "uuid"})), "{name}");
+                assert_eq!(props.remove("branch"), Some(json!({"type": "string", "format": "uuid"})), "{name}");
+                let params = now["params"].as_object_mut().unwrap();
+                let targets = json!([{"required": ["at"]}, {"required": ["pad"]}, {"required": ["copper"]}, {"required": ["branch"]}]);
+                assert_eq!(params.remove("oneOf"), Some(targets), "{name}");
+                let required = params["required"].as_array_mut().unwrap();
+                assert!(required.is_empty(), "{name}");
+                required.push(json!("at"));
+            }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");
