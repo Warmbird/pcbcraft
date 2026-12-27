@@ -234,6 +234,15 @@ impl Size {
     }
 }
 
+/// Free click, optional finishing actor, and captured style held until the dry run passes.
+#[derive(Clone, Copy, Debug)]
+struct PendingClick {
+    target: (Point, Option<OnRow>),
+    /// Actor of the first finish action (including `Some(None)` for manual input); `None` when not finishing.
+    finish: Option<Option<pcbcraft_engine::edits::EditSource>>,
+    style: Style,
+}
+
 /// The tool that routes several tracks side by side in one board view, never saved in files.
 #[derive(Debug, Default)]
 pub(crate) struct BundleTool {
@@ -250,7 +259,7 @@ pub(crate) struct BundleTool {
     pub(crate) notice: Option<String>,
     /// A free click, and whether it finishes the route, held until the dry run for exactly that
     /// course passes, so a refused vertex is never fixed.
-    pending: Option<((Point, Option<OnRow>), bool, Style)>,
+    pending: Option<PendingClick>,
     #[cfg(test)]
     pub(crate) hold_click: bool,
     /// The latest dry-run request, so painting can tell a current preview from an older one.
@@ -893,7 +902,7 @@ fn arcs_fit(line: &[Point], style: Style) -> bool {
 /// fewer than two nets, over a pad to pick, or while the centerline has a single point.
 fn params(tool: &BundleTool, target: &Target, corners: Posture, board: Uuid, dry_run: bool) -> Option<Value> {
     let draft = tool.draft.as_ref().filter(|draft| draft.members.len() > 1)?;
-    let (centerline, steps) = course(tool, target, tool.pending.map_or_else(|| tool.style(corners), |(_, _, style)| style))?;
+    let (centerline, steps) = course(tool, target, tool.pending.map_or_else(|| tool.style(corners), |pending| pending.style))?;
     if centerline.len() < 2 {
         return None;
     }
@@ -1183,7 +1192,9 @@ pub(super) fn interact(
             state.bundle.pending = None;
             state.preparation.cancel();
         } else {
-            pending.1 |= response.double_clicked() || keys.finish || action == Some(BundleAction::Finish);
+            if pending.finish.is_none() && (response.double_clicked() || keys.finish || action == Some(BundleAction::Finish)) {
+                pending.finish = Some(pcbcraft_engine::edits::input_source());
+            }
             settle_click(state, view.target.board, &mut out);
             if state.bundle.pending.is_some() {
                 ui.ctx().request_repaint();
@@ -1300,7 +1311,8 @@ pub(super) fn interact(
         },
         Target::Free(..) if draft.members.len() < 2 => out.error = Some("Pick at least two pads on different nets.".into()),
         Target::Free(at, on_row) => {
-            state.bundle.pending = Some(((at, on_row), response.double_clicked() && left, state.bundle.style(state.corners)));
+            let finish = (response.double_clicked() && left).then(pcbcraft_engine::edits::input_source);
+            state.bundle.pending = Some(PendingClick { target: (at, on_row), finish, style: state.bundle.style(state.corners) });
             settle_click(state, view.target.board, &mut out);
             if state.bundle.pending.is_some() {
                 ui.ctx().request_repaint();
@@ -1320,7 +1332,7 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
     if state.bundle.hold_click {
         return;
     }
-    let Some(((at, on_row), finish, style)) = state.bundle.pending else { return };
+    let Some(PendingClick { target: (at, on_row), finish, style }) = state.bundle.pending else { return };
     let target = Target::Free(at, on_row);
     let Some(request) = params(&state.bundle, &target, corners, board, true) else {
         state.bundle.pending = None;
@@ -1342,9 +1354,9 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
     state.bundle.fixed_ink = Shown::from_report(request, &report["route_bundle"]);
     state.bundle.refresh_fixed = false;
     (draft.points, draft.steps) = (points, steps);
-    if finish {
+    if let Some(actor) = finish {
         match commit(state, board, None) {
-            Ok(command) => out.command = Some(command),
+            Ok(command) => out.command = Some(command.with_actor(actor)),
             Err(error) => out.error = Some(error),
         }
     }
@@ -1359,7 +1371,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     if state.preparation.committing() || Some(draft.layer.as_str()) != active {
         return;
     }
-    if let Some(((at, on_row), _, _)) = state.bundle.pending {
+    if let Some(PendingClick { target: (at, on_row), .. }) = state.bundle.pending {
         (state.bundle.target, state.bundle.off_route) = (Some(Target::Free(at, on_row)), None);
     } else if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
@@ -1453,7 +1465,7 @@ pub(super) fn paint(
                 }
             }
         }
-        let style = tool.pending.map_or_else(|| tool.style(state.corners), |(_, _, style)| style);
+        let style = tool.pending.map_or_else(|| tool.style(state.corners), |pending| pending.style);
         let mut settled = None;
         if let Some(target) = tool.target.as_ref().filter(|_| draft.members.len() > 1 && tool.box_start.is_none())
             && let Some((points, steps)) = course(tool, target, style)

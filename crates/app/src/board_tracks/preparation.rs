@@ -34,10 +34,10 @@ struct Wanted {
 
 impl Wanted {
     /// A preview has no author. Only the first request to publish it owns the edit.
-    fn promote(&mut self) {
+    fn promote(&mut self, actor: Option<pcbcraft_engine::edits::EditSource>) {
         if !self.commit {
             self.commit = true;
-            self.actor = pcbcraft_engine::edits::input_source();
+            self.actor = actor;
         }
     }
 }
@@ -139,6 +139,7 @@ impl Preparation {
         commit: bool,
         cursor: Option<RequestCursor>,
     ) -> Result<(), &'static str> {
+        let actor = edit.actor.unwrap_or_else(pcbcraft_engine::edits::input_source);
         let key = Key { source: edit.source, command: edit.id, params: edit.params, layer, sizes, cursor };
         if let Some(wanted) = &mut self.wanted
             && wanted.key == key
@@ -149,7 +150,7 @@ impl Preparation {
                 self.notice = None;
             }
             if commit {
-                wanted.promote();
+                wanted.promote(actor);
             }
             return Ok(());
         }
@@ -165,7 +166,7 @@ impl Preparation {
         self.ready = None;
         let mut wanted = Wanted { key, generation: self.generation, commit: false, actor: None, route: None };
         if commit {
-            wanted.promote();
+            wanted.promote(actor);
         }
         self.wanted = Some(wanted);
         self.notice = None;
@@ -196,11 +197,11 @@ impl Preparation {
         self.ready.as_ref()?.edit.stop_landing()
     }
     /// Promote a completed Stop sweep without preparing its landing a second time.
-    pub(super) fn promote_stop(&mut self) {
+    pub(super) fn promote_stop(&mut self, actor: Option<pcbcraft_engine::edits::EditSource>) {
         if self.stop_landing().is_some()
             && let Some(wanted) = &mut self.wanted
         {
-            wanted.promote();
+            wanted.promote(actor);
         }
     }
     /// Check whether the current request remains authorized after a ribbon size change.
@@ -854,7 +855,7 @@ mod tests {
         }
         assert_eq!(p.stop_landing().unwrap().offset, (0, 50_000));
         let completions = p.queue.completed;
-        p.promote_stop();
+        p.promote_stop(None);
         let Completion { edit, .. } = poll(&mut p, &s, &view, &layer).unwrap().unwrap();
         assert_eq!(p.queue.completed, completions);
         s.commit_copper_edit(edit).unwrap();

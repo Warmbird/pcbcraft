@@ -378,12 +378,14 @@ editor and the agent share one undo history and the status bar names each edit
 [last-label warning](schematic/net-labels.md#removing-the-last-label) there.
 **File → Undo History** shows the
 available steps, newest first. Edits made by live commands (including project
-commands, version restores, board color commands, and queued UI input) carry a
-local MCP session number (shared by clients of the same enabled endpoint) or
-Assistant conversation number. In **Differential pairs** and **Matching groups**,
-the action that submits the edit determines the label, even if another client
-moves the pointer while the editor prepares the change. A Simulation setup
-selected in the native file picker remains a manual edit.
+commands, version restores, board color commands, and queued UI input such as
+sheet page and frame choices) carry a local MCP session number (shared by
+clients of the same enabled endpoint) or Assistant conversation number. In
+**Differential pairs**, **Matching groups**, **Merge Tracks**, and delayed
+**Route → Pair** or **Route → Track group** finishes, the action that submits
+or finishes the edit determines the label, even if another client moves the
+pointer while the editor prepares the change. A Simulation setup selected in
+the native file picker remains a manual edit.
 If **New Schematic** or **New PCB** asks about unsaved
 changes, the **Save** or **Don't Save** choice determines the label, even if
 the save finishes later. A physical **Cut** interrupts queued input and stays

@@ -100,9 +100,10 @@ impl super::SegmentDrag {
         stop.target = offset;
         if drop_requested {
             self.held = false;
-            self.placing = true;
+            self.placing = Some(pcbcraft_engine::edits::input_source());
         }
-        if let Some(requested) = preparation.stop_target(sizes).filter(|&requested| stop.use_request(requested, self.placing)) {
+        let placing = self.placing.is_some();
+        if let Some(requested) = preparation.stop_target(sizes).filter(|&requested| stop.use_request(requested, placing)) {
             if let Some(landing) = preparation.stop_landing() {
                 let generation = preparation.ready_generation();
                 if stop.generation != generation {
@@ -112,9 +113,9 @@ impl super::SegmentDrag {
                     stop.blockers.clone_from(&preparation.collisions);
                 }
                 if requested == offset {
-                    if self.placing {
+                    if let Some(actor) = self.placing {
                         if !stop.paths.is_empty() {
-                            preparation.promote_stop();
+                            preparation.promote_stop(actor);
                         }
                         return Ok(true);
                     }
@@ -122,7 +123,7 @@ impl super::SegmentDrag {
                 }
             } else if let Some(reason) = preparation.refusal() {
                 if requested == offset {
-                    return if self.placing { Err(reason.to_owned()) } else { Ok(false) };
+                    return if placing { Err(reason.to_owned()) } else { Ok(false) };
                 }
             } else {
                 return Ok(false);
@@ -131,7 +132,7 @@ impl super::SegmentDrag {
         if offset == (0, 0) && stop.clear == (0, 0) {
             preparation.cancel();
             stop.blockers.clear();
-            return Ok(self.placing);
+            return Ok(placing);
         }
         let edit = super::Command::new(
             self.source,

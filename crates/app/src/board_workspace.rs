@@ -1804,6 +1804,8 @@ impl PcbApp {
                 // commands and the rigid mixed move or delete used on arc boards run directly.
                 if pcbcraft_engine::board::track::preparation::can_prepare_copper_edit(edit.id, &edit.params) {
                     self.prepare_canvas_copper(edit);
+                } else if let Some(actor) = edit.actor {
+                    pcbcraft_engine::edits::with_input_source(actor, || self.run(edit.id, &edit.params));
                 } else {
                     self.run(edit.id, &edit.params);
                 }

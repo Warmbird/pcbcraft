@@ -20,7 +20,7 @@ pub(super) struct EditorWindows {
     focused: Option<ViewportId>,
     #[cfg(not(target_arch = "wasm32"))]
     panels: BTreeMap<HostId, Panels>,
-    pending: Vec<(ViewInput, ViewAction)>,
+    pending: Vec<(ViewInput, ViewAction, Option<pcbcraft_engine::edits::EditSource>)>,
     pub(super) quit_requested: bool,
     /// The title last sent to the main native window. `None` while that window's host is gone,
     /// so a recreated window, which starts with the startup title, is titled again.
@@ -346,7 +346,7 @@ impl PcbApp {
         if self.views.owner(id).is_some()
             && let Some(source) = self.views.view(id).and_then(|view| view.control_input(&self.session))
         {
-            self.windows.pending.push((source, action));
+            self.windows.pending.push((source, action, self.current_edit_source()));
             ctx.request_repaint_of(ViewportId::ROOT);
         }
     }
@@ -367,7 +367,7 @@ impl PcbApp {
     /// Apply queued layout actions after every child restores the current main host's slots and panels.
     /// A closed/rebound view or an intervening edit/layout action invalidates its captured input.
     pub(super) fn finish_view_actions(&mut self, ctx: &Context) {
-        for (source, action) in std::mem::take(&mut self.windows.pending) {
+        for (source, action, actor) in std::mem::take(&mut self.windows.pending) {
             if self.home
                 || self.project_action_pending()
                 || !matches!(self.dialog, Dialog::None)
@@ -375,7 +375,7 @@ impl PcbApp {
             {
                 continue;
             }
-            self.apply_view_action(ctx, source.view(), action);
+            pcbcraft_engine::edits::with_input_source(actor, || self.apply_view_action(ctx, source.view(), action));
         }
     }
 

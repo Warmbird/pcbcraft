@@ -420,7 +420,7 @@ impl PcbApp {
             None => None,
         };
         if let Some(action) = action {
-            self.windows.pending.push((drag.source, action));
+            self.windows.pending.push((drag.source, action, None));
         }
         self.repaint_editors(ctx);
     }

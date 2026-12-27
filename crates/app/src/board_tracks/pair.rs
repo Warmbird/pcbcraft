@@ -348,14 +348,25 @@ pub(crate) enum Size {
     Radius,
 }
 
+/// Free click and optional finishing actor held until this exact vertex passes its dry run.
+#[derive(Clone, Copy, Debug)]
+struct PendingClick {
+    at: Point,
+    axes: (bool, bool),
+    /// Actor of the first finish action (including `Some(None)` for manual input); `None` when not finishing.
+    finish: Option<Option<pcbcraft_engine::edits::EditSource>>,
+}
+
 /// The Route Differential Pair tool of one board view, never saved in files.
 #[derive(Debug, Default)]
 pub(crate) struct PairTool {
     /// The tool is armed; clicks start and extend pair routes.
     pub(crate) tool: bool,
     draft: Option<Draft>,
-    /// Free click and double-click intent held until this exact vertex passes its dry run.
-    pending: Option<(Point, (bool, bool), bool)>,
+    /// Free click and finish intent held until this exact vertex passes its dry run.
+    pending: Option<PendingClick>,
+    #[cfg(test)]
+    pub(crate) hold_click: bool,
     /// A proposed via step held until its exact dry run passes.
     pending_via: Option<Draft>,
     /// Last refusal from this tool, so recovery never clears a different status message.
@@ -413,6 +424,12 @@ impl PairTool {
         self.tool = false;
         self.notice = None;
         self.drop_draft();
+    }
+
+    /// Whether a free click is still waiting for its dry run before fixing or finishing.
+    #[cfg(test)]
+    pub(crate) fn click_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// Drop the draft and everything previewed for it, keeping the tool armed.
@@ -1201,13 +1218,18 @@ pub(super) fn interact(
         }
         return out;
     }
-    if let Some((_, _, finish)) = &mut state.pair.pending {
-        *finish |= keys.finish || action == Some(PairAction::Finish);
+    if let Some(pending) = &mut state.pair.pending {
         if keys.backspace || action == Some(PairAction::Back) {
             state.pair.pending = None;
             state.preparation.cancel();
         } else {
+            if pending.finish.is_none() && (response.double_clicked() || keys.finish || action == Some(PairAction::Finish)) {
+                pending.finish = Some(pcbcraft_engine::edits::input_source());
+            }
             settle_click(state, view.target.board, &mut out);
+            if state.pair.pending.is_some() {
+                ui.ctx().request_repaint();
+            }
         }
         return out;
     }
@@ -1360,7 +1382,8 @@ pub(super) fn interact(
             // A click on a start pad, such as the second click of a double-click there, adds nothing.
             let on_start = pad_at(pointer, camera, rect, view, layer_id).is_some_and(|hit| draft.start.contains(&hit.pad.footprint, &hit.pad.number));
             if !on_start {
-                state.pair.pending = Some((at, axes, response.double_clicked()));
+                let finish = response.double_clicked().then(pcbcraft_engine::edits::input_source);
+                state.pair.pending = Some(PendingClick { at, axes, finish });
                 settle_click(state, view.target.board, &mut out);
                 if state.pair.pending.is_some() {
                     ui.ctx().request_repaint();
@@ -1376,7 +1399,11 @@ pub(super) fn interact(
 fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
     let style = state.pair.style(state.corners);
     let pair = &mut state.pair;
-    let (Some((at, axes, finish)), Some(draft)) = (pair.pending, &mut pair.draft) else { return };
+    #[cfg(test)]
+    if pair.hold_click {
+        return;
+    }
+    let (Some(PendingClick { at, axes, finish }), Some(draft)) = (pair.pending, &mut pair.draft) else { return };
     let target = Target::Free(at, axes);
     let Some(request) = params(draft, &target, (style, pair.converge), (pair.width_nm, pair.gap_nm), board, true) else {
         pair.pending = None;
@@ -1406,9 +1433,11 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
     draft.points = draft.points.first().copied().into_iter().chain(points).collect();
     // The checked steps count from the join; the draft's count from the start pads' midpoint.
     draft.steps = shifted(&steps, 1);
-    if finish && draft.points.len() > 3 {
+    if let Some(actor) = finish
+        && draft.points.len() > 3
+    {
         match commit(state, board, None) {
-            Ok(command) => out.command = Some(command),
+            Ok(command) => out.command = Some(command.with_actor(actor)),
             Err(error) => out.error = Some(error),
         }
     }
@@ -1456,7 +1485,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     if state.preparation.committing() || Some(draft.current_layer()) != active {
         return;
     }
-    if let Some((at, axes, _)) = state.pair.pending {
+    if let Some(PendingClick { at, axes, .. }) = state.pair.pending {
         state.pair.off_route = None;
         state.pair.target = Some(Target::Free(at, axes));
     } else if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {

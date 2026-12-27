@@ -237,7 +237,8 @@ struct SegmentDrag {
     free: bool,
     slide: bool,
     held: bool,
-    placing: bool,
+    /// Actor captured when the drag was dropped (`Some(None)` for manual input); `None` while dragging.
+    placing: Option<Option<pcbcraft_engine::edits::EditSource>>,
     last_clear: (i64, i64),
     boundary: Option<DragBoundary>,
     drop: Option<DragDrop>,
@@ -283,7 +284,7 @@ impl SegmentDrag {
         if self.offset == (0, 0) || ready && !self.paths.is_empty() {
             self.last_clear = self.offset;
         }
-        if !self.placing || wanted != self.offset || !(ready || refused) {
+        if self.placing.is_none() || wanted != self.offset || !(ready || refused) {
             return wanted;
         }
         if refused && self.boundary.is_none() {
@@ -2292,7 +2293,7 @@ pub(super) fn interact(
                 free: state.drag_policy == DragPolicy::Free,
                 slide,
                 held: !drag_segment,
-                placing: false,
+                placing: None,
                 last_clear: (0, 0),
                 boundary: None,
                 drop: None,
@@ -2314,7 +2315,7 @@ pub(super) fn interact(
         let placed_by_mouse = response.clicked_by(primary) || response.drag_stopped_by(primary);
         let release = if segment.held || placed_by_mouse { pointer_release_with_modifiers(response, primary) } else { None };
         let target = release.or_else(|| pointer.map(|position| (position, ui.input(|i| i.modifiers))));
-        let offset = target.filter(|_| !segment.placing).map_or_else(
+        let offset = target.filter(|_| segment.placing.is_none()).map_or_else(
             || segment.stop.as_ref().map_or(segment.offset, |stop| stop.target),
             |(pointer, modifiers)| {
                 let snap = !segment.free && !segment.slide && !modifiers.ctrl;
@@ -2331,7 +2332,7 @@ pub(super) fn interact(
             state.preparation.cancel();
             return out;
         }
-        let drop_requested = !segment.placing && (released || !segment.held && response.clicked_by(primary));
+        let drop_requested = segment.placing.is_none() && (released || !segment.held && response.clicked_by(primary));
         let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
         if segment.stop.is_some() {
             match segment.update_stop(&mut state.preparation, view.target, sizes, offset, drop_requested) {
@@ -2356,7 +2357,7 @@ pub(super) fn interact(
             if !needs_preview {
                 segment.show_prepared_shove(&state.preparation);
             }
-        } else if !needs_preview && (offset != segment.offset || drop_requested) && state.preparation.ready() && !segment.placing {
+        } else if !needs_preview && (offset != segment.offset || drop_requested) && state.preparation.ready() && segment.placing.is_none() {
             let (paths, vias) = state.preparation.drag_displacements();
             segment.preview.tracks = paths.iter().filter(|r| !segment.paths.iter().any(|path| path.track == r.track)).cloned().collect();
             segment.preview.vias = vias.to_vec();
@@ -2368,12 +2369,12 @@ pub(super) fn interact(
                 segment.drop = Some(DragDrop::new(offset, preview));
             }
             segment.held = false;
-            segment.placing = true;
+            segment.placing = Some(pcbcraft_engine::edits::input_source());
         }
         // Let one solve finish during motion. The next frame samples the current
         // pointer, while release always validates its own captured position.
         if shove
-            && !segment.placing
+            && segment.placing.is_none()
             && !needs_preview
             && !segment.paths.is_empty()
             && offset != segment.offset
@@ -2386,7 +2387,7 @@ pub(super) fn interact(
         let no_change = segment.paths.is_empty() && segment.path_error.is_none();
         let ready = !needs_preview && state.preparation.ready() || no_change;
         let refusal = segment.path_error.as_deref().or_else(|| (!needs_preview).then(|| state.preparation.refusal()).flatten());
-        let offset = if segment.placing
+        let offset = if segment.placing.is_some()
             && offset == segment.offset
             && (shove || segment.free || state.preparation.collisions.is_empty())
             && let Some(reason) = refusal
@@ -2408,7 +2409,7 @@ pub(super) fn interact(
             segment.drop_offset(offset, ready, refusal.is_some())
         };
         let changed = segment.offset != offset;
-        if !segment.placing {
+        if segment.placing.is_none() {
             segment.drop = None;
         }
         if changed {
@@ -2424,12 +2425,13 @@ pub(super) fn interact(
                 })
             };
         }
-        let mut commit =
-            segment.placing && segment.boundary.is_none() && (segment.paths.is_empty() && segment.path_error.is_none() || !changed && ready);
+        let mut commit = segment.placing.is_some()
+            && segment.boundary.is_none()
+            && (segment.paths.is_empty() && segment.path_error.is_none() || !changed && ready);
         if commit && let Some(drop) = &mut segment.drop {
             commit = drop.settle(ui, offset, &segment.geometry, segment.slide, segment.pickup);
         }
-        if segment.placing
+        if segment.placing.is_some()
             && let Some(reason) = &segment.path_error
         {
             out.error = Some(reason.clone());
@@ -2465,6 +2467,7 @@ pub(super) fn interact(
                 }
                 let edit = Command::new(segment.source, pcbcraft_engine::RESHAPE_TRACKS, params);
                 if commit {
+                    let edit = if let Some(actor) = segment.placing { edit.with_actor(actor) } else { edit };
                     state.committed_paths = if shove { std::mem::take(&mut segment.preview.paths) } else { std::mem::take(&mut segment.paths) };
                     out.command = Some(edit);
                 } else {

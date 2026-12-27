@@ -262,12 +262,22 @@ pub(super) struct Command {
     pub(super) params: Value,
     /// Keep the original gesture until the engine accepts its creation transaction.
     retry: Option<Draft>,
+    /// Explicit actor captured when a deferred canvas gesture commits; `None` uses the current
+    /// input dispatch's source.
+    pub(super) actor: Option<Option<pcbcraft_engine::edits::EditSource>>,
 }
 
 impl Command {
     /// Capture a canvas transaction without attaching a drawing creation gesture.
     pub(super) fn new(source: ViewInput, id: &'static str, params: Value) -> Self {
-        Self { source, id, params, retry: None }
+        Self { source, id, params, retry: None, actor: None }
+    }
+
+    /// Attach the initiating actor of a deferred canvas commit (including `None` for manual
+    /// input) so a later settling frame cannot lose or reassign it.
+    pub(super) fn with_actor(mut self, actor: Option<pcbcraft_engine::edits::EditSource>) -> Self {
+        self.actor = Some(actor);
+        self
     }
 
     /// Restore a rejected creation gesture after dispatch. Editing/deletion commands have no

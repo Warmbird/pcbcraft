@@ -2267,6 +2267,9 @@ fn named_browser_context_actions_follow_the_sheet_that_opened_them() {
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":size})).is_err());
         click_handle(&mut h, &paper);
         click_handle(&mut h, &size);
+        let live = h.state().live_control.as_ref().unwrap();
+        let source = live.automation_owner(false, live.current()).source;
+        assert_eq!(h.state().session.undo_labels().next(), Some(pcbcraft_engine::edits::HistoryLabel { title: "Page Setup", source: Some(source) }));
         let project = h.state().session.project().unwrap();
         assert_eq!(project.for_sheet(power).unwrap().page().unwrap().paper(), Paper::A3);
         assert_eq!(project.for_sheet(root).unwrap().page().unwrap().paper(), Paper::A4);
@@ -3197,9 +3200,104 @@ fn named_sheet_properties_scope_parameter_rows_and_paper() {
             click_handle(&mut h, &orientation);
             click_handle(&mut h, &format!("{orientation}:portrait"));
             assert_eq!(h.state().session.revision(), before + 1);
+            let live = h.state().live_control.as_ref().unwrap();
+            let source = live.automation_owner(false, live.current()).source;
+            assert_eq!(
+                h.state().session.undo_labels().next(),
+                Some(pcbcraft_engine::edits::HistoryLabel { title: "Page Setup", source: Some(source) })
+            );
             let project = h.state().session.project().unwrap();
             assert_eq!(project.for_sheet(sheet).unwrap().page().unwrap().orientation().as_str(), "portrait");
         }
+    }
+}
+
+/// Deferred Browser and Properties sheet page/frame actions keep the initiating UI actor when
+/// `finish_view_actions` runs after `editor_host_frame`, while manual clicks stay unlabelled.
+#[test]
+fn history_actor_follows_deferred_sheet_page_and_frame_actions() {
+    use pcbcraft_engine::edits::HistoryLabel;
+    use pcbcraft_engine::sheets::{page::Paper, template};
+
+    let mut h = ready();
+    h.set_size(egui::vec2(1600., 950.));
+    h.state_mut().browser.open = true;
+    h.state_mut().properties_open = true;
+    h.state_mut().parts.open = false;
+    h.state_mut().views.active.filters_open = false;
+    h.state_mut().views.active.schematic.selection = Default::default();
+    h.run();
+
+    let view = h.state().views.active.id().0;
+    let sheet = h.state().session.project().unwrap().sheet_target();
+    let scope = format!("properties:{view}:sheet:{}", sheet.id());
+    let live_source = {
+        let live = h.state().live_control.as_ref().unwrap();
+        live.automation_owner(false, live.current()).source
+    };
+
+    // 1. Live agent Browser sheet paper size change (A3).
+    let sheet_handle = format!("browser:{view}:sheet:{}", sheet.id());
+    let menu = format!("{sheet_handle}:menu");
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":sheet_handle},"button":"right"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    click_handle(&mut h, &format!("{menu}:paper"));
+    click_handle(&mut h, &format!("{menu}:paper:a3"));
+    let agent_page = HistoryLabel { title: "Page Setup", source: Some(live_source) };
+    assert_eq!(h.state().session.project().unwrap().for_sheet(sheet).unwrap().page().unwrap().paper(), Paper::A3);
+    assert_eq!(h.state().session.undo_labels().next(), Some(agent_page));
+
+    // 2. Live agent Properties orientation change (portrait).
+    let orientation = format!("{scope}:paper:orientation");
+    click_handle(&mut h, &orientation);
+    click_handle(&mut h, &format!("{orientation}:portrait"));
+    assert_eq!(h.state().session.project().unwrap().for_sheet(sheet).unwrap().page().unwrap().orientation().as_str(), "portrait");
+    assert_eq!(h.state().session.undo_labels().next(), Some(agent_page));
+
+    // 3. Live agent Properties sheet frame change.
+    let frame = format!("{scope}:paper:frame");
+    let bundled = template::bundled()[0].reference();
+    let bundled_key = format!("{}/{}@{}", bundled.library, bundled.name, bundled.revision);
+    let has_template = h.state().session.project().unwrap().for_sheet(sheet).unwrap().page().unwrap().template().is_some();
+    let (live_frame_choice, manual_frame_choice) = if has_template {
+        (format!("{frame}:none"), format!("{frame}:{bundled_key}"))
+    } else {
+        (format!("{frame}:{bundled_key}"), format!("{frame}:none"))
+    };
+    click_handle(&mut h, &frame);
+    click_handle(&mut h, &live_frame_choice);
+    let agent_frame = HistoryLabel { title: "Sheet Frame", source: Some(live_source) };
+    assert_eq!(h.state().session.undo_labels().next(), Some(agent_frame));
+
+    // 4. Manual clicks while the live endpoint stays enabled must record unlabelled Undo rows.
+    let manual_click_handle = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        let target = command(h, "ui.at", json!({"window":0,"handle":handle})).unwrap_or_else(|error| panic!("ui.at {handle}: {error}"));
+        let pos = egui::pos2(target["x"].as_f64().unwrap() as f32, target["y"].as_f64().unwrap() as f32);
+        crate::tests::click_canvas_at(h, pos);
+        h.run();
+    };
+    manual_click_handle(&mut h, &orientation);
+    manual_click_handle(&mut h, &format!("{orientation}:landscape"));
+    let manual_page = HistoryLabel { title: "Page Setup", source: None };
+    assert_eq!(h.state().session.project().unwrap().for_sheet(sheet).unwrap().page().unwrap().orientation().as_str(), "landscape");
+    assert_eq!(h.state().session.undo_labels().next(), Some(manual_page));
+
+    manual_click_handle(&mut h, &frame);
+    manual_click_handle(&mut h, &manual_frame_choice);
+    let manual_frame = HistoryLabel { title: "Sheet Frame", source: None };
+    assert_eq!(h.state().session.undo_labels().next(), Some(manual_frame));
+
+    // 5. Undo and Redo preserve every step's exact actor label.
+    let expected = [manual_frame, manual_page, agent_frame, agent_page, agent_page];
+    assert_eq!(h.state().session.undo_labels().take(expected.len()).collect::<Vec<_>>(), expected);
+    for step in 0..expected.len() {
+        h.state_mut().run("edit.undo", &Value::Null);
+        assert_eq!(h.state().session.undo_labels().take(expected.len() - 1 - step).collect::<Vec<_>>(), expected[step + 1..]);
+    }
+    for step in (0..expected.len()).rev() {
+        h.state_mut().run("edit.redo", &Value::Null);
+        assert_eq!(h.state().session.undo_labels().next(), Some(expected[step]));
     }
 }
 
