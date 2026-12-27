@@ -1346,9 +1346,8 @@ fn serve_cancellable_does_not_accumulate_reader_handled_cancellations_past_pendi
         if timed {
             pure = pure.with_timing(crate::TimingSink::memory().0);
         }
-        let pure_cancels: Vec<Value> = (0..257)
-            .map(|i| json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": format!("p-{i}")}}))
-            .collect();
+        let pure_cancels: Vec<Value> =
+            (0..257).map(|i| json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": format!("p-{i}")}})).collect();
         let after_pure = json!({
             "jsonrpc": "2.0",
             "id": "fresh-after-pure",
