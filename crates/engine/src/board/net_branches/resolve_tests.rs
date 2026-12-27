@@ -1662,6 +1662,10 @@ fn temp_rise_falls_back_to_authored_net_then_net_class_without_guessing_conflict
 #[test]
 fn rules_inspect_branch_min_track_width_without_net_returns_value_and_derived() {
     let (mut s, net, pads) = four_pad_net_fixture(2);
+    configure_copper_strata(&mut s, |_, stratum| {
+        stratum["thickness_nm"] = json!(35_000);
+        stratum["thickness_basis"] = json!("nominal");
+    });
     let board = view(&s).target.board;
     let layer = copper_layer_ids(&s)[0];
     let branch_id: Uuid = serde_json::from_value(
