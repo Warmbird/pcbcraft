@@ -183,8 +183,8 @@ fn ipc2221_five_amps_ten_kelvin_35um_outer_vs_inner_and_base_foil_fallback() {
     assert_eq!(res.health, BranchHealth::Active);
     assert_eq!(res.layers.len(), 4);
 
-    let outer_expected = power::ipc2221_min_width_nm(5.0, 35_000, 10.0, CopperClass::Outer).unwrap();
-    let inner_expected = power::ipc2221_min_width_nm(5.0, 35_000, 10.0, CopperClass::Inner).unwrap();
+    let outer_expected = power::ipc2221_min_width_nm_exact("5", 35_000, "10", CopperClass::Outer).unwrap();
+    let inner_expected = power::ipc2221_min_width_nm_exact("5", 35_000, "10", CopperClass::Inner).unwrap();
     // Exact IPC-2221A inversion: outer 2,765,522 nm, inner 7,194,338 nm; never rounds below 5 A.
     assert_eq!(outer_expected, 2_765_522);
     assert_eq!(inner_expected, 7_194_338);
@@ -1461,7 +1461,7 @@ fn f9_exact_decimal_ipc2221_boundaries_never_round_below_requirement() {
 
 #[test]
 fn f10_copper_selector_refuses_boards_with_teardrops() {
-    use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record, UNSUPPORTED, ViaTeardrop};
+    use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record, UNSUPPORTED};
 
     let (mut s, net, pads) = four_pad_net_fixture(2);
     let board = view(&s).target.board;
@@ -1474,12 +1474,12 @@ fn f10_copper_selector_refuses_boards_with_teardrops() {
     let via_id = view(&s).vias()[0].id;
     let track_id = view(&s).tracks()[0].id;
 
-    let td = ViaTeardrop {
+    let record = Record {
+        id: Uuid::from_u128(0x7ea2),
         via: via_id,
         track: track_id,
         parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 100, max_width_nm: None },
     };
-    let record = Record::from(td);
     run(&mut s, EDIT_TEARDROPS, json!({"board": board, "edits": {"add": [record], "remove": []}}));
     assert_eq!(view(&s).teardrops().len(), 1);
 

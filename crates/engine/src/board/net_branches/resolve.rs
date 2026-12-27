@@ -159,7 +159,8 @@ impl BranchSnapshotIndex {
         let footprint_index = BoundsIndex::new(fp_bounds);
 
         // Ready zone fill islands grouped by copper layer.
-        let mut zone_groups: BTreeMap<Uuid, (Vec<(usize, usize)>, Vec<[f64; 4]>)> = BTreeMap::new();
+        type ZoneGroupMap = BTreeMap<Uuid, (Vec<(usize, usize)>, Vec<[f64; 4]>)>;
+        let mut zone_groups: ZoneGroupMap = BTreeMap::new();
         if let Some(fill) = ready_fill {
             for (z_idx, zone) in fill.zones.iter().enumerate() {
                 for (i_idx, island) in zone.islands.iter().enumerate() {
@@ -2639,7 +2640,7 @@ pub(crate) fn branches_for_point(view: BoardView<'_>, at: crate::schematic::Poin
 
     let eff_layer = layer.or_else(|| {
         let unique: BTreeSet<Uuid> = copper_contacts.iter().filter_map(|(l, _)| *l).collect();
-        (unique.len() == 1).then(|| *unique.iter().next().unwrap())
+        if unique.len() == 1 { unique.into_iter().next() } else { None }
     });
     Ok(select_branches_for_component(view, &snapshot, net_id, &trace.pads, &copper_contacts, eff_layer))
 }

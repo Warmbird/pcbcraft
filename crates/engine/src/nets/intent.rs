@@ -351,15 +351,6 @@ impl ExactDecimal {
         &self.0
     }
 
-    /// Finite positive floating-point magnitude for physical sizing calculations.
-    pub(crate) fn to_positive_f64(&self) -> Option<f64> {
-        if !self.positive() {
-            return None;
-        }
-        let value: f64 = self.0.parse().ok()?;
-        (value.is_finite() && value > 0.0).then_some(value)
-    }
-
     /// Accept only the field's explicit canonical unit and an exact, in-range decimal spelling.
     /// A peak magnitude cannot be negative; DC may be signed.
     fn checked(input: QuantityInput, quantity: Quantity, signed: bool) -> Result<Self, CommandError> {
