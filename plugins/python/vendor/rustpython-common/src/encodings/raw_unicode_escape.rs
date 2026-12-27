@@ -31,11 +31,7 @@ where
     Ok(encode_bytes(ctx.remaining_data()))
 }
 
-pub fn decode<Ctx, E>(
-    mut ctx: Ctx,
-    errors: &E,
-    final_decode: bool,
-) -> Result<(Wtf8Buf, usize), Ctx::Error>
+pub fn decode<Ctx, E>(mut ctx: Ctx, errors: &E, final_decode: bool) -> Result<(Wtf8Buf, usize), Ctx::Error>
 where
     Ctx: DecodeContext,
     E: DecodeErrorHandler<Ctx>,
@@ -70,9 +66,7 @@ where
                 hex_end += 1;
             }
             let numeric = if available == digits_start + want && hex_end == available {
-                core::str::from_utf8(&rest[digits_start..available])
-                    .ok()
-                    .and_then(|s| u32::from_str_radix(s, 16).ok())
+                core::str::from_utf8(&rest[digits_start..available]).ok().and_then(|s| u32::from_str_radix(s, 16).ok())
             } else {
                 None
             };
@@ -81,12 +75,7 @@ where
                 ctx.advance(available);
                 continue;
             }
-            let error_end = ctx.position()
-                + if numeric.is_some() {
-                    available
-                } else {
-                    hex_end
-                };
+            let error_end = ctx.position() + if numeric.is_some() { available } else { hex_end };
             let reason = if numeric.is_some() {
                 "illegal Unicode character"
             } else if want == 4 {

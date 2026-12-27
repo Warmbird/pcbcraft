@@ -1,9 +1,8 @@
 use crate::error::Diagnostic;
 use crate::pystructseq::PyStructSequenceMeta;
 use crate::util::{
-    ALL_ALLOWED_NAMES, AttrItemMeta, AttributeExt, ClassItemMeta, ContentItem, ContentItemInner,
-    ErrorVec, ItemMeta, ItemNursery, ModuleItemMeta, SimpleItemMeta, infer_native_call_flags,
-    internal_doc_tokens, iter_use_idents, pyclass_ident_and_attrs,
+    ALL_ALLOWED_NAMES, AttrItemMeta, AttributeExt, ClassItemMeta, ContentItem, ContentItemInner, ErrorVec, ItemMeta, ItemNursery, ModuleItemMeta,
+    SimpleItemMeta, infer_native_call_flags, internal_doc_tokens, iter_use_idents, pyclass_ident_and_attrs,
 };
 use core::str::FromStr;
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
@@ -25,10 +24,7 @@ impl syn::parse::Parse for WithItem {
         let cfg_attrs = Attribute::parse_outer(input)?;
         for attr in &cfg_attrs {
             if !attr.path().is_ident("cfg") {
-                return Err(syn::Error::new_spanned(
-                    attr,
-                    "only #[cfg(...)] is supported in with()",
-                ));
+                return Err(syn::Error::new_spanned(attr, "only #[cfg(...)] is supported in with()"));
             }
         }
         let path = input.parse()?;
@@ -57,10 +53,7 @@ impl syn::parse::Parse for PyModuleArgs {
                     let _: Ident = input.parse()?;
                     let content;
                     syn::parenthesized!(content in input);
-                    let items =
-                        syn::punctuated::Punctuated::<WithItem, syn::Token![,]>::parse_terminated(
-                            &content,
-                        )?;
+                    let items = syn::punctuated::Punctuated::<WithItem, syn::Token![,]>::parse_terminated(&content)?;
                     with_items.extend(items);
                     if !input.is_empty() {
                         input.parse::<syn::Token![,]>()?;
@@ -161,8 +154,7 @@ pub(crate) fn impl_pymodule(args: PyModuleArgs, module_item: Item) -> Result<Tok
         other => bail_span!(other, "#[pymodule] can only be on a full module"),
     };
     let fake_ident = Ident::new("pymodule", module_item.span());
-    let module_meta =
-        ModuleItemMeta::from_nested(module_item.ident.clone(), fake_ident, metas.into_iter())?;
+    let module_meta = ModuleItemMeta::from_nested(module_item.ident.clone(), fake_ident, metas.into_iter())?;
 
     // generation resources
     let mut context = ModuleContext {
@@ -171,9 +163,7 @@ pub(crate) fn impl_pymodule(args: PyModuleArgs, module_item: Item) -> Result<Tok
         explicit_name: module_meta.optional_name().is_some(),
         ..Default::default()
     };
-    let items = module_item.items_mut().ok_or_else(|| {
-        module_meta.new_meta_error("requires actual module, not a module declaration")
-    })?;
+    let items = module_item.items_mut().ok_or_else(|| module_meta.new_meta_error("requires actual module, not a module declaration"))?;
 
     // collect to context
     for item in items.iter_mut() {
@@ -190,12 +180,7 @@ pub(crate) fn impl_pymodule(args: PyModuleArgs, module_item: Item) -> Result<Tok
         let r = item.try_split_attr_mut(|attrs, item| {
             let (py_items, cfgs) = attrs_to_module_items(attrs, module_item_new)?;
             for py_item in py_items.iter().rev() {
-                let r = py_item.gen_module_item(ModuleItemArgs {
-                    item,
-                    attrs,
-                    context: &mut context,
-                    cfgs: cfgs.as_slice(),
-                });
+                let r = py_item.gen_module_item(ModuleItemArgs { item, attrs, context: &mut context, cfgs: cfgs.as_slice() });
                 context.errors.ok_or_push(r);
             }
             Ok(())
@@ -208,11 +193,7 @@ pub(crate) fn impl_pymodule(args: PyModuleArgs, module_item: Item) -> Result<Tok
     for item in items.iter() {
         if let Item::Mod(item_mod) = item {
             let r = (|| -> Result<()> {
-                let attr = match item_mod
-                    .attrs
-                    .iter()
-                    .find(|a| a.path().is_ident("pymodule"))
-                {
+                let attr = match item_mod.attrs.iter().find(|a| a.path().is_ident("pymodule")) {
                     Some(attr) => attr,
                     None => return Ok(()),
                 };
@@ -223,22 +204,13 @@ pub(crate) fn impl_pymodule(args: PyModuleArgs, module_item: Item) -> Result<Tok
                 };
                 let mod_args: PyModuleArgs = syn::parse2(args_tokens)?;
                 let fake_ident = Ident::new("pymodule", attr.span());
-                let mod_meta = ModuleItemMeta::from_nested(
-                    item_mod.ident.clone(),
-                    fake_ident,
-                    mod_args.metas.into_iter(),
-                )?;
+                let mod_meta = ModuleItemMeta::from_nested(item_mod.ident.clone(), fake_ident, mod_args.metas.into_iter())?;
                 if mod_meta.sub()? {
                     return Ok(());
                 }
                 let py_name = mod_meta.simple_name()?;
                 let mod_ident = &item_mod.ident;
-                let cfgs: Vec<_> = item_mod
-                    .attrs
-                    .iter()
-                    .filter(|a| a.path().is_ident("cfg"))
-                    .cloned()
-                    .collect();
+                let cfgs: Vec<_> = item_mod.attrs.iter().filter(|a| a.path().is_ident("cfg")).cloned().collect();
                 submodule_inits.push(quote! {
                     #(#cfgs)*
                     {
@@ -261,11 +233,7 @@ pub(crate) fn impl_pymodule(args: PyModuleArgs, module_item: Item) -> Result<Tok
     let function_items = context.function_items.validate()?;
     let attribute_items = context.attribute_items.validate()?;
     let rust_doc = doc.filter(|doc| !doc.is_empty());
-    let db_doc = if rust_doc.is_some() || (context.is_sub && !context.explicit_name) {
-        None
-    } else {
-        rustpython_doc::get(module_name)
-    };
+    let db_doc = if rust_doc.is_some() || (context.is_sub && !context.explicit_name) { None } else { rustpython_doc::get(module_name) };
     let doc = crate::class_docs::item_doc_tokens(db_doc, rust_doc);
     let is_submodule = module_meta.sub()?;
     if !is_submodule {
@@ -303,8 +271,7 @@ pub(crate) fn impl_pymodule(args: PyModuleArgs, module_item: Item) -> Result<Tok
         });
     }
     // Split with_items into unconditional and cfg-gated groups
-    let (uncond_withs, cond_withs): (Vec<_>, Vec<_>) =
-        with_items.iter().partition(|w| w.cfg_attrs.is_empty());
+    let (uncond_withs, cond_withs): (Vec<_>, Vec<_>) = with_items.iter().partition(|w| w.cfg_attrs.is_empty());
     let uncond_paths = uncond_withs.iter().map(|w| &w.path).collect::<Vec<_>>();
 
     let method_defs = if with_items.is_empty() {
@@ -312,13 +279,9 @@ pub(crate) fn impl_pymodule(args: PyModuleArgs, module_item: Item) -> Result<Tok
     } else {
         // For cfg-gated with items, generate conditional const declarations
         // so the total array size adapts to the cfg at compile time
-        let cond_const_names = cond_withs
-            .iter()
-            .enumerate()
-            .map(|(i, _)| format_ident!("__WITH_METHODS_{}", i))
-            .collect::<Vec<_>>();
+        let cond_const_names = cond_withs.iter().enumerate().map(|(i, _)| format_ident!("__WITH_METHODS_{}", i)).collect::<Vec<_>>();
 
-        let cond_const_decls= cond_withs
+        let cond_const_decls = cond_withs
             .iter()
             .zip(&cond_const_names)
             .map(|(w, name)| {
@@ -412,29 +375,13 @@ pub(crate) fn impl_pymodule(args: PyModuleArgs, module_item: Item) -> Result<Tok
     })
 }
 
-fn module_item_new(
-    index: usize,
-    attr_name: AttrName,
-    py_attrs: Vec<usize>,
-) -> Box<dyn ModuleItem<AttrName = AttrName>> {
+fn module_item_new(index: usize, attr_name: AttrName, py_attrs: Vec<usize>) -> Box<dyn ModuleItem<AttrName = AttrName>> {
     match attr_name {
-        AttrName::Function => Box::new(FunctionItem {
-            inner: ContentItemInner { index, attr_name },
-            py_attrs,
-        }),
-        AttrName::Attr => Box::new(AttributeItem {
-            inner: ContentItemInner { index, attr_name },
-            py_attrs,
-        }),
+        AttrName::Function => Box::new(FunctionItem { inner: ContentItemInner { index, attr_name }, py_attrs }),
+        AttrName::Attr => Box::new(AttributeItem { inner: ContentItemInner { index, attr_name }, py_attrs }),
         // pyexception is treated like pyclass - both define types
-        AttrName::Class | AttrName::Exception => Box::new(ClassItem {
-            inner: ContentItemInner { index, attr_name },
-            py_attrs,
-        }),
-        AttrName::StructSequence => Box::new(StructSequenceItem {
-            inner: ContentItemInner { index, attr_name },
-            py_attrs,
-        }),
+        AttrName::Class | AttrName::Exception => Box::new(ClassItem { inner: ContentItemInner { index, attr_name }, py_attrs }),
+        AttrName::StructSequence => Box::new(StructSequenceItem { inner: ContentItemInner { index, attr_name }, py_attrs }),
     }
 }
 
@@ -487,10 +434,7 @@ where
 
         if attr_name == AttrName::Attr {
             if !result.is_empty() {
-                bail_span!(
-                    attr,
-                    "#[pyattr] must be placed on top of other #[py*] items",
-                )
+                bail_span!(attr, "#[pyattr] must be placed on top of other #[py*] items",)
             }
             py_attrs.push(i);
             continue;
@@ -500,17 +444,11 @@ where
             result.push(item_new(i, attr_name, Vec::new()));
         } else {
             match attr_name {
-                AttrName::Class
-                | AttrName::Function
-                | AttrName::Exception
-                | AttrName::StructSequence => {
+                AttrName::Class | AttrName::Function | AttrName::Exception | AttrName::StructSequence => {
                     result.push(item_new(i, attr_name, py_attrs.clone()));
                 }
                 _ => {
-                    bail_span!(
-                        attr,
-                        "#[pyclass], #[pyfunction], #[pyexception], or #[pystruct_sequence] can follow #[pyattr]",
-                    )
+                    bail_span!(attr, "#[pyclass], #[pyfunction], #[pyexception], or #[pystruct_sequence] can follow #[pyattr]",)
                 }
             }
             py_attrs.clear();
@@ -651,11 +589,7 @@ impl<'a> ModuleItemArgs<'a> {
     /// Python module consulted in the doc DB. `None` for `#[pymodule(sub)]`
     /// without `name`.
     fn doc_module(&'a self) -> Option<&'a str> {
-        if self.context.is_sub && !self.context.explicit_name {
-            None
-        } else {
-            Some(self.context.name.as_str())
-        }
+        if self.context.is_sub && !self.context.explicit_name { None } else { Some(self.context.name.as_str()) }
     }
 }
 
@@ -665,10 +599,7 @@ trait ModuleItem: ContentItem {
 
 impl ModuleItem for FunctionItem {
     fn gen_module_item(&self, args: ModuleItemArgs<'_>) -> Result<()> {
-        let func = args
-            .item
-            .function_or_method()
-            .map_err(|_| self.new_syn_error(args.item.span(), "can only be on a function"))?;
+        let func = args.item.function_or_method().map_err(|_| self.new_syn_error(args.item.span(), "can only be on a function"))?;
         let ident = &func.sig().ident;
 
         let item_attr = args.attrs.remove(self.index());
@@ -683,10 +614,7 @@ impl ModuleItem for FunctionItem {
 
                 let py_name = item_meta.simple_name()?;
                 if py_names.iter().any(|name| name == &py_name) {
-                    return Err(self.new_syn_error(
-                        ident.span(),
-                        &format!("`{py_name}` is duplicated name for multiple py* attribute"),
-                    ));
+                    return Err(self.new_syn_error(ident.span(), &format!("`{py_name}` is duplicated name for multiple py* attribute")));
                 }
                 py_names.push(py_name);
                 Ok(())
@@ -700,26 +628,15 @@ impl ModuleItem for FunctionItem {
         let docs = py_names
             .iter()
             .map(|py_name| {
-                let db_doc = if rust_doc.is_some() {
-                    None
-                } else {
-                    module.and_then(|module| {
-                        rustpython_doc::get_qualified(module, py_name, None, false)
-                    })
-                };
+                let db_doc =
+                    if rust_doc.is_some() { None } else { module.and_then(|module| rustpython_doc::get_qualified(module, py_name, None, false)) };
                 let doc = crate::class_docs::item_doc_tokens(db_doc, rust_doc.clone());
                 internal_doc_tokens(func.sig(), py_name, None, doc, None, Some("$module"))
             })
             .collect();
         let call_flags = infer_native_call_flags(func.sig(), 0);
 
-        args.context.function_items.add_item(FunctionNurseryItem {
-            ident: ident.to_owned(),
-            py_names,
-            cfgs: args.cfgs.to_vec(),
-            docs,
-            call_flags,
-        });
+        args.context.function_items.add_item(FunctionNurseryItem { ident: ident.to_owned(), py_names, cfgs: args.cfgs.to_vec(), docs, call_flags });
         Ok(())
     }
 }
@@ -755,11 +672,7 @@ impl ModuleItem for ClassItem {
                 })?;
                 module_name
             };
-            let class_name = if no_attr && is_use {
-                "<NO ATTR>".to_owned()
-            } else {
-                class_meta.class_name()?
-            };
+            let class_name = if no_attr && is_use { "<NO ATTR>".to_owned() } else { class_meta.class_name()? };
             // The class's own module first, then the module it is published on.
             // A `sub` module without `name` has no Python module to consult.
             let mut doc_modules = Vec::new();
@@ -773,10 +686,7 @@ impl ModuleItem for ClassItem {
             }
             let class_doc = doc_modules
                 .into_iter()
-                .find_map(|module| {
-                    rustpython_doc::get_qualified(module, &class_name, None, true)
-                        .filter(|doc| doc.len != 0)
-                })
+                .find_map(|module| rustpython_doc::get_qualified(module, &class_name, None, true).filter(|doc| doc.len != 0))
                 .map(|doc| {
                     let doc = crate::class_docs::item_doc_tokens(Some(doc), None);
                     quote!(::rustpython_vm::class::assign_missing_doc(vm, &new_class, #doc);)
@@ -806,9 +716,7 @@ impl ModuleItem for ClassItem {
                 let attr_attr = args.attrs.remove(*attr_index);
                 let item_meta = SimpleItemMeta::from_attr(ident.clone(), &attr_attr)?;
 
-                let py_name = item_meta
-                    .optional_name()
-                    .unwrap_or_else(|| class_name.clone());
+                let py_name = item_meta.optional_name().unwrap_or_else(|| class_name.clone());
                 py_names.push(py_name);
 
                 Ok(())
@@ -861,12 +769,7 @@ impl ModuleItem for StructSequenceItem {
         let structseq_attr = &args.attrs[self.inner.index];
         let meta = PyStructSequenceMeta::from_attr(pytype_ident.clone(), structseq_attr)?;
 
-        let class_name = meta.class_name()?.ok_or_else(|| {
-            syn::Error::new_spanned(
-                structseq_attr,
-                "#[pystruct_sequence] requires name parameter",
-            )
-        })?;
+        let class_name = meta.class_name()?.ok_or_else(|| syn::Error::new_spanned(structseq_attr, "#[pystruct_sequence] requires name parameter"))?;
         let module_opt = meta.module()?;
         let has_module = module_opt.is_some();
         let module_name = module_opt.unwrap_or_else(|| args.context.name.clone());
@@ -897,9 +800,7 @@ impl ModuleItem for StructSequenceItem {
         for attr_index in self.py_attrs.iter().rev() {
             let attr_attr = args.attrs.remove(*attr_index);
             let item_meta = SimpleItemMeta::from_attr(pytype_ident.clone(), &attr_attr)?;
-            let py_name = item_meta
-                .optional_name()
-                .unwrap_or_else(|| class_name.clone());
+            let py_name = item_meta.optional_name().unwrap_or_else(|| class_name.clone());
             py_names.push(py_name);
         }
 
@@ -998,8 +899,7 @@ impl ModuleItem for AttributeItem {
             }
             Item::Use(item) => {
                 if !self.py_attrs.is_empty() {
-                    return Err(self
-                        .new_syn_error(item.span(), "Only single #[pyattr] is allowed for `use`"));
+                    return Err(self.new_syn_error(item.span(), "Only single #[pyattr] is allowed for `use`"));
                 }
                 let _ = iter_use_idents(item, |ident, is_unique| {
                     let item_meta = SimpleItemMeta::from_attr(ident.clone(), &attr)?;
@@ -1007,31 +907,20 @@ impl ModuleItem for AttributeItem {
                         item_meta.simple_name()?
                     } else if item_meta.optional_name().is_some() {
                         // this check actually doesn't need to be placed in loop
-                        return Err(self.new_syn_error(
-                            ident.span(),
-                            "`name` attribute is not allowed for multiple use items",
-                        ));
+                        return Err(self.new_syn_error(ident.span(), "`name` attribute is not allowed for multiple use items"));
                     } else {
                         ident.to_string()
                     };
                     let tokens = quote_spanned! { ident.span() =>
                         vm.__module_set_attr(module, vm.ctx.intern_str(#py_name), vm.new_pyobj(#ident)).unwrap();
                     };
-                    args.context.attribute_items.add_item(
-                        ident.clone(),
-                        vec![py_name],
-                        cfgs.clone(),
-                        tokens,
-                        1,
-                    );
+                    args.context.attribute_items.add_item(ident.clone(), vec![py_name], cfgs.clone(), tokens, 1);
                     Ok(())
                 });
                 return Ok(());
             }
             other => {
-                return Err(
-                    self.new_syn_error(other.span(), "can only be on a function, const and use")
-                );
+                return Err(self.new_syn_error(other.span(), "can only be on a function, const and use"));
             }
         };
 
@@ -1050,18 +939,12 @@ impl ModuleItem for AttributeItem {
                     let attr_attr = args.attrs.remove(*attr_index);
                     let item_meta = AttrItemMeta::from_attr(ident.clone(), &attr_attr)?;
                     if item_meta.inner()._bool("once")? {
-                        return Err(self.new_syn_error(
-                            ident.span(),
-                            "#[pyattr(once)] is only allowed for the bottom-most item",
-                        ));
+                        return Err(self.new_syn_error(ident.span(), "#[pyattr(once)] is only allowed for the bottom-most item"));
                     }
 
-                    let py_name = item_meta.optional_name().ok_or_else(|| {
-                        self.new_syn_error(
-                            ident.span(),
-                            "#[pyattr(name = ...)] is mandatory except for the bottom-most item",
-                        )
-                    })?;
+                    let py_name = item_meta
+                        .optional_name()
+                        .ok_or_else(|| self.new_syn_error(ident.span(), "#[pyattr(name = ...)] is mandatory except for the bottom-most item"))?;
                     names.push(py_name);
                     Ok(())
                 };
@@ -1079,9 +962,7 @@ impl ModuleItem for AttributeItem {
             )
         };
 
-        args.context
-            .attribute_items
-            .add_item(ident, py_names, cfgs, tokens, 1);
+        args.context.attribute_items.add_item(ident, py_names, cfgs, tokens, 1);
 
         Ok(())
     }

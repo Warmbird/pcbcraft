@@ -118,11 +118,7 @@ where
 }
 
 /// Incremental UTF-7 decode.
-pub fn decode<Ctx, E>(
-    mut ctx: Ctx,
-    errors: &E,
-    final_decode: bool,
-) -> Result<(Wtf8Buf, usize), Ctx::Error>
+pub fn decode<Ctx, E>(mut ctx: Ctx, errors: &E, final_decode: bool) -> Result<(Wtf8Buf, usize), Ctx::Error>
 where
     Ctx: DecodeContext,
     E: DecodeErrorHandler<Ctx>,
@@ -175,22 +171,14 @@ where
                     ctx.advance(1);
                     let start = startinpos;
                     let end = ctx.position();
-                    let replace = ctx.handle_error(
-                        errors,
-                        start..end,
-                        Some("partial character in shift sequence"),
-                    )?;
+                    let replace = ctx.handle_error(errors, start..end, Some("partial character in shift sequence"))?;
                     out.push_wtf8(replace.as_ref());
                     continue;
                 } else if bits > 0 && buffer != 0 {
                     ctx.advance(1);
                     let start = startinpos;
                     let end = ctx.position();
-                    let replace = ctx.handle_error(
-                        errors,
-                        start..end,
-                        Some("non-zero padding bits in shift sequence"),
-                    )?;
+                    let replace = ctx.handle_error(errors, start..end, Some("non-zero padding bits in shift sequence"))?;
                     out.push_wtf8(replace.as_ref());
                     continue;
                 }
@@ -212,8 +200,7 @@ where
                 out.push_char('+');
             } else if rest.len() >= 2 && !is_base64(rest[1]) {
                 let start = ctx.position();
-                let replace =
-                    ctx.handle_error(errors, start..start + 2, Some("ill-formed sequence"))?;
+                let replace = ctx.handle_error(errors, start..start + 2, Some("ill-formed sequence"))?;
                 out.push_wtf8(replace.as_ref());
             } else {
                 ctx.advance(1);
@@ -229,11 +216,7 @@ where
         } else {
             let start = ctx.position();
             ctx.advance(1);
-            let replace = ctx.handle_error(
-                errors,
-                start..ctx.position(),
-                Some("unexpected special character"),
-            )?;
+            let replace = ctx.handle_error(errors, start..ctx.position(), Some("unexpected special character"))?;
             out.push_wtf8(replace.as_ref());
         }
     }
@@ -242,8 +225,7 @@ where
         if surrogate != 0 || bits >= 6 || (bits > 0 && buffer != 0) {
             let start = startinpos;
             let end = ctx.position();
-            let replace =
-                ctx.handle_error(errors, start..end, Some("unterminated shift sequence"))?;
+            let replace = ctx.handle_error(errors, start..end, Some("unterminated shift sequence"))?;
             out.push_wtf8(replace.as_ref());
         }
     } else if in_shift {

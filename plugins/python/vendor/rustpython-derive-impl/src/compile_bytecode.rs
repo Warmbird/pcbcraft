@@ -58,12 +58,7 @@ fn read_source_file(path: &Path) -> std::io::Result<String> {
 }
 
 pub trait Compiler {
-    fn compile(
-        &self,
-        source: &str,
-        mode: Mode,
-        module_name: &str,
-    ) -> Result<CodeObject, Box<dyn core::error::Error>>;
+    fn compile(&self, source: &str, mode: Mode, module_name: &str) -> Result<CodeObject, Box<dyn core::error::Error>>;
 }
 
 impl CompilationSource {
@@ -75,59 +70,31 @@ impl CompilationSource {
         compiler: &dyn Compiler,
         origin: F,
     ) -> Result<CodeObject, Diagnostic> {
-        compiler.compile(source, mode, module_name).map_err(|err| {
-            Diagnostic::spans_error(
-                self.span,
-                format!("Python compile error from {}: {}", origin(), err),
-            )
-        })
+        compiler
+            .compile(source, mode, module_name)
+            .map_err(|err| Diagnostic::spans_error(self.span, format!("Python compile error from {}: {}", origin(), err)))
     }
 
-    fn compile(
-        &self,
-        mode: Mode,
-        module_name: &str,
-        compiler: &dyn Compiler,
-    ) -> Result<BTreeMap<String, CompiledModule>, Diagnostic> {
+    fn compile(&self, mode: Mode, module_name: &str, compiler: &dyn Compiler) -> Result<BTreeMap<String, CompiledModule>, Diagnostic> {
         match &self.kind {
-            CompilationSourceKind::Dir { base, rel_path } => {
-                self.compile_dir(base, &base.join(rel_path), "", mode, compiler)
-            }
+            CompilationSourceKind::Dir { base, rel_path } => self.compile_dir(base, &base.join(rel_path), "", mode, compiler),
             _ => Ok(core::iter::once((
                 module_name.to_string(),
-                CompiledModule {
-                    code: self.compile_single(mode, module_name, compiler)?,
-                    package: false,
-                },
+                CompiledModule { code: self.compile_single(mode, module_name, compiler)?, package: false },
             ))
             .collect()),
         }
     }
 
-    fn compile_single(
-        &self,
-        mode: Mode,
-        module_name: &str,
-        compiler: &dyn Compiler,
-    ) -> Result<CodeObject, Diagnostic> {
+    fn compile_single(&self, mode: Mode, module_name: &str, compiler: &dyn Compiler) -> Result<CodeObject, Diagnostic> {
         match &self.kind {
             CompilationSourceKind::File { base, rel_path } => {
                 let path = base.join(rel_path);
-                let source = read_source_file(&path).map_err(|err| {
-                    Diagnostic::spans_error(
-                        self.span,
-                        format!("Error reading file {path:?}: {err}"),
-                    )
-                })?;
+                let source =
+                    read_source_file(&path).map_err(|err| Diagnostic::spans_error(self.span, format!("Error reading file {path:?}: {err}")))?;
                 self.compile_string(&source, mode, module_name, compiler, || rel_path.display())
             }
-            CompilationSourceKind::SourceCode(code) => self.compile_string(
-                &textwrap::dedent(code),
-                mode,
-                module_name,
-                compiler,
-                || "string literal",
-            ),
+            CompilationSourceKind::SourceCode(code) => self.compile_string(&textwrap::dedent(code), mode, module_name, compiler, || "string literal"),
             CompilationSourceKind::Dir { .. } => {
                 unreachable!("Can't use compile_single with directory source")
             }
@@ -152,23 +119,17 @@ impl CompilationSource {
                 }
                 Err(e)
             })
-            .map_err(|err| {
-                Diagnostic::spans_error(self.span, format!("Error listing dir {path:?}: {err}"))
-            })?;
+            .map_err(|err| Diagnostic::spans_error(self.span, format!("Error listing dir {path:?}: {err}")))?;
         for path in paths {
-            let path = path.map_err(|err| {
-                Diagnostic::spans_error(self.span, format!("Failed to list file: {err}"))
-            })?;
+            let path = path.map_err(|err| Diagnostic::spans_error(self.span, format!("Failed to list file: {err}")))?;
             let path = path.path();
-            let file_name = path.file_name().unwrap().to_str().ok_or_else(|| {
-                Diagnostic::spans_error(self.span, format!("Invalid UTF-8 in file name {path:?}"))
-            })?;
+            let file_name = path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .ok_or_else(|| Diagnostic::spans_error(self.span, format!("Invalid UTF-8 in file name {path:?}")))?;
             if path.is_dir() {
-                let nparent = if parent.is_empty() {
-                    file_name.to_string()
-                } else {
-                    format!("{parent}.{file_name}")
-                };
+                let nparent = if parent.is_empty() { file_name.to_string() } else { format!("{parent}.{file_name}") };
                 code_map.extend(self.compile_dir(base, &path, &nparent, mode, compiler)?);
             } else if file_name.ends_with(".py") {
                 let stem = path.file_stem().unwrap().to_str().unwrap();
@@ -182,15 +143,9 @@ impl CompilationSource {
                 };
 
                 let compile_path = |src_path: &Path| {
-                    let source = read_source_file(src_path).map_err(|err| {
-                        Diagnostic::spans_error(
-                            self.span,
-                            format!("Error reading file {path:?}: {err}"),
-                        )
-                    })?;
-                    self.compile_string(&source, mode, module_name, compiler, || {
-                        path.strip_prefix(base).ok().unwrap_or(&path).display()
-                    })
+                    let source = read_source_file(src_path)
+                        .map_err(|err| Diagnostic::spans_error(self.span, format!("Error reading file {path:?}: {err}")))?;
+                    self.compile_string(&source, mode, module_name, compiler, || path.strip_prefix(base).ok().unwrap_or(&path).display())
                 };
                 let code = compile_path(&path).or_else(|e| {
                     if cfg!(windows)
@@ -207,23 +162,14 @@ impl CompilationSource {
 
                 let code = match code {
                     Ok(code) => code,
-                    Err(_)
-                        if stem.starts_with("badsyntax_")
-                            | parent.ends_with(".encoded_modules") =>
-                    {
+                    Err(_) if stem.starts_with("badsyntax_") | parent.ends_with(".encoded_modules") => {
                         // TODO: handle with macro arg rather than hard-coded path
                         continue;
                     }
                     Err(e) => return Err(e),
                 };
 
-                code_map.insert(
-                    module_name.to_string(),
-                    CompiledModule {
-                        code,
-                        package: is_init,
-                    },
-                );
+                code_map.insert(module_name.to_string(), CompiledModule { code, package: is_init });
             }
         }
         Ok(code_map)
@@ -238,29 +184,15 @@ impl PyCompileArgs {
         let mut crate_name = None;
 
         fn assert_source_empty(source: Option<&CompilationSource>) -> Result<(), syn::Error> {
-            if let Some(source) = source {
-                Err(syn::Error::new(
-                    source.span.0,
-                    "Cannot have more than one source",
-                ))
-            } else {
-                Ok(())
-            }
+            if let Some(source) = source { Err(syn::Error::new(source.span.0, "Cannot have more than one source")) } else { Ok(()) }
         }
 
         syn::meta::parser(|meta| {
-            let ident = meta
-                .path
-                .get_ident()
-                .ok_or_else(|| meta.error("unknown arg"))?;
+            let ident = meta.path.get_ident().ok_or_else(|| meta.error("unknown arg"))?;
             let check_str = || meta.value()?.call(parse_str);
             let str_path = || {
                 let s = check_str()?;
-                let mut base_path = s
-                    .span()
-                    .unwrap()
-                    .local_file()
-                    .ok_or_else(|| err_span!(s, "filepath literal has no span information"))?;
+                let mut base_path = s.span().unwrap().local_file().ok_or_else(|| err_span!(s, "filepath literal has no span information"))?;
                 base_path.pop();
                 Ok::<_, syn::Error>((base_path, PathBuf::from(s.value())))
             };
@@ -275,10 +207,7 @@ impl PyCompileArgs {
             } else if ident == "source" {
                 assert_source_empty(source.as_ref())?;
                 let code = check_str()?.value();
-                source = Some(CompilationSource {
-                    kind: CompilationSourceKind::SourceCode(code),
-                    span: (ident.span(), meta.input.cursor().span()),
-                });
+                source = Some(CompilationSource { kind: CompilationSourceKind::SourceCode(code), span: (ident.span(), meta.input.cursor().span()) });
             } else if ident == "file" {
                 assert_source_empty(source.as_ref())?;
                 let (base, rel_path) = str_path()?;
@@ -293,10 +222,8 @@ impl PyCompileArgs {
 
                 assert_source_empty(source.as_ref())?;
                 let (base, rel_path) = str_path()?;
-                source = Some(CompilationSource {
-                    kind: CompilationSourceKind::Dir { base, rel_path },
-                    span: (ident.span(), meta.input.cursor().span()),
-                });
+                source =
+                    Some(CompilationSource { kind: CompilationSourceKind::Dir { base, rel_path }, span: (ident.span(), meta.input.cursor().span()) });
             } else if ident == "crate_name" {
                 let name = check_str()?.parse()?;
                 crate_name = Some(name);
@@ -307,12 +234,7 @@ impl PyCompileArgs {
         })
         .parse2(input)?;
 
-        let source = source.ok_or_else(|| {
-            syn::Error::new(
-                Span::call_site(),
-                "Must have either file or source in py_compile!()/py_freeze!()",
-            )
-        })?;
+        let source = source.ok_or_else(|| syn::Error::new(Span::call_site(), "Must have either file or source in py_compile!()/py_freeze!()"))?;
 
         Ok(Self {
             source,
@@ -341,16 +263,11 @@ struct PyCompileArgs {
     crate_name: syn::Path,
 }
 
-pub(crate) fn impl_py_compile(
-    input: TokenStream,
-    compiler: &dyn Compiler,
-) -> Result<TokenStream, Diagnostic> {
+pub(crate) fn impl_py_compile(input: TokenStream, compiler: &dyn Compiler) -> Result<TokenStream, Diagnostic> {
     let args = PyCompileArgs::parse(input, false)?;
 
     let crate_name = args.crate_name;
-    let code = args
-        .source
-        .compile_single(args.mode, &args.module_name, compiler)?;
+    let code = args.source.compile_single(args.mode, &args.module_name, compiler)?;
 
     let frozen = frozen::FrozenCodeObject::encode(&code);
     let bytes = LitByteStr::new(&frozen.bytes, Span::call_site());
@@ -362,22 +279,14 @@ pub(crate) fn impl_py_compile(
     Ok(output)
 }
 
-pub(crate) fn impl_py_freeze(
-    input: TokenStream,
-    compiler: &dyn Compiler,
-) -> Result<TokenStream, Diagnostic> {
+pub(crate) fn impl_py_freeze(input: TokenStream, compiler: &dyn Compiler) -> Result<TokenStream, Diagnostic> {
     let args = PyCompileArgs::parse(input, true)?;
 
     let crate_name = args.crate_name;
-    let code_map = args
-        .source
-        .compile(args.mode, &args.module_name, compiler)?;
+    let code_map = args.source.compile(args.mode, &args.module_name, compiler)?;
 
     let data = frozen::FrozenLib::encode(code_map.iter().map(|(k, v)| {
-        let v = frozen::FrozenModule {
-            code: frozen::FrozenCodeObject::encode(&v.code),
-            package: v.package,
-        };
+        let v = frozen::FrozenModule { code: frozen::FrozenCodeObject::encode(&v.code), package: v.package };
         (&**k, v)
     }));
     let bytes = LitByteStr::new(&data.bytes, Span::call_site());

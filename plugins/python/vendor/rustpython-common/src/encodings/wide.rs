@@ -24,19 +24,11 @@ impl ByteOrder {
 }
 
 pub(super) fn push_u16(out: &mut Vec<u8>, unit: u16, big_endian: bool) {
-    out.extend_from_slice(&if big_endian {
-        unit.to_be_bytes()
-    } else {
-        unit.to_le_bytes()
-    });
+    out.extend_from_slice(&if big_endian { unit.to_be_bytes() } else { unit.to_le_bytes() });
 }
 
 pub(super) fn push_u32(out: &mut Vec<u8>, unit: u32, big_endian: bool) {
-    out.extend_from_slice(&if big_endian {
-        unit.to_be_bytes()
-    } else {
-        unit.to_le_bytes()
-    });
+    out.extend_from_slice(&if big_endian { unit.to_be_bytes() } else { unit.to_le_bytes() });
 }
 
 pub(super) fn emit_utf16(out: &mut Vec<u8>, cp: u32, big_endian: bool) {
@@ -55,20 +47,12 @@ pub(super) fn emit_utf32(out: &mut Vec<u8>, cp: u32, big_endian: bool) {
 
 pub(super) fn read_u16(data: &[u8], big_endian: bool) -> u16 {
     let arr = [data[0], data[1]];
-    if big_endian {
-        u16::from_be_bytes(arr)
-    } else {
-        u16::from_le_bytes(arr)
-    }
+    if big_endian { u16::from_be_bytes(arr) } else { u16::from_le_bytes(arr) }
 }
 
 pub(super) fn read_u32(data: &[u8], big_endian: bool) -> u32 {
     let arr = [data[0], data[1], data[2], data[3]];
-    if big_endian {
-        u32::from_be_bytes(arr)
-    } else {
-        u32::from_le_bytes(arr)
-    }
+    if big_endian { u32::from_be_bytes(arr) } else { u32::from_le_bytes(arr) }
 }
 
 pub(super) const fn is_surrogate(cp: u32) -> bool {
@@ -84,24 +68,13 @@ pub(super) fn resolve_bom(data: &[u8], order: ByteOrder, unit: usize) -> (bool, 
         ByteOrder::Big => (true, 0, 1),
         ByteOrder::Native if unit == 2 && data.starts_with(&[0xff, 0xfe]) => (false, 2, -1),
         ByteOrder::Native if unit == 2 && data.starts_with(&[0xfe, 0xff]) => (true, 2, 1),
-        ByteOrder::Native if unit == 4 && data.starts_with(&[0xff, 0xfe, 0x00, 0x00]) => {
-            (false, 4, -1)
-        }
-        ByteOrder::Native if unit == 4 && data.starts_with(&[0x00, 0x00, 0xfe, 0xff]) => {
-            (true, 4, 1)
-        }
+        ByteOrder::Native if unit == 4 && data.starts_with(&[0xff, 0xfe, 0x00, 0x00]) => (false, 4, -1),
+        ByteOrder::Native if unit == 4 && data.starts_with(&[0x00, 0x00, 0xfe, 0xff]) => (true, 4, 1),
         ByteOrder::Native => (cfg!(target_endian = "big"), 0, 0),
     }
 }
 
-pub(super) fn encode_wide<Ctx, E>(
-    mut ctx: Ctx,
-    errors: &E,
-    big_endian: bool,
-    bom: bool,
-    unit: usize,
-    reason: &str,
-) -> Result<Vec<u8>, Ctx::Error>
+pub(super) fn encode_wide<Ctx, E>(mut ctx: Ctx, errors: &E, big_endian: bool, bom: bool, unit: usize, reason: &str) -> Result<Vec<u8>, Ctx::Error>
 where
     Ctx: EncodeContext,
     E: EncodeErrorHandler<Ctx>,

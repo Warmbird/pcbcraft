@@ -1,21 +1,15 @@
 //! Line-by-line Rust port of PyPy cjkcodecs `_codecs_hk.c`.
 
 use super::mappings_hk::{
-    BIG5HKSCS_BMP_ENCMAP, BIG5HKSCS_BMP_ENCMAP_DATA, BIG5HKSCS_DECMAP, BIG5HKSCS_DECMAP_DATA,
-    BIG5HKSCS_NONBMP_ENCMAP, BIG5HKSCS_NONBMP_ENCMAP_DATA, BIG5HKSCS_PHINT_0_DATA,
-    BIG5HKSCS_PHINT_12130_DATA, BIG5HKSCS_PHINT_21924_DATA, MULTIC,
+    BIG5HKSCS_BMP_ENCMAP, BIG5HKSCS_BMP_ENCMAP_DATA, BIG5HKSCS_DECMAP, BIG5HKSCS_DECMAP_DATA, BIG5HKSCS_NONBMP_ENCMAP, BIG5HKSCS_NONBMP_ENCMAP_DATA,
+    BIG5HKSCS_PHINT_0_DATA, BIG5HKSCS_PHINT_12130_DATA, BIG5HKSCS_PHINT_21924_DATA, MULTIC,
 };
 use super::mappings_tw::{BIG5_DECMAP, BIG5_DECMAP_DATA, BIG5_ENCMAP, BIG5_ENCMAP_DATA};
 use super::{DecodeOne, EncodeOne};
 
 const PAIR_ENCODE_TABLE: [u16; 4] = [0x8862, 0x8864, 0x88a3, 0x88a5];
 
-fn try_map_decode(
-    index: &[super::mappings_hk::MapIndex; 256],
-    data: &[u16],
-    c1: u8,
-    c2: u8,
-) -> Option<u32> {
+fn try_map_decode(index: &[super::mappings_hk::MapIndex; 256], data: &[u16], c1: u8, c2: u8) -> Option<u32> {
     let page = index[c1 as usize];
     if !page.present || c2 < page.bottom || c2 > page.top {
         return None;
@@ -33,11 +27,7 @@ fn try_map_big5_decode(c1: u8, c2: u8) -> Option<u32> {
     (value != super::mappings_tw::UNIINV).then_some(u32::from(value))
 }
 
-fn try_map_encode(
-    index: &[super::mappings_hk::MapIndex; 256],
-    data: &[u16],
-    c: u32,
-) -> Option<u16> {
+fn try_map_encode(index: &[super::mappings_hk::MapIndex; 256], data: &[u16], c: u32) -> Option<u16> {
     let page = index[(c >> 8) as usize];
     let low = c as u8;
     if !page.present || low < page.bottom || low > page.top {
@@ -76,8 +66,7 @@ pub(super) fn encode_big5hkscs(input: &[u32], final_input: bool) -> EncodeOne {
     }
 
     let code = if c < 0x10000 {
-        if let Some(mut code) = try_map_encode(&BIG5HKSCS_BMP_ENCMAP, &BIG5HKSCS_BMP_ENCMAP_DATA, c)
-        {
+        if let Some(mut code) = try_map_encode(&BIG5HKSCS_BMP_ENCMAP, &BIG5HKSCS_BMP_ENCMAP_DATA, c) {
             if code == MULTIC {
                 if input.len() >= 2 && c & 0xffdf == 0x00ca && input[1] & 0xfff7 == 0x0304 {
                     code = PAIR_ENCODE_TABLE[((c >> 4 | input[1] >> 3) & 3) as usize];
@@ -97,11 +86,7 @@ pub(super) fn encode_big5hkscs(input: &[u32], final_input: bool) -> EncodeOne {
     } else if c < 0x20000 {
         return EncodeOne::Illegal(1);
     } else if c < 0x30000 {
-        let Some(code) = try_map_encode(
-            &BIG5HKSCS_NONBMP_ENCMAP,
-            &BIG5HKSCS_NONBMP_ENCMAP_DATA,
-            c & 0xffff,
-        ) else {
+        let Some(code) = try_map_encode(&BIG5HKSCS_NONBMP_ENCMAP, &BIG5HKSCS_NONBMP_ENCMAP_DATA, c & 0xffff) else {
             return EncodeOne::Illegal(1);
         };
         code
@@ -150,11 +135,7 @@ pub(super) fn decode_big5hkscs(input: &[u8]) -> DecodeOne {
             debug_assert!(false, "mapping violates PyPy BIG5HKSCS hint ranges");
             return DecodeOne::Illegal(1);
         };
-        let value = if hints[relative >> 3] & (1 << (relative & 7)) != 0 {
-            decoded | 0x20000
-        } else {
-            decoded
-        };
+        let value = if hints[relative >> 3] & (1 << (relative & 7)) != 0 { decoded | 0x20000 } else { decoded };
         return DecodeOne::Char(value, 2);
     }
 
@@ -179,9 +160,7 @@ mod tests {
             (&[0x00ea, 0x0304][..], [0x88, 0xa3]),
             (&[0x00ea, 0x030c][..], [0x88, 0xa5]),
         ] {
-            let EncodeOne::Bytes(bytes, 2, 2) =
-                encode_one(Codec::Big5Hkscs, points, true, &mut [0; 8])
-            else {
+            let EncodeOne::Bytes(bytes, 2, 2) = encode_one(Codec::Big5Hkscs, points, true, &mut [0; 8]) else {
                 panic!("pair is not encodable");
             };
             assert_eq!(&bytes[..2], expected);
@@ -195,10 +174,7 @@ mod tests {
 
     #[test]
     fn pair_prefix_is_incrementally_incomplete() {
-        assert!(matches!(
-            encode_one(Codec::Big5Hkscs, &[0x00ca], false, &mut [0; 8]),
-            EncodeOne::Incomplete
-        ));
+        assert!(matches!(encode_one(Codec::Big5Hkscs, &[0x00ca], false, &mut [0; 8]), EncodeOne::Incomplete));
         assert!(matches!(
             encode_one(Codec::Big5Hkscs, &[0x00ca], true, &mut [0; 8]),
             EncodeOne::Bytes(bytes, 2, 1) if bytes[..2] == [0x88, 0x66]

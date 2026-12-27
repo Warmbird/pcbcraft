@@ -1,16 +1,13 @@
 //! Line-by-line Rust port of PyPy cjkcodecs `_codecs_iso2022.c`.
 
 use super::jp::{
-    decode_jisx0213_plane1, decode_jisx0213_plane2, emulate_2000_encode_bmp, encode_jisx0213_code,
-    find_pair_encode, jisx0201_decode, try_map_decode, try_map_encode,
+    decode_jisx0213_plane1, decode_jisx0213_plane2, emulate_2000_encode_bmp, encode_jisx0213_code, find_pair_encode, jisx0201_decode, try_map_decode,
+    try_map_encode,
 };
-use super::mappings_cn::{
-    GB2312_DECMAP, GB2312_DECMAP_DATA, GBCOMMON_ENCMAP, GBCOMMON_ENCMAP_DATA,
-};
+use super::mappings_cn::{GB2312_DECMAP, GB2312_DECMAP_DATA, GBCOMMON_ENCMAP, GBCOMMON_ENCMAP_DATA};
 use super::mappings_jp::{
-    JISX0208_DECMAP, JISX0208_DECMAP_DATA, JISX0212_DECMAP, JISX0212_DECMAP_DATA,
-    JISX0213_BMP_ENCMAP, JISX0213_BMP_ENCMAP_DATA, JISXCOMMON_ENCMAP, JISXCOMMON_ENCMAP_DATA,
-    MULTIC,
+    JISX0208_DECMAP, JISX0208_DECMAP_DATA, JISX0212_DECMAP, JISX0212_DECMAP_DATA, JISX0213_BMP_ENCMAP, JISX0213_BMP_ENCMAP_DATA, JISXCOMMON_ENCMAP,
+    JISXCOMMON_ENCMAP_DATA, MULTIC,
 };
 use super::mappings_kr::{CP949_ENCMAP, CP949_ENCMAP_DATA, KSX1001_DECMAP, KSX1001_DECMAP_DATA};
 use super::{Codec, DecodeOne, EncodeOne};
@@ -86,113 +83,29 @@ enum Mapping {
     Iso8859_7,
 }
 
-const KSX1001_G0: Designation = Designation {
-    mark: CHARSET_KSX1001,
-    plane: 0,
-    width: 2,
-    mapping: Mapping::Ksx1001,
-};
-const KSX1001_G1: Designation = Designation {
-    plane: 1,
-    ..KSX1001_G0
-};
-const JISX0201_R: Designation = Designation {
-    mark: CHARSET_JISX0201_R,
-    plane: 0,
-    width: 1,
-    mapping: Mapping::JisX0201R,
-};
-const JISX0201_K: Designation = Designation {
-    mark: CHARSET_JISX0201_K,
-    plane: 0,
-    width: 1,
-    mapping: Mapping::JisX0201K,
-};
-const JISX0208: Designation = Designation {
-    mark: CHARSET_JISX0208,
-    plane: 0,
-    width: 2,
-    mapping: Mapping::JisX0208,
-};
-const JISX0208_O: Designation = Designation {
-    mark: CHARSET_JISX0208_O,
-    ..JISX0208
-};
-const JISX0212: Designation = Designation {
-    mark: CHARSET_JISX0212,
-    plane: 0,
-    width: 2,
-    mapping: Mapping::JisX0212,
-};
-const JISX0213_2000_1: Designation = Designation {
-    mark: CHARSET_JISX0213_2000_1,
-    plane: 0,
-    width: 2,
-    mapping: Mapping::JisX0213_2000_1,
-};
-const JISX0213_2000_1_PAIRONLY: Designation = Designation {
-    mapping: Mapping::JisX0213_2000_1PairOnly,
-    ..JISX0213_2000_1
-};
-const JISX0213_2000_2: Designation = Designation {
-    mark: CHARSET_JISX0213_2,
-    plane: 0,
-    width: 2,
-    mapping: Mapping::JisX0213_2000_2,
-};
-const JISX0213_2004_1: Designation = Designation {
-    mark: CHARSET_JISX0213_2004_1,
-    plane: 0,
-    width: 2,
-    mapping: Mapping::JisX0213_2004_1,
-};
-const JISX0213_2004_1_PAIRONLY: Designation = Designation {
-    mapping: Mapping::JisX0213_2004_1PairOnly,
-    ..JISX0213_2004_1
-};
-const JISX0213_2004_2: Designation = Designation {
-    mark: CHARSET_JISX0213_2,
-    plane: 0,
-    width: 2,
-    mapping: Mapping::JisX0213_2004_2,
-};
-const GB2312: Designation = Designation {
-    mark: CHARSET_GB2312,
-    plane: 0,
-    width: 2,
-    mapping: Mapping::Gb2312,
-};
-const ISO8859_1: Designation = Designation {
-    mark: CHARSET_ISO8859_1,
-    plane: 2,
-    width: 1,
-    mapping: Mapping::Iso8859_1,
-};
-const ISO8859_7: Designation = Designation {
-    mark: CHARSET_ISO8859_7,
-    plane: 2,
-    width: 1,
-    mapping: Mapping::Iso8859_7,
-};
+const KSX1001_G0: Designation = Designation { mark: CHARSET_KSX1001, plane: 0, width: 2, mapping: Mapping::Ksx1001 };
+const KSX1001_G1: Designation = Designation { plane: 1, ..KSX1001_G0 };
+const JISX0201_R: Designation = Designation { mark: CHARSET_JISX0201_R, plane: 0, width: 1, mapping: Mapping::JisX0201R };
+const JISX0201_K: Designation = Designation { mark: CHARSET_JISX0201_K, plane: 0, width: 1, mapping: Mapping::JisX0201K };
+const JISX0208: Designation = Designation { mark: CHARSET_JISX0208, plane: 0, width: 2, mapping: Mapping::JisX0208 };
+const JISX0208_O: Designation = Designation { mark: CHARSET_JISX0208_O, ..JISX0208 };
+const JISX0212: Designation = Designation { mark: CHARSET_JISX0212, plane: 0, width: 2, mapping: Mapping::JisX0212 };
+const JISX0213_2000_1: Designation = Designation { mark: CHARSET_JISX0213_2000_1, plane: 0, width: 2, mapping: Mapping::JisX0213_2000_1 };
+const JISX0213_2000_1_PAIRONLY: Designation = Designation { mapping: Mapping::JisX0213_2000_1PairOnly, ..JISX0213_2000_1 };
+const JISX0213_2000_2: Designation = Designation { mark: CHARSET_JISX0213_2, plane: 0, width: 2, mapping: Mapping::JisX0213_2000_2 };
+const JISX0213_2004_1: Designation = Designation { mark: CHARSET_JISX0213_2004_1, plane: 0, width: 2, mapping: Mapping::JisX0213_2004_1 };
+const JISX0213_2004_1_PAIRONLY: Designation = Designation { mapping: Mapping::JisX0213_2004_1PairOnly, ..JISX0213_2004_1 };
+const JISX0213_2004_2: Designation = Designation { mark: CHARSET_JISX0213_2, plane: 0, width: 2, mapping: Mapping::JisX0213_2004_2 };
+const GB2312: Designation = Designation { mark: CHARSET_GB2312, plane: 0, width: 2, mapping: Mapping::Gb2312 };
+const ISO8859_1: Designation = Designation { mark: CHARSET_ISO8859_1, plane: 2, width: 1, mapping: Mapping::Iso8859_1 };
+const ISO8859_7: Designation = Designation { mark: CHARSET_ISO8859_7, plane: 2, width: 1, mapping: Mapping::Iso8859_7 };
 
 const KR: &[Designation] = &[KSX1001_G1];
 const JP: &[Designation] = &[JISX0208, JISX0201_R, JISX0208_O];
 const JP_1: &[Designation] = &[JISX0208, JISX0212, JISX0201_R, JISX0208_O];
-const JP_2: &[Designation] = &[
-    JISX0208, JISX0212, KSX1001_G0, GB2312, JISX0201_R, JISX0208_O, ISO8859_1, ISO8859_7,
-];
-const JP_2004: &[Designation] = &[
-    JISX0213_2004_1_PAIRONLY,
-    JISX0208,
-    JISX0213_2004_1,
-    JISX0213_2004_2,
-];
-const JP_3: &[Designation] = &[
-    JISX0213_2000_1_PAIRONLY,
-    JISX0208,
-    JISX0213_2000_1,
-    JISX0213_2000_2,
-];
+const JP_2: &[Designation] = &[JISX0208, JISX0212, KSX1001_G0, GB2312, JISX0201_R, JISX0208_O, ISO8859_1, ISO8859_7];
+const JP_2004: &[Designation] = &[JISX0213_2004_1_PAIRONLY, JISX0208, JISX0213_2004_1, JISX0213_2004_2];
+const JP_3: &[Designation] = &[JISX0213_2000_1_PAIRONLY, JISX0208, JISX0213_2000_1, JISX0213_2000_2];
 const JP_EXT: &[Designation] = &[JISX0208, JISX0212, JISX0201_R, JISX0201_K, JISX0208_O];
 
 fn config(codec: Codec) -> (u8, &'static [Designation]) {
@@ -249,12 +162,7 @@ fn raw_map_cn(index: &[super::mappings_cn::MapIndex; 256], data: &[u16], c: u32)
     (value != super::mappings_cn::NOCHAR).then_some(value)
 }
 
-fn raw_decode_kr(
-    index: &[super::mappings_kr::MapIndex; 256],
-    data: &[u16],
-    c1: u8,
-    c2: u8,
-) -> Option<u32> {
+fn raw_decode_kr(index: &[super::mappings_kr::MapIndex; 256], data: &[u16], c1: u8, c2: u8) -> Option<u32> {
     let page = index[c1 as usize];
     if !page.present || c2 < page.bottom || c2 > page.top {
         return None;
@@ -263,12 +171,7 @@ fn raw_decode_kr(
     (value != super::mappings_kr::UNIINV).then_some(u32::from(value))
 }
 
-fn raw_decode_cn(
-    index: &[super::mappings_cn::MapIndex; 256],
-    data: &[u16],
-    c1: u8,
-    c2: u8,
-) -> Option<u32> {
+fn raw_decode_cn(index: &[super::mappings_cn::MapIndex; 256], data: &[u16], c1: u8, c2: u8) -> Option<u32> {
     let page = index[c1 as usize];
     if !page.present || c2 < page.bottom || c2 > page.top {
         return None;
@@ -277,11 +180,7 @@ fn raw_decode_cn(
     (value != super::mappings_cn::UNIINV).then_some(u32::from(value))
 }
 
-fn encode_pair_only(
-    input: &[u32],
-    final_input: bool,
-    config_2000: bool,
-) -> Result<(u16, usize), EncodeOne> {
+fn encode_pair_only(input: &[u32], final_input: bool, config_2000: bool) -> Result<(u16, usize), EncodeOne> {
     let c = input[0];
     if c > 0xffff {
         return Err(EncodeOne::Illegal(1));
@@ -293,30 +192,18 @@ fn encode_pair_only(
         return Err(EncodeOne::Illegal(1));
     }
     if input.len() < 2 {
-        return if final_input {
-            Err(EncodeOne::Illegal(1))
-        } else {
-            Err(EncodeOne::Incomplete)
-        };
+        return if final_input { Err(EncodeOne::Illegal(1)) } else { Err(EncodeOne::Incomplete) };
     }
     if input[1] == 0 {
         return Err(EncodeOne::Illegal(1));
     }
-    find_pair_encode(c, input[1])
-        .map(|code| (code, 2))
-        .ok_or(EncodeOne::Illegal(1))
+    find_pair_encode(c, input[1]).map(|code| (code, 2)).ok_or(EncodeOne::Illegal(1))
 }
 
-fn encode_mapping(
-    mapping: Mapping,
-    input: &[u32],
-    final_input: bool,
-) -> Result<(u16, usize), EncodeOne> {
+fn encode_mapping(mapping: Mapping, input: &[u32], final_input: bool) -> Result<(u16, usize), EncodeOne> {
     let c = input[0];
     let mapped = match mapping {
-        Mapping::Ksx1001 => {
-            raw_map(&CP949_ENCMAP, &CP949_ENCMAP_DATA, c).filter(|code| code & 0x8000 == 0)
-        }
+        Mapping::Ksx1001 => raw_map(&CP949_ENCMAP, &CP949_ENCMAP_DATA, c).filter(|code| code & 0x8000 == 0),
         Mapping::JisX0201R => {
             if c < 0x80 && c != 0x5c && c != 0x7e {
                 Some(c as u16)
@@ -333,21 +220,16 @@ fn encode_mapping(
             if c == 0xff3c {
                 Some(0x2140)
             } else {
-                try_map_encode(&JISXCOMMON_ENCMAP, &JISXCOMMON_ENCMAP_DATA, c)
-                    .filter(|code| code & 0x8000 == 0)
+                try_map_encode(&JISXCOMMON_ENCMAP, &JISXCOMMON_ENCMAP_DATA, c).filter(|code| code & 0x8000 == 0)
             }
         }
-        Mapping::JisX0212 => try_map_encode(&JISXCOMMON_ENCMAP, &JISXCOMMON_ENCMAP_DATA, c)
-            .filter(|code| code & 0x8000 != 0)
-            .map(|code| code & 0x7fff),
+        Mapping::JisX0212 => {
+            try_map_encode(&JISXCOMMON_ENCMAP, &JISXCOMMON_ENCMAP_DATA, c).filter(|code| code & 0x8000 != 0).map(|code| code & 0x7fff)
+        }
         Mapping::JisX0213_2000_1PairOnly => return encode_pair_only(input, final_input, true),
         Mapping::JisX0213_2004_1PairOnly => return encode_pair_only(input, final_input, false),
-        Mapping::JisX0213_2000_1
-        | Mapping::JisX0213_2000_2
-        | Mapping::JisX0213_2004_1
-        | Mapping::JisX0213_2004_2 => {
-            let config_2000 =
-                matches!(mapping, Mapping::JisX0213_2000_1 | Mapping::JisX0213_2000_2);
+        Mapping::JisX0213_2000_1 | Mapping::JisX0213_2000_2 | Mapping::JisX0213_2004_1 | Mapping::JisX0213_2004_2 => {
+            let config_2000 = matches!(mapping, Mapping::JisX0213_2000_1 | Mapping::JisX0213_2000_2);
             let (code, consumed) = encode_jisx0213_code(input, final_input, config_2000, false)?;
             let plane2 = matches!(mapping, Mapping::JisX0213_2000_2 | Mapping::JisX0213_2004_2);
             if plane2 == (code & 0x8000 != 0) {
@@ -355,9 +237,7 @@ fn encode_mapping(
             }
             None
         }
-        Mapping::Gb2312 => {
-            raw_map_cn(&GBCOMMON_ENCMAP, &GBCOMMON_ENCMAP_DATA, c).filter(|code| code & 0x8000 == 0)
-        }
+        Mapping::Gb2312 => raw_map_cn(&GBCOMMON_ENCMAP, &GBCOMMON_ENCMAP_DATA, c).filter(|code| code & 0x8000 == 0),
         Mapping::Iso8859_1 | Mapping::Iso8859_7 => None,
     };
     mapped.map(|code| (code, 1)).ok_or(EncodeOne::Illegal(1))
@@ -368,12 +248,7 @@ fn append(output: &mut [u8; 8], length: &mut usize, bytes: &[u8]) {
     *length += bytes.len();
 }
 
-pub(super) fn encode_one(
-    codec: Codec,
-    input: &[u32],
-    final_input: bool,
-    state: &mut [u8; 8],
-) -> EncodeOne {
+pub(super) fn encode_one(codec: Codec, input: &[u32], final_input: bool, state: &mut [u8; 8]) -> EncodeOne {
     prepare_encode_state(state);
     let (_, designations) = config(codec);
     let c = input[0];
@@ -416,23 +291,11 @@ pub(super) fn encode_one(
             }
             if state[0] != designation.mark {
                 if designation.width == 1 {
-                    append(
-                        &mut output,
-                        &mut length,
-                        &[ESC, b'(', designation.mark & 0x7f],
-                    );
+                    append(&mut output, &mut length, &[ESC, b'(', designation.mark & 0x7f]);
                 } else if designation.mark == CHARSET_JISX0208 {
-                    append(
-                        &mut output,
-                        &mut length,
-                        &[ESC, b'$', designation.mark & 0x7f],
-                    );
+                    append(&mut output, &mut length, &[ESC, b'$', designation.mark & 0x7f]);
                 } else {
-                    append(
-                        &mut output,
-                        &mut length,
-                        &[ESC, b'$', b'(', designation.mark & 0x7f],
-                    );
+                    append(&mut output, &mut length, &[ESC, b'$', b'(', designation.mark & 0x7f]);
                 }
                 state[0] = designation.mark;
             }
@@ -440,17 +303,9 @@ pub(super) fn encode_one(
         1 => {
             if state[1] != designation.mark {
                 if designation.width == 1 {
-                    append(
-                        &mut output,
-                        &mut length,
-                        &[ESC, b')', designation.mark & 0x7f],
-                    );
+                    append(&mut output, &mut length, &[ESC, b')', designation.mark & 0x7f]);
                 } else {
-                    append(
-                        &mut output,
-                        &mut length,
-                        &[ESC, b'$', b')', designation.mark & 0x7f],
-                    );
+                    append(&mut output, &mut length, &[ESC, b'$', b')', designation.mark & 0x7f]);
                 }
                 state[1] = designation.mark;
             }
@@ -465,11 +320,7 @@ pub(super) fn encode_one(
     if designation.width == 1 {
         append(&mut output, &mut length, &[encoded as u8]);
     } else {
-        append(
-            &mut output,
-            &mut length,
-            &[(encoded >> 8) as u8, encoded as u8],
-        );
+        append(&mut output, &mut length, &[(encoded >> 8) as u8, encoded as u8]);
     }
     EncodeOne::Bytes(output, length, consumed)
 }
@@ -516,11 +367,7 @@ fn process_escape(codec: Codec, input: &[u8], state: &mut [u8; 8]) -> DecodeOne 
         if is_esc_end(input[i]) {
             break i + 1;
         }
-        if flags & USE_JISX0208_EXT != 0
-            && i + 1 < input.len()
-            && input[i] == b'&'
-            && input[i + 1] == b'@'
-        {
+        if flags & USE_JISX0208_EXT != 0 && i + 1 < input.len() && input[i] == b'&' && input[i + 1] == b'@' {
             i += 2;
         }
         i += 1;
@@ -546,13 +393,7 @@ fn process_escape(codec: Codec, input: &[u8], state: &mut [u8; 8]) -> DecodeOne 
             (input[3] | CHARSET_DBCS, plane)
         }
         4 => return DecodeOne::Illegal(4),
-        6 if flags & USE_JISX0208_EXT != 0
-            && input[3] == ESC
-            && input[4] == b'$'
-            && input[5] == b'B' =>
-        {
-            (CHARSET_JISX0208, 0)
-        }
+        6 if flags & USE_JISX0208_EXT != 0 && input[3] == ESC && input[4] == b'$' && input[5] == b'B' => (CHARSET_JISX0208, 0),
         length => return DecodeOne::Illegal(length),
     };
     if charset != CHARSET_ASCII && !designations.iter().any(|dsg| dsg.mark == charset) {
@@ -597,9 +438,7 @@ fn decode_mapping(mapping: Mapping, input: &[u8], width: usize) -> DecodeOne {
     let mapped = match mapping {
         Mapping::Ksx1001 => raw_decode_kr(&KSX1001_DECMAP, &KSX1001_DECMAP_DATA, c1, c2),
         Mapping::JisX0201R => jisx0201_decode(c1),
-        Mapping::JisX0201K => {
-            jisx0201_decode(c1 ^ 0x80).filter(|value| (0xff61..=0xff9f).contains(value))
-        }
+        Mapping::JisX0201K => jisx0201_decode(c1 ^ 0x80).filter(|value| (0xff61..=0xff9f).contains(value)),
         Mapping::JisX0208 => {
             if (c1, c2) == (0x21, 0x40) {
                 Some(0xff3c)
@@ -645,9 +484,7 @@ fn decode_mapping(mapping: Mapping, input: &[u8], width: usize) -> DecodeOne {
         Mapping::Gb2312 => raw_decode_cn(&GB2312_DECMAP, &GB2312_DECMAP_DATA, c1, c2),
         Mapping::Iso8859_1 | Mapping::Iso8859_7 => None,
     };
-    mapped.map_or(DecodeOne::Illegal(width), |value| {
-        DecodeOne::Char(value, width)
-    })
+    mapped.map_or(DecodeOne::Illegal(width), |value| DecodeOne::Char(value, width))
 }
 
 pub(super) fn decode_one(codec: Codec, input: &[u8], state: &mut [u8; 8]) -> DecodeOne {
@@ -690,11 +527,7 @@ pub(super) fn decode_one(codec: Codec, input: &[u8], state: &mut [u8; 8]) -> Dec
         _ if c < 0x20 => DecodeOne::Char(u32::from(c), 1),
         _ if c >= 0x80 => DecodeOne::Illegal(1),
         _ => {
-            let charset = if state[4] & F_SHIFTED != 0 {
-                state[1]
-            } else {
-                state[0]
-            };
+            let charset = if state[4] & F_SHIFTED != 0 { state[1] } else { state[0] };
             if charset == CHARSET_ASCII {
                 return DecodeOne::Char(u32::from(c), 1);
             }
@@ -720,9 +553,7 @@ mod tests {
         let mut output = Vec::new();
         let mut position = 0;
         while position < input.len() {
-            let EncodeOne::Bytes(bytes, length, consumed) =
-                encode_one(codec, &input[position..], true, &mut state)
-            else {
+            let EncodeOne::Bytes(bytes, length, consumed) = encode_one(codec, &input[position..], true, &mut state) else {
                 panic!("U+{:04X} is not encodable", input[position]);
             };
             output.extend_from_slice(&bytes[..length]);
@@ -765,37 +596,20 @@ mod tests {
             (Codec::Iso2022Jp, "日本語", &b"\x1b$BF|K\\8l\x1b(B"[..]),
             (Codec::Iso2022Jp1, "日本語", &b"\x1b$BF|K\\8l\x1b(B"[..]),
             (Codec::Iso2022Jp2, "한국어", &b"\x1b$(CGQ19>n\x1b(B"[..]),
-            (
-                Codec::Iso2022Jp2004,
-                "か\u{309a}\u{2000b}",
-                &b"\x1b$(Q$w.\x22\x1b(B"[..],
-            ),
-            (
-                Codec::Iso2022Jp3,
-                "か\u{309a}\u{2000b}",
-                &b"\x1b$(O$w.\x22\x1b(B"[..],
-            ),
+            (Codec::Iso2022Jp2004, "か\u{309a}\u{2000b}", &b"\x1b$(Q$w.\x22\x1b(B"[..]),
+            (Codec::Iso2022Jp3, "か\u{309a}\u{2000b}", &b"\x1b$(O$w.\x22\x1b(B"[..]),
             (Codec::Iso2022JpExt, "日本語", &b"\x1b$BF|K\\8l\x1b(B"[..]),
         ];
         for (codec, text, expected) in vectors {
             assert_eq!(encode(codec, text), expected, "{codec:?}");
             assert_eq!(decode(codec, expected), text, "{codec:?}");
         }
-        assert_eq!(
-            encode(Codec::Iso2022Jp2, "¥‾\\～"),
-            b"\x1b(J\\~\x1b(B\\\x1b$(C\x22&\x1b(B"
-        );
-        assert_eq!(
-            decode(Codec::Iso2022Jp2, b"\x1b(B:hu4:unit\x1b.A\x1bNi de famille"),
-            ":hu4:unit\u{e9} de famille"
-        );
+        assert_eq!(encode(Codec::Iso2022Jp2, "¥‾\\～"), b"\x1b(J\\~\x1b(B\\\x1b$(C\x22&\x1b(B");
+        assert_eq!(decode(Codec::Iso2022Jp2, b"\x1b(B:hu4:unit\x1b.A\x1bNi de famille"), ":hu4:unit\u{e9} de famille");
         assert_eq!(decode(Codec::Iso2022Jp, b"\x1bXabcZ"), "\x1bXabcZ");
         assert_eq!(decode(Codec::Iso2022Jp2004, b"\x1b$(Q\x22\x32\x1b(B"), "~");
         assert_eq!(decode(Codec::Iso2022Jp3, b"\x1b$(O\x22\x32\x1b(B"), "~");
-        assert_eq!(
-            decode(Codec::Iso2022Jp3, b"\x1b$(P\x7d\x3b\x1b(B"),
-            "\u{9b1c}"
-        );
+        assert_eq!(decode(Codec::Iso2022Jp3, b"\x1b$(P\x7d\x3b\x1b(B"), "\u{9b1c}");
         assert!(encode(Codec::Iso2022Jp2004, "か\0").ends_with(&[0]));
         assert!(encode(Codec::Iso2022Jp3, "か\0").ends_with(&[0]));
     }

@@ -1,7 +1,6 @@
 use crate::lock::{
-    MapImmutable, PyImmutableMappedMutexGuard, PyMappedDetachingRwLockReadGuard,
-    PyMappedDetachingRwLockWriteGuard, PyMappedMutexGuard, PyMappedRwLockReadGuard,
-    PyMappedRwLockWriteGuard, PyMutexGuard, PyRwLockReadGuard, PyRwLockWriteGuard,
+    MapImmutable, PyImmutableMappedMutexGuard, PyMappedDetachingRwLockReadGuard, PyMappedDetachingRwLockWriteGuard, PyMappedMutexGuard,
+    PyMappedRwLockReadGuard, PyMappedRwLockWriteGuard, PyMutexGuard, PyRwLockReadGuard, PyRwLockWriteGuard,
 };
 use alloc::fmt;
 use core::ops::{Deref, DerefMut};
@@ -55,16 +54,10 @@ impl<'a, T: ?Sized> BorrowedValue<'a, T> {
         match s {
             Self::Ref(r) => BorrowedValue::Ref(f(r)),
             Self::MuLock(m) => BorrowedValue::MappedMuLock(PyMutexGuard::map_immutable(m, f)),
-            Self::MappedMuLock(m) => {
-                BorrowedValue::MappedMuLock(PyImmutableMappedMutexGuard::map(m, f))
-            }
+            Self::MappedMuLock(m) => BorrowedValue::MappedMuLock(PyImmutableMappedMutexGuard::map(m, f)),
             Self::ReadLock(r) => BorrowedValue::MappedReadLock(PyRwLockReadGuard::map(r, f)),
-            Self::MappedReadLock(m) => {
-                BorrowedValue::MappedReadLock(PyMappedRwLockReadGuard::map(m, f))
-            }
-            Self::MappedDetachingReadLock(m) => {
-                BorrowedValue::MappedDetachingReadLock(PyMappedDetachingRwLockReadGuard::map(m, f))
-            }
+            Self::MappedReadLock(m) => BorrowedValue::MappedReadLock(PyMappedRwLockReadGuard::map(m, f)),
+            Self::MappedDetachingReadLock(m) => BorrowedValue::MappedDetachingReadLock(PyMappedDetachingRwLockReadGuard::map(m, f)),
         }
     }
 }
@@ -119,12 +112,8 @@ impl<'a, T: ?Sized> BorrowedValueMut<'a, T> {
             Self::MuLock(m) => BorrowedValueMut::MappedMuLock(PyMutexGuard::map(m, f)),
             Self::MappedMuLock(m) => BorrowedValueMut::MappedMuLock(PyMappedMutexGuard::map(m, f)),
             Self::WriteLock(r) => BorrowedValueMut::MappedWriteLock(PyRwLockWriteGuard::map(r, f)),
-            Self::MappedWriteLock(m) => {
-                BorrowedValueMut::MappedWriteLock(PyMappedRwLockWriteGuard::map(m, f))
-            }
-            Self::MappedDetachingWriteLock(m) => BorrowedValueMut::MappedDetachingWriteLock(
-                PyMappedDetachingRwLockWriteGuard::map(m, f),
-            ),
+            Self::MappedWriteLock(m) => BorrowedValueMut::MappedWriteLock(PyMappedRwLockWriteGuard::map(m, f)),
+            Self::MappedDetachingWriteLock(m) => BorrowedValueMut::MappedDetachingWriteLock(PyMappedDetachingRwLockWriteGuard::map(m, f)),
         }
     }
 }

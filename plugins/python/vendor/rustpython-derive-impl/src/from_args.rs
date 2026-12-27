@@ -2,9 +2,7 @@ use proc_macro2::TokenStream;
 use quote::{ToTokens, quote};
 use syn::ext::IdentExt;
 use syn::meta::ParseNestedMeta;
-use syn::{
-    Attribute, Data, DeriveInput, Expr, Field, Ident, Lit, Result, Token, Type, parse_quote,
-};
+use syn::{Attribute, Data, DeriveInput, Expr, Field, Ident, Lit, Result, Token, Type, parse_quote};
 
 /// The kind of the python parameter, this corresponds to the value of Parameter.kind
 /// (https://docs.python.org/3/library/inspect.html#inspect.Parameter.kind)
@@ -56,30 +54,18 @@ impl ArgAttribute {
             let mut arg_attr = None;
             attr.parse_nested_meta(|meta| {
                 let Some(arg_attr) = &mut arg_attr else {
-                    let kind = meta
-                        .path
-                        .get_ident()
-                        .and_then(|ident| ParameterKind::try_from(ident).ok())
-                        .ok_or_else(|| {
-                            meta.error(
-                                "The first argument to #[pyarg()] must be the parameter type, \
+                    let kind = meta.path.get_ident().and_then(|ident| ParameterKind::try_from(ident).ok()).ok_or_else(|| {
+                        meta.error(
+                            "The first argument to #[pyarg()] must be the parameter type, \
                                  either 'positional', 'any', 'named', or 'flatten'.",
-                            )
-                        })?;
-                    arg_attr = Some(Self {
-                        name: None,
-                        kind,
-                        default: None,
-                        optional: false,
-                        py_default: None,
-                        error_msg: None,
-                    });
+                        )
+                    })?;
+                    arg_attr = Some(Self { name: None, kind, default: None, optional: false, py_default: None, error_msg: None });
                     return Ok(());
                 };
                 arg_attr.parse_argument(meta)
             })?;
-            arg_attr
-                .ok_or_else(|| err_span!(attr, "There must be at least one argument to #[pyarg()]"))
+            arg_attr.ok_or_else(|| err_span!(attr, "There must be at least one argument to #[pyarg()]"))
         };
         Some(inner())
     }
@@ -142,11 +128,7 @@ impl TryFrom<&Field> for ArgAttribute {
     type Error = syn::Error;
 
     fn try_from(field: &Field) -> core::result::Result<Self, Self::Error> {
-        let mut pyarg_attrs = field
-            .attrs
-            .iter()
-            .filter_map(Self::from_attribute)
-            .collect::<core::result::Result<Vec<_>, _>>()?;
+        let mut pyarg_attrs = field.attrs.iter().filter_map(Self::from_attribute).collect::<core::result::Result<Vec<_>, _>>()?;
 
         if pyarg_attrs.len() >= 2 {
             bail_span!(field, "Multiple pyarg attributes on field")
@@ -177,10 +159,7 @@ fn generate_field((i, field): (usize, &Field)) -> Result<TokenStream> {
         });
     }
 
-    let pyname = attr
-        .name
-        .or(name_string)
-        .ok_or_else(|| err_span!(field, "field in tuple struct must have name attribute"))?;
+    let pyname = attr.name.or(name_string).ok_or_else(|| err_span!(field, "field in tuple struct must have name attribute"))?;
 
     let middle = if let Some(error_msg) = &attr.error_msg {
         quote! {
@@ -196,9 +175,7 @@ fn generate_field((i, field): (usize, &Field)) -> Result<TokenStream> {
     let ending = if let Some(default) = attr.default {
         let ty = &field.ty;
         let literal_obj = match &default {
-            Some(expr) if !keeps_direct_literal(ty) && !is_wrapped_arg_ty(ty) => {
-                literal_object_expr(expr)
-            }
+            Some(expr) if !keeps_direct_literal(ty) && !is_wrapped_arg_ty(ty) => literal_object_expr(expr),
             _ => None,
         };
         if let Some(obj) = literal_obj {
@@ -266,10 +243,7 @@ fn generate_field((i, field): (usize, &Field)) -> Result<TokenStream> {
 }
 
 fn is_phantom(field: &Field) -> bool {
-    field
-        .ident
-        .as_ref()
-        .is_some_and(|ident| ident.unraw().to_string().starts_with("_phantom"))
+    field.ident.as_ref().is_some_and(|ident| ident.unraw().to_string().starts_with("_phantom"))
 }
 
 fn repr_path() -> TokenStream {
@@ -341,19 +315,14 @@ fn is_float_ty(ty: &Type) -> bool {
     let Some(last) = path.path.segments.last() else {
         return false;
     };
-    path.qself.is_none()
-        && matches!(last.arguments, syn::PathArguments::None)
-        && matches!(last.ident.to_string().as_str(), "f32" | "f64")
+    path.qself.is_none() && matches!(last.arguments, syn::PathArguments::None) && matches!(last.ident.to_string().as_str(), "f32" | "f64")
 }
 
 fn is_static_str(ty: &Type) -> bool {
     let Type::Reference(reference) = ty else {
         return false;
     };
-    reference
-        .lifetime
-        .as_ref()
-        .is_some_and(|lifetime| lifetime.ident == "static")
+    reference.lifetime.as_ref().is_some_and(|lifetime| lifetime.ident == "static")
         && matches!(
             reference.elem.as_ref(),
             Type::Path(path) if path.qself.is_none() && path.path.is_ident("str")
@@ -373,10 +342,7 @@ fn is_wrapped_arg_ty(ty: &Type) -> bool {
     let Some(last) = path.path.segments.last() else {
         return false;
     };
-    matches!(
-        last.ident.to_string().as_str(),
-        "OptionalArg" | "Option" | "OptionalOption"
-    )
+    matches!(last.ident.to_string().as_str(), "OptionalArg" | "Option" | "OptionalOption")
 }
 
 /// Expression passed to `ToPyObject` for a string, bytes, int, float, or bool literal.
@@ -388,31 +354,18 @@ fn literal_object_expr(expr: &Expr) -> Option<TokenStream> {
             Lit::Float(_) => Some(quote!((#expr as f64))),
             _ => None,
         },
-        Expr::Unary(syn::ExprUnary {
-            op: syn::UnOp::Neg(_),
-            expr: inner,
-            ..
-        }) => match inner.as_ref() {
-            Expr::Lit(syn::ExprLit {
-                lit: Lit::Int(_), ..
-            }) => Some(quote!((#expr as i128))),
-            Expr::Lit(syn::ExprLit {
-                lit: Lit::Float(_), ..
-            }) => Some(quote!((#expr as f64))),
+        Expr::Unary(syn::ExprUnary { op: syn::UnOp::Neg(_), expr: inner, .. }) => match inner.as_ref() {
+            Expr::Lit(syn::ExprLit { lit: Lit::Int(_), .. }) => Some(quote!((#expr as i128))),
+            Expr::Lit(syn::ExprLit { lit: Lit::Float(_), .. }) => Some(quote!((#expr as f64))),
             _ => None,
         },
-        Expr::Paren(syn::ExprParen { expr: inner, .. })
-        | Expr::Group(syn::ExprGroup { expr: inner, .. }) => literal_object_expr(inner),
+        Expr::Paren(syn::ExprParen { expr: inner, .. }) | Expr::Group(syn::ExprGroup { expr: inner, .. }) => literal_object_expr(inner),
         _ => None,
     }
 }
 
 fn float_literal_text(digits: &str) -> String {
-    if digits.contains(['.', 'e', 'E']) {
-        digits.to_owned()
-    } else {
-        format!("{digits}.0")
-    }
+    if digits.contains(['.', 'e', 'E']) { digits.to_owned() } else { format!("{digits}.0") }
 }
 
 /// Typed default for a literal, a negative literal, or the path `None`.
@@ -444,24 +397,14 @@ fn literal_default_repr(expr: &Expr) -> Option<TokenStream> {
             }
             _ => None,
         },
-        Expr::Path(path) if path.qself.is_none() && path.path.is_ident("None") => {
-            Some(quote!(#repr::None))
-        }
-        Expr::Unary(syn::ExprUnary {
-            op: syn::UnOp::Neg(_),
-            expr: inner,
-            ..
-        }) => match inner.as_ref() {
-            Expr::Lit(syn::ExprLit {
-                lit: Lit::Int(i), ..
-            }) => {
+        Expr::Path(path) if path.qself.is_none() && path.path.is_ident("None") => Some(quote!(#repr::None)),
+        Expr::Unary(syn::ExprUnary { op: syn::UnOp::Neg(_), expr: inner, .. }) => match inner.as_ref() {
+            Expr::Lit(syn::ExprLit { lit: Lit::Int(i), .. }) => {
                 let v: i128 = i.base10_parse().ok()?;
                 let v = v.checked_neg()?;
                 Some(quote!(#repr::Int(#v)))
             }
-            Expr::Lit(syn::ExprLit {
-                lit: Lit::Float(f), ..
-            }) => {
+            Expr::Lit(syn::ExprLit { lit: Lit::Float(f), .. }) => {
                 let text = float_literal_text(f.base10_digits());
                 text.starts_with(|c: char| c.is_ascii_digit()).then(|| {
                     let text = format!("-{text}");
@@ -470,8 +413,7 @@ fn literal_default_repr(expr: &Expr) -> Option<TokenStream> {
             }
             _ => None,
         },
-        Expr::Paren(syn::ExprParen { expr: inner, .. })
-        | Expr::Group(syn::ExprGroup { expr: inner, .. }) => literal_default_repr(inner),
+        Expr::Paren(syn::ExprParen { expr: inner, .. }) | Expr::Group(syn::ExprGroup { expr: inner, .. }) => literal_default_repr(inner),
         _ => None,
     }
 }
@@ -509,9 +451,7 @@ fn signature_default(field: &Field, attr: &ArgAttribute) -> Result<TokenStream> 
     }
     if attr.optional {
         let ty = &field.ty;
-        return Ok(
-            quote!(Some(<#ty as ::rustpython_vm::function::OptionalArgDefault>::PY_DEFAULT)),
-        );
+        return Ok(quote!(Some(<#ty as ::rustpython_vm::function::OptionalArgDefault>::PY_DEFAULT)));
     }
     if attr.default.is_some() {
         // A bare `default` on a primitive is its zero value.
@@ -541,11 +481,7 @@ fn param_token(field: &Field, attr: &ArgAttribute) -> Result<TokenStream> {
     }
 
     let name = field.ident.as_ref().map(|ident| ident.unraw().to_string());
-    let pyname = attr
-        .name
-        .clone()
-        .or(name)
-        .ok_or_else(|| err_span!(field, "field in tuple struct must have name attribute"))?;
+    let pyname = attr.name.clone().or(name).ok_or_else(|| err_span!(field, "field in tuple struct must have name attribute"))?;
     let default_tok = signature_default(field, attr)?;
     let kind = match attr.kind {
         ParameterKind::PositionalOnly => {
@@ -567,40 +503,19 @@ fn param_token(field: &Field, attr: &ArgAttribute) -> Result<TokenStream> {
 }
 
 fn compute_arity_bounds(field_attrs: &[ArgAttribute]) -> (usize, usize) {
-    let positional_fields = field_attrs.iter().filter(|attr| {
-        matches!(
-            attr.kind,
-            ParameterKind::PositionalOnly | ParameterKind::PositionalOrKeyword
-        )
-    });
+    let positional_fields = field_attrs.iter().filter(|attr| matches!(attr.kind, ParameterKind::PositionalOnly | ParameterKind::PositionalOrKeyword));
 
-    let min_arity = positional_fields
-        .clone()
-        .filter(|attr| attr.default.is_none())
-        .count();
+    let min_arity = positional_fields.clone().filter(|attr| attr.default.is_none()).count();
     let max_arity = positional_fields.count();
 
     (min_arity, max_arity)
 }
 
 pub(crate) fn impl_from_args(input: DeriveInput) -> Result<TokenStream> {
-    let Data::Struct(syn::DataStruct {
-        fields: struct_fields,
-        ..
-    }) = input.data
-    else {
-        bail_span!(input, "FromArgs input must be a struct")
-    };
+    let Data::Struct(syn::DataStruct { fields: struct_fields, .. }) = input.data else { bail_span!(input, "FromArgs input must be a struct") };
 
-    let fields = struct_fields
-        .iter()
-        .enumerate()
-        .map(generate_field)
-        .collect::<Result<TokenStream>>()?;
-    let field_attrs = struct_fields
-        .iter()
-        .map(ArgAttribute::try_from)
-        .collect::<Result<Vec<_>>>()?;
+    let fields = struct_fields.iter().enumerate().map(generate_field).collect::<Result<TokenStream>>()?;
+    let field_attrs = struct_fields.iter().map(ArgAttribute::try_from).collect::<Result<Vec<_>>>()?;
     let (min_arity, max_arity) = compute_arity_bounds(&field_attrs);
 
     let mut params = Vec::new();

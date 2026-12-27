@@ -62,9 +62,7 @@ impl AtomicF64 {
     #[inline]
     #[must_use]
     pub const fn new(value: f64) -> Self {
-        Self {
-            bits: AtomicU64::new(value.to_bits()),
-        }
+        Self { bits: AtomicU64::new(value.to_bits()) }
     }
 
     #[inline]
@@ -93,9 +91,7 @@ impl<T> OncePtr<T> {
     #[inline]
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            inner: Radium::new(ptr::null_mut()),
-        }
+        Self { inner: Radium::new(ptr::null_mut()) }
     }
 
     pub fn get(&self) -> Option<NonNull<T>> {
@@ -103,12 +99,7 @@ impl<T> OncePtr<T> {
     }
 
     pub fn set(&self, value: NonNull<T>) -> Result<(), NonNull<T>> {
-        let exchange = self.inner.compare_exchange(
-            ptr::null_mut(),
-            value.as_ptr(),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        let exchange = self.inner.compare_exchange(ptr::null_mut(), value.as_ptr(), Ordering::AcqRel, Ordering::Acquire);
         match exchange {
             Ok(_) => Ok(()),
             Err(_) => Err(value),
@@ -140,9 +131,7 @@ impl<T> OncePtr<T> {
     #[cold]
     fn initialize(&self, val: Box<T>) -> NonNull<T> {
         let ptr = Box::into_raw(val);
-        let exchange =
-            self.inner
-                .compare_exchange(ptr::null_mut(), ptr, Ordering::AcqRel, Ordering::Acquire);
+        let exchange = self.inner.compare_exchange(ptr::null_mut(), ptr, Ordering::AcqRel, Ordering::Acquire);
         let ptr = match exchange {
             Ok(_) => ptr,
             Err(winner) => {

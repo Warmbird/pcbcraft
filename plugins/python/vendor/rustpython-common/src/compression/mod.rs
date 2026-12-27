@@ -17,23 +17,13 @@ impl<'a> Chunker<'a> {
     /// Start a cursor over one input slice.
     #[must_use]
     pub const fn new(data: &'a [u8]) -> Self {
-        Self {
-            data1: data,
-            data2: &[],
-        }
+        Self { data1: data, data2: &[] }
     }
 
     /// Chain previously buffered input in front of newly supplied input.
     #[must_use]
     pub const fn chain(data1: &'a [u8], data2: &'a [u8]) -> Self {
-        if data1.is_empty() {
-            Self {
-                data1: data2,
-                data2: &[],
-            }
-        } else {
-            Self { data1, data2 }
-        }
+        if data1.is_empty() { Self { data1: data2, data2: &[] } } else { Self { data1, data2 } }
     }
 
     /// Return the number of bytes that have not been consumed.

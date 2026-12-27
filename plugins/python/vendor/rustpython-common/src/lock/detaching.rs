@@ -15,10 +15,7 @@
 use super::RawRwLock;
 #[cfg(feature = "threading")]
 use core::cell::Cell;
-use lock_api::{
-    RawRwLock as RawRwLockTrait, RawRwLockDowngrade, RawRwLockUpgrade as RawRwLockUpgradeTrait,
-    RawRwLockUpgradeDowngrade,
-};
+use lock_api::{RawRwLock as RawRwLockTrait, RawRwLockDowngrade, RawRwLockUpgrade as RawRwLockUpgradeTrait, RawRwLockUpgradeDowngrade};
 #[cfg(feature = "threading")]
 use std::sync::OnceLock;
 
@@ -117,9 +114,7 @@ fn wait_detached(wait: impl Fn()) {
     };
     // `try_with` fails once the thread's locals are being destroyed, which is
     // also a point at which there is no interpreter left to detach from.
-    let entered = IN_HOOK
-        .try_with(|in_hook| !in_hook.replace(true))
-        .unwrap_or(false);
+    let entered = IN_HOOK.try_with(|in_hook| !in_hook.replace(true)).unwrap_or(false);
     if !entered {
         wait();
         return;
@@ -206,10 +201,7 @@ pub struct RawDetachingRwLock(RawRwLock);
 // contract; the blocking acquires only add a wait that ends with the same lock
 // acquired.
 unsafe impl RawRwLockTrait for RawDetachingRwLock {
-    #[allow(
-        clippy::declare_interior_mutable_const,
-        reason = "raw lock initializer, as in the type it wraps"
-    )]
+    #[allow(clippy::declare_interior_mutable_const, reason = "raw lock initializer, as in the type it wraps")]
     const INIT: Self = Self(<RawRwLock as RawRwLockTrait>::INIT);
 
     type GuardMarker = <RawRwLock as RawRwLockTrait>::GuardMarker;
@@ -354,10 +346,7 @@ mod tests {
         }));
         set_world_stopped(false);
 
-        assert!(
-            taken.is_err(),
-            "a stop-the-world section took a detaching lock and nothing complained"
-        );
+        assert!(taken.is_err(), "a stop-the-world section took a detaching lock and nothing complained");
 
         // The flag is per-thread and back to clear, so the lock still works.
         drop(lock.write());

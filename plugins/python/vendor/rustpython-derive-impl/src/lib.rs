@@ -30,9 +30,7 @@ pub use pymodule::PyModuleArgs;
 pub use compile_bytecode::Compiler;
 
 fn result_to_tokens(result: Result<TokenStream, impl Into<Diagnostic>>) -> TokenStream {
-    result
-        .map_err(|e| e.into())
-        .unwrap_or_else(ToTokens::into_token_stream)
+    result.map_err(|e| e.into()).unwrap_or_else(ToTokens::into_token_stream)
 }
 
 #[must_use]

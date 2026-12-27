@@ -72,10 +72,7 @@ fn resolved_attr_doc(module_name: Option<&str>, class: &str, attr: &str) -> Opti
     }
 }
 
-pub(crate) fn attr_docs_tokens(
-    module_name: Option<&str>,
-    class: &str,
-) -> (TokenStream, TokenStream) {
+pub(crate) fn attr_docs_tokens(module_name: Option<&str>, class: &str) -> (TokenStream, TokenStream) {
     let module_key = module_name.unwrap_or("builtins");
     let mut names = BTreeSet::new();
     for module in module_aliases(module_key) {

@@ -47,12 +47,7 @@ pub trait EncodeContext: CodecContext {
 
     fn error_encoding(&self, range: Range<StrSize>, reason: Option<&str>) -> Self::Error;
 
-    fn handle_error<E>(
-        &mut self,
-        errors: &E,
-        range: Range<StrSize>,
-        reason: Option<&str>,
-    ) -> Result<EncodeReplace<Self>, Self::Error>
+    fn handle_error<E>(&mut self, errors: &E, range: Range<StrSize>, reason: Option<&str>) -> Result<EncodeReplace<Self>, Self::Error>
     where
         E: EncodeErrorHandler<Self>,
     {
@@ -74,12 +69,7 @@ pub trait DecodeContext: CodecContext {
 
     fn error_decoding(&self, byte_range: Range<usize>, reason: Option<&str>) -> Self::Error;
 
-    fn handle_error<E>(
-        &mut self,
-        errors: &E,
-        byte_range: Range<usize>,
-        reason: Option<&str>,
-    ) -> Result<Self::StrBuf, Self::Error>
+    fn handle_error<E>(&mut self, errors: &E, byte_range: Range<usize>, reason: Option<&str>) -> Result<Self::StrBuf, Self::Error>
     where
         E: DecodeErrorHandler<Self>,
     {
@@ -90,20 +80,10 @@ pub trait DecodeContext: CodecContext {
 }
 
 pub trait EncodeErrorHandler<Ctx: EncodeContext> {
-    fn handle_encode_error(
-        &self,
-        ctx: &mut Ctx,
-        range: Range<StrSize>,
-        reason: Option<&str>,
-    ) -> Result<(EncodeReplace<Ctx>, StrSize), Ctx::Error>;
+    fn handle_encode_error(&self, ctx: &mut Ctx, range: Range<StrSize>, reason: Option<&str>) -> Result<(EncodeReplace<Ctx>, StrSize), Ctx::Error>;
 }
 pub trait DecodeErrorHandler<Ctx: DecodeContext> {
-    fn handle_decode_error(
-        &self,
-        ctx: &mut Ctx,
-        byte_range: Range<usize>,
-        reason: Option<&str>,
-    ) -> Result<(Ctx::StrBuf, usize), Ctx::Error>;
+    fn handle_decode_error(&self, ctx: &mut Ctx, byte_range: Range<usize>, reason: Option<&str>) -> Result<(Ctx::StrBuf, usize), Ctx::Error>;
 }
 
 pub enum EncodeReplace<Ctx: CodecContext> {
@@ -118,18 +98,13 @@ pub struct StrSize {
 }
 
 fn iter_code_points(w: &Wtf8) -> impl Iterator<Item = (StrSize, CodePoint)> {
-    w.code_point_indices()
-        .enumerate()
-        .map(|(chars, (bytes, c))| (StrSize { bytes, chars }, c))
+    w.code_point_indices().enumerate().map(|(chars, (bytes, c))| (StrSize { bytes, chars }, c))
 }
 
 impl ops::Add for StrSize {
     type Output = Self;
     fn add(self, rhs: Self) -> Self::Output {
-        Self {
-            bytes: self.bytes + rhs.bytes,
-            chars: self.chars + rhs.chars,
-        }
+        Self { bytes: self.bytes + rhs.bytes, chars: self.chars + rhs.chars }
     }
 }
 
@@ -148,26 +123,15 @@ struct DecodeError<'a> {
 
 /// # Safety
 /// `v[..valid_up_to]` must be valid utf8
-const unsafe fn make_decode_err(
-    v: &[u8],
-    valid_up_to: usize,
-    err_len: Option<usize>,
-) -> DecodeError<'_> {
+const unsafe fn make_decode_err(v: &[u8], valid_up_to: usize, err_len: Option<usize>) -> DecodeError<'_> {
     let (valid_prefix, rest) = unsafe { v.split_at_unchecked(valid_up_to) };
     let valid_prefix = unsafe { core::str::from_utf8_unchecked(valid_prefix) };
-    DecodeError {
-        valid_prefix,
-        rest,
-        err_len,
-    }
+    DecodeError { valid_prefix, rest, err_len }
 }
 
 enum HandleResult<'a> {
     Done,
-    Error {
-        err_len: Option<usize>,
-        reason: &'a str,
-    },
+    Error { err_len: Option<usize>, reason: &'a str },
 }
 
 fn decode_utf8_compatible<Ctx, E, DecodeF, ErrF>(
@@ -219,12 +183,7 @@ where
 }
 
 #[inline]
-fn encode_utf8_compatible<Ctx, E>(
-    mut ctx: Ctx,
-    errors: &E,
-    err_reason: &str,
-    target_kind: StrKind,
-) -> Result<Vec<u8>, Ctx::Error>
+fn encode_utf8_compatible<Ctx, E>(mut ctx: Ctx, errors: &E, err_reason: &str, target_kind: StrKind) -> Result<Vec<u8>, Ctx::Error>
 where
     Ctx: EncodeContext,
     E: EncodeErrorHandler<Ctx>,
@@ -288,12 +247,7 @@ pub mod errors {
     }
 
     impl<Ctx: DecodeContext> DecodeErrorHandler<Ctx> for Strict {
-        fn handle_decode_error(
-            &self,
-            ctx: &mut Ctx,
-            byte_range: Range<usize>,
-            reason: Option<&str>,
-        ) -> Result<(Ctx::StrBuf, usize), Ctx::Error> {
+        fn handle_decode_error(&self, ctx: &mut Ctx, byte_range: Range<usize>, reason: Option<&str>) -> Result<(Ctx::StrBuf, usize), Ctx::Error> {
             Err(ctx.error_decoding(byte_range, reason))
         }
     }
@@ -313,12 +267,7 @@ pub mod errors {
     }
 
     impl<Ctx: DecodeContext> DecodeErrorHandler<Ctx> for Ignore {
-        fn handle_decode_error(
-            &self,
-            ctx: &mut Ctx,
-            byte_range: Range<usize>,
-            _reason: Option<&str>,
-        ) -> Result<(Ctx::StrBuf, usize), Ctx::Error> {
+        fn handle_decode_error(&self, ctx: &mut Ctx, byte_range: Range<usize>, _reason: Option<&str>) -> Result<(Ctx::StrBuf, usize), Ctx::Error> {
             Ok((ctx.string("".into()), byte_range.end))
         }
     }
@@ -339,16 +288,8 @@ pub mod errors {
     }
 
     impl<Ctx: DecodeContext> DecodeErrorHandler<Ctx> for Replace {
-        fn handle_decode_error(
-            &self,
-            ctx: &mut Ctx,
-            byte_range: Range<usize>,
-            _reason: Option<&str>,
-        ) -> Result<(Ctx::StrBuf, usize), Ctx::Error> {
-            Ok((
-                ctx.string(char::REPLACEMENT_CHARACTER.to_string().into()),
-                byte_range.end,
-            ))
+        fn handle_decode_error(&self, ctx: &mut Ctx, byte_range: Range<usize>, _reason: Option<&str>) -> Result<(Ctx::StrBuf, usize), Ctx::Error> {
+            Ok((ctx.string(char::REPLACEMENT_CHARACTER.to_string().into()), byte_range.end))
         }
     }
 
@@ -395,12 +336,7 @@ pub mod errors {
     }
 
     impl<Ctx: DecodeContext> DecodeErrorHandler<Ctx> for BackslashReplace {
-        fn handle_decode_error(
-            &self,
-            ctx: &mut Ctx,
-            byte_range: Range<usize>,
-            _reason: Option<&str>,
-        ) -> Result<(Ctx::StrBuf, usize), Ctx::Error> {
+        fn handle_decode_error(&self, ctx: &mut Ctx, byte_range: Range<usize>, _reason: Option<&str>) -> Result<(Ctx::StrBuf, usize), Ctx::Error> {
             let err_bytes = &ctx.full_data()[byte_range.clone()];
             let mut replace = String::with_capacity(4 * err_bytes.len());
             for &c in err_bytes {
@@ -464,22 +400,14 @@ pub mod errors {
                     return Ok((EncodeReplace::Bytes(ctx.bytes(out)), pos));
                 }
                 out.push((ch_u32 - 0xdc00) as u8);
-                pos += StrSize {
-                    bytes: ch.len_wtf8(),
-                    chars: 1,
-                };
+                pos += StrSize { bytes: ch.len_wtf8(), chars: 1 };
             }
             Ok((EncodeReplace::Bytes(ctx.bytes(out)), range.end))
         }
     }
 
     impl<Ctx: DecodeContext> DecodeErrorHandler<Ctx> for SurrogateEscape {
-        fn handle_decode_error(
-            &self,
-            ctx: &mut Ctx,
-            byte_range: Range<usize>,
-            reason: Option<&str>,
-        ) -> Result<(Ctx::StrBuf, usize), Ctx::Error> {
+        fn handle_decode_error(&self, ctx: &mut Ctx, byte_range: Range<usize>, reason: Option<&str>) -> Result<(Ctx::StrBuf, usize), Ctx::Error> {
             let err_bytes = &ctx.full_data()[byte_range.clone()];
             let mut consumed = 0;
             let mut replace = Wtf8Buf::with_capacity(4 * byte_range.len());
@@ -514,11 +442,7 @@ pub mod utf8 {
         encode_utf8_compatible(ctx, errors, "surrogates not allowed", StrKind::Utf8)
     }
 
-    pub fn decode<Ctx: DecodeContext, E: DecodeErrorHandler<Ctx>>(
-        ctx: Ctx,
-        errors: &E,
-        final_decode: bool,
-    ) -> Result<(Wtf8Buf, usize), Ctx::Error> {
+    pub fn decode<Ctx: DecodeContext, E: DecodeErrorHandler<Ctx>>(ctx: Ctx, errors: &E, final_decode: bool) -> Result<(Wtf8Buf, usize), Ctx::Error> {
         decode_utf8_compatible(
             ctx,
             errors,
@@ -532,28 +456,15 @@ pub mod utf8 {
             |rest, err_len| {
                 let first_err = rest[0];
                 if matches!(first_err, 0x80..=0xc1 | 0xf5..=0xff) {
-                    HandleResult::Error {
-                        err_len: Some(1),
-                        reason: "invalid start byte",
-                    }
+                    HandleResult::Error { err_len: Some(1), reason: "invalid start byte" }
                 } else if err_len.is_none() {
                     // error_len() == None means unexpected eof
-                    if final_decode {
-                        HandleResult::Error {
-                            err_len,
-                            reason: "unexpected end of data",
-                        }
-                    } else {
-                        HandleResult::Done
-                    }
+                    if final_decode { HandleResult::Error { err_len, reason: "unexpected end of data" } } else { HandleResult::Done }
                 } else if !final_decode && matches!(rest, [0xed, 0xa0..=0xbf]) {
                     // truncated surrogate
                     HandleResult::Done
                 } else {
-                    HandleResult::Error {
-                        err_len,
-                        reason: "invalid continuation byte",
-                    }
+                    HandleResult::Error { err_len, reason: "invalid continuation byte" }
                 }
             },
         )
@@ -612,10 +523,7 @@ pub mod latin_1 {
         Ok(out)
     }
 
-    pub fn decode<Ctx: DecodeContext, E: DecodeErrorHandler<Ctx>>(
-        ctx: Ctx,
-        _errors: &E,
-    ) -> Result<(Wtf8Buf, usize), Ctx::Error> {
+    pub fn decode<Ctx: DecodeContext, E: DecodeErrorHandler<Ctx>>(ctx: Ctx, _errors: &E) -> Result<(Wtf8Buf, usize), Ctx::Error> {
         let out: String = ctx.remaining_data().iter().map(|c| *c as char).collect();
         let out_len = out.len();
         Ok((out.into(), out_len))
@@ -639,10 +547,7 @@ pub mod ascii {
         encode_utf8_compatible(ctx, errors, ERR_REASON, StrKind::Ascii)
     }
 
-    pub fn decode<Ctx: DecodeContext, E: DecodeErrorHandler<Ctx>>(
-        ctx: Ctx,
-        errors: &E,
-    ) -> Result<(Wtf8Buf, usize), Ctx::Error> {
+    pub fn decode<Ctx: DecodeContext, E: DecodeErrorHandler<Ctx>>(ctx: Ctx, errors: &E) -> Result<(Wtf8Buf, usize), Ctx::Error> {
         decode_utf8_compatible(
             ctx,
             errors,
@@ -653,10 +558,7 @@ pub mod ascii {
                     unsafe { make_decode_err(v, e.valid_up_to(), Some(1)) }
                 })
             },
-            |_rest, err_len| HandleResult::Error {
-                err_len,
-                reason: ERR_REASON,
-            },
+            |_rest, err_len| HandleResult::Error { err_len, reason: ERR_REASON },
         )
     }
 }

@@ -19,9 +19,8 @@ use zlib_rs::{
 use super::{CHUNKSIZE, Chunker};
 
 pub use zlib_rs::c_api::{
-    Z_BEST_COMPRESSION, Z_BEST_SPEED, Z_BLOCK, Z_DEFAULT_COMPRESSION, Z_DEFAULT_STRATEGY,
-    Z_DEFLATED, Z_FILTERED, Z_FINISH, Z_FIXED, Z_FULL_FLUSH, Z_HUFFMAN_ONLY, Z_NO_COMPRESSION,
-    Z_NO_FLUSH, Z_PARTIAL_FLUSH, Z_RLE, Z_SYNC_FLUSH, Z_TREES,
+    Z_BEST_COMPRESSION, Z_BEST_SPEED, Z_BLOCK, Z_DEFAULT_COMPRESSION, Z_DEFAULT_STRATEGY, Z_DEFLATED, Z_FILTERED, Z_FINISH, Z_FIXED, Z_FULL_FLUSH,
+    Z_HUFFMAN_ONLY, Z_NO_COMPRESSION, Z_NO_FLUSH, Z_PARTIAL_FLUSH, Z_RLE, Z_SYNC_FLUSH, Z_TREES,
 };
 
 pub const MAX_WBITS: i32 = 15;
@@ -31,10 +30,7 @@ pub const DEF_MEM_LEVEL: u8 = 8;
 const USE_AFTER_FINISH_ERR: &str = "Error -2: inconsistent stream state";
 
 fn valid_level(level: i32) -> bool {
-    matches!(
-        level,
-        Z_DEFAULT_COMPRESSION | Z_NO_COMPRESSION..=Z_BEST_COMPRESSION
-    )
+    matches!(level, Z_DEFAULT_COMPRESSION | Z_NO_COMPRESSION..=Z_BEST_COMPRESSION)
 }
 
 #[must_use]
@@ -114,11 +110,7 @@ impl InitOptions {
 
     fn deflate_window_bits(self) -> Result<i32, InitError> {
         match self {
-            Self::Standard {
-                header: false,
-                wbits: 8,
-            }
-            | Self::Gzip { wbits: 8 } => Err(InitError::InvalidOption),
+            Self::Standard { header: false, wbits: 8 } | Self::Gzip { wbits: 8 } => Err(InitError::InvalidOption),
             Self::Standard { header, wbits } => Ok(if header { wbits } else { -wbits }),
             Self::Gzip { wbits } => Ok(wbits + 16),
             Self::Auto { .. } | Self::HeaderWindow => Err(InitError::InvalidOption),
@@ -141,11 +133,7 @@ fn return_code_message(code: ReturnCode) -> &'static str {
 }
 
 fn stream_message(stream: &z_stream) -> Option<&str> {
-    if stream.msg.is_null() {
-        None
-    } else {
-        unsafe { CStr::from_ptr(stream.msg).to_str().ok() }
-    }
+    if stream.msg.is_null() { None } else { unsafe { CStr::from_ptr(stream.msg).to_str().ok() } }
 }
 
 /// The public `zlib_rs::Deflate` wrapper exposes only the common constructor.
@@ -163,11 +151,7 @@ impl RawDeflate {
     fn new(config: DeflateConfig) -> Result<Self, String> {
         let mut stream = z_stream::default();
         let code = deflate::init(&mut stream, config);
-        if code == ReturnCode::Ok {
-            Ok(Self { stream })
-        } else {
-            Err(return_code_message(code).to_owned())
-        }
+        if code == ReturnCode::Ok { Ok(Self { stream }) } else { Err(return_code_message(code).to_owned()) }
     }
 
     fn total_in(&self) -> u64 {
@@ -178,18 +162,12 @@ impl RawDeflate {
         z_size_to_u64(self.stream.total_out)
     }
 
-    fn compress(
-        &mut self,
-        input: &[u8],
-        output: &mut [u8],
-        flush: DeflateFlush,
-    ) -> Result<Status, DeflateError> {
+    fn compress(&mut self, input: &[u8], output: &mut [u8], flush: DeflateFlush) -> Result<Status, DeflateError> {
         self.stream.avail_in = input.len().min(u32::MAX as usize) as u32;
         self.stream.avail_out = output.len().min(u32::MAX as usize) as u32;
         self.stream.next_in = input.as_ptr();
         self.stream.next_out = output.as_mut_ptr();
-        let stream = unsafe { DeflateStream::from_stream_mut(&mut self.stream) }
-            .expect("initialized deflate stream");
+        let stream = unsafe { DeflateStream::from_stream_mut(&mut self.stream) }.expect("initialized deflate stream");
         match deflate::deflate(stream, flush) {
             ReturnCode::Ok => Ok(Status::Ok),
             ReturnCode::StreamEnd => Ok(Status::StreamEnd),
@@ -205,8 +183,7 @@ impl RawDeflate {
     }
 
     fn set_dictionary(&mut self, dictionary: &[u8]) -> Result<(), DeflateError> {
-        let stream = unsafe { DeflateStream::from_stream_mut(&mut self.stream) }
-            .expect("initialized deflate stream");
+        let stream = unsafe { DeflateStream::from_stream_mut(&mut self.stream) }.expect("initialized deflate stream");
         match deflate::set_dictionary(stream, dictionary) {
             ReturnCode::Ok => Ok(()),
             ReturnCode::StreamError => Err(DeflateError::StreamError),
@@ -219,8 +196,7 @@ impl RawDeflate {
     fn copy(&mut self) -> Result<Self, String> {
         let mut destination = MaybeUninit::<DeflateStream<'static>>::uninit();
         let code = {
-            let source = unsafe { DeflateStream::from_stream_mut(&mut self.stream) }
-                .expect("initialized deflate stream");
+            let source = unsafe { DeflateStream::from_stream_mut(&mut self.stream) }.expect("initialized deflate stream");
             deflate::copy(&mut destination, source)
         };
         if code != ReturnCode::Ok {
@@ -279,25 +255,17 @@ impl RawInflate {
         stream_message(&self.stream)
     }
 
-    fn decompress(
-        &mut self,
-        input: &[u8],
-        output: &mut [u8],
-        flush: InflateFlush,
-    ) -> Result<Status, InflateError> {
+    fn decompress(&mut self, input: &[u8], output: &mut [u8], flush: InflateFlush) -> Result<Status, InflateError> {
         self.stream.avail_in = input.len().min(u32::MAX as usize) as u32;
         self.stream.avail_out = output.len().min(u32::MAX as usize) as u32;
         self.stream.next_in = input.as_ptr();
         self.stream.next_out = output.as_mut_ptr();
-        let stream = unsafe { InflateStream::from_stream_mut(&mut self.stream) }
-            .expect("initialized inflate stream");
+        let stream = unsafe { InflateStream::from_stream_mut(&mut self.stream) }.expect("initialized inflate stream");
         match unsafe { inflate::inflate(stream, flush) } {
             ReturnCode::Ok => Ok(Status::Ok),
             ReturnCode::StreamEnd => Ok(Status::StreamEnd),
             ReturnCode::BufError => Ok(Status::BufError),
-            ReturnCode::NeedDict => Err(InflateError::NeedDict {
-                dict_id: z_checksum_to_u32(self.stream.adler),
-            }),
+            ReturnCode::NeedDict => Err(InflateError::NeedDict { dict_id: z_checksum_to_u32(self.stream.adler) }),
             ReturnCode::StreamError => Err(InflateError::StreamError),
             ReturnCode::DataError => Err(InflateError::DataError),
             ReturnCode::MemError => Err(InflateError::MemError),
@@ -308,8 +276,7 @@ impl RawInflate {
     }
 
     fn set_dictionary(&mut self, dictionary: &[u8]) -> Result<(), InflateError> {
-        let stream = unsafe { InflateStream::from_stream_mut(&mut self.stream) }
-            .expect("initialized inflate stream");
+        let stream = unsafe { InflateStream::from_stream_mut(&mut self.stream) }.expect("initialized inflate stream");
         match inflate::set_dictionary(stream, dictionary) {
             ReturnCode::Ok => Ok(()),
             ReturnCode::StreamError => Err(InflateError::StreamError),
@@ -319,8 +286,7 @@ impl RawInflate {
     }
 
     fn copy(&self) -> Result<Self, String> {
-        let source = unsafe { InflateStream::from_stream_ref(&self.stream) }
-            .expect("initialized inflate stream");
+        let source = unsafe { InflateStream::from_stream_ref(&self.stream) }.expect("initialized inflate stream");
         let mut destination = MaybeUninit::<InflateStream<'static>>::uninit();
         let code = unsafe { inflate::copy(&mut destination, source) };
         if code != ReturnCode::Ok {
@@ -428,16 +394,10 @@ pub fn compress(data: &[u8], level: i32, wbits: i32) -> Result<Vec<u8>, InitErro
 
 /// `zlib.decompress(data, wbits, bufsize)`.
 pub fn decompress(data: &[u8], wbits: i32, bufsize: usize) -> Result<Vec<u8>, InitError> {
-    let mut d =
-        RawInflate::new(InitOptions::new(wbits)?.inflate_window_bits()).map_err(InitError::Zlib)?;
-    let (buf, stream_end) = decompress_all(data, &mut d, None, bufsize, None, |_| {
-        InflateFlush::SyncFlush
-    })
-    .map_err(InitError::Zlib)?;
+    let mut d = RawInflate::new(InitOptions::new(wbits)?.inflate_window_bits()).map_err(InitError::Zlib)?;
+    let (buf, stream_end) = decompress_all(data, &mut d, None, bufsize, None, |_| InflateFlush::SyncFlush).map_err(InitError::Zlib)?;
     if !stream_end {
-        return Err(InitError::Zlib(
-            "Error -5 while decompressing data: incomplete or truncated stream".to_owned(),
-        ));
+        return Err(InitError::Zlib("Error -5 while decompressing data: incomplete or truncated stream".to_owned()));
     }
     Ok(buf)
 }
@@ -447,14 +407,7 @@ pub struct Compressor {
 }
 
 impl Compressor {
-    pub fn new(
-        level: i32,
-        method: i32,
-        wbits: i32,
-        mem_level: i32,
-        strategy: i32,
-        zdict: Option<&[u8]>,
-    ) -> Result<Self, InitError> {
+    pub fn new(level: i32, method: i32, wbits: i32, mem_level: i32, strategy: i32, zdict: Option<&[u8]>) -> Result<Self, InitError> {
         if !valid_level(level) {
             return Err(InitError::InvalidOption);
         }
@@ -467,38 +420,22 @@ impl Compressor {
             return Err(InitError::InvalidOption);
         }
         let window_bits = InitOptions::new(wbits)?.deflate_window_bits()?;
-        let mut compress = RawDeflate::new(DeflateConfig {
-            level,
-            method,
-            window_bits,
-            mem_level,
-            strategy,
-        })
-        .map_err(InitError::Zlib)?;
+        let mut compress = RawDeflate::new(DeflateConfig { level, method, window_bits, mem_level, strategy }).map_err(InitError::Zlib)?;
         if let Some(zdict) = zdict {
-            compress
-                .set_dictionary(zdict)
-                .map_err(|e| InitError::Zlib(e.as_str().to_owned()))?;
+            compress.set_dictionary(zdict).map_err(|e| InitError::Zlib(e.as_str().to_owned()))?;
         }
-        Ok(Self {
-            compress: Some(compress),
-        })
+        Ok(Self { compress: Some(compress) })
     }
 
     pub fn compress(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
-        let compressor = self
-            .compress
-            .as_mut()
-            .ok_or_else(|| USE_AFTER_FINISH_ERR.to_owned())?;
+        let compressor = self.compress.as_mut().ok_or_else(|| USE_AFTER_FINISH_ERR.to_owned())?;
         let mut buf = Vec::new();
         for mut chunk in data.chunks(CHUNKSIZE) {
             while !chunk.is_empty() {
                 let mut output = [0; DEF_BUF_SIZE];
                 let prev_in = compressor.total_in();
                 let prev_out = compressor.total_out();
-                compressor
-                    .compress(chunk, &mut output, DeflateFlush::NoFlush)
-                    .map_err(|e| e.as_str().to_owned())?;
+                compressor.compress(chunk, &mut output, DeflateFlush::NoFlush).map_err(|e| e.as_str().to_owned())?;
                 let consumed = (compressor.total_in() - prev_in) as usize;
                 let produced = (compressor.total_out() - prev_out) as usize;
                 buf.extend_from_slice(&output[..produced]);
@@ -521,17 +458,12 @@ impl Compressor {
             5 => DeflateFlush::Block,
             _ => return Err("invalid mode".to_owned()),
         };
-        let compressor = self
-            .compress
-            .as_mut()
-            .ok_or_else(|| USE_AFTER_FINISH_ERR.to_owned())?;
+        let compressor = self.compress.as_mut().ok_or_else(|| USE_AFTER_FINISH_ERR.to_owned())?;
         let mut buf = Vec::new();
         let status = loop {
             let mut output = [0; DEF_BUF_SIZE];
             let prev_out = compressor.total_out();
-            let status = compressor
-                .compress(&[], &mut output, flush)
-                .map_err(|e| e.as_str().to_owned())?;
+            let status = compressor.compress(&[], &mut output, flush).map_err(|e| e.as_str().to_owned())?;
             let produced = (compressor.total_out() - prev_out) as usize;
             buf.extend_from_slice(&output[..produced]);
             if produced != output.len() || status == Status::StreamEnd {
@@ -557,14 +489,8 @@ impl Compressor {
     /// Clone the live native deflate stream. The caller must serialize access
     /// to this object while copying.
     pub fn copy(&mut self) -> Result<Self, String> {
-        let compress = self
-            .compress
-            .as_mut()
-            .ok_or_else(|| "Compressor was already flushed".to_owned())?
-            .copy()?;
-        Ok(Self {
-            compress: Some(compress),
-        })
+        let compress = self.compress.as_mut().ok_or_else(|| "Compressor was already flushed".to_owned())?.copy()?;
+        Ok(Self { compress: Some(compress) })
     }
 }
 
@@ -578,22 +504,13 @@ pub struct Decompressor {
 
 impl Decompressor {
     pub fn new(wbits: i32, zdict: Option<Vec<u8>>) -> Result<Self, InitError> {
-        let mut decompress = RawInflate::new(InitOptions::new(wbits)?.inflate_window_bits())
-            .map_err(InitError::Zlib)?;
+        let mut decompress = RawInflate::new(InitOptions::new(wbits)?.inflate_window_bits()).map_err(InitError::Zlib)?;
         if let Some(d) = &zdict
             && wbits < 0
         {
-            decompress
-                .set_dictionary(d)
-                .map_err(|e| InitError::Zlib(e.as_str().to_owned()))?;
+            decompress.set_dictionary(d).map_err(|e| InitError::Zlib(e.as_str().to_owned()))?;
         }
-        Ok(Self {
-            decompress: Some(decompress),
-            zdict,
-            eof: false,
-            unused_data: Vec::new(),
-            unconsumed_tail: Vec::new(),
-        })
+        Ok(Self { decompress: Some(decompress), zdict, eof: false, unused_data: Vec::new(), unconsumed_tail: Vec::new() })
     }
 
     #[must_use]
@@ -615,11 +532,7 @@ impl Decompressor {
 
     /// Clone the inflate stream and all externally visible buffered state.
     pub fn copy(&self) -> Result<Self, String> {
-        let decompress = self
-            .decompress
-            .as_ref()
-            .ok_or_else(|| "Decompressor was already flushed".to_owned())?
-            .copy()?;
+        let decompress = self.decompress.as_ref().ok_or_else(|| "Decompressor was already flushed".to_owned())?.copy()?;
         Ok(Self {
             decompress: Some(decompress),
             zdict: self.zdict.clone(),
@@ -637,13 +550,7 @@ impl Decompressor {
         max_length: Option<usize>,
         is_flush: bool,
     ) -> Result<(Result<Vec<u8>, String>, bool), String> {
-        let Self {
-            decompress,
-            zdict,
-            unused_data,
-            unconsumed_tail,
-            ..
-        } = self;
+        let Self { decompress, zdict, unused_data, unconsumed_tail, .. } = self;
         let Some(d) = decompress.as_mut() else {
             return Err(USE_AFTER_FINISH_ERR.to_owned());
         };
@@ -652,17 +559,11 @@ impl Decompressor {
         let res = if is_flush {
             // ignore zdict on a flush, finish on the final chunk
             let calc_flush = |final_chunk| {
-                if final_chunk {
-                    InflateFlush::Finish
-                } else {
-                    InflateFlush::NoFlush
-                }
+                if final_chunk { InflateFlush::Finish } else { InflateFlush::NoFlush }
             };
             decompress_all(data, d, None, bufsize, max_length, calc_flush)
         } else {
-            decompress_all(data, d, zdict.as_deref(), bufsize, max_length, |_| {
-                InflateFlush::SyncFlush
-            })
+            decompress_all(data, d, zdict.as_deref(), bufsize, max_length, |_| InflateFlush::SyncFlush)
         };
         let (ret, stream_end) = match res {
             Ok((buf, stream_end)) => (Ok(buf), stream_end),
@@ -686,11 +587,7 @@ impl Decompressor {
 
     /// `Decompress.decompress(data, max_length)`; `max_length` of `None` is
     /// unlimited.
-    pub fn decompress(
-        &mut self,
-        data: &[u8],
-        max_length: Option<usize>,
-    ) -> Result<Vec<u8>, String> {
+    pub fn decompress(&mut self, data: &[u8], max_length: Option<usize>) -> Result<Vec<u8>, String> {
         let (ret, stream_end) = self.decompress_inner(data, DEF_BUF_SIZE, max_length, false)?;
         self.eof |= stream_end;
         ret
@@ -727,23 +624,13 @@ pub struct ZlibDecompressor {
 
 impl ZlibDecompressor {
     pub fn new(wbits: i32, zdict: Option<Vec<u8>>) -> Result<Self, InitError> {
-        let mut decompress = RawInflate::new(InitOptions::new(wbits)?.inflate_window_bits())
-            .map_err(InitError::Zlib)?;
+        let mut decompress = RawInflate::new(InitOptions::new(wbits)?.inflate_window_bits()).map_err(InitError::Zlib)?;
         if let Some(d) = &zdict
             && wbits < 0
         {
-            decompress
-                .set_dictionary(d)
-                .map_err(|e| InitError::Zlib(e.as_str().to_owned()))?;
+            decompress.set_dictionary(d).map_err(|e| InitError::Zlib(e.as_str().to_owned()))?;
         }
-        Ok(Self {
-            decompress: Some(decompress),
-            zdict,
-            unused_data: Vec::new(),
-            input_buffer: Vec::new(),
-            eof: false,
-            needs_input: true,
-        })
+        Ok(Self { decompress: Some(decompress), zdict, unused_data: Vec::new(), input_buffer: Vec::new(), eof: false, needs_input: true })
     }
 
     #[must_use]
@@ -760,39 +647,22 @@ impl ZlibDecompressor {
     }
 
     /// Decompress from new input and any bytes buffered by an earlier call.
-    pub fn decompress(
-        &mut self,
-        data: &[u8],
-        max_length: Option<usize>,
-    ) -> Result<Vec<u8>, DecompressError> {
+    pub fn decompress(&mut self, data: &[u8], max_length: Option<usize>) -> Result<Vec<u8>, DecompressError> {
         if self.eof {
             return Err(DecompressError::Eof);
         }
 
-        let Self {
-            decompress: decompress_slot,
-            zdict,
-            unused_data,
-            input_buffer,
-            eof,
-            needs_input,
-        } = self;
+        let Self { decompress: decompress_slot, zdict, unused_data, input_buffer, eof, needs_input } = self;
         let decompress = decompress_slot.as_mut().ok_or(DecompressError::Eof)?;
 
         let mut chunks = Chunker::chain(input_buffer.as_slice(), data);
 
         let prev_len = chunks.len();
-        let (ret, stream_end) = match decompress_chunks(
-            &mut chunks,
-            decompress,
-            zdict.as_deref(),
-            DEF_BUF_SIZE,
-            max_length,
-            |_| InflateFlush::SyncFlush,
-        ) {
-            Ok((buf, stream_end)) => (Ok(buf), stream_end),
-            Err(err) => (Err(err), false),
-        };
+        let (ret, stream_end) =
+            match decompress_chunks(&mut chunks, decompress, zdict.as_deref(), DEF_BUF_SIZE, max_length, |_| InflateFlush::SyncFlush) {
+                Ok((buf, stream_end)) => (Ok(buf), stream_end),
+                Err(err) => (Err(err), false),
+            };
         let consumed = prev_len - chunks.len();
 
         *eof |= stream_end;
@@ -898,10 +768,7 @@ mod tests {
     #[test]
     fn negative_gzip_and_auto_wbits_are_rejected() {
         for wbits in [-25, -31, -40, -47] {
-            assert!(matches!(
-                Decompressor::new(wbits, None),
-                Err(InitError::InvalidOption)
-            ));
+            assert!(matches!(Decompressor::new(wbits, None), Err(InitError::InvalidOption)));
         }
     }
 
@@ -921,14 +788,8 @@ mod tests {
         right_encoded.extend(copied.compress(&right).unwrap());
         right_encoded.extend(copied.flush(Z_FINISH).unwrap());
 
-        assert_eq!(
-            decompress(&left_encoded, 15, DEF_BUF_SIZE).unwrap(),
-            [prefix.as_slice(), left.as_slice()].concat()
-        );
-        assert_eq!(
-            decompress(&right_encoded, 15, DEF_BUF_SIZE).unwrap(),
-            [prefix.as_slice(), right.as_slice()].concat()
-        );
+        assert_eq!(decompress(&left_encoded, 15, DEF_BUF_SIZE).unwrap(), [prefix.as_slice(), left.as_slice()].concat());
+        assert_eq!(decompress(&right_encoded, 15, DEF_BUF_SIZE).unwrap(), [prefix.as_slice(), right.as_slice()].concat());
     }
 
     #[test]

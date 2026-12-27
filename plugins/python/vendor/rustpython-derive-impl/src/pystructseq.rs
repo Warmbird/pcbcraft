@@ -34,45 +34,28 @@ struct FieldInfo {
 
 impl FieldInfo {
     fn named_fields(&self) -> Vec<&ParsedField> {
-        self.fields
-            .iter()
-            .filter(|f| f.kind == FieldKind::Named)
-            .collect()
+        self.fields.iter().filter(|f| f.kind == FieldKind::Named).collect()
     }
 
     fn visible_fields(&self) -> Vec<&ParsedField> {
-        self.fields
-            .iter()
-            .filter(|f| f.kind != FieldKind::Skipped)
-            .collect()
+        self.fields.iter().filter(|f| f.kind != FieldKind::Skipped).collect()
     }
 
     fn skipped_fields(&self) -> Vec<&ParsedField> {
-        self.fields
-            .iter()
-            .filter(|f| f.kind == FieldKind::Skipped)
-            .collect()
+        self.fields.iter().filter(|f| f.kind == FieldKind::Skipped).collect()
     }
 
     fn n_unnamed_fields(&self) -> usize {
-        self.fields
-            .iter()
-            .filter(|f| f.kind == FieldKind::Unnamed)
-            .count()
+        self.fields.iter().filter(|f| f.kind == FieldKind::Unnamed).count()
     }
 }
 
 /// Parse field info from struct
 fn parse_fields(input: &mut DeriveInput) -> Result<FieldInfo> {
-    let syn::Data::Struct(struc) = &mut input.data else {
-        bail_span!(input, "#[pystruct_sequence_data] can only be on a struct")
-    };
+    let syn::Data::Struct(struc) = &mut input.data else { bail_span!(input, "#[pystruct_sequence_data] can only be on a struct") };
 
     let syn::Fields::Named(fields) = &mut struc.fields else {
-        bail_span!(
-            input,
-            "#[pystruct_sequence_data] can only be on a struct with named fields"
-        );
+        bail_span!(input, "#[pystruct_sequence_data] can only be on a struct with named fields");
     };
 
     let mut parsed_fields = Vec::with_capacity(fields.named.len());
@@ -102,12 +85,7 @@ fn parse_fields(input: &mut DeriveInput) -> Result<FieldInfo> {
                 bail_span!(input, "Only #[pystruct_sequence(...)] form is allowed");
             };
 
-            let idents = l
-                .nested
-                .iter()
-                .filter_map(|n| n.get_ident())
-                .cloned()
-                .collect::<Vec<_>>();
+            let idents = l.nested.iter().filter_map(|n| n.get_ident()).cloned().collect::<Vec<_>>();
 
             for ident in idents {
                 match ident.to_string().as_str() {
@@ -141,25 +119,15 @@ fn parse_fields(input: &mut DeriveInput) -> Result<FieldInfo> {
             FieldKind::Named
         };
 
-        parsed_fields.push(ParsedField {
-            ident,
-            kind,
-            cfg_attrs,
-        });
+        parsed_fields.push(ParsedField { ident, kind, cfg_attrs });
     }
 
-    Ok(FieldInfo {
-        fields: parsed_fields,
-    })
+    Ok(FieldInfo { fields: parsed_fields })
 }
 
 /// Check if `try_from_object` is present in attribute arguments
 fn has_try_from_object(attr: &PunctuatedNestedMeta) -> bool {
-    attr.iter().any(|nested| {
-        nested
-            .get_ident()
-            .is_some_and(|ident| ident == "try_from_object")
-    })
+    attr.iter().any(|nested| nested.get_ident().is_some_and(|ident| ident == "try_from_object"))
 }
 
 /// Attribute macro for Data structs: #[pystruct_sequence_data(...)]
@@ -173,15 +141,9 @@ fn has_try_from_object(attr: &PunctuatedNestedMeta) -> bool {
 ///
 /// Options:
 /// - `try_from_object`: Generate `try_from_elements()` method and `TryFromObject` impl
-pub(crate) fn impl_pystruct_sequence_data(
-    attr: PunctuatedNestedMeta,
-    item: Item,
-) -> Result<TokenStream> {
+pub(crate) fn impl_pystruct_sequence_data(attr: PunctuatedNestedMeta, item: Item) -> Result<TokenStream> {
     let Item::Struct(item_struct) = item else {
-        bail_span!(
-            item,
-            "#[pystruct_sequence_data] can only be applied to structs"
-        );
+        bail_span!(item, "#[pystruct_sequence_data] can only be applied to structs");
     };
 
     let try_from_object = has_try_from_object(&attr);
@@ -370,9 +332,7 @@ pub(crate) fn impl_pystruct_sequence_data(
     let mut clean_struct = item_struct;
     if let syn::Fields::Named(ref mut fields) = clean_struct.fields {
         for field in &mut fields.named {
-            field
-                .attrs
-                .retain(|attr| !attr.path().is_ident("pystruct_sequence"));
+            field.attrs.retain(|attr| !attr.path().is_ident("pystruct_sequence"));
         }
     }
 
@@ -406,21 +366,10 @@ impl PyStructSequenceMeta {
         const KEY: &str = "name";
         let inner = self.inner();
         if let Some((_, meta)) = inner.meta_map.get(KEY) {
-            if let Meta::NameValue(syn::MetaNameValue {
-                value:
-                    syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(lit),
-                        ..
-                    }),
-                ..
-            }) = meta
-            {
+            if let Meta::NameValue(syn::MetaNameValue { value: syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }), .. }) = meta {
                 return Ok(Some(lit.value()));
             }
-            bail_span!(
-                inner.meta_ident,
-                "#[pystruct_sequence({KEY}=value)] expects a string value"
-            )
+            bail_span!(inner.meta_ident, "#[pystruct_sequence({KEY}=value)] expects a string value")
         }
         Ok(None)
     }
@@ -429,21 +378,10 @@ impl PyStructSequenceMeta {
         const KEY: &str = "module";
         let inner = self.inner();
         if let Some((_, meta)) = inner.meta_map.get(KEY) {
-            if let Meta::NameValue(syn::MetaNameValue {
-                value:
-                    syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(lit),
-                        ..
-                    }),
-                ..
-            }) = meta
-            {
+            if let Meta::NameValue(syn::MetaNameValue { value: syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }), .. }) = meta {
                 return Ok(Some(lit.value()));
             }
-            bail_span!(
-                inner.meta_ident,
-                "#[pystruct_sequence({KEY}=value)] expects a string value"
-            )
+            bail_span!(inner.meta_ident, "#[pystruct_sequence({KEY}=value)] expects a string value")
         }
         Ok(None)
     }
@@ -452,26 +390,12 @@ impl PyStructSequenceMeta {
         const KEY: &str = "data";
         let inner = self.inner();
         if let Some((_, meta)) = inner.meta_map.get(KEY) {
-            if let Meta::NameValue(syn::MetaNameValue {
-                value:
-                    syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(lit),
-                        ..
-                    }),
-                ..
-            }) = meta
-            {
+            if let Meta::NameValue(syn::MetaNameValue { value: syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }), .. }) = meta {
                 return Ok(format_ident!("{}", lit.value()));
             }
-            bail_span!(
-                inner.meta_ident,
-                "#[pystruct_sequence({KEY}=value)] expects a string value"
-            )
+            bail_span!(inner.meta_ident, "#[pystruct_sequence({KEY}=value)] expects a string value")
         }
-        bail_span!(
-            inner.meta_ident,
-            "#[pystruct_sequence] requires data parameter (e.g., data = \"DataStructName\")"
-        )
+        bail_span!(inner.meta_ident, "#[pystruct_sequence] requires data parameter (e.g., data = \"DataStructName\")")
     }
 
     pub(crate) fn no_attr(&self) -> Result<bool> {
@@ -489,10 +413,7 @@ impl PyStructSequenceMeta {
 /// #[pystruct_sequence(name = "struct_time", module = "time", data = "StructTimeData")]
 /// struct PyStructTime;
 /// ```
-pub(crate) fn impl_pystruct_sequence(
-    attr: PunctuatedNestedMeta,
-    item: Item,
-) -> Result<TokenStream> {
+pub(crate) fn impl_pystruct_sequence(attr: PunctuatedNestedMeta, item: Item) -> Result<TokenStream> {
     let Item::Struct(struct_item) = item else {
         bail_span!(item, "#[pystruct_sequence] can only be applied to a struct");
     };
@@ -505,12 +426,7 @@ pub(crate) fn impl_pystruct_sequence(
     let pytype_vis = struct_item.vis.clone();
     let data_ident = meta.data_type()?;
 
-    let class_name = meta.class_name()?.ok_or_else(|| {
-        syn::Error::new_spanned(
-            &struct_item.ident,
-            "#[pystruct_sequence] requires name parameter",
-        )
-    })?;
+    let class_name = meta.class_name()?.ok_or_else(|| syn::Error::new_spanned(&struct_item.ident, "#[pystruct_sequence] requires name parameter"))?;
     let module_name = meta.module()?;
 
     // Module name handling
@@ -519,11 +435,7 @@ pub(crate) fn impl_pystruct_sequence(
         None => quote!(None),
     };
 
-    let module_class_name = if let Some(ref m) = module_name {
-        format!("{m}.{class_name}")
-    } else {
-        class_name.clone()
-    };
+    let module_class_name = if let Some(ref m) = module_name { format!("{m}.{class_name}") } else { class_name.clone() };
     let db_doc = if let Some(module) = module_name.as_deref() {
         rustpython_doc::get_qualified(module, &class_name, None, false)
     } else {
@@ -532,8 +444,7 @@ pub(crate) fn impl_pystruct_sequence(
     let rust_doc = struct_item.attrs.doc().filter(|doc| !doc.is_empty());
     let db = if rust_doc.is_some() { None } else { db_doc };
     let doc = crate::class_docs::item_doc_tokens(db, rust_doc);
-    let (attr_docs, attr_names) =
-        crate::class_docs::attr_docs_tokens(module_name.as_deref(), &class_name);
+    let (attr_docs, attr_names) = crate::class_docs::attr_docs_tokens(module_name.as_deref(), &class_name);
 
     let output = quote! {
         // The Python type struct - newtype wrapping PyTuple

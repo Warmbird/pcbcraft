@@ -12,11 +12,7 @@ pub const fn decompose_float(value: f64) -> (f64, i32) {
     // bit, so the normal decomposition below would misread them. Scale them up
     // into the normal range first (exact, since it is a power-of-two shift) and
     // fold the scale back into the returned exponent.
-    let (bits, exponent_adjust) = if (bits >> 52) & 0x7ff == 0 {
-        ((value * (1u64 << 54) as f64).to_bits(), -54)
-    } else {
-        (bits, 0)
-    };
+    let (bits, exponent_adjust) = if (bits >> 52) & 0x7ff == 0 { ((value * (1u64 << 54) as f64).to_bits(), -54) } else { (bits, 0) };
     let exponent: i32 = ((bits >> 52) & 0x7ff) as i32 - 1022 + exponent_adjust;
     let mantissa_bits = bits & (0x000f_ffff_ffff_ffff) | (1022 << 52);
     (f64::from_bits(mantissa_bits), exponent)
@@ -40,11 +36,7 @@ pub const fn decompose_float(value: f64) -> (f64, i32) {
 ///
 #[must_use]
 pub fn eq_int(value: f64, other: &BigInt) -> bool {
-    if let (Some(self_int), Some(other_float)) = (value.to_bigint(), other.to_f64()) {
-        value == other_float && self_int == *other
-    } else {
-        false
-    }
+    if let (Some(self_int), Some(other_float)) = (value.to_bigint(), other.to_f64()) { value == other_float && self_int == *other } else { false }
 }
 
 #[must_use]
@@ -285,9 +277,7 @@ fn round_at_power_of_ten(x: f64, place: usize) -> Option<f64> {
         Some((&first, rest)) => {
             first > b'5'
                 || (first == b'5'
-                    && (rest.iter().any(|&digit| digit != b'0')
-                        || has_fraction
-                        || kept.last().is_some_and(|digit| (digit - b'0') % 2 == 1)))
+                    && (rest.iter().any(|&digit| digit != b'0') || has_fraction || kept.last().is_some_and(|digit| (digit - b'0') % 2 == 1)))
         }
     };
 
@@ -377,19 +367,11 @@ fn parse_inf_or_nan(bytes: &[u8], p: usize) -> Option<(f64, usize)> {
         if case_insensitive_match(bytes, s, b"inity") {
             s += 5;
         }
-        let value = if negate {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
+        let value = if negate { f64::NEG_INFINITY } else { f64::INFINITY };
         Some((value, s))
     } else if case_insensitive_match(bytes, s, b"nan") {
         s += 3;
-        let value = if negate {
-            f64::from_bits(0xfff8_0000_0000_0000)
-        } else {
-            f64::from_bits(0x7ff8_0000_0000_0000)
-        };
+        let value = if negate { f64::from_bits(0xfff8_0000_0000_0000) } else { f64::from_bits(0x7ff8_0000_0000_0000) };
         Some((value, s))
     } else {
         None
@@ -522,10 +504,7 @@ pub fn from_hex(s: &str) -> Result<f64, HexFloatError> {
     if ndigits_total == 0 {
         return Err(HexFloatError::Invalid);
     }
-    let insane_bound = core::cmp::min(
-        DBL_MIN_EXP - DBL_MANT_DIG - i64::MIN / 2,
-        i64::MAX / 2 + 1 - DBL_MAX_EXP,
-    ) / 4;
+    let insane_bound = core::cmp::min(DBL_MIN_EXP - DBL_MANT_DIG - i64::MIN / 2, i64::MAX / 2 + 1 - DBL_MAX_EXP) / 4;
     if ndigits_total > insane_bound {
         return Err(HexFloatError::TooLong);
     }
@@ -551,11 +530,7 @@ pub fn from_hex(s: &str) -> Result<f64, HexFloatError> {
 
     // HEX_DIGIT(j): jth hex digit counting from the least significant.
     let hex_digit = |j: i64| -> i32 {
-        let byte_idx = if j < fdigits {
-            coeff_end as i64 - j
-        } else {
-            coeff_end as i64 - 1 - j
-        };
+        let byte_idx = if j < fdigits { coeff_end as i64 - j } else { coeff_end as i64 - 1 - j };
         hex_digit_at(bytes, byte_idx as usize).expect("hex digit within coefficient") as i32
     };
 
@@ -621,9 +596,7 @@ pub fn from_hex(s: &str) -> Result<f64, HexFloatError> {
 
     // round-half-even
     if (digit & half_eps) != 0 {
-        let round_up = if (digit & (3 * half_eps - 1)) != 0
-            || (half_eps == 8 && key_digit + 1 < ndigits && (hex_digit(key_digit + 1) & 1) != 0)
-        {
+        let round_up = if (digit & (3 * half_eps - 1)) != 0 || (half_eps == 8 && key_digit + 1 < ndigits && (hex_digit(key_digit + 1) & 1) != 0) {
             true
         } else {
             let mut r = false;
@@ -652,13 +625,7 @@ pub fn from_hex(s: &str) -> Result<f64, HexFloatError> {
 
 /// Skip trailing whitespace, require the whole string was consumed, and apply
 /// the sign.
-fn finish_hex(
-    bytes: &[u8],
-    s_end: usize,
-    mut idx: usize,
-    negate: bool,
-    x: f64,
-) -> Result<f64, HexFloatError> {
+fn finish_hex(bytes: &[u8], s_end: usize, mut idx: usize, negate: bool, x: f64) -> Result<f64, HexFloatError> {
     while byte_at(bytes, idx).is_some_and(rustpython_wtf8::is_py_ascii_whitespace) {
         idx += 1;
     }
@@ -725,11 +692,7 @@ mod tests {
     /// Exact `2**e` for `e` in `[-1074, 1023]`, built from bits so extreme
     /// exponents don't overflow through an intermediate `2**|e|`.
     fn pow2(e: i32) -> f64 {
-        if e >= -1022 {
-            f64::from_bits(((e + 1023) as u64) << 52)
-        } else {
-            f64::from_bits(1u64 << (e + 1074))
-        }
+        if e >= -1022 { f64::from_bits(((e + 1023) as u64) << 52) } else { f64::from_bits(1u64 << (e + 1074)) }
     }
 
     /// `decompose_float` is a frexp returning the *magnitude* mantissa: for a
@@ -742,8 +705,8 @@ mod tests {
             0.0,
             f64::from_bits(1), // smallest subnormal
             f64::from_bits(2),
-            f64::from_bits(0x000f_ffff_ffff_ffff), // largest subnormal
-            f64::MIN_POSITIVE,                     // DBL_MIN, smallest normal
+            f64::from_bits(0x000f_ffff_ffff_ffff),           // largest subnormal
+            f64::MIN_POSITIVE,                               // DBL_MIN, smallest normal
             f64::from_bits(f64::MIN_POSITIVE.to_bits() - 1), // predecessor
             1.0,
             1.5,
@@ -760,19 +723,12 @@ mod tests {
                 assert_eq!((m, e), (0.0, 0));
                 continue;
             }
-            assert!(
-                (0.5..1.0).contains(&m),
-                "mantissa {m} out of [0.5, 1) for value {v:e}"
-            );
+            assert!((0.5..1.0).contains(&m), "mantissa {m} out of [0.5, 1) for value {v:e}");
             // Reconstruct: m * 2**e must round-trip to the magnitude. Fold one
             // power of two into the mantissa so `e` stays within `pow2`'s range
             // (frexp yields e up to 1024 for 2**1023).
             let reconstructed = (m * 2.0) * pow2(e - 1);
-            assert_eq!(
-                reconstructed.to_bits(),
-                v.abs().to_bits(),
-                "reconstruction failed for {v:e}: m={m}, e={e}"
-            );
+            assert_eq!(reconstructed.to_bits(), v.abs().to_bits(), "reconstruction failed for {v:e}: m={m}, e={e}");
         }
     }
 
@@ -824,11 +780,7 @@ mod tests {
         ];
         for &(bits, expected) in HASH_CASES {
             let v = f64::from_bits(bits);
-            assert_eq!(
-                hash_float(v),
-                Some(expected),
-                "hash mismatch for {v:e} (bits {bits:#018x})"
-            );
+            assert_eq!(hash_float(v), Some(expected), "hash mismatch for {v:e} (bits {bits:#018x})");
         }
     }
 }

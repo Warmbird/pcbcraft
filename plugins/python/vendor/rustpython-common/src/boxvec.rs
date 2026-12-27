@@ -26,24 +26,14 @@ impl<T> Drop for BoxVec<T> {
 
 macro_rules! panic_oob {
     ($method_name:expr, $index:expr, $len:expr) => {
-        panic!(
-            concat!(
-                "BoxVec::",
-                $method_name,
-                ": index {} is out of bounds in vector of length {}"
-            ),
-            $index, $len
-        )
+        panic!(concat!("BoxVec::", $method_name, ": index {} is out of bounds in vector of length {}"), $index, $len)
     };
 }
 
 impl<T> BoxVec<T> {
     #[must_use]
     pub fn new(n: usize) -> Self {
-        Self {
-            xs: Box::new_uninit_slice(n),
-            len: 0,
-        }
+        Self { xs: Box::new_uninit_slice(n), len: 0 }
     }
 
     #[inline]
@@ -149,8 +139,7 @@ impl<T> BoxVec<T> {
     }
 
     pub fn swap_remove(&mut self, index: usize) -> T {
-        self.swap_pop(index)
-            .unwrap_or_else(|| panic_oob!("swap_remove", index, self.len()))
+        self.swap_pop(index).unwrap_or_else(|| panic_oob!("swap_remove", index, self.len()))
     }
 
     pub fn swap_pop(&mut self, index: usize) -> Option<T> {
@@ -163,16 +152,11 @@ impl<T> BoxVec<T> {
     }
 
     pub fn remove(&mut self, index: usize) -> T {
-        self.pop_at(index)
-            .unwrap_or_else(|| panic_oob!("remove", index, self.len()))
+        self.pop_at(index).unwrap_or_else(|| panic_oob!("remove", index, self.len()))
     }
 
     pub fn pop_at(&mut self, index: usize) -> Option<T> {
-        if index >= self.len() {
-            None
-        } else {
-            self.drain(index..=index).next()
-        }
+        if index >= self.len() { None } else { self.drain(index..=index).next() }
     }
 
     pub fn truncate(&mut self, new_len: usize) {
@@ -307,14 +291,7 @@ impl<T> BoxVec<T> {
         // older aliases we created invalid. So we cannot call that function.
         self.len = start;
 
-        unsafe {
-            Drain {
-                tail_start: end,
-                tail_len: len - end,
-                iter: (*range_slice).iter(),
-                vec: ptr::NonNull::from(self),
-            }
-        }
+        unsafe { Drain { tail_start: end, tail_len: len - end, iter: (*range_slice).iter(), vec: ptr::NonNull::from(self) } }
     }
 
     /// Return a slice containing all elements of the vector.
@@ -474,9 +451,7 @@ impl<T> Iterator for Drain<'_, T> {
     type Item = T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.iter
-            .next()
-            .map(|elt| unsafe { ptr::read(elt as *const _) })
+        self.iter.next().map(|elt| unsafe { ptr::read(elt as *const _) })
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -486,9 +461,7 @@ impl<T> Iterator for Drain<'_, T> {
 
 impl<T> DoubleEndedIterator for Drain<'_, T> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.iter
-            .next_back()
-            .map(|elt| unsafe { ptr::read(elt as *const _) })
+        self.iter.next_back().map(|elt| unsafe { ptr::read(elt as *const _) })
     }
 }
 

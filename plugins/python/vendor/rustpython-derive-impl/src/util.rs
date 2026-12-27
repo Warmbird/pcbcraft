@@ -4,9 +4,7 @@ use quote::{ToTokens, quote};
 use std::collections::{HashMap, HashSet};
 use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
-use syn::{
-    Attribute, FnArg, Ident, Result, Signature, Type, UseTree, ext::IdentExt, spanned::Spanned,
-};
+use syn::{Attribute, FnArg, Ident, Result, Signature, Type, UseTree, ext::IdentExt, spanned::Spanned};
 use syn_ext::{
     ext::{AttributeExt as SynAttributeExt, *},
     types::*,
@@ -42,21 +40,8 @@ pub(crate) struct ItemNursery(Vec<NurseryItem>);
 pub(crate) struct ValidatedItemNursery(ItemNursery);
 
 impl ItemNursery {
-    pub(crate) fn add_item(
-        &mut self,
-        attr_name: Ident,
-        py_names: Vec<String>,
-        cfgs: Vec<Attribute>,
-        tokens: TokenStream,
-        sort_order: usize,
-    ) {
-        self.0.push(NurseryItem {
-            attr_name,
-            py_names,
-            cfgs,
-            tokens,
-            sort_order,
-        });
+    pub(crate) fn add_item(&mut self, attr_name: Ident, py_names: Vec<String>, cfgs: Vec<Attribute>, tokens: TokenStream, sort_order: usize) {
+        self.0.push(NurseryItem { attr_name, py_names, cfgs, tokens, sort_order });
     }
 
     pub(crate) fn validate(self) -> Result<ValidatedItemNursery> {
@@ -65,10 +50,7 @@ impl ItemNursery {
             for py_name in &item.py_names {
                 let inserted = by_name.insert((py_name.clone(), item.cfgs.clone()));
                 if !inserted {
-                    return Err(syn::Error::new(
-                        item.attr_name.span(),
-                        format!("Duplicated #[py*] attribute found for {:?}", item.py_names),
-                    ));
+                    return Err(syn::Error::new(item.attr_name.span(), format!("Duplicated #[py*] attribute found for {:?}", item.py_names)));
                 }
             }
         }
@@ -124,12 +106,7 @@ pub(crate) struct ItemMetaInner {
 }
 
 impl ItemMetaInner {
-    pub(crate) fn from_nested<I>(
-        item_ident: Ident,
-        meta_ident: Ident,
-        nested: I,
-        allowed_names: &[&'static str],
-    ) -> Result<Self>
+    pub(crate) fn from_nested<I>(item_ident: Ident, meta_ident: Ident, nested: I, allowed_names: &[&'static str]) -> Result<Self>
     where
         I: core::iter::Iterator<Item = NestedMeta>,
     {
@@ -139,11 +116,7 @@ impl ItemMetaInner {
                 if allowed_names.contains(&name.as_str()) {
                     Ok(Some(name))
                 } else {
-                    Err(err_span!(
-                        ident,
-                        "#[{meta_ident}({name})] is not one of allowed attributes [{}]",
-                        allowed_names.iter().format(", ")
-                    ))
+                    Err(err_span!(ident, "#[{meta_ident}({name})] is not one of allowed attributes [{}]", allowed_names.iter().format(", ")))
                 }
             } else {
                 Ok(None)
@@ -154,11 +127,7 @@ impl ItemMetaInner {
             bail_span!(meta_ident, "#[{meta_ident}(..)] cannot contain literal")
         }
 
-        Ok(Self {
-            item_ident,
-            meta_ident,
-            meta_map,
-        })
+        Ok(Self { item_ident, meta_ident, meta_map })
     }
 
     pub(crate) fn contains_key(&self, key: &str) -> bool {
@@ -175,21 +144,8 @@ impl ItemMetaInner {
 
     pub(crate) fn _optional_str(&self, key: &str) -> Result<Option<String>> {
         let value = if let Some((_, meta)) = self.meta_map.get(key) {
-            let Meta::NameValue(syn::MetaNameValue {
-                value:
-                    syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(lit),
-                        ..
-                    }),
-                ..
-            }) = meta
-            else {
-                bail_span!(
-                    meta,
-                    "#[{}({} = ...)] must exist as a string",
-                    self.meta_name(),
-                    key
-                )
+            let Meta::NameValue(syn::MetaNameValue { value: syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }), .. }) = meta else {
+                bail_span!(meta, "#[{}({} = ...)] must exist as a string", self.meta_name(), key)
             };
             Some(lit.value())
         } else {
@@ -201,24 +157,14 @@ impl ItemMetaInner {
     pub(crate) fn _optional_path(&self, key: &str) -> Result<Option<syn::Path>> {
         let value = if let Some((_, meta)) = self.meta_map.get(key) {
             let Meta::NameValue(syn::MetaNameValue { value, .. }) = meta else {
-                bail_span!(
-                    meta,
-                    "#[{}({} = ...)] must be a name-value pair",
-                    self.meta_name(),
-                    key
-                )
+                bail_span!(meta, "#[{}({} = ...)] must be a name-value pair", self.meta_name(), key)
             };
 
             // Try to parse as a Path (identifier or path like Foo or foo::Bar)
             match syn::parse2::<syn::Path>(value.to_token_stream()) {
                 Ok(path) => Some(path),
                 Err(_) => {
-                    bail_span!(
-                        value,
-                        "#[{}({} = ...)] must be a valid type path (e.g., PyBaseException)",
-                        self.meta_name(),
-                        key
-                    )
+                    bail_span!(value, "#[{}({} = ...)] must be a valid type path (e.g., PyBaseException)", self.meta_name(), key)
                 }
             }
         } else {
@@ -230,14 +176,7 @@ impl ItemMetaInner {
     pub(crate) fn _bool(&self, key: &str) -> Result<bool> {
         let value = if let Some((_, meta)) = self.meta_map.get(key) {
             match meta {
-                Meta::NameValue(syn::MetaNameValue {
-                    value:
-                        syn::Expr::Lit(syn::ExprLit {
-                            lit: syn::Lit::Bool(lit),
-                            ..
-                        }),
-                    ..
-                }) => lit.value,
+                Meta::NameValue(syn::MetaNameValue { value: syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(lit), .. }), .. }) => lit.value,
                 Meta::Path(_) => true,
                 _ => bail_span!(meta, "#[{}({})] is expected", self.meta_name(), key),
             }
@@ -247,17 +186,9 @@ impl ItemMetaInner {
         Ok(value)
     }
 
-    pub(crate) fn _optional_list(
-        &self,
-        key: &str,
-    ) -> Result<Option<impl core::iter::Iterator<Item = &'_ NestedMeta>>> {
+    pub(crate) fn _optional_list(&self, key: &str) -> Result<Option<impl core::iter::Iterator<Item = &'_ NestedMeta>>> {
         let value = if let Some((_, meta)) = self.meta_map.get(key) {
-            let Meta::List(MetaList {
-                path: _, nested, ..
-            }) = meta
-            else {
-                bail_span!(meta, "#[{}({}(...))] must be a list", self.meta_name(), key)
-            };
+            let Meta::List(MetaList { path: _, nested, .. }) = meta else { bail_span!(meta, "#[{}({}(...))] must be a list", self.meta_name(), key) };
             Some(nested.into_iter())
         } else {
             None
@@ -278,12 +209,7 @@ pub(crate) trait ItemMeta: Sized {
     where
         I: core::iter::Iterator<Item = NestedMeta>,
     {
-        Ok(Self::from_inner(ItemMetaInner::from_nested(
-            item_ident,
-            meta_ident,
-            nested,
-            Self::ALLOWED_NAMES,
-        )?))
+        Ok(Self::from_inner(ItemMetaInner::from_nested(item_ident, meta_ident, nested, Self::ALLOWED_NAMES)?))
     }
 
     fn from_inner(inner: ItemMetaInner) -> Self;
@@ -291,9 +217,7 @@ pub(crate) trait ItemMeta: Sized {
 
     fn simple_name(&self) -> Result<String> {
         let inner = self.inner();
-        Ok(inner
-            ._optional_str("name")?
-            .unwrap_or_else(|| inner.item_name()))
+        Ok(inner._optional_str("name")?.unwrap_or_else(|| inner.item_name()))
     }
 
     fn optional_name(&self) -> Option<String> {
@@ -384,14 +308,9 @@ impl ClassItemMeta {
         let inner = self.inner();
         if let Some((_, meta)) = inner.meta_map.get(KEY) {
             match meta {
-                Meta::NameValue(syn::MetaNameValue {
-                    value:
-                        syn::Expr::Lit(syn::ExprLit {
-                            lit: syn::Lit::Str(lit),
-                            ..
-                        }),
-                    ..
-                }) => return Ok(lit.value()),
+                Meta::NameValue(syn::MetaNameValue { value: syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }), .. }) => {
+                    return Ok(lit.value());
+                }
                 Meta::Path(_) => return Ok(inner.item_name()),
                 _ => {}
             }
@@ -429,29 +348,30 @@ impl ClassItemMeta {
         let inner = self.inner();
         let value = if let Some((_, meta)) = inner.meta_map.get(KEY) {
             match meta {
-                Meta::NameValue(syn::MetaNameValue {
-                    value: syn::Expr::Lit(syn::ExprLit{lit:syn::Lit::Str(lit),..}),
-                    ..
-                }) => Ok(Some(lit.value())),
-                Meta::NameValue(syn::MetaNameValue {
-                    value: syn::Expr::Lit(syn::ExprLit{lit:syn::Lit::Bool(lit),..}),
-                    ..
-                }) => if lit.value {
-                    Err(lit.span())
-                } else {
-                    Ok(None)
+                Meta::NameValue(syn::MetaNameValue { value: syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }), .. }) => {
+                    Ok(Some(lit.value()))
+                }
+                Meta::NameValue(syn::MetaNameValue { value: syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(lit), .. }), .. }) => {
+                    if lit.value {
+                        Err(lit.span())
+                    } else {
+                        Ok(None)
+                    }
                 }
                 other => Err(other.span()),
             }
         } else {
             Err(inner.item_ident.span())
-        }.map_err(|span| syn::Error::new(
-            span,
-            format!(
-                "#[{attr_name}(module = ...)] must exist as a string or false. Try #[{attr_name}(module = false)] for built-in types.",
-                attr_name=inner.meta_name()
-            ),
-        ))?;
+        }
+        .map_err(|span| {
+            syn::Error::new(
+                span,
+                format!(
+                    "#[{attr_name}(module = ...)] must exist as a string or false. Try #[{attr_name}(module = false)] for built-in types.",
+                    attr_name = inner.meta_name()
+                ),
+            )
+        })?;
         Ok(value)
     }
 
@@ -474,16 +394,7 @@ impl ClassItemMeta {
 pub(crate) struct ExceptionItemMeta(ClassItemMeta);
 
 impl ItemMeta for ExceptionItemMeta {
-    const ALLOWED_NAMES: &'static [&'static str] = &[
-        "module",
-        "name",
-        "base",
-        "unhashable",
-        "ctx",
-        "impl",
-        "traverse",
-        "payload",
-    ];
+    const ALLOWED_NAMES: &'static [&'static str] = &["module", "name", "base", "unhashable", "ctx", "impl", "traverse", "payload"];
 
     fn from_inner(inner: ItemMetaInner) -> Self {
         Self(ClassItemMeta(inner))
@@ -500,22 +411,14 @@ impl ExceptionItemMeta {
         let inner = self.inner();
         if let Some((_, meta)) = inner.meta_map.get(KEY) {
             match meta {
-                Meta::NameValue(syn::MetaNameValue {
-                    value:
-                        syn::Expr::Lit(syn::ExprLit {
-                            lit: syn::Lit::Str(lit),
-                            ..
-                        }),
-                    ..
-                }) => return Ok(lit.value()),
+                Meta::NameValue(syn::MetaNameValue { value: syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }), .. }) => {
+                    return Ok(lit.value());
+                }
                 Meta::Path(_) => {
                     return Ok({
                         let type_name = inner.item_name();
                         let Some(py_name) = type_name.as_str().strip_prefix("Py") else {
-                            bail_span!(
-                                inner.item_ident,
-                                "#[pyexception] expects its underlying type to be named `Py` prefixed"
-                            )
+                            bail_span!(inner.item_ident, "#[pyexception] expects its underlying type to be named `Py` prefixed")
                         };
                         py_name.to_string()
                     });
@@ -537,11 +440,7 @@ impl ExceptionItemMeta {
 
     /// `module = "..."` when present. Omitted means a builtin exception.
     pub(crate) fn optional_module(&self) -> Result<Option<String>> {
-        if self.inner().meta_map.contains_key("module") {
-            self.module()
-        } else {
-            Ok(None)
-        }
+        if self.inner().meta_map.contains_key("module") { self.module() } else { Ok(None) }
     }
 }
 
@@ -589,11 +488,7 @@ impl AttributeExt for Attribute {
                 Meta::List(MetaList { nested, .. }) => Ok(nested),
                 other => Err(syn::Error::new(
                     other.span(),
-                    format!(
-                        "#[{name}(...)] doesn't contain '{item}' to remove",
-                        name = other.get_ident().unwrap(),
-                        item = item_name
-                    ),
+                    format!("#[{name}(...)] doesn't contain '{item}' to remove", name = other.get_ident().unwrap(), item = item_name),
                 )),
             }?;
 
@@ -604,10 +499,7 @@ impl AttributeExt for Attribute {
                 }
 
                 if found.is_some() {
-                    return Err(syn::Error::new(
-                        item.span(),
-                        format!("#[py..({item_name}...)] must be unique but found multiple times"),
-                    ));
+                    return Err(syn::Error::new(item.span(), format!("#[py..({item_name}...)] must be unique but found multiple times")));
                 }
                 found = Some(i);
             }
@@ -622,10 +514,7 @@ impl AttributeExt for Attribute {
     {
         self.try_meta_mut(|meta| {
             let list = meta.promote_to_list(Default::default())?;
-            let has_name = list
-                .nested
-                .iter()
-                .any(|nested_meta| nested_meta.get_path().is_some_and(|p| p.is_ident(name)));
+            let has_name = list.nested.iter().any(|nested_meta| nested_meta.get_path().is_some_and(|p| p.is_ident(name)));
             if !has_name {
                 list.nested.push(new_item())
             }
@@ -642,19 +531,11 @@ pub(crate) fn pyclass_ident_and_attrs(item: &syn::Item) -> Result<(&Ident, &[Att
             iter_use_idents(item_use, |ident, _is_unique| Ok(ident))?
                 .into_iter()
                 .exactly_one()
-                .map_err(|_| {
-                    err_span!(
-                        item_use,
-                        "#[pyclass] can only be on single name use statement",
-                    )
-                })?,
+                .map_err(|_| err_span!(item_use, "#[pyclass] can only be on single name use statement",))?,
             &item_use.attrs,
         ),
         other => {
-            bail_span!(
-                other,
-                "#[pyclass] can only be on a struct, enum or use declaration",
-            )
+            bail_span!(other, "#[pyclass] can only be on a struct, enum or use declaration",)
         }
     })
 }
@@ -673,11 +554,7 @@ pub(crate) trait ErrorVec: Sized {
     fn into_error(self) -> Option<syn::Error>;
 
     fn into_result(self) -> Result<()> {
-        if let Some(error) = self.into_error() {
-            Err(error)
-        } else {
-            Ok(())
-        }
+        if let Some(error) = self.into_error() { Err(error) } else { Ok(()) }
     }
 
     fn ok_or_push<T>(&mut self, r: Result<T>) -> Option<T>;
@@ -725,11 +602,7 @@ where
     Ok(result)
 }
 
-fn iter_use_tree_idents<'a, F, R: 'a>(
-    tree: &'a syn::UseTree,
-    result: &mut Vec<R>,
-    f: &mut F,
-) -> Result<()>
+fn iter_use_tree_idents<'a, F, R: 'a>(tree: &'a syn::UseTree, result: &mut Vec<R>, f: &mut F) -> Result<()>
 where
     F: FnMut(&'a syn::Ident, bool) -> Result<R>,
 {
@@ -816,12 +689,7 @@ fn subst_self(ty: &Type, self_ty: Option<&Type>) -> Type {
     ty
 }
 
-fn sig_pieces(
-    sig: &Signature,
-    implicit_self: Option<&str>,
-    self_ty: Option<&Type>,
-    leading_marker: Option<&str>,
-) -> Vec<SigPiece> {
+fn sig_pieces(sig: &Signature, implicit_self: Option<&str>, self_ty: Option<&Type>, leading_marker: Option<&str>) -> Vec<SigPiece> {
     let mut pieces = Vec::new();
     if let Some(marker) = leading_marker {
         pieces.push(SigPiece::Marker(marker.to_owned()));
@@ -968,10 +836,7 @@ pub(crate) fn infer_native_call_flags(sig: &Signature, drop_first_typed: usize) 
 
     for ty in user_args {
         let is_named = |name: &str| {
-            ty == name
-                || ty.starts_with(&format!("{name}<"))
-                || ty.contains(&format!("::{name}<"))
-                || ty.ends_with(&format!("::{name}"))
+            ty == name || ty.starts_with(&format!("{name}<")) || ty.contains(&format!("::{name}<")) || ty.ends_with(&format!("::{name}"))
         };
 
         if is_named("FuncArgs") {

@@ -127,8 +127,7 @@ type LockedHashState = Mutex<HashState>;
 /// as a word count gave wasm32 half the room a 64-bit target got, and the
 /// runtime check below then aborted the guest on the first `hashlib` digest.
 pub const HASH_STATE_STORAGE_BYTES: usize = 512;
-pub const HASH_STATE_STORAGE_WORDS: usize =
-    HASH_STATE_STORAGE_BYTES / core::mem::size_of::<usize>();
+pub const HASH_STATE_STORAGE_WORDS: usize = HASH_STATE_STORAGE_BYTES / core::mem::size_of::<usize>();
 pub const HASH_STATE_STORAGE_ALIGN: usize = 16;
 
 // The state's size is a compile-time fact on every target, so the target that
@@ -281,11 +280,7 @@ struct HmacState {
 impl HmacState {
     fn new(name: &str, key: &[u8]) -> Option<Self> {
         let block_size = digest_block_size(name)?;
-        let mut key = if key.len() > block_size {
-            HashState::new(name)?.tap_update(key).digest(0)
-        } else {
-            key.to_vec()
-        };
+        let mut key = if key.len() > block_size { HashState::new(name)?.tap_update(key).digest(0) } else { key.to_vec() };
         key.resize(block_size, 0);
         let mut inner = HashState::new(name)?;
         let mut outer = HashState::new(name)?;
@@ -315,13 +310,7 @@ impl HmacState {
 
 /// PBKDF2-HMAC (RFC 8018), used by `_hashlib.pbkdf2_hmac`.
 #[must_use]
-pub fn compute_pbkdf2_hmac(
-    name: &str,
-    password: &[u8],
-    salt: &[u8],
-    iterations: usize,
-    dklen: usize,
-) -> Option<Vec<u8>> {
+pub fn compute_pbkdf2_hmac(name: &str, password: &[u8], salt: &[u8], iterations: usize, dklen: usize) -> Option<Vec<u8>> {
     if iterations == 0 || dklen == 0 {
         return None;
     }
@@ -361,14 +350,7 @@ pub fn compute_pbkdf2_hmac(
 /// constraints; the raw `scrypt` KDF sizes the caller-owned output
 /// independently of any password-hash facade length.
 #[must_use]
-pub fn compute_scrypt(
-    password: &[u8],
-    salt: &[u8],
-    log_n: u8,
-    r: u32,
-    p: u32,
-    dklen: usize,
-) -> Option<Vec<u8>> {
+pub fn compute_scrypt(password: &[u8], salt: &[u8], log_n: u8, r: u32, p: u32, dklen: usize) -> Option<Vec<u8>> {
     let params = scrypt::Params::new(log_n, r, p).ok()?;
     let mut output = vec![0; dklen];
     scrypt::scrypt(password, salt, &params, &mut output).ok()?;
@@ -415,8 +397,7 @@ type LockedHmacState = Mutex<HmacState>;
 /// [`HASH_STATE_STORAGE_BYTES`]'s counterpart: an HMAC carries two digest
 /// states, so it is sized in bytes for the same reason.
 pub const HMAC_STATE_STORAGE_BYTES: usize = 1024;
-pub const HMAC_STATE_STORAGE_WORDS: usize =
-    HMAC_STATE_STORAGE_BYTES / core::mem::size_of::<usize>();
+pub const HMAC_STATE_STORAGE_WORDS: usize = HMAC_STATE_STORAGE_BYTES / core::mem::size_of::<usize>();
 pub const HMAC_STATE_STORAGE_ALIGN: usize = 16;
 
 const _: () = assert!(core::mem::size_of::<LockedHmacState>() <= HMAC_STATE_STORAGE_BYTES);
@@ -449,9 +430,7 @@ pub unsafe fn hmac_state_init(storage: *mut usize, words: usize, name: &str, key
 /// runs.
 pub unsafe fn hmac_state_update(storage: *mut usize, words: usize, data: &[u8]) {
     check_hmac_storage(storage, words);
-    unsafe { &*storage.cast::<LockedHmacState>() }
-        .lock()
-        .update(data);
+    unsafe { &*storage.cast::<LockedHmacState>() }.lock().update(data);
 }
 
 /// # Safety
@@ -462,9 +441,7 @@ pub unsafe fn hmac_state_update(storage: *mut usize, words: usize, data: &[u8]) 
 #[must_use]
 pub unsafe fn hmac_state_digest(storage: *const usize, words: usize) -> Vec<u8> {
     check_hmac_storage(storage.cast_mut(), words);
-    unsafe { &*storage.cast::<LockedHmacState>() }
-        .lock()
-        .digest()
+    unsafe { &*storage.cast::<LockedHmacState>() }.lock().digest()
 }
 
 /// # Safety
@@ -527,9 +504,8 @@ pub fn compute_digest(name: &str, data: &[u8], length: usize) -> Option<Vec<u8>>
 #[cfg(test)]
 mod tests {
     use super::{
-        HASH_STATE_STORAGE_WORDS, HMAC_STATE_STORAGE_WORDS, compute_digest, compute_pbkdf2_hmac,
-        compute_scrypt, hmac_state_digest, hmac_state_drop, hmac_state_init, hmac_state_update,
-        state_copy, state_digest, state_drop, state_init, state_init_blake2, state_update,
+        HASH_STATE_STORAGE_WORDS, HMAC_STATE_STORAGE_WORDS, compute_digest, compute_pbkdf2_hmac, compute_scrypt, hmac_state_digest, hmac_state_drop,
+        hmac_state_init, hmac_state_update, state_copy, state_digest, state_drop, state_init, state_init_blake2, state_update,
     };
 
     fn hex(bytes: &[u8]) -> String {
@@ -544,25 +520,12 @@ mod tests {
     fn unknown_names_are_rejected() {
         let mut state = HmacStorage([0usize; HMAC_STATE_STORAGE_WORDS + 1]);
         for name in ["foo", "", "shake_128", "FOO"] {
-            let ok = unsafe {
-                hmac_state_init(
-                    aligned_mut_ptr(&mut state.0),
-                    HMAC_STATE_STORAGE_WORDS,
-                    name,
-                    b"key",
-                )
-            };
+            let ok = unsafe { hmac_state_init(aligned_mut_ptr(&mut state.0), HMAC_STATE_STORAGE_WORDS, name, b"key") };
             assert!(!ok, "hmac_state_init accepted {name:?}");
         }
         let mut hstate = HashStorage([0usize; HASH_STATE_STORAGE_WORDS + 1]);
         for name in ["foo", "", "FOO"] {
-            let ok = unsafe {
-                state_init(
-                    aligned_mut_ptr(&mut hstate.0),
-                    HASH_STATE_STORAGE_WORDS,
-                    name,
-                )
-            };
+            let ok = unsafe { state_init(aligned_mut_ptr(&mut hstate.0), HASH_STATE_STORAGE_WORDS, name) };
             assert!(!ok, "state_init accepted {name:?}");
         }
     }
@@ -582,14 +545,8 @@ mod tests {
 
     #[test]
     fn computes_fixed_length_digests() {
-        assert_eq!(
-            hex(&compute_digest("md5", b"abc", 0).unwrap()),
-            "900150983cd24fb0d6963f7d28e17f72"
-        );
-        assert_eq!(
-            hex(&compute_digest("sha256", b"abc", 0).unwrap()),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
+        assert_eq!(hex(&compute_digest("md5", b"abc", 0).unwrap()), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(hex(&compute_digest("sha256", b"abc", 0).unwrap()), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 
     #[test]
@@ -609,39 +566,13 @@ mod tests {
         let mut state = HashStorage([0usize; HASH_STATE_STORAGE_WORDS + 1]);
         let mut clone = HashStorage([0usize; HASH_STATE_STORAGE_WORDS + 1]);
         unsafe {
-            assert!(state_init(
-                aligned_mut_ptr(&mut state.0),
-                HASH_STATE_STORAGE_WORDS,
-                "sha256"
-            ));
-            state_update(
-                aligned_mut_ptr(&mut state.0),
-                HASH_STATE_STORAGE_WORDS,
-                b"ab",
-            );
-            state_copy(
-                aligned_ptr(&state.0),
-                aligned_mut_ptr(&mut clone.0),
-                HASH_STATE_STORAGE_WORDS,
-            );
-            state_update(
-                aligned_mut_ptr(&mut state.0),
-                HASH_STATE_STORAGE_WORDS,
-                b"c",
-            );
-            state_update(
-                aligned_mut_ptr(&mut clone.0),
-                HASH_STATE_STORAGE_WORDS,
-                b"d",
-            );
-            assert_eq!(
-                state_digest(aligned_ptr(&state.0), HASH_STATE_STORAGE_WORDS, 0),
-                compute_digest("sha256", b"abc", 0).unwrap()
-            );
-            assert_eq!(
-                state_digest(aligned_ptr(&clone.0), HASH_STATE_STORAGE_WORDS, 0),
-                compute_digest("sha256", b"abd", 0).unwrap()
-            );
+            assert!(state_init(aligned_mut_ptr(&mut state.0), HASH_STATE_STORAGE_WORDS, "sha256"));
+            state_update(aligned_mut_ptr(&mut state.0), HASH_STATE_STORAGE_WORDS, b"ab");
+            state_copy(aligned_ptr(&state.0), aligned_mut_ptr(&mut clone.0), HASH_STATE_STORAGE_WORDS);
+            state_update(aligned_mut_ptr(&mut state.0), HASH_STATE_STORAGE_WORDS, b"c");
+            state_update(aligned_mut_ptr(&mut clone.0), HASH_STATE_STORAGE_WORDS, b"d");
+            assert_eq!(state_digest(aligned_ptr(&state.0), HASH_STATE_STORAGE_WORDS, 0), compute_digest("sha256", b"abc", 0).unwrap());
+            assert_eq!(state_digest(aligned_ptr(&clone.0), HASH_STATE_STORAGE_WORDS, 0), compute_digest("sha256", b"abd", 0).unwrap());
             state_drop(aligned_mut_ptr(&mut state.0), HASH_STATE_STORAGE_WORDS);
             state_drop(aligned_mut_ptr(&mut clone.0), HASH_STATE_STORAGE_WORDS);
         }
@@ -651,22 +582,10 @@ mod tests {
     fn incremental_hmac_matches_rfc_4231_sha256() {
         let mut state = HmacStorage([0usize; HMAC_STATE_STORAGE_WORDS + 1]);
         unsafe {
-            assert!(hmac_state_init(
-                aligned_mut_ptr(&mut state.0),
-                HMAC_STATE_STORAGE_WORDS,
-                "sha256",
-                &[0x0b; 20],
-            ));
-            hmac_state_update(
-                aligned_mut_ptr(&mut state.0),
-                HMAC_STATE_STORAGE_WORDS,
-                b"Hi There",
-            );
+            assert!(hmac_state_init(aligned_mut_ptr(&mut state.0), HMAC_STATE_STORAGE_WORDS, "sha256", &[0x0b; 20],));
+            hmac_state_update(aligned_mut_ptr(&mut state.0), HMAC_STATE_STORAGE_WORDS, b"Hi There");
             assert_eq!(
-                hex(&hmac_state_digest(
-                    aligned_ptr(&state.0),
-                    HMAC_STATE_STORAGE_WORDS,
-                )),
+                hex(&hmac_state_digest(aligned_ptr(&state.0), HMAC_STATE_STORAGE_WORDS,)),
                 "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
             );
             hmac_state_drop(aligned_mut_ptr(&mut state.0), HMAC_STATE_STORAGE_WORDS);
@@ -675,10 +594,7 @@ mod tests {
 
     #[test]
     fn pbkdf2_hmac_matches_rfc_6070_sha1() {
-        assert_eq!(
-            hex(&compute_pbkdf2_hmac("sha1", b"password", b"salt", 2, 20).unwrap()),
-            "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"
-        );
+        assert_eq!(hex(&compute_pbkdf2_hmac("sha1", b"password", b"salt", 2, 20).unwrap()), "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957");
     }
 
     #[test]
@@ -693,10 +609,7 @@ mod tests {
 
     #[test]
     fn blake2_parameter_block_matches_cpython_vectors() {
-        for (name, expected) in [
-            ("blake2b", "920568b0c5873b2f0ab67bedb6cf1b2b"),
-            ("blake2s", "bf2a8f7fe3c555012a6f8046e646bc75"),
-        ] {
+        for (name, expected) in [("blake2b", "920568b0c5873b2f0ab67bedb6cf1b2b"), ("blake2s", "bf2a8f7fe3c555012a6f8046e646bc75")] {
             let mut state = HashStorage([0usize; HASH_STATE_STORAGE_WORDS + 1]);
             unsafe {
                 assert!(state_init_blake2(
@@ -715,19 +628,8 @@ mod tests {
                     7,
                     true,
                 ));
-                state_update(
-                    aligned_mut_ptr(&mut state.0),
-                    HASH_STATE_STORAGE_WORDS,
-                    b"foo",
-                );
-                assert_eq!(
-                    hex(&state_digest(
-                        aligned_ptr(&state.0),
-                        HASH_STATE_STORAGE_WORDS,
-                        0,
-                    )),
-                    expected
-                );
+                state_update(aligned_mut_ptr(&mut state.0), HASH_STATE_STORAGE_WORDS, b"foo");
+                assert_eq!(hex(&state_digest(aligned_ptr(&state.0), HASH_STATE_STORAGE_WORDS, 0,)), expected);
                 state_drop(aligned_mut_ptr(&mut state.0), HASH_STATE_STORAGE_WORDS);
             }
         }

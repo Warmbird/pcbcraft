@@ -57,18 +57,11 @@ const COUNT: usize = 1;
 /// immortal candidate as reachable without a special case. A 32-bit strong
 /// field cannot hold that, so there it takes half the field instead: still
 /// more references than a subtraction pass could ever walk down.
-const IMMORTAL_COUNT: usize = if (u32::MAX as u64) < STRONG as u64 {
-    u32::MAX as usize
-} else {
-    STRONG / 2
-};
+const IMMORTAL_COUNT: usize = if (u32::MAX as u64) < STRONG as u64 { u32::MAX as usize } else { STRONG / 2 };
 
 #[inline(never)]
 #[cold]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "refcount overflow must preserve upstream abort semantics"
-)]
+#[allow(clippy::disallowed_methods, reason = "refcount overflow must preserve upstream abort semantics")]
 fn refcount_overflow() -> ! {
     cfg_select! {
         feature = "std" => std::process::abort(),
@@ -152,9 +145,7 @@ impl RefCount {
     /// Create a new RefCount with strong count = 1
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            state: Radium::new(COUNT),
-        }
+        Self { state: Radium::new(COUNT) }
     }
 
     /// Get current strong count
@@ -232,12 +223,7 @@ impl RefCount {
                 refcount_overflow();
             }
             let new_state = old.add_strong(1);
-            match self.state.compare_exchange_weak(
-                old.as_raw(),
-                new_state.as_raw(),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
+            match self.state.compare_exchange_weak(old.as_raw(), new_state.as_raw(), Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => return true,
                 Err(curr) => old = State::from_raw(curr),
             }
@@ -283,12 +269,7 @@ impl RefCount {
         let mut old = State::from_raw(self.state.load(Ordering::Relaxed));
         loop {
             let new_state = old.with_leaked(true).immortalized();
-            match self.state.compare_exchange_weak(
-                old.as_raw(),
-                new_state.as_raw(),
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
+            match self.state.compare_exchange_weak(old.as_raw(), new_state.as_raw(), Ordering::AcqRel, Ordering::Relaxed) {
                 Ok(_) => return,
                 Err(curr) => old = State::from_raw(curr),
             }
@@ -307,12 +288,7 @@ impl RefCount {
                 return;
             }
             debug_assert!(!old.destructed() && old.strong() > 0);
-            match self.state.compare_exchange_weak(
-                old.as_raw(),
-                old.immortalized().as_raw(),
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
+            match self.state.compare_exchange_weak(old.as_raw(), old.immortalized().as_raw(), Ordering::AcqRel, Ordering::Relaxed) {
                 Ok(_) => return,
                 Err(curr) => old = State::from_raw(curr),
             }

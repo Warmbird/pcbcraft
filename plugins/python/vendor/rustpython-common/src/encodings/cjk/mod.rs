@@ -5,12 +5,7 @@
 //! the VM adapter that calls this API.
 
 // Keep the control flow and arithmetic visibly aligned with PyPy's C engines.
-#![allow(
-    clippy::bool_to_int_with_if,
-    clippy::collapsible_if,
-    clippy::trivially_copy_pass_by_ref,
-    clippy::unnested_or_patterns
-)]
+#![allow(clippy::bool_to_int_with_if, clippy::collapsible_if, clippy::trivially_copy_pass_by_ref, clippy::unnested_or_patterns)]
 
 mod cn;
 mod hk;
@@ -91,13 +86,7 @@ impl Codec {
 fn is_iso2022(codec: Codec) -> bool {
     matches!(
         codec,
-        Codec::Iso2022Kr
-            | Codec::Iso2022Jp
-            | Codec::Iso2022Jp1
-            | Codec::Iso2022Jp2
-            | Codec::Iso2022Jp2004
-            | Codec::Iso2022Jp3
-            | Codec::Iso2022JpExt
+        Codec::Iso2022Kr | Codec::Iso2022Jp | Codec::Iso2022Jp1 | Codec::Iso2022Jp2 | Codec::Iso2022Jp2004 | Codec::Iso2022Jp3 | Codec::Iso2022JpExt
     )
 }
 
@@ -168,12 +157,7 @@ pub fn decode_one(codec: Codec, input: &[u8], state: &mut [u8; 8]) -> DecodeOne 
 }
 
 /// Encode one engine step from Unicode scalar values.
-pub fn encode_one(
-    codec: Codec,
-    input: &[u32],
-    final_input: bool,
-    state: &mut [u8; 8],
-) -> EncodeOne {
+pub fn encode_one(codec: Codec, input: &[u32], final_input: bool, state: &mut [u8; 8]) -> EncodeOne {
     if input.is_empty() {
         return EncodeOne::Incomplete;
     }
@@ -247,14 +231,8 @@ mod tests {
 
     #[test]
     fn empty_input_is_incomplete() {
-        assert!(matches!(
-            decode_one(Codec::EucKr, &[], &mut [0; 8]),
-            DecodeOne::Incomplete
-        ));
-        assert!(matches!(
-            encode_one(Codec::EucKr, &[], true, &mut [0; 8]),
-            EncodeOne::Incomplete
-        ));
+        assert!(matches!(decode_one(Codec::EucKr, &[], &mut [0; 8]), DecodeOne::Incomplete));
+        assert!(matches!(encode_one(Codec::EucKr, &[], true, &mut [0; 8]), EncodeOne::Incomplete));
     }
 
     #[test]

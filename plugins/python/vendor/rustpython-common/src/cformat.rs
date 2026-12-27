@@ -39,13 +39,9 @@ impl fmt::Display for CFormatError {
         match self.typ {
             CFormatErrorType::UnmatchedKeyParentheses => write!(f, "incomplete format key"),
             CFormatErrorType::IncompleteFormat => write!(f, "incomplete format"),
-            CFormatErrorType::UnsupportedFormatChar(c) => write!(
-                f,
-                "unsupported format character '{}' ({:#x}) at index {}",
-                c,
-                c.to_u32(),
-                self.index
-            ),
+            CFormatErrorType::UnsupportedFormatChar(c) => {
+                write!(f, "unsupported format character '{}' ({:#x}) at index {}", c, c.to_u32(), self.index)
+            }
             CFormatErrorType::WidthTooBig => write!(f, "width too big"),
             CFormatErrorType::PrecisionTooBig => write!(f, "precision too big"),
             _ => write!(f, "unexpected error parsing format string"),
@@ -170,9 +166,7 @@ pub enum CFormatQuantity {
     FromValuesTuple,
 }
 
-pub trait FormatBuf:
-    Extend<Self::Char> + Default + FromIterator<Self::Char> + From<String>
-{
+pub trait FormatBuf: Extend<Self::Char> + Default + FromIterator<Self::Char> + From<String> {
     type Char: FormatChar;
 
     fn chars(&self) -> impl Iterator<Item = Self::Char>;
@@ -294,11 +288,10 @@ impl FromStr for CFormatSpec {
     type Err = ParsingError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        text.parse::<CFormatSpecKeyed<String>>()
-            .map(|CFormatSpecKeyed { mapping_key, spec }| {
-                assert!(mapping_key.is_none());
-                spec
-            })
+        text.parse::<CFormatSpecKeyed<String>>().map(|CFormatSpecKeyed { mapping_key, spec }| {
+            assert!(mapping_key.is_none());
+            spec
+        })
     }
 }
 
@@ -324,18 +317,12 @@ impl<T: FormatBuf> CFormatSpecKeyed<T> {
     {
         let mapping_key = parse_spec_mapping_key(iter)?;
         let flags = parse_flags(iter);
-        let min_field_width =
-            parse_quantity(iter, isize::MAX as usize, CFormatErrorType::WidthTooBig)?;
+        let min_field_width = parse_quantity(iter, isize::MAX as usize, CFormatErrorType::WidthTooBig)?;
         let precision = parse_precision(iter)?;
         consume_length(iter);
         let format_type = parse_format_type(iter, context)?;
 
-        let spec = CFormatSpec {
-            flags,
-            min_field_width,
-            precision,
-            format_type,
-        };
+        let spec = CFormatSpec { flags, min_field_width, precision, format_type };
         Ok(Self { mapping_key, spec })
     }
 }
@@ -345,12 +332,7 @@ impl CFormatSpec {
         (0..fill_chars_needed).map(|_| fill_char).collect()
     }
 
-    fn fill_string<T: FormatBuf>(
-        &self,
-        string: T,
-        fill_char: T::Char,
-        num_prefix_chars: Option<usize>,
-    ) -> T {
+    fn fill_string<T: FormatBuf>(&self, string: T, fill_char: T::Char, num_prefix_chars: Option<usize>) -> T {
         let mut num_chars = string.chars().count();
         if let Some(num_prefix_chars) = num_prefix_chars {
             num_chars += num_prefix_chars;
@@ -365,11 +347,7 @@ impl CFormatSpec {
         let fill_string: T = Self::compute_fill_string(fill_char, fill_chars_needed);
 
         if !fill_string.is_empty() {
-            if self.flags.contains(CConversionFlags::LEFT_ADJUST) {
-                string.concat(fill_string)
-            } else {
-                fill_string.concat(string)
-            }
+            if self.flags.contains(CConversionFlags::LEFT_ADJUST) { string.concat(fill_string) } else { fill_string.concat(string) }
         } else {
             string
         }
@@ -379,9 +357,7 @@ impl CFormatSpec {
         let num_chars = string.chars().count();
 
         let width = match &self.precision {
-            Some(CFormatPrecision::Quantity(CFormatQuantity::Amount(width))) => {
-                cmp::max(width, &num_chars)
-            }
+            Some(CFormatPrecision::Quantity(CFormatQuantity::Amount(width))) => cmp::max(width, &num_chars),
             _ => &num_chars,
         };
         let fill_chars_needed = width.saturating_sub(num_chars);
@@ -397,16 +373,10 @@ impl CFormatSpec {
         }
     }
 
-    fn format_string_with_precision<T: FormatBuf>(
-        &self,
-        string: T,
-        precision: Option<&CFormatPrecision>,
-    ) -> T {
+    fn format_string_with_precision<T: FormatBuf>(&self, string: T, precision: Option<&CFormatPrecision>) -> T {
         // truncate if needed
         let string = match precision {
-            Some(CFormatPrecision::Quantity(CFormatQuantity::Amount(precision)))
-                if string.chars().count() > *precision =>
-            {
+            Some(CFormatPrecision::Quantity(CFormatQuantity::Amount(precision))) if string.chars().count() > *precision => {
                 string.chars().take(*precision).collect::<T>()
             }
             Some(CFormatPrecision::Dot) => {
@@ -425,18 +395,13 @@ impl CFormatSpec {
 
     #[inline]
     pub fn format_char<T: FormatBuf>(&self, ch: T::Char) -> T {
-        self.format_string_with_precision(
-            T::from_iter([ch]),
-            Some(&(CFormatQuantity::Amount(1).into())),
-        )
+        self.format_string_with_precision(T::from_iter([ch]), Some(&(CFormatQuantity::Amount(1).into())))
     }
 
     #[must_use]
     pub fn format_bytes(&self, bytes: &[u8]) -> Vec<u8> {
         let bytes = match self.precision {
-            Some(CFormatPrecision::Quantity(CFormatQuantity::Amount(precision))) => {
-                &bytes[..cmp::min(bytes.len(), precision)]
-            }
+            Some(CFormatPrecision::Quantity(CFormatQuantity::Amount(precision))) => &bytes[..cmp::min(bytes.len(), precision)],
             // A precision written as a bare dot truncates to nothing.
             Some(CFormatPrecision::Dot) => &bytes[..0],
             _ => bytes,
@@ -459,9 +424,7 @@ impl CFormatSpec {
 
     #[must_use]
     pub fn format_number(&self, num: &BigInt) -> String {
-        let CFormatType::Number(format_type) = self.format_type else {
-            unreachable!()
-        };
+        let CFormatType::Number(format_type) = self.format_type else { unreachable!() };
 
         let magnitude = num.abs();
         let prefix = if self.flags.contains(CConversionFlags::ALTERNATE_FORM) {
@@ -476,9 +439,7 @@ impl CFormatSpec {
         };
 
         let magnitude_string: String = match format_type {
-            CNumberType::DecimalD | CNumberType::DecimalI | CNumberType::DecimalU => {
-                magnitude.to_str_radix(10)
-            }
+            CNumberType::DecimalD | CNumberType::DecimalI | CNumberType::DecimalU => magnitude.to_str_radix(10),
             CNumberType::Octal => magnitude.to_str_radix(8),
             CNumberType::HexLower => magnitude.to_str_radix(16),
             CNumberType::HexUpper => {
@@ -502,31 +463,15 @@ impl CFormatSpec {
                 ' ' // '-' overrides the '0' conversion if both are given
             };
             let signed_prefix = format!("{sign_string}{prefix}");
-            format!(
-                "{}{}",
-                signed_prefix,
-                self.fill_string(
-                    padded_magnitude_string,
-                    fill_char,
-                    Some(signed_prefix.chars().count()),
-                ),
-            )
+            format!("{}{}", signed_prefix, self.fill_string(padded_magnitude_string, fill_char, Some(signed_prefix.chars().count()),),)
         } else {
-            self.fill_string(
-                format!("{sign_string}{prefix}{padded_magnitude_string}"),
-                ' ',
-                None,
-            )
+            self.fill_string(format!("{sign_string}{prefix}{padded_magnitude_string}"), ' ', None)
         }
     }
 
     #[must_use]
     pub fn format_float(&self, num: f64) -> String {
-        let sign_string = if num.is_sign_negative() && !num.is_nan() {
-            "-"
-        } else {
-            self.flags.sign_string()
-        };
+        let sign_string = if num.is_sign_negative() && !num.is_nan() { "-" } else { self.flags.sign_string() };
 
         let precision = match &self.precision {
             Some(CFormatPrecision::Quantity(quantity)) => match quantity {
@@ -537,53 +482,27 @@ impl CFormatSpec {
             None => 6,
         };
 
-        let CFormatType::Float(format_type) = self.format_type else {
-            unreachable!()
-        };
+        let CFormatType::Float(format_type) = self.format_type else { unreachable!() };
 
         let magnitude = num.abs();
         let case = format_type.case();
 
         let magnitude_string = match format_type {
-            CFloatType::PointDecimalLower | CFloatType::PointDecimalUpper => float::format_fixed(
-                precision,
-                magnitude,
-                case,
-                self.flags.contains(CConversionFlags::ALTERNATE_FORM),
-            ),
-            CFloatType::ExponentLower | CFloatType::ExponentUpper => float::format_exponent(
-                precision,
-                magnitude,
-                case,
-                self.flags.contains(CConversionFlags::ALTERNATE_FORM),
-            ),
+            CFloatType::PointDecimalLower | CFloatType::PointDecimalUpper => {
+                float::format_fixed(precision, magnitude, case, self.flags.contains(CConversionFlags::ALTERNATE_FORM))
+            }
+            CFloatType::ExponentLower | CFloatType::ExponentUpper => {
+                float::format_exponent(precision, magnitude, case, self.flags.contains(CConversionFlags::ALTERNATE_FORM))
+            }
             CFloatType::GeneralLower | CFloatType::GeneralUpper => {
                 let precision = if precision == 0 { 1 } else { precision };
-                float::format_general(
-                    precision,
-                    magnitude,
-                    case,
-                    self.flags.contains(CConversionFlags::ALTERNATE_FORM),
-                    false,
-                )
+                float::format_general(precision, magnitude, case, self.flags.contains(CConversionFlags::ALTERNATE_FORM), false)
             }
         };
 
         if self.flags.contains(CConversionFlags::ZERO_PAD) {
-            let fill_char = if !self.flags.contains(CConversionFlags::LEFT_ADJUST) {
-                '0'
-            } else {
-                ' '
-            };
-            format!(
-                "{}{}",
-                sign_string,
-                self.fill_string(
-                    magnitude_string,
-                    fill_char,
-                    Some(sign_string.chars().count()),
-                )
-            )
+            let fill_char = if !self.flags.contains(CConversionFlags::LEFT_ADJUST) { '0' } else { ' ' };
+            format!("{}{}", sign_string, self.fill_string(magnitude_string, fill_char, Some(sign_string.chars().count()),))
         } else {
             self.fill_string(format!("{sign_string}{magnitude_string}"), ' ', None)
         }
@@ -634,20 +553,12 @@ where
     iter.next_if(|(_, c)| matches!(c.to_char_lossy(), 'h' | 'l' | 'L'));
 }
 
-fn parse_format_type<C, I>(
-    iter: &mut ParseIter<I>,
-    context: CFormatContext,
-) -> Result<CFormatType, ParsingError>
+fn parse_format_type<C, I>(iter: &mut ParseIter<I>, context: CFormatContext) -> Result<CFormatType, ParsingError>
 where
     C: FormatChar,
     I: Iterator<Item = C>,
 {
-    let (index, c) = iter.next().ok_or_else(|| {
-        (
-            CFormatErrorType::IncompleteFormat,
-            iter.peek().map_or(0, |x| x.0),
-        )
-    })?;
+    let (index, c) = iter.next().ok_or_else(|| (CFormatErrorType::IncompleteFormat, iter.peek().map_or(0, |x| x.0)))?;
 
     Ok(match c.to_char_lossy() {
         'd' => CFormatType::Number(CNumberType::DecimalD),
@@ -667,18 +578,11 @@ where
         's' => CFormatType::String(CFormatConversion::Str),
         'a' => CFormatType::String(CFormatConversion::Ascii),
         'b' if context == CFormatContext::Bytes => CFormatType::Bytes,
-        _ => CFormatType::Unsupported {
-            ch: c.into(),
-            index,
-        },
+        _ => CFormatType::Unsupported { ch: c.into(), index },
     })
 }
 
-fn parse_quantity<C, I>(
-    iter: &mut ParseIter<I>,
-    max_value: usize,
-    too_big: CFormatErrorType,
-) -> Result<Option<CFormatQuantity>, ParsingError>
+fn parse_quantity<C, I>(iter: &mut ParseIter<I>, max_value: usize, too_big: CFormatErrorType) -> Result<Option<CFormatQuantity>, ParsingError>
 where
     C: FormatChar,
     I: Iterator<Item = C>,
@@ -693,11 +597,7 @@ where
             iter.next().unwrap();
             while let Some(&(index, c)) = iter.peek() {
                 if let Some(i) = c.to_char_lossy().to_digit(10) {
-                    num = num
-                        .checked_mul(10)
-                        .and_then(|num| num.checked_add(i as usize))
-                        .filter(|&num| num <= max_value)
-                        .ok_or((too_big, index))?;
+                    num = num.checked_mul(10).and_then(|num| num.checked_add(i as usize)).filter(|&num| num <= max_value).ok_or((too_big, index))?;
                     iter.next().unwrap();
                 } else {
                     break;
@@ -824,27 +724,17 @@ impl<S> CFormatStrOrBytes<S> {
                     }
 
                     if !literal.is_empty() {
-                        parts.push((
-                            part_index,
-                            CFormatPart::Literal(core::mem::take(&mut literal)),
-                        ));
+                        parts.push((part_index, CFormatPart::Literal(core::mem::take(&mut literal))));
                     }
 
-                    let spec =
-                        CFormatSpecKeyed::parse(iter, context).map_err(|err| CFormatError {
-                            typ: err.0,
-                            index: err.1,
-                        })?;
+                    let spec = CFormatSpecKeyed::parse(iter, context).map_err(|err| CFormatError { typ: err.0, index: err.1 })?;
 
                     parts.push((index, CFormatPart::Spec(spec)));
                     if let Some(&(index, _)) = iter.peek() {
                         part_index = index;
                     }
                 } else {
-                    return Err(CFormatError {
-                        typ: CFormatErrorType::IncompleteFormat,
-                        index: index + 1,
-                    });
+                    return Err(CFormatError { typ: CFormatErrorType::IncompleteFormat, index: index + 1 });
                 }
             } else {
                 literal.extend([c]);
@@ -901,34 +791,10 @@ mod tests {
 
     #[test]
     fn fill_and_align() {
-        assert_eq!(
-            "%10s"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_string("test".to_owned()),
-            "      test".to_owned()
-        );
-        assert_eq!(
-            "%-10s"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_string("test".to_owned()),
-            "test      ".to_owned()
-        );
-        assert_eq!(
-            "%#10x"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_number(&BigInt::from(0x1337)),
-            "    0x1337".to_owned()
-        );
-        assert_eq!(
-            "%-#10x"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_number(&BigInt::from(0x1337)),
-            "0x1337    ".to_owned()
-        );
+        assert_eq!("%10s".parse::<CFormatSpec>().unwrap().format_string("test".to_owned()), "      test".to_owned());
+        assert_eq!("%-10s".parse::<CFormatSpec>().unwrap().format_string("test".to_owned()), "test      ".to_owned());
+        assert_eq!("%#10x".parse::<CFormatSpec>().unwrap().format_number(&BigInt::from(0x1337)), "    0x1337".to_owned());
+        assert_eq!("%-#10x".parse::<CFormatSpec>().unwrap().format_number(&BigInt::from(0x1337)), "0x1337    ".to_owned());
     }
 
     #[test]
@@ -953,21 +819,12 @@ mod tests {
                 flags: CConversionFlags::empty(),
             },
         });
-        assert_eq!(
-            "%(m((u(((l((((ti))))p)))l))e)d".parse::<CFormatSpecKeyed<String>>(),
-            expected
-        );
+        assert_eq!("%(m((u(((l((((ti))))p)))l))e)d".parse::<CFormatSpecKeyed<String>>(), expected);
     }
 
     #[test]
     fn format_parse_key_fail() {
-        assert_eq!(
-            "%(aged".parse::<CFormatString>(),
-            Err(CFormatError {
-                typ: CFormatErrorType::UnmatchedKeyParentheses,
-                index: 1
-            })
-        );
+        assert_eq!("%(aged".parse::<CFormatString>(), Err(CFormatError { typ: CFormatErrorType::UnmatchedKeyParentheses, index: 1 }));
     }
 
     #[test]
@@ -988,46 +845,23 @@ mod tests {
 
     #[test]
     fn incomplete_format_fail() {
-        assert_eq!(
-            "Hello %".parse::<CFormatString>(),
-            Err(CFormatError {
-                typ: CFormatErrorType::IncompleteFormat,
-                index: 7
-            })
-        );
+        assert_eq!("Hello %".parse::<CFormatString>(), Err(CFormatError { typ: CFormatErrorType::IncompleteFormat, index: 7 }));
     }
 
     #[test]
     fn width_and_precision_have_distinct_limits_and_errors() {
         let precision = "%.2147483648f".parse::<CFormatSpec>().unwrap_err();
         assert_eq!(precision.0, CFormatErrorType::PrecisionTooBig);
-        assert_eq!(
-            CFormatError {
-                typ: precision.0,
-                index: precision.1,
-            }
-            .to_string(),
-            "precision too big"
-        );
+        assert_eq!(CFormatError { typ: precision.0, index: precision.1 }.to_string(), "precision too big");
 
         let oversized_width = format!("%{}f", isize::MAX as u128 + 1);
         let width = oversized_width.parse::<CFormatSpec>().unwrap_err();
         assert_eq!(width.0, CFormatErrorType::WidthTooBig);
-        assert_eq!(
-            CFormatError {
-                typ: width.0,
-                index: width.1,
-            }
-            .to_string(),
-            "width too big"
-        );
+        assert_eq!(CFormatError { typ: width.0, index: width.1 }.to_string(), "width too big");
 
         if usize::BITS > 32 {
             let spec = "%2147483648f".parse::<CFormatSpec>().unwrap();
-            assert_eq!(
-                spec.min_field_width,
-                Some(CFormatQuantity::Amount(2_147_483_648))
-            );
+            assert_eq!(spec.min_field_width, Some(CFormatQuantity::Amount(2_147_483_648)));
         }
     }
 
@@ -1041,165 +875,46 @@ mod tests {
         });
         let parsed = "%  0   -+++###10d".parse::<CFormatSpec>();
         assert_eq!(parsed, expected);
-        assert_eq!(
-            parsed.unwrap().format_number(&BigInt::from(12)),
-            "+12       ".to_owned()
-        );
+        assert_eq!(parsed.unwrap().format_number(&BigInt::from(12)), "+12       ".to_owned());
     }
 
     #[test]
     fn parse_and_format_string() {
-        assert_eq!(
-            "%5.4s"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_string("Hello, World!".to_owned()),
-            " Hell".to_owned()
-        );
-        assert_eq!(
-            "%-5.4s"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_string("Hello, World!".to_owned()),
-            "Hell ".to_owned()
-        );
-        assert_eq!(
-            "%.s"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_string("Hello, World!".to_owned()),
-            "".to_owned()
-        );
-        assert_eq!(
-            "%5.s"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_string("Hello, World!".to_owned()),
-            "     ".to_owned()
-        );
+        assert_eq!("%5.4s".parse::<CFormatSpec>().unwrap().format_string("Hello, World!".to_owned()), " Hell".to_owned());
+        assert_eq!("%-5.4s".parse::<CFormatSpec>().unwrap().format_string("Hello, World!".to_owned()), "Hell ".to_owned());
+        assert_eq!("%.s".parse::<CFormatSpec>().unwrap().format_string("Hello, World!".to_owned()), "".to_owned());
+        assert_eq!("%5.s".parse::<CFormatSpec>().unwrap().format_string("Hello, World!".to_owned()), "     ".to_owned());
     }
 
     #[test]
     fn parse_and_format_unicode_string() {
-        assert_eq!(
-            "%.2s"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_string("❤❤❤❤❤❤❤❤".to_owned()),
-            "❤❤".to_owned()
-        );
+        assert_eq!("%.2s".parse::<CFormatSpec>().unwrap().format_string("❤❤❤❤❤❤❤❤".to_owned()), "❤❤".to_owned());
     }
 
     #[test]
     fn parse_and_format_number() {
-        assert_eq!(
-            "%5d"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_number(&BigInt::from(27)),
-            "   27".to_owned()
-        );
-        assert_eq!(
-            "%05d"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_number(&BigInt::from(27)),
-            "00027".to_owned()
-        );
-        assert_eq!(
-            "%.5d"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_number(&BigInt::from(27)),
-            "00027".to_owned()
-        );
-        assert_eq!(
-            "%+05d"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_number(&BigInt::from(27)),
-            "+0027".to_owned()
-        );
-        assert_eq!(
-            "%-d"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_number(&BigInt::from(-27)),
-            "-27".to_owned()
-        );
-        assert_eq!(
-            "% d"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_number(&BigInt::from(27)),
-            " 27".to_owned()
-        );
-        assert_eq!(
-            "% d"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_number(&BigInt::from(-27)),
-            "-27".to_owned()
-        );
-        assert_eq!(
-            "%08x"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_number(&BigInt::from(0x1337)),
-            "00001337".to_owned()
-        );
-        assert_eq!(
-            "%#010x"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_number(&BigInt::from(0x1337)),
-            "0x00001337".to_owned()
-        );
-        assert_eq!(
-            "%-#010x"
-                .parse::<CFormatSpec>()
-                .unwrap()
-                .format_number(&BigInt::from(0x1337)),
-            "0x1337    ".to_owned()
-        );
+        assert_eq!("%5d".parse::<CFormatSpec>().unwrap().format_number(&BigInt::from(27)), "   27".to_owned());
+        assert_eq!("%05d".parse::<CFormatSpec>().unwrap().format_number(&BigInt::from(27)), "00027".to_owned());
+        assert_eq!("%.5d".parse::<CFormatSpec>().unwrap().format_number(&BigInt::from(27)), "00027".to_owned());
+        assert_eq!("%+05d".parse::<CFormatSpec>().unwrap().format_number(&BigInt::from(27)), "+0027".to_owned());
+        assert_eq!("%-d".parse::<CFormatSpec>().unwrap().format_number(&BigInt::from(-27)), "-27".to_owned());
+        assert_eq!("% d".parse::<CFormatSpec>().unwrap().format_number(&BigInt::from(27)), " 27".to_owned());
+        assert_eq!("% d".parse::<CFormatSpec>().unwrap().format_number(&BigInt::from(-27)), "-27".to_owned());
+        assert_eq!("%08x".parse::<CFormatSpec>().unwrap().format_number(&BigInt::from(0x1337)), "00001337".to_owned());
+        assert_eq!("%#010x".parse::<CFormatSpec>().unwrap().format_number(&BigInt::from(0x1337)), "0x00001337".to_owned());
+        assert_eq!("%-#010x".parse::<CFormatSpec>().unwrap().format_number(&BigInt::from(0x1337)), "0x1337    ".to_owned());
     }
 
     #[test]
     fn parse_and_format_float() {
-        assert_eq!(
-            "%f".parse::<CFormatSpec>().unwrap().format_float(1.2345),
-            "1.234500"
-        );
-        assert_eq!(
-            "%.2f".parse::<CFormatSpec>().unwrap().format_float(1.2345),
-            "1.23"
-        );
-        assert_eq!(
-            "%.f".parse::<CFormatSpec>().unwrap().format_float(1.2345),
-            "1"
-        );
-        assert_eq!(
-            "%+.f".parse::<CFormatSpec>().unwrap().format_float(1.2345),
-            "+1"
-        );
-        assert_eq!(
-            "%+f".parse::<CFormatSpec>().unwrap().format_float(1.2345),
-            "+1.234500"
-        );
-        assert_eq!(
-            "% f".parse::<CFormatSpec>().unwrap().format_float(1.2345),
-            " 1.234500"
-        );
-        assert_eq!(
-            "%f".parse::<CFormatSpec>().unwrap().format_float(-1.2345),
-            "-1.234500"
-        );
-        assert_eq!(
-            "%f".parse::<CFormatSpec>()
-                .unwrap()
-                .format_float(1.2345678901),
-            "1.234568"
-        );
+        assert_eq!("%f".parse::<CFormatSpec>().unwrap().format_float(1.2345), "1.234500");
+        assert_eq!("%.2f".parse::<CFormatSpec>().unwrap().format_float(1.2345), "1.23");
+        assert_eq!("%.f".parse::<CFormatSpec>().unwrap().format_float(1.2345), "1");
+        assert_eq!("%+.f".parse::<CFormatSpec>().unwrap().format_float(1.2345), "+1");
+        assert_eq!("%+f".parse::<CFormatSpec>().unwrap().format_float(1.2345), "+1.234500");
+        assert_eq!("% f".parse::<CFormatSpec>().unwrap().format_float(1.2345), " 1.234500");
+        assert_eq!("%f".parse::<CFormatSpec>().unwrap().format_float(-1.2345), "-1.234500");
+        assert_eq!("%f".parse::<CFormatSpec>().unwrap().format_float(1.2345678901), "1.234568");
     }
 
     #[test]
@@ -1237,9 +952,6 @@ mod tests {
             ],
         });
         let result = fmt.parse::<CFormatString>();
-        assert_eq!(
-            result, expected,
-            "left = {result:#?} \n\n\n right = {expected:#?}"
-        );
+        assert_eq!(result, expected, "left = {result:#?} \n\n\n right = {expected:#?}");
     }
 }

@@ -12,12 +12,7 @@ pub const ENCODING_NAME_BE: &str = "utf-16-be";
 
 const ERR_REASON: &str = "surrogates not allowed";
 
-pub fn encode<Ctx, E>(
-    ctx: Ctx,
-    errors: &E,
-    order: ByteOrder,
-    bom: bool,
-) -> Result<Vec<u8>, Ctx::Error>
+pub fn encode<Ctx, E>(ctx: Ctx, errors: &E, order: ByteOrder, bom: bool) -> Result<Vec<u8>, Ctx::Error>
 where
     Ctx: EncodeContext,
     E: EncodeErrorHandler<Ctx>,
@@ -29,12 +24,7 @@ where
 ///
 /// Returns `(text, consumed, byteorder)` where `byteorder` is CPython's
 /// `-1` / `0` / `1`.
-pub fn decode<Ctx, E>(
-    mut ctx: Ctx,
-    errors: &E,
-    order: ByteOrder,
-    final_decode: bool,
-) -> Result<(Wtf8Buf, usize, i32), Ctx::Error>
+pub fn decode<Ctx, E>(mut ctx: Ctx, errors: &E, order: ByteOrder, final_decode: bool) -> Result<(Wtf8Buf, usize, i32), Ctx::Error>
 where
     Ctx: DecodeContext,
     E: DecodeErrorHandler<Ctx>,
@@ -83,8 +73,7 @@ where
             ctx.advance(4);
         } else {
             let start = ctx.position();
-            let replace =
-                ctx.handle_error(errors, start..start + 2, Some("illegal UTF-16 surrogate"))?;
+            let replace = ctx.handle_error(errors, start..start + 2, Some("illegal UTF-16 surrogate"))?;
             out.push_wtf8(replace.as_ref());
         }
     }

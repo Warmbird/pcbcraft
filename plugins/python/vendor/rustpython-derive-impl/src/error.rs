@@ -64,43 +64,22 @@ pub(crate) struct Diagnostic {
 
 #[derive(Debug)]
 enum Repr {
-    Single {
-        text: String,
-        span: Option<(Span, Span)>,
-    },
+    Single { text: String, span: Option<(Span, Span)> },
     SynError(Error),
-    Multi {
-        diagnostics: Vec<Diagnostic>,
-    },
+    Multi { diagnostics: Vec<Diagnostic> },
 }
 
 impl Diagnostic {
     pub(crate) fn error<T: Into<String>>(text: T) -> Self {
-        Self {
-            inner: Repr::Single {
-                text: text.into(),
-                span: None,
-            },
-        }
+        Self { inner: Repr::Single { text: text.into(), span: None } }
     }
 
     pub(crate) fn spans_error<T: Into<String>>(spans: (Span, Span), text: T) -> Self {
-        Self {
-            inner: Repr::Single {
-                text: text.into(),
-                span: Some(spans),
-            },
-        }
+        Self { inner: Repr::Single { text: text.into(), span: Some(spans) } }
     }
 
     pub(crate) fn from_vec(diagnostics: Vec<Self>) -> Result<(), Self> {
-        if diagnostics.is_empty() {
-            Ok(())
-        } else {
-            Err(Self {
-                inner: Repr::Multi { diagnostics },
-            })
-        }
+        if diagnostics.is_empty() { Ok(()) } else { Err(Self { inner: Repr::Multi { diagnostics } }) }
     }
 
     pub(crate) fn panic(&self) -> ! {
@@ -114,9 +93,7 @@ impl Diagnostic {
 
 impl From<Error> for Diagnostic {
     fn from(err: Error) -> Self {
-        Self {
-            inner: Repr::SynError(err),
-        }
+        Self { inner: Repr::SynError(err) }
     }
 }
 

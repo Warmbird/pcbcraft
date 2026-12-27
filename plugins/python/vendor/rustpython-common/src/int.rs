@@ -8,9 +8,7 @@ pub fn true_div(numerator: &BigInt, denominator: &BigInt) -> f64 {
     if numerator.is_zero() && denominator.sign() == Sign::Minus {
         return -0.0;
     }
-    BigRational::new(numerator.clone(), denominator.clone())
-        .to_f64()
-        .expect("a ratio with a nonzero denominator cannot be NaN")
+    BigRational::new(numerator.clone(), denominator.clone()).to_f64().expect("a ratio with a nonzero denominator cannot be NaN")
 }
 
 #[must_use]
@@ -27,11 +25,7 @@ pub enum BytesToIntError {
 
 // https://github.com/python/cpython/blob/4e665351082c50018fb31d80db25b4693057393e/Objects/longobject.c#L2977
 // https://github.com/python/cpython/blob/4e665351082c50018fb31d80db25b4693057393e/Objects/longobject.c#L2884
-pub fn bytes_to_int(
-    buf: &[u8],
-    mut base: u32,
-    digit_limit: usize,
-) -> Result<BigInt, BytesToIntError> {
+pub fn bytes_to_int(buf: &[u8], mut base: u32, digit_limit: usize) -> Result<BigInt, BytesToIntError> {
     if base != 0 && !(2..=36).contains(&base) {
         return Err(BytesToIntError::InvalidBase);
     }
@@ -46,9 +40,7 @@ pub fn bytes_to_int(
         Some(b'+') => Some(Sign::Plus),
         Some(b'-') => Some(Sign::Minus),
         None => {
-            return Err(BytesToIntError::InvalidLiteral {
-                base: requested_base,
-            });
+            return Err(BytesToIntError::InvalidLiteral { base: requested_base });
         }
         _ => None,
     };
@@ -79,9 +71,7 @@ pub fn bytes_to_int(
         if let [_first, others @ .., last] = buf {
             let is_zero = *last == b'0' && others.iter().all(|&c| c == b'0' || c == b'_');
             if !is_zero {
-                return Err(BytesToIntError::InvalidLiteral {
-                    base: requested_base,
-                });
+                return Err(BytesToIntError::InvalidLiteral { base: requested_base });
             }
         }
         return Ok(BigInt::zero());
@@ -89,9 +79,7 @@ pub fn bytes_to_int(
 
     if buf.first().is_some_and(|&v| v == b'0')
         && buf.get(1).is_some_and(|&v| {
-            (base == 16 && (v == b'x' || v == b'X'))
-                || (base == 8 && (v == b'o' || v == b'O'))
-                || (base == 2 && (v == b'b' || v == b'B'))
+            (base == 16 && (v == b'x' || v == b'X')) || (base == 8 && (v == b'o' || v == b'O')) || (base == 2 && (v == b'b' || v == b'B'))
         })
     {
         buf = &buf[2..];
@@ -109,22 +97,15 @@ pub fn bytes_to_int(
         && buf.len() > digit_limit
         && let Some(digits) = plain_ascii_digit_len(buf)
     {
-        return Err(BytesToIntError::DigitLimit {
-            got: digits,
-            limit: digit_limit,
-        });
+        return Err(BytesToIntError::DigitLimit { got: digits, limit: digit_limit });
     }
 
     // Reject empty strings
-    let mut prev = *buf.first().ok_or(BytesToIntError::InvalidLiteral {
-        base: requested_base,
-    })?;
+    let mut prev = *buf.first().ok_or(BytesToIntError::InvalidLiteral { base: requested_base })?;
 
     // Leading underscore not allowed
     if prev == b'_' || !prev.is_ascii_alphanumeric() {
-        return Err(BytesToIntError::InvalidLiteral {
-            base: requested_base,
-        });
+        return Err(BytesToIntError::InvalidLiteral { base: requested_base });
     }
 
     // Verify all characters are digits and underscores
@@ -133,16 +114,12 @@ pub fn bytes_to_int(
         if cur == b'_' {
             // Double underscore not allowed
             if prev == b'_' {
-                return Err(BytesToIntError::InvalidLiteral {
-                    base: requested_base,
-                });
+                return Err(BytesToIntError::InvalidLiteral { base: requested_base });
             }
         } else if cur.is_ascii_alphanumeric() {
             digits += 1;
         } else {
-            return Err(BytesToIntError::InvalidLiteral {
-                base: requested_base,
-            });
+            return Err(BytesToIntError::InvalidLiteral { base: requested_base });
         }
 
         prev = cur;
@@ -150,21 +127,14 @@ pub fn bytes_to_int(
 
     // Trailing underscore not allowed
     if prev == b'_' {
-        return Err(BytesToIntError::InvalidLiteral {
-            base: requested_base,
-        });
+        return Err(BytesToIntError::InvalidLiteral { base: requested_base });
     }
 
     if digit_limit > 0 && !base.is_power_of_two() && digits > digit_limit {
-        return Err(BytesToIntError::DigitLimit {
-            got: digits,
-            limit: digit_limit,
-        });
+        return Err(BytesToIntError::DigitLimit { got: digits, limit: digit_limit });
     }
 
-    let uint = BigUint::parse_bytes(buf, base).ok_or(BytesToIntError::InvalidLiteral {
-        base: requested_base,
-    })?;
+    let uint = BigUint::parse_bytes(buf, base).ok_or(BytesToIntError::InvalidLiteral { base: requested_base })?;
     Ok(BigInt::from_biguint(sign.unwrap_or(Sign::Plus), uint))
 }
 
@@ -213,10 +183,7 @@ mod tests {
             (("000", 0), BigInt::from(0)),
             (("0_100", 10), BigInt::from(100)),
         ] {
-            assert_eq!(
-                bytes_to_int(buf.as_bytes(), base, DIGIT_LIMIT),
-                Ok(expected)
-            );
+            assert_eq!(bytes_to_int(buf.as_bytes(), base, DIGIT_LIMIT), Ok(expected));
         }
     }
 
@@ -229,49 +196,25 @@ mod tests {
             (("-", 0), BytesToIntError::InvalidLiteral { base: 0 }),
             (("+", 0), BytesToIntError::InvalidLiteral { base: 0 }),
         ] {
-            assert_eq!(
-                bytes_to_int(buf.as_bytes(), base, DIGIT_LIMIT),
-                Err(expected)
-            )
+            assert_eq!(bytes_to_int(buf.as_bytes(), base, DIGIT_LIMIT), Err(expected))
         }
     }
 
     #[test]
     fn bytes_to_int_invalid_base() {
         for base in [1, 37] {
-            assert_eq!(
-                bytes_to_int("012345".as_bytes(), base, DIGIT_LIMIT),
-                Err(BytesToIntError::InvalidBase)
-            )
+            assert_eq!(bytes_to_int("012345".as_bytes(), base, DIGIT_LIMIT), Err(BytesToIntError::InvalidBase))
         }
     }
 
     #[test]
     fn bytes_to_int_digit_limit() {
-        assert_eq!(
-            bytes_to_int("012345".as_bytes(), 10, 5),
-            Err(BytesToIntError::DigitLimit { got: 6, limit: 5 })
-        );
+        assert_eq!(bytes_to_int("012345".as_bytes(), 10, 5), Err(BytesToIntError::DigitLimit { got: 6, limit: 5 }));
         let long = "8".repeat(20_000);
-        assert_eq!(
-            bytes_to_int(long.as_bytes(), 10, 100),
-            Err(BytesToIntError::DigitLimit {
-                got: 20_000,
-                limit: 100
-            })
-        );
+        assert_eq!(bytes_to_int(long.as_bytes(), 10, 100), Err(BytesToIntError::DigitLimit { got: 20_000, limit: 100 }));
         // Underscores are not digits, so the plain-digit fast path must not count them.
-        assert_eq!(
-            bytes_to_int(b"1_1_1", 10, 2),
-            Err(BytesToIntError::DigitLimit { got: 3, limit: 2 })
-        );
+        assert_eq!(bytes_to_int(b"1_1_1", 10, 2), Err(BytesToIntError::DigitLimit { got: 3, limit: 2 }));
         let over = format!("{}{}", "1_".repeat(80), "2".repeat(40));
-        assert_eq!(
-            bytes_to_int(over.as_bytes(), 10, 100),
-            Err(BytesToIntError::DigitLimit {
-                got: 120,
-                limit: 100
-            })
-        );
+        assert_eq!(bytes_to_int(over.as_bytes(), 10, 100), Err(BytesToIntError::DigitLimit { got: 120, limit: 100 }));
     }
 }

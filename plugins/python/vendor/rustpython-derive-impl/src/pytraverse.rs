@@ -33,25 +33,13 @@ fn pytraverse_arg(attr: &Attribute) -> Option<Result<TraverseAttr>> {
 }
 
 fn field_to_traverse_code(field: &Field) -> Result<TokenStream> {
-    let pytraverse_attrs = field
-        .attrs
-        .iter()
-        .filter_map(pytraverse_arg)
-        .collect::<core::result::Result<Vec<_>, _>>()?;
+    let pytraverse_attrs = field.attrs.iter().filter_map(pytraverse_arg).collect::<core::result::Result<Vec<_>, _>>()?;
 
     if pytraverse_attrs.len() > 1 {
-        bail_span!(
-            field,
-            "found multiple #[pytraverse] attributes on the same field, expect at most one"
-        )
+        bail_span!(field, "found multiple #[pytraverse] attributes on the same field, expect at most one")
     }
 
-    let name = field.ident.as_ref().ok_or_else(|| {
-        syn::Error::new_spanned(
-            field.clone(),
-            "Field should have a name in non-tuple struct",
-        )
-    })?;
+    let name = field.ident.as_ref().ok_or_else(|| syn::Error::new_spanned(field.clone(), "Field should have a name in non-tuple struct"))?;
 
     // default to always traverse every field
     let do_trace = pytraverse_attrs.first().is_none_or(|attr| !attr.skip);
@@ -72,11 +60,8 @@ fn gen_trace_code(item: &mut DeriveInput) -> Result<TokenStream> {
             let fields = &mut s.fields;
             match fields {
                 syn::Fields::Named(fields) => {
-                    let res: Vec<TokenStream> = fields
-                        .named
-                        .iter_mut()
-                        .map(|f| -> Result<TokenStream> { field_to_traverse_code(f) })
-                        .collect::<Result<_>>()?;
+                    let res: Vec<TokenStream> =
+                        fields.named.iter_mut().map(|f| -> Result<TokenStream> { field_to_traverse_code(f) }).collect::<Result<_>>()?;
                     Ok(res.into_iter().collect::<TokenStream>())
                 }
                 syn::Fields::Unnamed(fields) => Ok((0..fields.unnamed.len())
@@ -87,10 +72,7 @@ fn gen_trace_code(item: &mut DeriveInput) -> Result<TokenStream> {
                         )
                     })
                     .collect::<TokenStream>()),
-                _ => Err(syn::Error::new_spanned(
-                    fields,
-                    "Only named and unnamed fields are supported",
-                )),
+                _ => Err(syn::Error::new_spanned(fields, "Only named and unnamed fields are supported")),
             }
         }
         _ => Err(syn::Error::new_spanned(item, "Only structs are supported")),
@@ -105,9 +87,7 @@ pub(crate) fn impl_pytraverse(mut item: DeriveInput) -> Result<TokenStream> {
     // Add Traverse bound to all type parameters
     for param in &mut item.generics.params {
         if let syn::GenericParam::Type(type_param) = param {
-            type_param
-                .bounds
-                .push(syn::parse_quote!(::rustpython_vm::object::Traverse));
+            type_param.bounds.push(syn::parse_quote!(::rustpython_vm::object::Traverse));
         }
     }
 

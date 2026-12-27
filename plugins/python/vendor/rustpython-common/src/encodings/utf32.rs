@@ -12,12 +12,7 @@ pub const ENCODING_NAME_BE: &str = "utf-32-be";
 
 const ERR_REASON: &str = "surrogates not allowed";
 
-pub fn encode<Ctx, E>(
-    ctx: Ctx,
-    errors: &E,
-    order: ByteOrder,
-    bom: bool,
-) -> Result<Vec<u8>, Ctx::Error>
+pub fn encode<Ctx, E>(ctx: Ctx, errors: &E, order: ByteOrder, bom: bool) -> Result<Vec<u8>, Ctx::Error>
 where
     Ctx: EncodeContext,
     E: EncodeErrorHandler<Ctx>,
@@ -29,12 +24,7 @@ where
 ///
 /// Returns `(text, consumed, byteorder)` where `byteorder` is CPython's
 /// `-1` / `0` / `1`.
-pub fn decode<Ctx, E>(
-    mut ctx: Ctx,
-    errors: &E,
-    order: ByteOrder,
-    final_decode: bool,
-) -> Result<(Wtf8Buf, usize, i32), Ctx::Error>
+pub fn decode<Ctx, E>(mut ctx: Ctx, errors: &E, order: ByteOrder, final_decode: bool) -> Result<(Wtf8Buf, usize, i32), Ctx::Error>
 where
     Ctx: DecodeContext,
     E: DecodeErrorHandler<Ctx>,
@@ -57,21 +47,13 @@ where
         let ch = read_u32(rest, big_endian);
         if is_surrogate(ch) {
             let start = ctx.position();
-            let replace = ctx.handle_error(
-                errors,
-                start..start + 4,
-                Some("code point in surrogate code point range(0xd800, 0xe000)"),
-            )?;
+            let replace = ctx.handle_error(errors, start..start + 4, Some("code point in surrogate code point range(0xd800, 0xe000)"))?;
             out.push_wtf8(replace.as_ref());
             continue;
         }
         if ch >= 0x110000 {
             let start = ctx.position();
-            let replace = ctx.handle_error(
-                errors,
-                start..start + 4,
-                Some("code point not in range(0x110000)"),
-            )?;
+            let replace = ctx.handle_error(errors, start..start + 4, Some("code point not in range(0x110000)"))?;
             out.push_wtf8(replace.as_ref());
             continue;
         }

@@ -1,8 +1,8 @@
 //! Line-by-line Rust port of PyPy cjkcodecs `_codecs_tw.c`.
 
 use super::mappings_tw::{
-    BIG5_DECMAP, BIG5_DECMAP_DATA, BIG5_ENCMAP, BIG5_ENCMAP_DATA, CP950EXT_DECMAP,
-    CP950EXT_DECMAP_DATA, CP950EXT_ENCMAP, CP950EXT_ENCMAP_DATA, MapIndex, NOCHAR, UNIINV,
+    BIG5_DECMAP, BIG5_DECMAP_DATA, BIG5_ENCMAP, BIG5_ENCMAP_DATA, CP950EXT_DECMAP, CP950EXT_DECMAP_DATA, CP950EXT_ENCMAP, CP950EXT_ENCMAP_DATA,
+    MapIndex, NOCHAR, UNIINV,
 };
 use super::{DecodeOne, EncodeOne};
 
@@ -95,14 +95,9 @@ mod tests {
 
     #[test]
     fn pypy_tw_oracle_vectors() {
-        for (codec, c, expected) in [
-            (Codec::Big5, '漢', [0xba, 0x7e]),
-            (Codec::Cp950, '漢', [0xba, 0x7e]),
-            (Codec::Cp950, '€', [0xa3, 0xe1]),
-        ] {
+        for (codec, c, expected) in [(Codec::Big5, '漢', [0xba, 0x7e]), (Codec::Cp950, '漢', [0xba, 0x7e]), (Codec::Cp950, '€', [0xa3, 0xe1])] {
             let points = [c as u32];
-            let EncodeOne::Bytes(bytes, 2, 1) = encode_one(codec, &points, true, &mut [0; 8])
-            else {
+            let EncodeOne::Bytes(bytes, 2, 1) = encode_one(codec, &points, true, &mut [0; 8]) else {
                 panic!("{c:?} is not encodable");
             };
             assert_eq!(&bytes[..2], expected);
@@ -115,13 +110,7 @@ mod tests {
 
     #[test]
     fn malformed_candidates_reject_the_lead_byte() {
-        assert!(matches!(
-            decode_one(Codec::Big5, &[0x81, 0x00], &mut [0; 8]),
-            DecodeOne::Illegal(1)
-        ));
-        assert!(matches!(
-            decode_one(Codec::Cp950, &[0x81, 0x00], &mut [0; 8]),
-            DecodeOne::Illegal(1)
-        ));
+        assert!(matches!(decode_one(Codec::Big5, &[0x81, 0x00], &mut [0; 8]), DecodeOne::Illegal(1)));
+        assert!(matches!(decode_one(Codec::Cp950, &[0x81, 0x00], &mut [0; 8]), DecodeOne::Illegal(1)));
     }
 }

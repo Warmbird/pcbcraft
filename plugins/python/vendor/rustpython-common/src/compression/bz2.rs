@@ -14,11 +14,7 @@ const BIGCHUNK: usize = 512 * 1024;
 
 /// Double the output block until `BIGCHUNK`, then keep the size fixed.
 const fn new_buffer_size(current_size: usize) -> usize {
-    if current_size < BIGCHUNK {
-        current_size + current_size
-    } else {
-        current_size
-    }
+    if current_size < BIGCHUNK { current_size + current_size } else { current_size }
 }
 
 /// Stream errors reported by the bzip2 engine. Exception mapping belongs to
@@ -56,13 +52,8 @@ impl Compressor {
     /// Create a compressor. Returns `None` when `compresslevel` is outside
     /// `1..=9`. A zero work factor selects libbz2's default of 30.
     pub fn new(compresslevel: i64) -> Option<Self> {
-        let level = u32::try_from(compresslevel)
-            .ok()
-            .and_then(Compression::try_new)?;
-        Some(Self {
-            compress: Compress::new(level, 0),
-            flushed: false,
-        })
+        let level = u32::try_from(compresslevel).ok().and_then(Compression::try_new)?;
+        Some(Self { compress: Compress::new(level, 0), flushed: false })
     }
 
     #[must_use]
@@ -128,14 +119,7 @@ impl Decompressor {
     /// Create a decompressor using the fast (non-`small`) algorithm.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            decompress: Decompress::new(false),
-            eof: false,
-            failed: false,
-            needs_input: true,
-            unused_data: Vec::new(),
-            input_buffer: Vec::new(),
-        }
+        Self { decompress: Decompress::new(false), eof: false, failed: false, needs_input: true, unused_data: Vec::new(), input_buffer: Vec::new() }
     }
 
     #[must_use]
@@ -160,11 +144,7 @@ impl Decompressor {
 
     /// Decompress from new input and any bytes buffered by an earlier call.
     /// `max_length` of `None` means unlimited output.
-    pub fn decompress(
-        &mut self,
-        data: &[u8],
-        max_length: Option<usize>,
-    ) -> Result<Vec<u8>, Bz2Error> {
+    pub fn decompress(&mut self, data: &[u8], max_length: Option<usize>) -> Result<Vec<u8>, Bz2Error> {
         let max_length = max_length.unwrap_or(usize::MAX);
         let mut out = Vec::new();
         let mut block = vec![0u8; INITIAL_BUFFER_SIZE.min(max_length)];
@@ -209,11 +189,7 @@ impl Decompressor {
                     block = vec![0u8; new_buffer_size(block.len()).min(max_length - out.len())];
                 }
             }
-            if chunks.is_empty() {
-                None
-            } else {
-                Some(chunks.to_vec())
-            }
+            if chunks.is_empty() { None } else { Some(chunks.to_vec()) }
         };
 
         if let Some(error) = failed {
@@ -322,10 +298,7 @@ mod tests {
         assert_eq!(decompressor.decompress(b"", None).unwrap(), b"");
         assert!(!decompressor.eof());
         assert!(decompressor.needs_input());
-        assert_eq!(
-            decompressor.decompress(&encoded, None).unwrap(),
-            b"later input"
-        );
+        assert_eq!(decompressor.decompress(&encoded, None).unwrap(), b"later input");
         assert!(decompressor.eof());
     }
 

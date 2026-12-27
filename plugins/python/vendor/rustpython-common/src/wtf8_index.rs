@@ -41,13 +41,7 @@ impl Wtf8Index {
     /// the caller goes on to index the buffer more than a couple of times.
     #[must_use]
     pub fn new(data: &Wtf8, char_len: usize) -> Self {
-        let mut groups = vec![
-            Group {
-                base: 0,
-                ofs: [0; 16],
-            };
-            char_len / 64 + 1
-        ];
+        let mut groups = vec![Group { base: 0, ofs: [0; 16] }; char_len / 64 + 1];
         // Signed: the countdown overshoots the last group -- the loop stops on
         // the first negative value rather than at a group boundary.
         let mut remaining = char_len as isize;
@@ -60,11 +54,7 @@ impl Wtf8Index {
             for i in 0..16 {
                 // Past the end, step as if one more single-byte code point
                 // followed, so the entry stays in range and is never read.
-                next = if remaining == 0 {
-                    next + 1
-                } else {
-                    next_pos(data, next)
-                };
+                next = if remaining == 0 { next + 1 } else { next_pos(data, next) };
                 groups[current].ofs[i] = (next - base) as u8;
                 remaining -= 4;
                 if remaining < 0 {
@@ -80,9 +70,7 @@ impl Wtf8Index {
             current += 1;
             base = next;
         }
-        Self {
-            groups: groups.into_boxed_slice(),
-        }
+        Self { groups: groups.into_boxed_slice() }
     }
 
     /// The byte offset of `data`'s `index`-th code point.
@@ -120,8 +108,7 @@ impl Wtf8Index {
         let bytes_remaining = data.len() - bytepos;
         // At least one byte per remaining code point, and at most four, so the
         // group holding the answer lies between these.
-        let mut group_min =
-            usize::max(bytepos / 4, char_len.saturating_sub(bytes_remaining + 1)) >> 6;
+        let mut group_min = usize::max(bytepos / 4, char_len.saturating_sub(bytes_remaining + 1)) >> 6;
         let mut group_max = usize::min(bytepos, char_len.saturating_sub(bytes_remaining / 4)) >> 6;
         while group_min < group_max {
             let middle = group_min.midpoint(group_max) + 1;
@@ -139,11 +126,7 @@ impl Wtf8Index {
         // Walk the group's entries to the last one at or before `bytepos`,
         // then step the remaining code points, of which there are at most
         // three -- an entry covers four.
-        let entries = if group_min == self.groups.len() - 1 {
-            ((char_len - 1) >> 2) & 0x0F
-        } else {
-            16
-        };
+        let entries = if group_min == self.groups.len() - 1 { ((char_len - 1) >> 2) & 0x0F } else { 16 };
         let mut index = group_min << 6;
         let mut pos = base;
         for (i, &entry) in self.groups[group_min].ofs.iter().enumerate().take(entries) {
@@ -213,31 +196,16 @@ mod tests {
     /// Every index of `s`, both ways, against the offsets its own iterator
     /// reports.
     fn check(s: &Wtf8) {
-        let expected: Vec<usize> = s
-            .code_point_indices()
-            .map(|(byte_offset, _)| byte_offset)
-            .collect();
+        let expected: Vec<usize> = s.code_point_indices().map(|(byte_offset, _)| byte_offset).collect();
         let char_len = expected.len();
         let index = Wtf8Index::new(s, char_len);
         for (i, &want) in expected.iter().enumerate() {
-            assert_eq!(
-                index.byte_offset(s, i),
-                want,
-                "index {i} of {s:?} ({char_len} code points)"
-            );
-            assert_eq!(
-                index.char_index_at_byte(s, want, char_len),
-                i,
-                "byte {want} of {s:?} ({char_len} code points)"
-            );
+            assert_eq!(index.byte_offset(s, i), want, "index {i} of {s:?} ({char_len} code points)");
+            assert_eq!(index.char_index_at_byte(s, want, char_len), i, "byte {want} of {s:?} ({char_len} code points)");
         }
         // One past the last code point is a boundary too, and the searches that
         // use this ask for it as an end bound.
-        assert_eq!(
-            index.char_index_at_byte(s, s.len(), char_len),
-            char_len,
-            "end of {s:?}"
-        );
+        assert_eq!(index.char_index_at_byte(s, s.len(), char_len), char_len, "end of {s:?}");
     }
 
     fn wtf8(s: &str) -> Wtf8Buf {

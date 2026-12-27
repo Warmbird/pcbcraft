@@ -157,14 +157,8 @@ impl<L: Link> LinkedList<L> {
         assert_ne!(self.head, Some(ptr));
         unsafe {
             // Verify the node is not already in a list (pointers must be clean)
-            debug_assert!(
-                L::pointers(ptr).as_ref().get_prev().is_none(),
-                "push_front: node already has prev pointer (double-insert?)"
-            );
-            debug_assert!(
-                L::pointers(ptr).as_ref().get_next().is_none(),
-                "push_front: node already has next pointer (double-insert?)"
-            );
+            debug_assert!(L::pointers(ptr).as_ref().get_prev().is_none(), "push_front: node already has prev pointer (double-insert?)");
+            debug_assert!(L::pointers(ptr).as_ref().get_next().is_none(), "push_front: node already has next pointer (double-insert?)");
 
             L::pointers(ptr).as_mut().set_next(self.head);
             L::pointers(ptr).as_mut().set_prev(None);
@@ -241,9 +235,7 @@ impl<L: Link> LinkedList<L> {
                 Some(node),
                 "linked list corruption: prev->next != node (prev={prev:p}, node={node:p})"
             );
-            L::pointers(prev)
-                .as_mut()
-                .set_next(L::pointers(node).as_ref().get_next());
+            L::pointers(prev).as_mut().set_next(L::pointers(node).as_ref().get_next());
         } else {
             if self.head != Some(node) {
                 return None;
@@ -258,9 +250,7 @@ impl<L: Link> LinkedList<L> {
                 Some(node),
                 "linked list corruption: next->prev != node (next={next:p}, node={node:p})"
             );
-            L::pointers(next)
-                .as_mut()
-                .set_prev(L::pointers(node).as_ref().get_prev());
+            L::pointers(next).as_mut().set_prev(L::pointers(node).as_ref().get_prev());
         } else {
             // // This might be the last item in the list
             // if self.tail != Some(node) {
@@ -284,10 +274,7 @@ impl<L: Link> LinkedList<L> {
     // === rustpython additions ===
 
     pub fn iter(&self) -> impl Iterator<Item = &L::Target> {
-        core::iter::successors(self.head, |node| unsafe {
-            L::pointers(*node).as_ref().get_next()
-        })
-        .map(|ptr| unsafe { ptr.as_ref() })
+        core::iter::successors(self.head, |node| unsafe { L::pointers(*node).as_ref().get_next() }).map(|ptr| unsafe { ptr.as_ref() })
     }
 }
 
@@ -320,11 +307,7 @@ impl<L: Link> LinkedList<L> {
         F: FnMut(&L::Target) -> bool,
     {
         let curr = self.head;
-        DrainFilter {
-            curr,
-            filter,
-            list: self,
-        }
+        DrainFilter { curr, filter, list: self }
     }
 }
 
@@ -356,13 +339,7 @@ impl<T> Pointers<T> {
     /// Create a new set of empty pointers
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            inner: UnsafeCell::new(PointersInner {
-                prev: None,
-                next: None,
-                _pin: PhantomPinned,
-            }),
-        }
+        Self { inner: UnsafeCell::new(PointersInner { prev: None, next: None, _pin: PhantomPinned }) }
     }
 
     pub const fn get_prev(&self) -> Option<NonNull<T>> {
@@ -394,9 +371,6 @@ impl<T> fmt::Debug for Pointers<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let prev = self.get_prev();
         let next = self.get_next();
-        f.debug_struct("Pointers")
-            .field("prev", &prev)
-            .field("next", &next)
-            .finish()
+        f.debug_struct("Pointers").field("prev", &prev).field("next", &next).finish()
     }
 }

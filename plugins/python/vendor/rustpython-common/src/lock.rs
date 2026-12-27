@@ -2,8 +2,8 @@
 //! depending on whether the `threading` feature of this module is enabled.
 
 use lock_api::{
-    MappedMutexGuard, MappedRwLockReadGuard, MappedRwLockWriteGuard, Mutex, MutexGuard, RwLock,
-    RwLockReadGuard, RwLockUpgradableReadGuard, RwLockWriteGuard,
+    MappedMutexGuard, MappedRwLockReadGuard, MappedRwLockWriteGuard, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockUpgradableReadGuard,
+    RwLockWriteGuard,
 };
 
 cfg_select! {
@@ -73,8 +73,7 @@ pub type PyDetachingRwLock<T> = RwLock<RawDetachingRwLock, T>;
 pub type PyDetachingRwLockReadGuard<'a, T> = RwLockReadGuard<'a, RawDetachingRwLock, T>;
 pub type PyDetachingRwLockWriteGuard<'a, T> = RwLockWriteGuard<'a, RawDetachingRwLock, T>;
 pub type PyMappedDetachingRwLockReadGuard<'a, T> = MappedRwLockReadGuard<'a, RawDetachingRwLock, T>;
-pub type PyMappedDetachingRwLockWriteGuard<'a, T> =
-    MappedRwLockWriteGuard<'a, RawDetachingRwLock, T>;
+pub type PyMappedDetachingRwLockWriteGuard<'a, T> = MappedRwLockWriteGuard<'a, RawDetachingRwLock, T>;
 
 pub type PyRwLock<T> = RwLock<RawRwLock, T>;
 pub type PyRwLockUpgradableReadGuard<'a, T> = RwLockUpgradableReadGuard<'a, RawRwLock, T>;

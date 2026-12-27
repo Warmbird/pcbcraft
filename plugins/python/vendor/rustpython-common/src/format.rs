@@ -73,11 +73,7 @@ impl FormatAlign {
 impl FormatParse for FormatAlign {
     fn parse(text: &Wtf8) -> (Option<Self>, &Wtf8) {
         let mut chars = text.code_points();
-        if let Some(maybe_align) = chars.next().and_then(Self::from_char) {
-            (Some(maybe_align), chars.as_wtf8())
-        } else {
-            (None, text)
-        }
+        if let Some(maybe_align) = chars.next().and_then(Self::from_char) { (Some(maybe_align), chars.as_wtf8()) } else { (None, text) }
     }
 }
 
@@ -279,16 +275,10 @@ fn parse_zero(text: &Wtf8) -> (bool, &Wtf8) {
 
 fn parse_char(text: &Wtf8, expected: char) -> (bool, &Wtf8) {
     let mut chars = text.code_points();
-    if chars.next().and_then(CodePoint::to_char) == Some(expected) {
-        (true, chars.as_wtf8())
-    } else {
-        (false, text)
-    }
+    if chars.next().and_then(CodePoint::to_char) == Some(expected) { (true, chars.as_wtf8()) } else { (false, text) }
 }
 
-fn parse_precision(
-    text: &Wtf8,
-) -> Result<(Option<usize>, Option<FormatGrouping>, &Wtf8), FormatSpecError> {
+fn parse_precision(text: &Wtf8) -> Result<(Option<usize>, Option<FormatGrouping>, &Wtf8), FormatSpecError> {
     let (dot, text) = parse_char(text, '.');
     if !dot {
         return Ok((None, None, text));
@@ -389,26 +379,15 @@ impl FormatSpec {
         (0..fill_chars_needed).map(|_| fill_char).collect()
     }
 
-    fn add_magnitude_separators_for_char(
-        magnitude_str: String,
-        inter: i32,
-        sep: char,
-        disp_digit_cnt: i32,
-    ) -> String {
+    fn add_magnitude_separators_for_char(magnitude_str: String, inter: i32, sep: char, disp_digit_cnt: i32) -> String {
         // Group only the leading integer digits; the trailing remainder must
         // never receive separators. For decimal and float output (interval 3)
         // that remainder is the decimal point and fraction, an exponent
         // (`e+NN`), or a trailing percent sign. Hex/octal/binary output
         // (interval 4) has no such tail and its `a`-`f`/`e`/`E` are digits, so
         // the whole magnitude is groupable.
-        let int_len = if inter == 4 {
-            magnitude_str.len()
-        } else {
-            magnitude_str
-                .bytes()
-                .position(|b| !b.is_ascii_digit())
-                .unwrap_or(magnitude_str.len())
-        };
+        let int_len =
+            if inter == 4 { magnitude_str.len() } else { magnitude_str.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(magnitude_str.len()) };
         // No leading integer digits (e.g. "inf"/"nan") means nothing to group;
         // leave any width padding to the fill/align step.
         if int_len == 0 {
@@ -423,12 +402,7 @@ impl FormatSpec {
         result
     }
 
-    fn separate_integer(
-        magnitude_str: String,
-        inter: i32,
-        sep: char,
-        disp_digit_cnt: i32,
-    ) -> String {
+    fn separate_integer(magnitude_str: String, inter: i32, sep: char, disp_digit_cnt: i32) -> String {
         let magnitude_len = magnitude_str.len() as i32;
         let offset = (disp_digit_cnt % (inter + 1) == 0) as i32;
         let disp_digit_cnt = disp_digit_cnt + offset;
@@ -471,13 +445,7 @@ impl FormatSpec {
                 let ch = char::from(format_type);
                 Err(FormatSpecError::UnspecifiedFormat(',', ch))
             }
-            (
-                Some(FormatGrouping::Underscore),
-                FormatType::String
-                | FormatType::Character
-                | FormatType::Number(_)
-                | FormatType::Unknown(_),
-            ) => {
+            (Some(FormatGrouping::Underscore), FormatType::String | FormatType::Character | FormatType::Number(_) | FormatType::Unknown(_)) => {
                 let ch = char::from(format_type);
                 Err(FormatSpecError::UnspecifiedFormat('_', ch))
             }
@@ -506,9 +474,7 @@ impl FormatSpec {
     }
 
     fn is_negative_after_zero_coercion(&self, num: f64, magnitude: &str) -> bool {
-        num.is_sign_negative()
-            && !num.is_nan()
-            && !(self.no_neg_0 && Self::formatted_magnitude_is_zero(magnitude))
+        num.is_sign_negative() && !num.is_nan() && !(self.no_neg_0 && Self::formatted_magnitude_is_zero(magnitude))
     }
 
     fn validate_complex_padding_and_alignment(&self) -> Result<(), FormatSpecError> {
@@ -541,12 +507,8 @@ impl FormatSpec {
                 let sep = char::from(fg);
                 let inter = self.get_separator_interval().try_into().unwrap();
                 let magnitude_len = magnitude_str.len();
-                let disp_digit_cnt = if self.fill == Some('0'.into())
-                    && self.align == Some(FormatAlign::AfterSign)
-                {
-                    let width = self.width.unwrap_or(magnitude_len) as i32
-                        - prefix.len() as i32
-                        - self.frac_separator_count(&magnitude_str) as i32;
+                let disp_digit_cnt = if self.fill == Some('0'.into()) && self.align == Some(FormatAlign::AfterSign) {
+                    let width = self.width.unwrap_or(magnitude_len) as i32 - prefix.len() as i32 - self.frac_separator_count(&magnitude_str) as i32;
                     cmp::max(width, magnitude_len as i32)
                 } else {
                     magnitude_len as i32
@@ -560,10 +522,7 @@ impl FormatSpec {
     fn frac_digit_span(&self, magnitude_str: &str) -> Option<(FormatGrouping, usize, usize)> {
         let grouping = self.frac_grouping_option?;
         let start = magnitude_str.find('.')? + 1;
-        let end = magnitude_str[start..]
-            .bytes()
-            .position(|b| !b.is_ascii_digit())
-            .map_or(magnitude_str.len(), |offset| start + offset);
+        let end = magnitude_str[start..].bytes().position(|b| !b.is_ascii_digit()).map_or(magnitude_str.len(), |offset| start + offset);
         (start < end).then_some((grouping, start, end))
     }
 
@@ -604,10 +563,7 @@ impl FormatSpec {
     /// later in `format_int` as `UnknownFormatCode`, so it is not included here.
     #[must_use]
     pub fn is_decimal_int_format(&self) -> bool {
-        matches!(
-            self.format_type,
-            None | Some(FormatType::Decimal | FormatType::Number(Case::Lower))
-        )
+        matches!(self.format_type, None | Some(FormatType::Decimal | FormatType::Number(Case::Lower)))
     }
 
     /// Insert locale-aware thousands separators into an integer string.
@@ -660,19 +616,11 @@ impl FormatSpec {
         let int_part = parts.next().unwrap();
         let grouped = Self::insert_locale_grouping(int_part, locale);
 
-        if let Some(frac_part) = parts.next() {
-            format!("{grouped}{}{frac_part}", locale.decimal_point)
-        } else {
-            grouped
-        }
+        if let Some(frac_part) = parts.next() { format!("{grouped}{}{frac_part}", locale.decimal_point) } else { grouped }
     }
 
     /// Format an integer with locale-aware 'n' format.
-    pub fn format_int_locale(
-        &self,
-        num: &BigInt,
-        locale: &LocaleInfo,
-    ) -> Result<String, FormatSpecError> {
+    pub fn format_int_locale(&self, num: &BigInt, locale: &LocaleInfo) -> Result<String, FormatSpecError> {
         self.validate_format(FormatType::Decimal)?;
         let magnitude = num.abs();
 
@@ -696,21 +644,11 @@ impl FormatSpec {
             },
         };
 
-        Ok(
-            self.format_sign_and_align(
-                &AsciiStr::new(&magnitude_str),
-                sign_str,
-                FormatAlign::Right,
-            ),
-        )
+        Ok(self.format_sign_and_align(&AsciiStr::new(&magnitude_str), sign_str, FormatAlign::Right))
     }
 
     /// Format a float with locale-aware 'n' format.
-    pub fn format_float_locale(
-        &self,
-        num: f64,
-        locale: &LocaleInfo,
-    ) -> Result<String, FormatSpecError> {
+    pub fn format_float_locale(&self, num: f64, locale: &LocaleInfo) -> Result<String, FormatSpecError> {
         self.validate_format(FormatType::FixedPoint(Case::Lower))?;
         let precision = self.precision.unwrap_or(6);
         let magnitude = num.abs();
@@ -718,13 +656,7 @@ impl FormatSpec {
         let raw_magnitude_str = match &self.format_type {
             Some(FormatType::Number(case)) => {
                 let precision = if precision == 0 { 1 } else { precision };
-                Ok(float::format_general(
-                    precision,
-                    magnitude,
-                    *case,
-                    self.alternate_form,
-                    false,
-                ))
+                Ok(float::format_general(precision, magnitude, *case, self.alternate_form, false))
             }
             _ => return self.format_float(num),
         }?;
@@ -742,29 +674,16 @@ impl FormatSpec {
             }
         };
 
-        Ok(
-            self.format_sign_and_align(
-                &AsciiStr::new(&magnitude_str),
-                sign_str,
-                FormatAlign::Right,
-            ),
-        )
+        Ok(self.format_sign_and_align(&AsciiStr::new(&magnitude_str), sign_str, FormatAlign::Right))
     }
 
     /// Format a complex number with locale-aware 'n' format.
-    pub fn format_complex_locale(
-        &self,
-        num: &Complex64,
-        locale: &LocaleInfo,
-    ) -> Result<String, FormatSpecError> {
+    pub fn format_complex_locale(&self, num: &Complex64, locale: &LocaleInfo) -> Result<String, FormatSpecError> {
         self.validate_format(FormatType::FixedPoint(Case::Lower))?;
         // Reuse format_complex_re_im with 'g' type to get the base formatted parts,
         // then apply locale grouping. This matches CPython's format_complex_internal:
         // 'n' → 'g', add_parens=0, skip_re=0.
-        let locale_spec = Self {
-            format_type: Some(FormatType::GeneralFormat(Case::Lower)),
-            ..*self
-        };
+        let locale_spec = Self { format_type: Some(FormatType::GeneralFormat(Case::Lower)), ..*self };
         let (formatted_re, formatted_im) = locale_spec.format_complex_re_im(num)?;
 
         // Apply locale grouping to both parts
@@ -772,28 +691,18 @@ impl FormatSpec {
             formatted_re
         } else {
             // Split sign from magnitude, apply grouping, recombine
-            let (sign, mag) = if formatted_re.starts_with('-')
-                || formatted_re.starts_with('+')
-                || formatted_re.starts_with(' ')
-            {
+            let (sign, mag) = if formatted_re.starts_with('-') || formatted_re.starts_with('+') || formatted_re.starts_with(' ') {
                 formatted_re.split_at(1)
             } else {
                 ("", formatted_re.as_str())
             };
-            format!(
-                "{sign}{}",
-                Self::apply_locale_formatting(mag.to_string(), locale)
-            )
+            format!("{sign}{}", Self::apply_locale_formatting(mag.to_string(), locale))
         };
 
         // formatted_im is like "+1234j" or "-1234j" or "1234j"
         // Split sign, magnitude, and 'j' suffix
         let im_str = &formatted_im;
-        let (im_sign, im_rest) = if im_str.starts_with('+') || im_str.starts_with('-') {
-            im_str.split_at(1)
-        } else {
-            ("", im_str.as_str())
-        };
+        let (im_sign, im_rest) = if im_str.starts_with('+') || im_str.starts_with('-') { im_str.split_at(1) } else { ("", im_str.as_str()) };
         let im_mag = im_rest.strip_suffix('j').unwrap_or(im_rest);
         let im_grouped = Self::apply_locale_formatting(im_mag.to_string(), locale);
         let grouped_im = format!("{im_sign}{im_grouped}j");
@@ -847,9 +756,7 @@ impl FormatSpec {
                 | FormatType::GeneralFormat(_)
                 | FormatType::Character,
             ) => self.format_int(&BigInt::from_u8(x).unwrap()),
-            Some(FormatType::Exponent(_) | FormatType::FixedPoint(_) | FormatType::Percentage) => {
-                self.format_float(x as f64)
-            }
+            Some(FormatType::Exponent(_) | FormatType::FixedPoint(_) | FormatType::Percentage) => self.format_float(x as f64),
             // Only the empty spec spells the value out. Everything else without a
             // presentation type, a width or an alignment included, formats `bool`
             // the way it formats the `int` it is.
@@ -867,12 +774,7 @@ impl FormatSpec {
         let precision = self.precision.unwrap_or(6);
         let magnitude = num.abs();
         let raw_magnitude_str: Result<String, FormatSpecError> = match &self.format_type {
-            Some(FormatType::FixedPoint(case)) => Ok(float::format_fixed(
-                precision,
-                magnitude,
-                *case,
-                self.alternate_form,
-            )),
+            Some(FormatType::FixedPoint(case)) => Ok(float::format_fixed(precision, magnitude, *case, self.alternate_form)),
             Some(
                 FormatType::Decimal
                 | FormatType::Binary
@@ -888,20 +790,9 @@ impl FormatSpec {
             }
             Some(FormatType::GeneralFormat(case) | FormatType::Number(case)) => {
                 let precision = if precision == 0 { 1 } else { precision };
-                Ok(float::format_general(
-                    precision,
-                    magnitude,
-                    *case,
-                    self.alternate_form,
-                    false,
-                ))
+                Ok(float::format_general(precision, magnitude, *case, self.alternate_form, false))
             }
-            Some(FormatType::Exponent(case)) => Ok(float::format_exponent(
-                precision,
-                magnitude,
-                *case,
-                self.alternate_form,
-            )),
+            Some(FormatType::Exponent(case)) => Ok(float::format_exponent(precision, magnitude, *case, self.alternate_form)),
             Some(FormatType::Percentage) => match magnitude {
                 magnitude if magnitude.is_nan() => Ok("nan%".to_owned()),
                 magnitude if magnitude.is_infinite() => Ok("inf%".to_owned()),
@@ -936,18 +827,8 @@ impl FormatSpec {
                         // and an integer-looking result keeps a trailing `.0`
                         // (Py_DTSF_ADD_DOT_0).
                         let precision = if precision == 0 { 1 } else { precision };
-                        let s = float::format_general(
-                            precision,
-                            magnitude,
-                            Case::Lower,
-                            self.alternate_form,
-                            true,
-                        );
-                        Ok(if s.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
-                            s
-                        } else {
-                            format!("{s}.0")
-                        })
+                        let s = float::format_general(precision, magnitude, Case::Lower, self.alternate_form, true);
+                        Ok(if s.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) { s } else { format!("{s}.0") })
                     }
                     None => {
                         let s = float::to_string(magnitude);
@@ -980,13 +861,7 @@ impl FormatSpec {
         };
         let magnitude_str = self.add_magnitude_separators(raw_magnitude_str, sign_str);
         let magnitude_str = self.add_frac_separators(magnitude_str);
-        Ok(
-            self.format_sign_and_align(
-                &AsciiStr::new(&magnitude_str),
-                sign_str,
-                FormatAlign::Right,
-            ),
-        )
+        Ok(self.format_sign_and_align(&AsciiStr::new(&magnitude_str), sign_str, FormatAlign::Right))
     }
 
     #[inline]
@@ -1025,9 +900,7 @@ impl FormatSpec {
                 }
             },
             Some(FormatType::Number(Case::Lower)) => self.format_int_radix(magnitude, 10),
-            Some(FormatType::Number(Case::Upper)) => {
-                Err(FormatSpecError::UnknownFormatCode('N', "int"))
-            }
+            Some(FormatType::Number(Case::Upper)) => Err(FormatSpecError::UnknownFormatCode('N', "int")),
             Some(FormatType::String) => Err(FormatSpecError::UnknownFormatCode('s', "int")),
             Some(FormatType::Character) => {
                 if self.precision.is_some() {
@@ -1038,10 +911,7 @@ impl FormatSpec {
                     match (self.sign, self.alternate_form) {
                         (Some(_), _) => Err(FormatSpecError::NotAllowed("Sign")),
                         (_, true) => Err(FormatSpecError::NotAllowed("Alternate form (#)")),
-                        _ => match num
-                            .to_i64()
-                            .filter(|code| core::ffi::c_long::try_from(*code).is_ok())
-                        {
+                        _ => match num.to_i64().filter(|code| core::ffi::c_long::try_from(*code).is_ok()) {
                             None => Err(FormatSpecError::IntTooLargeForCLong),
                             Some(n @ 0..=0x10ffff) => {
                                 let ch = core::char::from_u32(n as u32).unwrap().to_string();
@@ -1052,12 +922,7 @@ impl FormatSpec {
                     }
                 }
             }
-            Some(
-                FormatType::GeneralFormat(_)
-                | FormatType::FixedPoint(_)
-                | FormatType::Exponent(_)
-                | FormatType::Percentage,
-            ) => match num.to_f64() {
+            Some(FormatType::GeneralFormat(_) | FormatType::FixedPoint(_) | FormatType::Exponent(_) | FormatType::Percentage) => match num.to_f64() {
                 Some(float) => return self.format_float(float),
                 _ => Err(FormatSpecError::UnableToConvert),
             },
@@ -1078,11 +943,7 @@ impl FormatSpec {
         };
         let sign_prefix = format!("{sign_str}{prefix}");
         let magnitude_str = self.add_magnitude_separators(raw_magnitude_str, &sign_prefix);
-        Ok(self.format_sign_and_align(
-            &AsciiStr::new(&magnitude_str),
-            &sign_prefix,
-            FormatAlign::Right,
-        ))
+        Ok(self.format_sign_and_align(&AsciiStr::new(&magnitude_str), &sign_prefix, FormatAlign::Right))
     }
 
     pub fn format_string<T>(&self, s: &T) -> Result<String, FormatSpecError>
@@ -1114,14 +975,7 @@ impl FormatSpec {
                     Some(p) => s.deref().chars().take(p).collect(),
                     None => s.deref().to_owned(),
                 };
-                let spec = Self {
-                    align: if self.align == Some(FormatAlign::AfterSign) {
-                        Some(FormatAlign::Left)
-                    } else {
-                        self.align
-                    },
-                    ..*self
-                };
+                let spec = Self { align: if self.align == Some(FormatAlign::AfterSign) { Some(FormatAlign::Left) } else { self.align }, ..*self };
                 Ok(spec.format_sign_and_align(&truncated, "", FormatAlign::Left))
             }
             _ => {
@@ -1145,22 +999,21 @@ impl FormatSpec {
 
     fn format_complex_re_im(&self, num: &Complex64) -> Result<(String, String), FormatSpecError> {
         // Format real part
-        let formatted_re =
-            if num.re != 0.0 || num.re.is_sign_negative() || self.format_type.is_some() {
-                let re = self.format_complex_float(num.re)?;
-                let sign_re = if self.is_negative_after_zero_coercion(num.re, &re) {
-                    "-"
-                } else {
-                    match self.sign.unwrap_or(FormatSign::Minus) {
-                        FormatSign::Plus => "+",
-                        FormatSign::Minus => "",
-                        FormatSign::MinusOrSpace => " ",
-                    }
-                };
-                format!("{sign_re}{re}")
+        let formatted_re = if num.re != 0.0 || num.re.is_sign_negative() || self.format_type.is_some() {
+            let re = self.format_complex_float(num.re)?;
+            let sign_re = if self.is_negative_after_zero_coercion(num.re, &re) {
+                "-"
             } else {
-                String::new()
+                match self.sign.unwrap_or(FormatSign::Minus) {
+                    FormatSign::Plus => "+",
+                    FormatSign::Minus => "",
+                    FormatSign::MinusOrSpace => " ",
+                }
             };
+            format!("{sign_re}{re}")
+        } else {
+            String::new()
+        };
 
         // Format imaginary part
         let im = self.format_complex_float(num.im)?;
@@ -1184,15 +1037,7 @@ impl FormatSpec {
         let magnitude = num.abs();
         // A zero precision means one significant digit, and a part of a
         // complex keeps no fraction of its own the way a bare float does.
-        let general = |case| {
-            float::format_general(
-                if precision == 0 { 1 } else { precision },
-                magnitude,
-                case,
-                self.alternate_form,
-                false,
-            )
-        };
+        let general = |case| float::format_general(if precision == 0 { 1 } else { precision }, magnitude, case, self.alternate_form, false);
         let magnitude_str = match &self.format_type {
             Some(
                 FormatType::Decimal
@@ -1208,19 +1053,9 @@ impl FormatSpec {
                 let ch = char::from(self.format_type.as_ref().unwrap());
                 Err(FormatSpecError::UnknownFormatCode(ch, "complex"))
             }
-            Some(FormatType::FixedPoint(case)) => Ok(float::format_fixed(
-                precision,
-                magnitude,
-                *case,
-                self.alternate_form,
-            )),
+            Some(FormatType::FixedPoint(case)) => Ok(float::format_fixed(precision, magnitude, *case, self.alternate_form)),
             Some(FormatType::GeneralFormat(case) | FormatType::Number(case)) => Ok(general(*case)),
-            Some(FormatType::Exponent(case)) => Ok(float::format_exponent(
-                precision,
-                magnitude,
-                *case,
-                self.alternate_form,
-            )),
+            Some(FormatType::Exponent(case)) => Ok(float::format_exponent(precision, magnitude, *case, self.alternate_form)),
             None => match magnitude {
                 magnitude if magnitude.is_nan() => Ok("nan".to_owned()),
                 magnitude if magnitude.is_infinite() => Ok("inf".to_owned()),
@@ -1241,12 +1076,7 @@ impl FormatSpec {
         Ok(self.add_frac_separators(magnitude_str))
     }
 
-    fn format_sign_and_align<T>(
-        &self,
-        magnitude_str: &T,
-        sign_str: &str,
-        default_align: FormatAlign,
-    ) -> String
+    fn format_sign_and_align<T>(&self, magnitude_str: &T, sign_str: &str, default_align: FormatAlign) -> String
     where
         T: CharLen + Deref<Target = str>,
     {
@@ -1254,36 +1084,18 @@ impl FormatSpec {
 
         let num_chars = magnitude_str.char_len();
         let fill_char = self.fill.unwrap_or_else(|| ' '.into());
-        let fill_chars_needed: i32 = self.width.map_or(0, |w| {
-            cmp::max(0, (w as i32) - (num_chars as i32) - (sign_str.len() as i32))
-        });
+        let fill_chars_needed: i32 = self.width.map_or(0, |w| cmp::max(0, (w as i32) - (num_chars as i32) - (sign_str.len() as i32)));
 
         let magnitude_str = &**magnitude_str;
         match align {
-            FormatAlign::Left => format!(
-                "{}{}{}",
-                sign_str,
-                magnitude_str,
-                Self::compute_fill_string(fill_char, fill_chars_needed)
-            ),
-            FormatAlign::Right => format!(
-                "{}{}{}",
-                Self::compute_fill_string(fill_char, fill_chars_needed),
-                sign_str,
-                magnitude_str
-            ),
-            FormatAlign::AfterSign => format!(
-                "{}{}{}",
-                sign_str,
-                Self::compute_fill_string(fill_char, fill_chars_needed),
-                magnitude_str
-            ),
+            FormatAlign::Left => format!("{}{}{}", sign_str, magnitude_str, Self::compute_fill_string(fill_char, fill_chars_needed)),
+            FormatAlign::Right => format!("{}{}{}", Self::compute_fill_string(fill_char, fill_chars_needed), sign_str, magnitude_str),
+            FormatAlign::AfterSign => format!("{}{}{}", sign_str, Self::compute_fill_string(fill_char, fill_chars_needed), magnitude_str),
             FormatAlign::Center => {
                 let left_fill_chars_needed = fill_chars_needed / 2;
                 let right_fill_chars_needed = fill_chars_needed - left_fill_chars_needed;
                 let left_fill_string = Self::compute_fill_string(fill_char, left_fill_chars_needed);
-                let right_fill_string =
-                    Self::compute_fill_string(fill_char, right_fill_chars_needed);
+                let right_fill_string = Self::compute_fill_string(fill_char, right_fill_chars_needed);
                 format!("{left_fill_string}{sign_str}{magnitude_str}{right_fill_string}")
             }
         }
@@ -1375,9 +1187,7 @@ pub enum FieldNamePart {
 }
 
 impl FieldNamePart {
-    fn parse_part(
-        chars: &mut impl PeekingNext<Item = CodePoint>,
-    ) -> Result<Option<Self>, FormatParseError> {
+    fn parse_part(chars: &mut impl PeekingNext<Item = CodePoint>) -> Result<Option<Self>, FormatParseError> {
         chars
             .next()
             .map(|ch| match ch.to_char_lossy() {
@@ -1386,11 +1196,7 @@ impl FieldNamePart {
                     for ch in chars.peeking_take_while(|ch| *ch != '.' && *ch != '[') {
                         attribute.push(ch);
                     }
-                    if attribute.is_empty() {
-                        Err(FormatParseError::EmptyAttribute)
-                    } else {
-                        Ok(Self::Attribute(attribute))
-                    }
+                    if attribute.is_empty() { Err(FormatParseError::EmptyAttribute) } else { Ok(Self::Attribute(attribute)) }
                 }
                 '[' => {
                     let mut index = Wtf8Buf::new();
@@ -1434,9 +1240,7 @@ fn parse_usize(s: &Wtf8) -> Option<usize> {
 impl FieldName {
     pub fn parse(text: &Wtf8) -> Result<Self, FormatParseError> {
         let mut chars = text.code_points().peekable();
-        let first: Wtf8Buf = chars
-            .peeking_take_while(|ch| *ch != '.' && *ch != '[')
-            .collect();
+        let first: Wtf8Buf = chars.peeking_take_while(|ch| *ch != '.' && *ch != '[').collect();
 
         let field_type = if first.is_empty() {
             FieldType::Auto
@@ -1447,10 +1251,7 @@ impl FieldName {
                 return Err(FormatParseError::TooManyDecimalDigits);
             }
             FieldType::Index(index)
-        } else if first
-            .as_str()
-            .is_ok_and(|s| s.bytes().all(|b| b.is_ascii_digit()))
-        {
+        } else if first.as_str().is_ok_and(|s| s.bytes().all(|b| b.is_ascii_digit())) {
             // All-digit segment whose value overflows usize itself.
             return Err(FormatParseError::TooManyDecimalDigits);
         } else {
@@ -1468,11 +1269,7 @@ impl FieldName {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FormatPart {
-    Field {
-        field_name: Wtf8Buf,
-        conversion_spec: Option<CodePoint>,
-        format_spec: Wtf8Buf,
-    },
+    Field { field_name: Wtf8Buf, conversion_spec: Option<CodePoint>, format_spec: Wtf8Buf },
     Literal(Wtf8Buf),
 }
 
@@ -1509,11 +1306,7 @@ impl FormatString {
                     cur_text = remaining;
                 }
                 Err(err) => {
-                    return if !result_string.is_empty() {
-                        Ok((FormatPart::Literal(result_string), cur_text))
-                    } else {
-                        Err(err)
-                    };
+                    return if !result_string.is_empty() { Ok((FormatPart::Literal(result_string), cur_text)) } else { Err(err) };
                 }
             }
         }
@@ -1569,18 +1362,11 @@ impl FormatString {
             .get(1)
             .map(|conversion| {
                 // conversions are only every one character
-                conversion
-                    .code_points()
-                    .exactly_one()
-                    .map_err(|_| FormatParseError::UnknownConversion)
+                conversion.code_points().exactly_one().map_err(|_| FormatParseError::UnknownConversion)
             })
             .transpose()?;
 
-        Ok(FormatPart::Field {
-            field_name: arg_part.to_owned(),
-            conversion_spec,
-            format_spec,
-        })
+        Ok(FormatPart::Field { field_name: arg_part.to_owned(), conversion_spec, format_spec })
     }
 
     fn parse_spec(text: &Wtf8) -> Result<(FormatPart, &Wtf8), FormatParseError> {
@@ -1643,16 +1429,12 @@ impl<'a> FromTemplate<'a> for FormatString {
         while !cur_text.is_empty() {
             // Try to parse both literals and bracketed format parts until we
             // run out of text
-            cur_text = Self::parse_literal(cur_text)
-                .or_else(|_| Self::parse_spec(cur_text))
-                .map(|(part, new_text)| {
-                    parts.push(part);
-                    new_text
-                })?;
+            cur_text = Self::parse_literal(cur_text).or_else(|_| Self::parse_spec(cur_text)).map(|(part, new_text)| {
+                parts.push(part);
+                new_text
+            })?;
         }
-        Ok(Self {
-            format_parts: parts,
-        })
+        Ok(Self { format_parts: parts })
     }
 }
 
@@ -1664,32 +1446,13 @@ mod tests {
     fn fill_and_align() {
         let parse_fill_and_align = |text| {
             let (fill, align, rest) = parse_fill_and_align(str::as_ref(text));
-            (
-                fill.and_then(CodePoint::to_char),
-                align,
-                rest.as_str().unwrap(),
-            )
+            (fill.and_then(CodePoint::to_char), align, rest.as_str().unwrap())
         };
-        assert_eq!(
-            parse_fill_and_align(" <"),
-            (Some(' '), Some(FormatAlign::Left), "")
-        );
-        assert_eq!(
-            parse_fill_and_align(" <22"),
-            (Some(' '), Some(FormatAlign::Left), "22")
-        );
-        assert_eq!(
-            parse_fill_and_align("<22"),
-            (None, Some(FormatAlign::Left), "22")
-        );
-        assert_eq!(
-            parse_fill_and_align(" ^^"),
-            (Some(' '), Some(FormatAlign::Center), "^")
-        );
-        assert_eq!(
-            parse_fill_and_align("==="),
-            (Some('='), Some(FormatAlign::AfterSign), "=")
-        );
+        assert_eq!(parse_fill_and_align(" <"), (Some(' '), Some(FormatAlign::Left), ""));
+        assert_eq!(parse_fill_and_align(" <22"), (Some(' '), Some(FormatAlign::Left), "22"));
+        assert_eq!(parse_fill_and_align("<22"), (None, Some(FormatAlign::Left), "22"));
+        assert_eq!(parse_fill_and_align(" ^^"), (Some(' '), Some(FormatAlign::Center), "^"));
+        assert_eq!(parse_fill_and_align("==="), (Some('='), Some(FormatAlign::AfterSign), "="));
     }
 
     #[test]
@@ -1800,14 +1563,8 @@ mod tests {
         assert_eq!(format_bool("<", true), Ok("1".to_owned()));
 
         // And it inherits the integer rules, precision included.
-        assert_eq!(
-            format_bool(".2", true),
-            Err(FormatSpecError::PrecisionNotAllowed)
-        );
-        assert_eq!(
-            format_bool("z", true),
-            Err(FormatSpecError::NegativeZeroCoercionNotAllowed("integer"))
-        );
+        assert_eq!(format_bool(".2", true), Err(FormatSpecError::PrecisionNotAllowed));
+        assert_eq!(format_bool("z", true), Err(FormatSpecError::NegativeZeroCoercionNotAllowed("integer")));
     }
 
     #[test]
@@ -1823,10 +1580,7 @@ mod tests {
         let spec = FormatSpec::parse("=8s").unwrap();
         let value = "result".to_owned();
 
-        assert_eq!(
-            spec.format_string(&value),
-            Err(FormatSpecError::StringAlignmentFlag)
-        );
+        assert_eq!(spec.format_string(&value), Err(FormatSpecError::StringAlignmentFlag));
     }
 
     #[test]
@@ -1844,11 +1598,7 @@ mod tests {
 
         for (text, flag) in cases {
             let spec = FormatSpec::parse(text).unwrap();
-            assert_eq!(
-                spec.format_string(&value),
-                Err(FormatSpecError::StringSpecNotAllowed(flag)),
-                "{text}"
-            );
+            assert_eq!(spec.format_string(&value), Err(FormatSpecError::StringSpecNotAllowed(flag)), "{text}");
         }
     }
 
@@ -1859,14 +1609,8 @@ mod tests {
         // beats an explicit '=' alignment.
         let cases = [
             ("+z#5", FormatSpecError::StringSpecNotAllowed("Sign")),
-            (
-                "x=z#5",
-                FormatSpecError::NegativeZeroCoercionNotAllowed("string"),
-            ),
-            (
-                "x=#5",
-                FormatSpecError::StringSpecNotAllowed("Alternate form (#)"),
-            ),
+            ("x=z#5", FormatSpecError::NegativeZeroCoercionNotAllowed("string")),
+            ("x=#5", FormatSpecError::StringSpecNotAllowed("Alternate form (#)")),
         ];
 
         for (text, expected) in cases {
@@ -1877,187 +1621,72 @@ mod tests {
 
     #[test]
     fn format_complex_rejects_zero_padding_before_after_sign_alignment() {
-        for text in [
-            "08.1f", "=08.1f", "0=8.1f", "#08.1f", "0>8.1f", "0<8.1f", "0^8.1f",
-        ] {
+        for text in ["08.1f", "=08.1f", "0=8.1f", "#08.1f", "0>8.1f", "0<8.1f", "0^8.1f"] {
             let spec = FormatSpec::parse(text).unwrap();
-            assert_eq!(
-                spec.format_complex(&Complex64::new(1.0, 2.0)),
-                Err(FormatSpecError::ZeroPadding),
-                "{text}"
-            );
+            assert_eq!(spec.format_complex(&Complex64::new(1.0, 2.0)), Err(FormatSpecError::ZeroPadding), "{text}");
         }
 
         let spec = FormatSpec::parse("=8.1f").unwrap();
-        assert_eq!(
-            spec.format_complex(&Complex64::new(1.0, 2.0)),
-            Err(FormatSpecError::AlignmentFlag)
-        );
+        assert_eq!(spec.format_complex(&Complex64::new(1.0, 2.0)), Err(FormatSpecError::AlignmentFlag));
     }
 
     #[test]
     fn format_int_zero_padding_stays_after_sign() {
         let spec = FormatSpec::parse("08").unwrap();
 
-        assert_eq!(
-            spec.format_int(&BigInt::from(-42)),
-            Ok("-0000042".to_owned())
-        );
+        assert_eq!(spec.format_int(&BigInt::from(-42)), Ok("-0000042".to_owned()));
     }
 
     #[test]
     fn format_complex_locale_rejects_zero_padding_before_after_sign_alignment() {
-        let locale = LocaleInfo {
-            thousands_sep: String::new(),
-            decimal_point: ".".to_owned(),
-            grouping: vec![],
-        };
+        let locale = LocaleInfo { thousands_sep: String::new(), decimal_point: ".".to_owned(), grouping: vec![] };
         for text in ["08n", "=08n", "0=8n", "#08n", "0>8n", "0<8n", "0^8n"] {
             let spec = FormatSpec::parse(text).unwrap();
-            assert_eq!(
-                spec.format_complex_locale(&Complex64::new(1.0, 2.0), &locale),
-                Err(FormatSpecError::ZeroPadding),
-                "{text}"
-            );
+            assert_eq!(spec.format_complex_locale(&Complex64::new(1.0, 2.0), &locale), Err(FormatSpecError::ZeroPadding), "{text}");
         }
 
         let spec = FormatSpec::parse("=8n").unwrap();
-        assert_eq!(
-            spec.format_complex_locale(&Complex64::new(1.0, 2.0), &locale),
-            Err(FormatSpecError::AlignmentFlag)
-        );
+        assert_eq!(spec.format_complex_locale(&Complex64::new(1.0, 2.0), &locale), Err(FormatSpecError::AlignmentFlag));
     }
 
     #[test]
     fn format_negative_zero_coercion() {
         let int_spec = FormatSpec::parse("z8").unwrap();
-        assert_eq!(
-            int_spec.format_int(&BigInt::from(-42)),
-            Err(FormatSpecError::NegativeZeroCoercionNotAllowed("integer"))
-        );
-        assert_eq!(
-            FormatSpec::parse("zs")
-                .unwrap()
-                .format_int(&BigInt::from(0)),
-            Err(FormatSpecError::UnknownFormatCode('s', "int"))
-        );
-        assert_eq!(
-            FormatSpec::parse("z.1d")
-                .unwrap()
-                .format_int(&BigInt::from(0)),
-            Err(FormatSpecError::PrecisionNotAllowed)
-        );
-        assert_eq!(
-            FormatSpec::parse("+zc")
-                .unwrap()
-                .format_int(&BigInt::from(0)),
-            Err(FormatSpecError::NegativeZeroCoercionNotAllowed("integer"))
-        );
+        assert_eq!(int_spec.format_int(&BigInt::from(-42)), Err(FormatSpecError::NegativeZeroCoercionNotAllowed("integer")));
+        assert_eq!(FormatSpec::parse("zs").unwrap().format_int(&BigInt::from(0)), Err(FormatSpecError::UnknownFormatCode('s', "int")));
+        assert_eq!(FormatSpec::parse("z.1d").unwrap().format_int(&BigInt::from(0)), Err(FormatSpecError::PrecisionNotAllowed));
+        assert_eq!(FormatSpec::parse("+zc").unwrap().format_int(&BigInt::from(0)), Err(FormatSpecError::NegativeZeroCoercionNotAllowed("integer")));
 
         let float_spec = FormatSpec::parse("z.2f").unwrap();
         assert_eq!(float_spec.format_float(-0.0001), Ok("0.00".to_owned()));
 
         let complex_spec = FormatSpec::parse("z").unwrap();
-        assert_eq!(
-            complex_spec.format_complex(&Complex64::new(-0.0, -0.0)),
-            Ok("(0+0j)".to_owned())
-        );
+        assert_eq!(complex_spec.format_complex(&Complex64::new(-0.0, -0.0)), Ok("(0+0j)".to_owned()));
         let pure_imaginary = Complex64::new(0.0, -0.0);
-        assert_eq!(
-            FormatSpec::parse("+z")
-                .unwrap()
-                .format_complex(&pure_imaginary),
-            Ok("+0j".to_owned())
-        );
-        assert_eq!(
-            FormatSpec::parse(" z")
-                .unwrap()
-                .format_complex(&pure_imaginary),
-            Ok(" 0j".to_owned())
-        );
+        assert_eq!(FormatSpec::parse("+z").unwrap().format_complex(&pure_imaginary), Ok("+0j".to_owned()));
+        assert_eq!(FormatSpec::parse(" z").unwrap().format_complex(&pure_imaginary), Ok(" 0j".to_owned()));
 
         let string_value = "value".to_owned();
-        assert_eq!(
-            FormatSpec::parse("z").unwrap().format_string(&string_value),
-            Err(FormatSpecError::NegativeZeroCoercionNotAllowed("string"))
-        );
-        assert_eq!(
-            FormatSpec::parse("zd")
-                .unwrap()
-                .format_string(&string_value),
-            Err(FormatSpecError::UnknownFormatCode('d', "str"))
-        );
-        assert_eq!(
-            FormatSpec::parse("zs").unwrap().format_bool(false),
-            Err(FormatSpecError::UnknownFormatCode('s', "bool"))
-        );
+        assert_eq!(FormatSpec::parse("z").unwrap().format_string(&string_value), Err(FormatSpecError::NegativeZeroCoercionNotAllowed("string")));
+        assert_eq!(FormatSpec::parse("zd").unwrap().format_string(&string_value), Err(FormatSpecError::UnknownFormatCode('d', "str")));
+        assert_eq!(FormatSpec::parse("zs").unwrap().format_bool(false), Err(FormatSpecError::UnknownFormatCode('s', "bool")));
 
-        let locale = LocaleInfo {
-            thousands_sep: ",".to_owned(),
-            decimal_point: ".".to_owned(),
-            grouping: vec![3, 0],
-        };
+        let locale = LocaleInfo { thousands_sep: ",".to_owned(), decimal_point: ".".to_owned(), grouping: vec![3, 0] };
         let locale_spec = FormatSpec::parse("zn").unwrap();
-        assert_eq!(
-            locale_spec.format_float_locale(-0.0, &locale),
-            Ok("0".to_owned())
-        );
-        assert_eq!(
-            locale_spec.format_complex_locale(&Complex64::new(-0.0, -0.0), &locale),
-            Ok("0+0j".to_owned())
-        );
-        assert_eq!(
-            FormatSpec::parse("z.1n")
-                .unwrap()
-                .format_int_locale(&BigInt::from(0), &locale),
-            Err(FormatSpecError::PrecisionNotAllowed)
-        );
+        assert_eq!(locale_spec.format_float_locale(-0.0, &locale), Ok("0".to_owned()));
+        assert_eq!(locale_spec.format_complex_locale(&Complex64::new(-0.0, -0.0), &locale), Ok("0+0j".to_owned()));
+        assert_eq!(FormatSpec::parse("z.1n").unwrap().format_int_locale(&BigInt::from(0), &locale), Err(FormatSpecError::PrecisionNotAllowed));
     }
 
     #[test]
     fn format_int() {
-        assert_eq!(
-            FormatSpec::parse("d")
-                .unwrap()
-                .format_int(&BigInt::from_bytes_be(Sign::Plus, b"\x10")),
-            Ok("16".to_owned())
-        );
-        assert_eq!(
-            FormatSpec::parse("x")
-                .unwrap()
-                .format_int(&BigInt::from_bytes_be(Sign::Plus, b"\x10")),
-            Ok("10".to_owned())
-        );
-        assert_eq!(
-            FormatSpec::parse("b")
-                .unwrap()
-                .format_int(&BigInt::from_bytes_be(Sign::Plus, b"\x10")),
-            Ok("10000".to_owned())
-        );
-        assert_eq!(
-            FormatSpec::parse("o")
-                .unwrap()
-                .format_int(&BigInt::from_bytes_be(Sign::Plus, b"\x10")),
-            Ok("20".to_owned())
-        );
-        assert_eq!(
-            FormatSpec::parse("+d")
-                .unwrap()
-                .format_int(&BigInt::from_bytes_be(Sign::Plus, b"\x10")),
-            Ok("+16".to_owned())
-        );
-        assert_eq!(
-            FormatSpec::parse("^ 5d")
-                .unwrap()
-                .format_int(&BigInt::from_bytes_be(Sign::Minus, b"\x10")),
-            Ok(" -16 ".to_owned())
-        );
-        assert_eq!(
-            FormatSpec::parse("0>+#10x")
-                .unwrap()
-                .format_int(&BigInt::from_bytes_be(Sign::Plus, b"\x10")),
-            Ok("00000+0x10".to_owned())
-        );
+        assert_eq!(FormatSpec::parse("d").unwrap().format_int(&BigInt::from_bytes_be(Sign::Plus, b"\x10")), Ok("16".to_owned()));
+        assert_eq!(FormatSpec::parse("x").unwrap().format_int(&BigInt::from_bytes_be(Sign::Plus, b"\x10")), Ok("10".to_owned()));
+        assert_eq!(FormatSpec::parse("b").unwrap().format_int(&BigInt::from_bytes_be(Sign::Plus, b"\x10")), Ok("10000".to_owned()));
+        assert_eq!(FormatSpec::parse("o").unwrap().format_int(&BigInt::from_bytes_be(Sign::Plus, b"\x10")), Ok("20".to_owned()));
+        assert_eq!(FormatSpec::parse("+d").unwrap().format_int(&BigInt::from_bytes_be(Sign::Plus, b"\x10")), Ok("+16".to_owned()));
+        assert_eq!(FormatSpec::parse("^ 5d").unwrap().format_int(&BigInt::from_bytes_be(Sign::Minus, b"\x10")), Ok(" -16 ".to_owned()));
+        assert_eq!(FormatSpec::parse("0>+#10x").unwrap().format_int(&BigInt::from_bytes_be(Sign::Plus, b"\x10")), Ok("00000+0x10".to_owned()));
     }
 
     #[test]
@@ -2110,10 +1739,7 @@ mod tests {
     }
 
     fn fmt_float(spec: &str, value: f64) -> String {
-        FormatSpec::parse(spec)
-            .unwrap()
-            .format_float(value)
-            .unwrap()
+        FormatSpec::parse(spec).unwrap().format_float(value).unwrap()
     }
 
     #[test]
@@ -2186,56 +1812,23 @@ mod tests {
     #[test]
     fn format_parse_fractional_grouping_errors() {
         // Mixing the two separators is rejected wherever it appears.
-        assert_eq!(
-            FormatSpec::parse(".,_f"),
-            Err(FormatSpecError::ExclusiveFormat(',', '_'))
-        );
-        assert_eq!(
-            FormatSpec::parse("._,f"),
-            Err(FormatSpecError::ExclusiveFormat(',', '_'))
-        );
+        assert_eq!(FormatSpec::parse(".,_f"), Err(FormatSpecError::ExclusiveFormat(',', '_')));
+        assert_eq!(FormatSpec::parse("._,f"), Err(FormatSpecError::ExclusiveFormat(',', '_')));
         // A repeated separator is left in the spec and rejected as a whole.
-        assert_eq!(
-            FormatSpec::parse(".,,f"),
-            Err(FormatSpecError::InvalidFormatSpecifier)
-        );
-        assert_eq!(
-            FormatSpec::parse(".__f"),
-            Err(FormatSpecError::InvalidFormatSpecifier)
-        );
+        assert_eq!(FormatSpec::parse(".,,f"), Err(FormatSpecError::InvalidFormatSpecifier));
+        assert_eq!(FormatSpec::parse(".__f"), Err(FormatSpecError::InvalidFormatSpecifier));
         // A dot needs either digits or a separator after it.
-        assert_eq!(
-            FormatSpec::parse("."),
-            Err(FormatSpecError::PrecisionMissing)
-        );
-        assert_eq!(
-            FormatSpec::parse(".f"),
-            Err(FormatSpecError::PrecisionMissing)
-        );
+        assert_eq!(FormatSpec::parse("."), Err(FormatSpecError::PrecisionMissing));
+        assert_eq!(FormatSpec::parse(".f"), Err(FormatSpecError::PrecisionMissing));
         // 'n' draws its separators from the locale.
-        assert_eq!(
-            FormatSpec::parse(".6,n").unwrap().format_float(1234.5678),
-            Err(FormatSpecError::UnspecifiedFormat(',', 'n'))
-        );
-        assert_eq!(
-            FormatSpec::parse("._n").unwrap().format_float(1234.5678),
-            Err(FormatSpecError::UnspecifiedFormat('_', 'n'))
-        );
+        assert_eq!(FormatSpec::parse(".6,n").unwrap().format_float(1234.5678), Err(FormatSpecError::UnspecifiedFormat(',', 'n')));
+        assert_eq!(FormatSpec::parse("._n").unwrap().format_float(1234.5678), Err(FormatSpecError::UnspecifiedFormat('_', 'n')));
         // The integer separator is reported first when both are present.
-        assert_eq!(
-            FormatSpec::parse("_.6,n").unwrap().format_float(1234.5678),
-            Err(FormatSpecError::UnspecifiedFormat('_', 'n'))
-        );
+        assert_eq!(FormatSpec::parse("_.6,n").unwrap().format_float(1234.5678), Err(FormatSpecError::UnspecifiedFormat('_', 'n')));
         // The complex locale path rewrites 'n' to 'g', so it must validate first.
-        let locale = LocaleInfo {
-            thousands_sep: ",".to_owned(),
-            decimal_point: ".".to_owned(),
-            grouping: vec![3, 0],
-        };
+        let locale = LocaleInfo { thousands_sep: ",".to_owned(), decimal_point: ".".to_owned(), grouping: vec![3, 0] };
         assert_eq!(
-            FormatSpec::parse(".6,n")
-                .unwrap()
-                .format_complex_locale(&Complex64::new(1.0, 2.345678), &locale),
+            FormatSpec::parse(".6,n").unwrap().format_complex_locale(&Complex64::new(1.0, 2.345678), &locale),
             Err(FormatSpecError::UnspecifiedFormat(',', 'n'))
         );
     }
@@ -2268,44 +1861,17 @@ mod tests {
     fn format_int_hex_grouping_preserved() {
         // Underscore grouping of hex/octal groups every 4 digits, including the
         // `a`-`f` letters.
-        assert_eq!(
-            FormatSpec::parse("_x")
-                .unwrap()
-                .format_int(&BigInt::from(1000000))
-                .unwrap(),
-            "f_4240"
-        );
-        assert_eq!(
-            FormatSpec::parse("_X")
-                .unwrap()
-                .format_int(&BigInt::from(0xABCDEFu32))
-                .unwrap(),
-            "AB_CDEF"
-        );
+        assert_eq!(FormatSpec::parse("_x").unwrap().format_int(&BigInt::from(1000000)).unwrap(), "f_4240");
+        assert_eq!(FormatSpec::parse("_X").unwrap().format_int(&BigInt::from(0xABCDEFu32)).unwrap(), "AB_CDEF");
     }
 
     #[test]
     fn format_int_character_rejects_precision() {
         // 'c' rejects precision, and precision is checked before sign/alt form.
-        assert_eq!(
-            FormatSpec::parse(".2c")
-                .unwrap()
-                .format_int(&BigInt::from(65)),
-            Err(FormatSpecError::PrecisionNotAllowed)
-        );
-        assert_eq!(
-            FormatSpec::parse("+.2c")
-                .unwrap()
-                .format_int(&BigInt::from(65)),
-            Err(FormatSpecError::PrecisionNotAllowed)
-        );
+        assert_eq!(FormatSpec::parse(".2c").unwrap().format_int(&BigInt::from(65)), Err(FormatSpecError::PrecisionNotAllowed));
+        assert_eq!(FormatSpec::parse("+.2c").unwrap().format_int(&BigInt::from(65)), Err(FormatSpecError::PrecisionNotAllowed));
         // Without precision, 'c' still renders the code point.
-        assert_eq!(
-            FormatSpec::parse("c")
-                .unwrap()
-                .format_int(&BigInt::from(65)),
-            Ok("A".to_owned())
-        );
+        assert_eq!(FormatSpec::parse("c").unwrap().format_int(&BigInt::from(65)), Ok("A".to_owned()));
     }
 
     #[test]
@@ -2313,17 +1879,9 @@ mod tests {
         let expected = Ok(FormatString {
             format_parts: vec![
                 FormatPart::Literal("abcd".into()),
-                FormatPart::Field {
-                    field_name: "1".into(),
-                    conversion_spec: None,
-                    format_spec: "".into(),
-                },
+                FormatPart::Field { field_name: "1".into(), conversion_spec: None, format_spec: "".into() },
                 FormatPart::Literal(":".into()),
-                FormatPart::Field {
-                    field_name: "key".into(),
-                    conversion_spec: None,
-                    format_spec: "".into(),
-                },
+                FormatPart::Field { field_name: "key".into(), conversion_spec: None, format_spec: "".into() },
             ],
         });
 
@@ -2337,10 +1895,7 @@ mod tests {
 
     #[test]
     fn format_parse_fail() {
-        assert_eq!(
-            FormatString::from_str("{s".as_ref()),
-            Err(FormatParseError::UnmatchedBracket)
-        );
+        assert_eq!(FormatString::from_str("{s".as_ref()), Err(FormatParseError::UnmatchedBracket));
     }
 
     #[test]
@@ -2348,18 +1903,10 @@ mod tests {
         // A brace with nothing after it is a stray brace; one holding a field
         // that was never closed is not. CPython words the two differently.
         for lone in ["{", "a{"] {
-            assert_eq!(
-                FormatString::from_str(lone.as_ref()),
-                Err(FormatParseError::UnescapedStartBracketInLiteral),
-                "{lone:?}"
-            );
+            assert_eq!(FormatString::from_str(lone.as_ref()), Err(FormatParseError::UnescapedStartBracketInLiteral), "{lone:?}");
         }
         for unclosed in ["{s", "a{b", "{0"] {
-            assert_eq!(
-                FormatString::from_str(unclosed.as_ref()),
-                Err(FormatParseError::UnmatchedBracket),
-                "{unclosed:?}"
-            );
+            assert_eq!(FormatString::from_str(unclosed.as_ref()), Err(FormatParseError::UnmatchedBracket), "{unclosed:?}");
         }
     }
 
@@ -2367,28 +1914,16 @@ mod tests {
     fn square_brackets_inside_format() {
         assert_eq!(
             FormatString::from_str("{[:123]}".as_ref()),
-            Ok(FormatString {
-                format_parts: vec![FormatPart::Field {
-                    field_name: "[:123]".into(),
-                    conversion_spec: None,
-                    format_spec: "".into(),
-                }],
-            }),
+            Ok(FormatString { format_parts: vec![FormatPart::Field { field_name: "[:123]".into(), conversion_spec: None, format_spec: "".into() }] }),
         );
 
         assert_eq!(FormatString::from_str("{asdf[:123]asdf}".as_ref()), {
             Ok(FormatString {
-                format_parts: vec![FormatPart::Field {
-                    field_name: "asdf[:123]asdf".into(),
-                    conversion_spec: None,
-                    format_spec: "".into(),
-                }],
+                format_parts: vec![FormatPart::Field { field_name: "asdf[:123]asdf".into(), conversion_spec: None, format_spec: "".into() }],
             })
         });
 
-        assert_eq!(FormatString::from_str("{[1234}".as_ref()), {
-            Err(FormatParseError::MissingRightBracket)
-        });
+        assert_eq!(FormatString::from_str("{[1234}".as_ref()), { Err(FormatParseError::MissingRightBracket) });
     }
 
     #[test]
@@ -2396,11 +1931,7 @@ mod tests {
         let expected = Ok(FormatString {
             format_parts: vec![
                 FormatPart::Literal("{".into()),
-                FormatPart::Field {
-                    field_name: "key".into(),
-                    conversion_spec: None,
-                    format_spec: "".into(),
-                },
+                FormatPart::Field { field_name: "key".into(), conversion_spec: None, format_spec: "".into() },
                 FormatPart::Literal("}ddfe".into()),
             ],
         });
@@ -2410,77 +1941,31 @@ mod tests {
 
     #[test]
     fn format_invalid_specification() {
-        assert_eq!(
-            FormatSpec::parse("%3"),
-            Err(FormatSpecError::InvalidFormatSpecifier)
-        );
-        assert_eq!(
-            FormatSpec::parse(".2fa"),
-            Err(FormatSpecError::InvalidFormatSpecifier)
-        );
-        assert_eq!(
-            FormatSpec::parse("ds"),
-            Err(FormatSpecError::InvalidFormatSpecifier)
-        );
-        assert_eq!(
-            FormatSpec::parse("x+"),
-            Err(FormatSpecError::InvalidFormatSpecifier)
-        );
-        assert_eq!(
-            FormatSpec::parse("b4"),
-            Err(FormatSpecError::InvalidFormatSpecifier)
-        );
-        assert_eq!(
-            FormatSpec::parse("o!"),
-            Err(FormatSpecError::InvalidFormatSpecifier)
-        );
-        assert_eq!(
-            FormatSpec::parse("d "),
-            Err(FormatSpecError::InvalidFormatSpecifier)
-        );
+        assert_eq!(FormatSpec::parse("%3"), Err(FormatSpecError::InvalidFormatSpecifier));
+        assert_eq!(FormatSpec::parse(".2fa"), Err(FormatSpecError::InvalidFormatSpecifier));
+        assert_eq!(FormatSpec::parse("ds"), Err(FormatSpecError::InvalidFormatSpecifier));
+        assert_eq!(FormatSpec::parse("x+"), Err(FormatSpecError::InvalidFormatSpecifier));
+        assert_eq!(FormatSpec::parse("b4"), Err(FormatSpecError::InvalidFormatSpecifier));
+        assert_eq!(FormatSpec::parse("o!"), Err(FormatSpecError::InvalidFormatSpecifier));
+        assert_eq!(FormatSpec::parse("d "), Err(FormatSpecError::InvalidFormatSpecifier));
     }
 
     #[test]
     fn parse_field_name() {
         let parse = |s: &str| FieldName::parse(s.as_ref());
-        assert_eq!(
-            parse(""),
-            Ok(FieldName {
-                field_type: FieldType::Auto,
-                parts: Vec::new(),
-            })
-        );
-        assert_eq!(
-            parse("0"),
-            Ok(FieldName {
-                field_type: FieldType::Index(0),
-                parts: Vec::new(),
-            })
-        );
-        assert_eq!(
-            parse("key"),
-            Ok(FieldName {
-                field_type: FieldType::Keyword("key".into()),
-                parts: Vec::new(),
-            })
-        );
+        assert_eq!(parse(""), Ok(FieldName { field_type: FieldType::Auto, parts: Vec::new() }));
+        assert_eq!(parse("0"), Ok(FieldName { field_type: FieldType::Index(0), parts: Vec::new() }));
+        assert_eq!(parse("key"), Ok(FieldName { field_type: FieldType::Keyword("key".into()), parts: Vec::new() }));
         assert_eq!(
             parse("key.attr[0][string]"),
             Ok(FieldName {
                 field_type: FieldType::Keyword("key".into()),
-                parts: vec![
-                    FieldNamePart::Attribute("attr".into()),
-                    FieldNamePart::Index(0),
-                    FieldNamePart::StringIndex("string".into())
-                ],
+                parts: vec![FieldNamePart::Attribute("attr".into()), FieldNamePart::Index(0), FieldNamePart::StringIndex("string".into())],
             })
         );
         assert_eq!(parse("key.."), Err(FormatParseError::EmptyAttribute));
         assert_eq!(parse("key[]"), Err(FormatParseError::EmptyAttribute));
         assert_eq!(parse("key["), Err(FormatParseError::MissingRightBracket));
-        assert_eq!(
-            parse("key[0]after"),
-            Err(FormatParseError::InvalidCharacterAfterRightBracket)
-        );
+        assert_eq!(parse("key[0]after"), Err(FormatParseError::InvalidCharacterAfterRightBracket));
     }
 }

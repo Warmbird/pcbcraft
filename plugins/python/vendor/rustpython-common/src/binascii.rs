@@ -195,30 +195,22 @@ pub fn crc32(bytes: &[u8], init: u32) -> u32 {
 #[must_use]
 pub fn crc_hqx(bytes: &[u8], init: u32) -> u32 {
     const CRCTAB_HQX: [u16; 256] = [
-        0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50a5, 0x60c6, 0x70e7, 0x8108, 0x9129, 0xa14a,
-        0xb16b, 0xc18c, 0xd1ad, 0xe1ce, 0xf1ef, 0x1231, 0x0210, 0x3273, 0x2252, 0x52b5, 0x4294,
-        0x72f7, 0x62d6, 0x9339, 0x8318, 0xb37b, 0xa35a, 0xd3bd, 0xc39c, 0xf3ff, 0xe3de, 0x2462,
-        0x3443, 0x0420, 0x1401, 0x64e6, 0x74c7, 0x44a4, 0x5485, 0xa56a, 0xb54b, 0x8528, 0x9509,
-        0xe5ee, 0xf5cf, 0xc5ac, 0xd58d, 0x3653, 0x2672, 0x1611, 0x0630, 0x76d7, 0x66f6, 0x5695,
-        0x46b4, 0xb75b, 0xa77a, 0x9719, 0x8738, 0xf7df, 0xe7fe, 0xd79d, 0xc7bc, 0x48c4, 0x58e5,
-        0x6886, 0x78a7, 0x0840, 0x1861, 0x2802, 0x3823, 0xc9cc, 0xd9ed, 0xe98e, 0xf9af, 0x8948,
-        0x9969, 0xa90a, 0xb92b, 0x5af5, 0x4ad4, 0x7ab7, 0x6a96, 0x1a71, 0x0a50, 0x3a33, 0x2a12,
-        0xdbfd, 0xcbdc, 0xfbbf, 0xeb9e, 0x9b79, 0x8b58, 0xbb3b, 0xab1a, 0x6ca6, 0x7c87, 0x4ce4,
-        0x5cc5, 0x2c22, 0x3c03, 0x0c60, 0x1c41, 0xedae, 0xfd8f, 0xcdec, 0xddcd, 0xad2a, 0xbd0b,
-        0x8d68, 0x9d49, 0x7e97, 0x6eb6, 0x5ed5, 0x4ef4, 0x3e13, 0x2e32, 0x1e51, 0x0e70, 0xff9f,
-        0xefbe, 0xdfdd, 0xcffc, 0xbf1b, 0xaf3a, 0x9f59, 0x8f78, 0x9188, 0x81a9, 0xb1ca, 0xa1eb,
-        0xd10c, 0xc12d, 0xf14e, 0xe16f, 0x1080, 0x00a1, 0x30c2, 0x20e3, 0x5004, 0x4025, 0x7046,
-        0x6067, 0x83b9, 0x9398, 0xa3fb, 0xb3da, 0xc33d, 0xd31c, 0xe37f, 0xf35e, 0x02b1, 0x1290,
-        0x22f3, 0x32d2, 0x4235, 0x5214, 0x6277, 0x7256, 0xb5ea, 0xa5cb, 0x95a8, 0x8589, 0xf56e,
-        0xe54f, 0xd52c, 0xc50d, 0x34e2, 0x24c3, 0x14a0, 0x0481, 0x7466, 0x6447, 0x5424, 0x4405,
-        0xa7db, 0xb7fa, 0x8799, 0x97b8, 0xe75f, 0xf77e, 0xc71d, 0xd73c, 0x26d3, 0x36f2, 0x0691,
-        0x16b0, 0x6657, 0x7676, 0x4615, 0x5634, 0xd94c, 0xc96d, 0xf90e, 0xe92f, 0x99c8, 0x89e9,
-        0xb98a, 0xa9ab, 0x5844, 0x4865, 0x7806, 0x6827, 0x18c0, 0x08e1, 0x3882, 0x28a3, 0xcb7d,
-        0xdb5c, 0xeb3f, 0xfb1e, 0x8bf9, 0x9bd8, 0xabbb, 0xbb9a, 0x4a75, 0x5a54, 0x6a37, 0x7a16,
-        0x0af1, 0x1ad0, 0x2ab3, 0x3a92, 0xfd2e, 0xed0f, 0xdd6c, 0xcd4d, 0xbdaa, 0xad8b, 0x9de8,
-        0x8dc9, 0x7c26, 0x6c07, 0x5c64, 0x4c45, 0x3ca2, 0x2c83, 0x1ce0, 0x0cc1, 0xef1f, 0xff3e,
-        0xcf5d, 0xdf7c, 0xaf9b, 0xbfba, 0x8fd9, 0x9ff8, 0x6e17, 0x7e36, 0x4e55, 0x5e74, 0x2e93,
-        0x3eb2, 0x0ed1, 0x1ef0,
+        0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50a5, 0x60c6, 0x70e7, 0x8108, 0x9129, 0xa14a, 0xb16b, 0xc18c, 0xd1ad, 0xe1ce, 0xf1ef, 0x1231,
+        0x0210, 0x3273, 0x2252, 0x52b5, 0x4294, 0x72f7, 0x62d6, 0x9339, 0x8318, 0xb37b, 0xa35a, 0xd3bd, 0xc39c, 0xf3ff, 0xe3de, 0x2462, 0x3443,
+        0x0420, 0x1401, 0x64e6, 0x74c7, 0x44a4, 0x5485, 0xa56a, 0xb54b, 0x8528, 0x9509, 0xe5ee, 0xf5cf, 0xc5ac, 0xd58d, 0x3653, 0x2672, 0x1611,
+        0x0630, 0x76d7, 0x66f6, 0x5695, 0x46b4, 0xb75b, 0xa77a, 0x9719, 0x8738, 0xf7df, 0xe7fe, 0xd79d, 0xc7bc, 0x48c4, 0x58e5, 0x6886, 0x78a7,
+        0x0840, 0x1861, 0x2802, 0x3823, 0xc9cc, 0xd9ed, 0xe98e, 0xf9af, 0x8948, 0x9969, 0xa90a, 0xb92b, 0x5af5, 0x4ad4, 0x7ab7, 0x6a96, 0x1a71,
+        0x0a50, 0x3a33, 0x2a12, 0xdbfd, 0xcbdc, 0xfbbf, 0xeb9e, 0x9b79, 0x8b58, 0xbb3b, 0xab1a, 0x6ca6, 0x7c87, 0x4ce4, 0x5cc5, 0x2c22, 0x3c03,
+        0x0c60, 0x1c41, 0xedae, 0xfd8f, 0xcdec, 0xddcd, 0xad2a, 0xbd0b, 0x8d68, 0x9d49, 0x7e97, 0x6eb6, 0x5ed5, 0x4ef4, 0x3e13, 0x2e32, 0x1e51,
+        0x0e70, 0xff9f, 0xefbe, 0xdfdd, 0xcffc, 0xbf1b, 0xaf3a, 0x9f59, 0x8f78, 0x9188, 0x81a9, 0xb1ca, 0xa1eb, 0xd10c, 0xc12d, 0xf14e, 0xe16f,
+        0x1080, 0x00a1, 0x30c2, 0x20e3, 0x5004, 0x4025, 0x7046, 0x6067, 0x83b9, 0x9398, 0xa3fb, 0xb3da, 0xc33d, 0xd31c, 0xe37f, 0xf35e, 0x02b1,
+        0x1290, 0x22f3, 0x32d2, 0x4235, 0x5214, 0x6277, 0x7256, 0xb5ea, 0xa5cb, 0x95a8, 0x8589, 0xf56e, 0xe54f, 0xd52c, 0xc50d, 0x34e2, 0x24c3,
+        0x14a0, 0x0481, 0x7466, 0x6447, 0x5424, 0x4405, 0xa7db, 0xb7fa, 0x8799, 0x97b8, 0xe75f, 0xf77e, 0xc71d, 0xd73c, 0x26d3, 0x36f2, 0x0691,
+        0x16b0, 0x6657, 0x7676, 0x4615, 0x5634, 0xd94c, 0xc96d, 0xf90e, 0xe92f, 0x99c8, 0x89e9, 0xb98a, 0xa9ab, 0x5844, 0x4865, 0x7806, 0x6827,
+        0x18c0, 0x08e1, 0x3882, 0x28a3, 0xcb7d, 0xdb5c, 0xeb3f, 0xfb1e, 0x8bf9, 0x9bd8, 0xabbb, 0xbb9a, 0x4a75, 0x5a54, 0x6a37, 0x7a16, 0x0af1,
+        0x1ad0, 0x2ab3, 0x3a92, 0xfd2e, 0xed0f, 0xdd6c, 0xcd4d, 0xbdaa, 0xad8b, 0x9de8, 0x8dc9, 0x7c26, 0x6c07, 0x5c64, 0x4c45, 0x3ca2, 0x2c83,
+        0x1ce0, 0x0cc1, 0xef1f, 0xff3e, 0xcf5d, 0xdf7c, 0xaf9b, 0xbfba, 0x8fd9, 0x9ff8, 0x6e17, 0x7e36, 0x4e55, 0x5e74, 0x2e93, 0x3eb2, 0x0ed1,
+        0x1ef0,
     ];
 
     let mut crc = init & 0xffff;
@@ -339,9 +331,7 @@ pub fn a2b_base64(b: &[u8], strict_mode: bool) -> Result<Vec<u8>, Error> {
     if quad_pos == 1 {
         // Exactly one extra valid, non-padding character: no possible
         // input encodes to this length.
-        return Err(Error::Base64(Base64DecodeError::InvalidLastSymbol {
-            index: decoded.len() / 3 * 4 + 1,
-        }));
+        return Err(Error::Base64(Base64DecodeError::InvalidLastSymbol { index: decoded.len() / 3 * 4 + 1 }));
     }
 
     if quad_pos != 0 && quad_pos + pads < 4 {
@@ -355,9 +345,7 @@ pub fn a2b_base64(b: &[u8], strict_mode: bool) -> Result<Vec<u8>, Error> {
 #[must_use]
 pub fn b2a_base64(data: &[u8], newline: bool) -> Vec<u8> {
     // https://stackoverflow.com/questions/63916821
-    let mut encoded = base64::engine::general_purpose::STANDARD
-        .encode(data)
-        .into_bytes();
+    let mut encoded = base64::engine::general_purpose::STANDARD.encode(data).into_bytes();
     if newline {
         encoded.push(b'\n');
     }
@@ -416,9 +404,7 @@ pub fn a2b_qp(buffer: &[u8], header: bool) -> Vec<u8> {
                     || (buffer[idx + 1] >= b'0' && buffer[idx + 1] <= b'9'))
             {
                 // hex val
-                if let (Some(ch1), Some(ch2)) =
-                    (unhex_nibble(buffer[idx]), unhex_nibble(buffer[idx + 1]))
-                {
+                if let (Some(ch1), Some(ch2)) = (unhex_nibble(buffer[idx]), unhex_nibble(buffer[idx + 1])) {
                     out_data.push((ch1 << 4) | ch2);
                 }
                 idx += 2;
@@ -468,10 +454,7 @@ pub fn b2a_qp(buf: &[u8], quotetabs: bool, istext: bool, header: bool) -> Vec<u8
             || (header && buf[in_idx] == b'_')
             || (buf[in_idx] == b'.'
                 && line_len == 0
-                && (in_idx + 1 == buflen
-                    || buf[in_idx + 1] == b'\n'
-                    || buf[in_idx + 1] == b'\r'
-                    || buf[in_idx + 1] == 0))
+                && (in_idx + 1 == buflen || buf[in_idx + 1] == b'\n' || buf[in_idx + 1] == b'\r' || buf[in_idx + 1] == 0))
             || (!istext && ((buf[in_idx] == b'\r') || (buf[in_idx] == b'\n')))
             || ((buf[in_idx] == b'\t' || buf[in_idx] == b' ') && (in_idx + 1 == buflen))
             || ((buf[in_idx] < 33)
@@ -486,10 +469,7 @@ pub fn b2a_qp(buf: &[u8], quotetabs: bool, istext: bool, header: bool) -> Vec<u8
             line_len += 3;
             delta += 3;
             in_idx += 1;
-        } else if istext
-            && ((buf[in_idx] == b'\n')
-                || ((in_idx + 1 < buflen) && (buf[in_idx] == b'\r') && (buf[in_idx + 1] == b'\n')))
-        {
+        } else if istext && ((buf[in_idx] == b'\n') || ((in_idx + 1 < buflen) && (buf[in_idx] == b'\r') && (buf[in_idx + 1] == b'\n'))) {
             line_len = 0;
             // Protect against whitespace on end of line
             if (in_idx != 0) && ((buf[in_idx - 1] == b' ') || (buf[in_idx - 1] == b'\t')) {
@@ -498,8 +478,7 @@ pub fn b2a_qp(buf: &[u8], quotetabs: bool, istext: bool, header: bool) -> Vec<u8
             delta += if crlf { 2 } else { 1 };
             in_idx += if buf[in_idx] == b'\r' { 2 } else { 1 };
         } else {
-            if (in_idx + 1 != buflen) && (buf[in_idx + 1] != b'\n') && (line_len + 1) >= MAXLINESIZE
-            {
+            if (in_idx + 1 != buflen) && (buf[in_idx + 1] != b'\n') && (line_len + 1) >= MAXLINESIZE {
                 line_len = 0;
                 delta += if crlf { 3 } else { 2 };
             }
@@ -521,10 +500,7 @@ pub fn b2a_qp(buf: &[u8], quotetabs: bool, istext: bool, header: bool) -> Vec<u8
             || (header && buf[in_idx] == b'_')
             || ((buf[in_idx] == b'.')
                 && (line_len == 0)
-                && (in_idx + 1 == buflen
-                    || buf[in_idx + 1] == b'\n'
-                    || buf[in_idx + 1] == b'\r'
-                    || buf[in_idx + 1] == 0))
+                && (in_idx + 1 == buflen || buf[in_idx + 1] == b'\n' || buf[in_idx + 1] == b'\r' || buf[in_idx + 1] == 0))
             || (!istext && ((buf[in_idx] == b'\r') || (buf[in_idx] == b'\n')))
             || ((buf[in_idx] == b'\t' || buf[in_idx] == b' ') && (in_idx + 1 == buflen))
             || ((buf[in_idx] < 33)
@@ -561,14 +537,9 @@ pub fn b2a_qp(buf: &[u8], quotetabs: bool, istext: bool, header: bool) -> Vec<u8
             out_idx += 2;
             in_idx += 1;
             line_len += 3;
-        } else if istext
-            && ((buf[in_idx] == b'\n')
-                || ((in_idx + 1 < buflen) && (buf[in_idx] == b'\r') && (buf[in_idx + 1] == b'\n')))
-        {
+        } else if istext && ((buf[in_idx] == b'\n') || ((in_idx + 1 < buflen) && (buf[in_idx] == b'\r') && (buf[in_idx + 1] == b'\n'))) {
             line_len = 0;
-            if (out_idx != 0)
-                && ((out_data[out_idx - 1] == b' ') || (out_data[out_idx - 1] == b'\t'))
-            {
+            if (out_idx != 0) && ((out_data[out_idx - 1] == b' ') || (out_data[out_idx - 1] == b'\t')) {
                 ch = hex_nibble(out_data[out_idx - 1] >> 4);
                 if (b'a'..=b'f').contains(&ch) {
                     ch -= b' ';
@@ -632,10 +603,7 @@ pub fn a2b_uu(b: &[u8]) -> Result<Vec<u8>, Error> {
 
     for chunk in b.get(1..).unwrap_or_default().chunks(4) {
         let (char_a, char_b, char_c, char_d) = {
-            let mut chunk = chunk
-                .iter()
-                .map(|&x| uu_a2b_read(x))
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut chunk = chunk.iter().map(|&x| uu_a2b_read(x)).collect::<Result<Vec<_>, _>>()?;
             while chunk.len() < 4 {
                 chunk.push(0);
             }
@@ -672,11 +640,7 @@ pub fn a2b_uu(b: &[u8]) -> Result<Vec<u8>, Error> {
 pub fn b2a_uu(b: &[u8], backtick: bool) -> Result<Vec<u8>, Error> {
     #[inline]
     const fn uu_b2a(num: u8, backtick: bool) -> u8 {
-        if backtick && num == 0 {
-            0x60
-        } else {
-            b' ' + num
-        }
+        if backtick && num == 0 { 0x60 } else { b' ' + num }
     }
 
     let length = b.len();

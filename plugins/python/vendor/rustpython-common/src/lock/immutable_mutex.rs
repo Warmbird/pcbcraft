@@ -24,11 +24,7 @@ impl<'a, R: RawMutex, T: ?Sized> MapImmutable<'a, R, T> for MutexGuard<'a, R, T>
         let raw = unsafe { MutexGuard::mutex(&s).raw() };
         let data = f(&s) as *const U;
         core::mem::forget(s);
-        ImmutableMappedMutexGuard {
-            raw,
-            data,
-            _marker: PhantomData,
-        }
+        ImmutableMappedMutexGuard { raw, data, _marker: PhantomData }
     }
 }
 
@@ -40,11 +36,7 @@ impl<'a, R: RawMutex, T: ?Sized> ImmutableMappedMutexGuard<'a, R, T> {
         let raw = s.raw;
         let data = f(&s) as *const U;
         core::mem::forget(s);
-        ImmutableMappedMutexGuard {
-            raw,
-            data,
-            _marker: PhantomData,
-        }
+        ImmutableMappedMutexGuard { raw, data, _marker: PhantomData }
     }
 }
 

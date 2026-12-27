@@ -77,11 +77,7 @@ impl HashSecret {
 
     #[must_use]
     pub fn hash_bytes(&self, value: &[u8]) -> PyHash {
-        if value.is_empty() {
-            0
-        } else {
-            self.hash_value(value)
-        }
+        if value.is_empty() { 0 } else { self.hash_value(value) }
     }
 
     #[must_use]
@@ -103,11 +99,7 @@ pub const fn hash_pointer(value: usize) -> PyHash {
 pub const fn hash_float(value: f64) -> Option<PyHash> {
     // cpython _Py_HashDouble
     if !value.is_finite() {
-        return if value.is_infinite() {
-            Some(if value > 0.0 { INF } else { -INF })
-        } else {
-            None
-        };
+        return if value.is_infinite() { Some(if value > 0.0 { INF } else { -INF }) } else { None };
     }
 
     let frexp = super::float_ops::decompose_float(value);
@@ -133,11 +125,7 @@ pub const fn hash_float(value: f64) -> Option<PyHash> {
 
     // adjust for the exponent;  first reduce it modulo BITS
     const BITS32: i32 = BITS as i32;
-    e = if e >= 0 {
-        e % BITS32
-    } else {
-        BITS32 - 1 - ((-1 - e) % BITS32)
-    };
+    e = if e >= 0 { e % BITS32 } else { BITS32 - 1 - ((-1 - e) % BITS32) };
     x = ((x << e) & MODULUS) | (x >> (BITS32 - e));
 
     Some(fix_sentinel(x as PyHash * value.signum() as PyHash))
@@ -211,9 +199,7 @@ pub fn keyed_hash(key: u64, buf: &[u8]) -> u64 {
 ///
 /// The caller supplies each element's hash lazily; a hash computation may fail,
 /// in which case the error short-circuits the fold.
-pub fn hash_tuple<E>(
-    element_hashes: impl IntoIterator<Item = Result<PyHash, E>>,
-) -> Result<PyHash, E> {
+pub fn hash_tuple<E>(element_hashes: impl IntoIterator<Item = Result<PyHash, E>>) -> Result<PyHash, E> {
     const PRIME1: PyUHash = cfg_select! {
         target_pointer_width = "64" => 11400714785074694791,
         target_pointer_width = "32" => 2654435761,
@@ -273,9 +259,7 @@ impl FrozenSetHash {
     #[must_use]
     pub fn new(len: usize) -> Self {
         // Factor in the number of active entries
-        Self {
-            hash: (len as u64 + 1).wrapping_mul(1927868237),
-        }
+        Self { hash: (len as u64 + 1).wrapping_mul(1927868237) }
     }
 
     pub fn add(&mut self, element_hash: PyHash) {
@@ -320,10 +304,7 @@ mod tests {
         let a = HashSecret::from_keys(K0, K1);
         let b = HashSecret::from_keys(K0, K1);
         assert_eq!(a.hash_str("hello"), b.hash_str("hello"));
-        assert_eq!(
-            a.hash_bytes(b"a fixed message"),
-            b.hash_bytes(b"a fixed message")
-        );
+        assert_eq!(a.hash_bytes(b"a fixed message"), b.hash_bytes(b"a fixed message"));
 
         // Explicit keys drive the SipHasher-2-4 directly. `keyed_hash` pins
         // k1 = 0, so a secret built with the same k0 and k1 = 0 must reproduce

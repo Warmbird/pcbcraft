@@ -5,10 +5,7 @@
 //! Python object conversion and exception construction remain in
 //! `rustpython-stdlib`.
 
-use xz::stream::{
-    Action, Check, Error as XzError, Filters, LzmaOptions, MatchFinder, Mode, Status, Stream,
-    TELL_ANY_CHECK, TELL_NO_CHECK,
-};
+use xz::stream::{Action, Check, Error as XzError, Filters, LzmaOptions, MatchFinder, Mode, Status, Stream, TELL_ANY_CHECK, TELL_NO_CHECK};
 
 use super::{CHUNKSIZE, Chunker};
 
@@ -128,8 +125,7 @@ fn u32_to_mf(value: u32) -> Option<MatchFinder> {
 
 fn lzma_options(spec: &FilterSpec) -> Result<LzmaOptions, Error> {
     let preset = spec.preset.unwrap_or(PRESET_DEFAULT);
-    let mut options = LzmaOptions::new_preset(preset)
-        .map_err(|_| Error::Lzma(format!("Invalid compression preset: {preset}")))?;
+    let mut options = LzmaOptions::new_preset(preset).map_err(|_| Error::Lzma(format!("Invalid compression preset: {preset}")))?;
     if let Some(value) = spec.dict_size {
         options.dict_size(value);
     }
@@ -143,16 +139,14 @@ fn lzma_options(spec: &FilterSpec) -> Result<LzmaOptions, Error> {
         options.position_bits(value);
     }
     if let Some(value) = spec.mode {
-        let mode = u32_to_mode(value)
-            .ok_or_else(|| Error::Value("Invalid filter specifier for LZMA filter".to_owned()))?;
+        let mode = u32_to_mode(value).ok_or_else(|| Error::Value("Invalid filter specifier for LZMA filter".to_owned()))?;
         options.mode(mode);
     }
     if let Some(value) = spec.nice_len {
         options.nice_len(value);
     }
     if let Some(value) = spec.mf {
-        let mf = u32_to_mf(value)
-            .ok_or_else(|| Error::Value("Invalid filter specifier for LZMA filter".to_owned()))?;
+        let mf = u32_to_mf(value).ok_or_else(|| Error::Value("Invalid filter specifier for LZMA filter".to_owned()))?;
         options.match_finder(mf);
     }
     if let Some(value) = spec.depth {
@@ -189,9 +183,7 @@ fn add_bcj_filter(filters: &mut Filters, id: u64, start_offset: u32) -> Result<(
 
 fn build_filters(specs: &[FilterSpec]) -> Result<Filters, Error> {
     if specs.len() > LZMA_FILTERS_MAX {
-        return Err(Error::Lzma(format!(
-            "Too many filters - liblzma supports a maximum of {LZMA_FILTERS_MAX}"
-        )));
+        return Err(Error::Lzma(format!("Too many filters - liblzma supports a maximum of {LZMA_FILTERS_MAX}")));
     }
     let mut filters = Filters::new();
     for spec in specs {
@@ -205,14 +197,11 @@ fn build_filters(specs: &[FilterSpec]) -> Result<Filters, Error> {
             FILTER_DELTA => {
                 let dist = spec.dist.unwrap_or(1);
                 if !(1..=256).contains(&dist) {
-                    return Err(Error::Value(
-                        "Invalid filter specifier for delta filter".to_owned(),
-                    ));
+                    return Err(Error::Value("Invalid filter specifier for delta filter".to_owned()));
                 }
                 filters.delta_properties(&[(dist - 1) as u8])?;
             }
-            FILTER_X86 | FILTER_POWERPC | FILTER_IA64 | FILTER_ARM | FILTER_ARMTHUMB
-            | FILTER_SPARC => {
+            FILTER_X86 | FILTER_POWERPC | FILTER_IA64 | FILTER_ARM | FILTER_ARMTHUMB | FILTER_SPARC => {
                 add_bcj_filter(&mut filters, spec.id, spec.start_offset.unwrap_or(0))?;
             }
             id => return Err(Error::Value(format!("Invalid filter ID: {id}"))),
@@ -238,9 +227,7 @@ fn lzma2_prop_from_dict_size(dict_size: u32) -> u8 {
     if dict_size == u32::MAX {
         return 40;
     }
-    (0u8..40)
-        .find(|&property| lzma2_dict_size_from_prop(property) >= dict_size)
-        .unwrap_or(40)
+    (0u8..40).find(|&property| lzma2_dict_size_from_prop(property) >= dict_size).unwrap_or(40)
 }
 
 pub fn encode_filter_properties(spec: &FilterSpec) -> Result<Vec<u8>, Error> {
@@ -267,29 +254,20 @@ pub fn encode_filter_properties(spec: &FilterSpec) -> Result<Vec<u8>, Error> {
         FILTER_DELTA => {
             let dist = spec.dist.unwrap_or(1);
             if !(1..=256).contains(&dist) {
-                return Err(Error::Value(
-                    "Invalid filter specifier for delta filter".to_owned(),
-                ));
+                return Err(Error::Value("Invalid filter specifier for delta filter".to_owned()));
             }
             Ok(vec![(dist - 1) as u8])
         }
         FILTER_X86 | FILTER_POWERPC | FILTER_IA64 | FILTER_ARM | FILTER_ARMTHUMB | FILTER_SPARC => {
             let start_offset = spec.start_offset.unwrap_or(0);
-            Ok(if start_offset == 0 {
-                vec![]
-            } else {
-                start_offset.to_le_bytes().to_vec()
-            })
+            Ok(if start_offset == 0 { vec![] } else { start_offset.to_le_bytes().to_vec() })
         }
         id => Err(Error::Value(format!("Invalid filter ID: {id}"))),
     }
 }
 
 pub fn decode_filter_properties(id: u64, properties: &[u8]) -> Result<FilterSpec, Error> {
-    let mut spec = FilterSpec {
-        id,
-        ..FilterSpec::default()
-    };
+    let mut spec = FilterSpec { id, ..FilterSpec::default() };
     match id {
         FILTER_LZMA1 => {
             let [property, a, b, c, d, ..] = properties else {
@@ -314,13 +292,11 @@ pub fn decode_filter_properties(id: u64, properties: &[u8]) -> Result<FilterSpec
             };
             spec.dist = Some(u32::from(*property) + 1);
         }
-        FILTER_X86 | FILTER_POWERPC | FILTER_IA64 | FILTER_ARM | FILTER_ARMTHUMB | FILTER_SPARC => {
-            match properties {
-                [] => {}
-                [a, b, c, d] => spec.start_offset = Some(u32::from_le_bytes([*a, *b, *c, *d])),
-                _ => return Err(Error::Lzma("Invalid or unsupported options".to_owned())),
-            }
-        }
+        FILTER_X86 | FILTER_POWERPC | FILTER_IA64 | FILTER_ARM | FILTER_ARMTHUMB | FILTER_SPARC => match properties {
+            [] => {}
+            [a, b, c, d] => spec.start_offset = Some(u32::from_le_bytes([*a, *b, *c, *d])),
+            _ => return Err(Error::Lzma("Invalid or unsupported options".to_owned())),
+        },
         _ => return Err(Error::Value(format!("Invalid filter ID: {id}"))),
     }
     Ok(spec)
@@ -341,13 +317,7 @@ struct LzmaStream {
 
 impl LzmaStream {
     fn new(stream: Stream, check: i32, track_header: bool) -> Self {
-        Self {
-            stream,
-            check,
-            header_buf: [0; 8],
-            header_collected: 0,
-            track_header,
-        }
+        Self { stream, check, header_buf: [0; 8], header_collected: 0, track_header }
     }
 
     fn process(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<Status, XzError> {
@@ -373,11 +343,7 @@ impl LzmaStream {
     }
 }
 
-fn decompress_chunks(
-    chunks: &mut Chunker<'_>,
-    stream: &mut LzmaStream,
-    max_length: Option<usize>,
-) -> Result<(Vec<u8>, bool), XzError> {
+fn decompress_chunks(chunks: &mut Chunker<'_>, stream: &mut LzmaStream, max_length: Option<usize>) -> Result<(Vec<u8>, bool), XzError> {
     // No input to feed the decoder: not a stream end, so `eof` stays false and
     // the caller can still supply compressed data later.
     if chunks.is_empty() {
@@ -419,39 +385,21 @@ pub struct Decompressor {
 }
 
 impl Decompressor {
-    pub fn new(
-        format: i32,
-        memlimit: Option<u64>,
-        filters: Option<Vec<FilterSpec>>,
-    ) -> Result<Self, Error> {
+    pub fn new(format: i32, memlimit: Option<u64>, filters: Option<Vec<FilterSpec>>) -> Result<Self, Error> {
         if format == FORMAT_RAW && memlimit.is_some() {
-            return Err(Error::Value(
-                "Cannot specify memory limit with FORMAT_RAW".to_owned(),
-            ));
+            return Err(Error::Value("Cannot specify memory limit with FORMAT_RAW".to_owned()));
         }
         if format == FORMAT_RAW && filters.is_none() {
-            return Err(Error::Value(
-                "Must specify filters for FORMAT_RAW".to_owned(),
-            ));
+            return Err(Error::Value("Must specify filters for FORMAT_RAW".to_owned()));
         }
         if format != FORMAT_RAW && filters.is_some() {
-            return Err(Error::Value(
-                "Cannot specify filters except with FORMAT_RAW".to_owned(),
-            ));
+            return Err(Error::Value("Cannot specify filters except with FORMAT_RAW".to_owned()));
         }
         let memlimit = memlimit.unwrap_or(u64::MAX);
         let flags = TELL_ANY_CHECK | TELL_NO_CHECK;
         let stream = match format {
-            FORMAT_AUTO => LzmaStream::new(
-                Stream::new_auto_decoder(memlimit, flags)?,
-                CHECK_UNKNOWN,
-                true,
-            ),
-            FORMAT_XZ => LzmaStream::new(
-                Stream::new_stream_decoder(memlimit, flags)?,
-                CHECK_UNKNOWN,
-                true,
-            ),
+            FORMAT_AUTO => LzmaStream::new(Stream::new_auto_decoder(memlimit, flags)?, CHECK_UNKNOWN, true),
+            FORMAT_XZ => LzmaStream::new(Stream::new_stream_decoder(memlimit, flags)?, CHECK_UNKNOWN, true),
             FORMAT_ALONE => LzmaStream::new(Stream::new_lzma_decoder(memlimit)?, CHECK_NONE, false),
             FORMAT_RAW => {
                 let filters = build_filters(filters.as_deref().expect("validated raw filters"))?;
@@ -459,13 +407,7 @@ impl Decompressor {
             }
             _ => return Err(Error::Value(format!("Invalid container format: {format}"))),
         };
-        Ok(Self {
-            stream,
-            unused_data: Vec::new(),
-            input_buffer: Vec::new(),
-            eof: false,
-            needs_input: true,
-        })
+        Ok(Self { stream, unused_data: Vec::new(), input_buffer: Vec::new(), eof: false, needs_input: true })
     }
 
     pub fn decompress(&mut self, data: &[u8], max_length: Option<usize>) -> Result<Vec<u8>, Error> {
@@ -527,21 +469,13 @@ pub struct Compressor {
 }
 
 impl Compressor {
-    pub fn new(
-        format: i32,
-        check: i32,
-        preset: u32,
-        filters: Option<Vec<FilterSpec>>,
-    ) -> Result<Self, Error> {
+    pub fn new(format: i32, check: i32, preset: u32, filters: Option<Vec<FilterSpec>>) -> Result<Self, Error> {
         if format != FORMAT_XZ && check != -1 && check != CHECK_NONE {
-            return Err(Error::Lzma(
-                "Integrity checks are only supported by FORMAT_XZ".to_owned(),
-            ));
+            return Err(Error::Lzma("Integrity checks are only supported by FORMAT_XZ".to_owned()));
         }
         let stream = match format {
             FORMAT_XZ => {
-                let check = int_to_check(check)
-                    .ok_or_else(|| Error::Value("Invalid check value".to_owned()))?;
+                let check = int_to_check(check).ok_or_else(|| Error::Value("Invalid check value".to_owned()))?;
                 if let Some(specs) = filters {
                     Stream::new_stream_encoder(&build_filters(&specs)?, check)?
                 } else {
@@ -550,39 +484,27 @@ impl Compressor {
             }
             FORMAT_ALONE => {
                 let options = match filters {
-                    None => LzmaOptions::new_preset(preset).map_err(|_| {
-                        Error::Lzma(format!("Invalid compression preset: {preset}"))
-                    })?,
+                    None => LzmaOptions::new_preset(preset).map_err(|_| Error::Lzma(format!("Invalid compression preset: {preset}")))?,
                     Some(specs) => match specs.as_slice() {
                         [spec] if spec.id == FILTER_LZMA1 => lzma_options(spec)?,
                         _ => {
-                            return Err(Error::Value(
-                                "Invalid filter chain for FORMAT_ALONE - must be a single LZMA1 filter"
-                                    .to_owned(),
-                            ));
+                            return Err(Error::Value("Invalid filter chain for FORMAT_ALONE - must be a single LZMA1 filter".to_owned()));
                         }
                     },
                 };
                 Stream::new_lzma_encoder(&options)?
             }
             FORMAT_RAW => {
-                let specs = filters.ok_or_else(|| {
-                    Error::Value("Must specify filters for FORMAT_RAW".to_owned())
-                })?;
+                let specs = filters.ok_or_else(|| Error::Value("Must specify filters for FORMAT_RAW".to_owned()))?;
                 Stream::new_raw_encoder(&build_filters(&specs)?)?
             }
             _ => return Err(Error::Value(format!("Invalid container format: {format}"))),
         };
-        Ok(Self {
-            stream: Some(stream),
-        })
+        Ok(Self { stream: Some(stream) })
     }
 
     pub fn compress(&mut self, data: &[u8]) -> Result<Vec<u8>, Error> {
-        let stream = self
-            .stream
-            .as_mut()
-            .ok_or_else(|| Error::Lzma(USE_AFTER_FINISH_ERR.to_owned()))?;
+        let stream = self.stream.as_mut().ok_or_else(|| Error::Lzma(USE_AFTER_FINISH_ERR.to_owned()))?;
         let mut output = Vec::new();
         for mut chunk in data.chunks(CHUNKSIZE) {
             while !chunk.is_empty() {
@@ -598,10 +520,7 @@ impl Compressor {
     }
 
     pub fn flush(&mut self) -> Result<Vec<u8>, Error> {
-        let stream = self
-            .stream
-            .as_mut()
-            .ok_or_else(|| Error::Lzma(USE_AFTER_FINISH_ERR.to_owned()))?;
+        let stream = self.stream.as_mut().ok_or_else(|| Error::Lzma(USE_AFTER_FINISH_ERR.to_owned()))?;
         let mut output = Vec::new();
         let status = loop {
             if output.len() == output.capacity() {
@@ -642,13 +561,7 @@ mod tests {
     #[test]
     fn encode_lzma1_properties_rejects_invalid_lclppb() {
         for (lc, lp, pb) in [(5, 0, 0), (0, 5, 0), (4, 1, 0), (0, 0, 5)] {
-            let spec = FilterSpec {
-                id: FILTER_LZMA1,
-                lc: Some(lc),
-                lp: Some(lp),
-                pb: Some(pb),
-                ..FilterSpec::default()
-            };
+            let spec = FilterSpec { id: FILTER_LZMA1, lc: Some(lc), lp: Some(lp), pb: Some(pb), ..FilterSpec::default() };
             assert!(matches!(
                 encode_filter_properties(&spec),
                 Err(Error::Lzma(message)) if message == "Invalid or unsupported options"
@@ -659,13 +572,8 @@ mod tests {
     #[test]
     fn format_alone_uses_the_single_lzma1_filter() {
         let dict_size = 1 << 20;
-        let spec = FilterSpec {
-            id: FILTER_LZMA1,
-            dict_size: Some(dict_size),
-            ..FilterSpec::default()
-        };
-        let mut compressor =
-            Compressor::new(FORMAT_ALONE, CHECK_NONE, PRESET_DEFAULT, Some(vec![spec])).unwrap();
+        let spec = FilterSpec { id: FILTER_LZMA1, dict_size: Some(dict_size), ..FilterSpec::default() };
+        let mut compressor = Compressor::new(FORMAT_ALONE, CHECK_NONE, PRESET_DEFAULT, Some(vec![spec])).unwrap();
         let mut encoded = compressor.compress(b"hello").unwrap();
         encoded.extend(compressor.flush().unwrap());
         assert_eq!(&encoded[1..5], &dict_size.to_le_bytes());
@@ -675,20 +583,8 @@ mod tests {
     fn format_alone_rejects_other_filter_chains() {
         for filters in [
             vec![],
-            vec![FilterSpec {
-                id: FILTER_LZMA2,
-                ..FilterSpec::default()
-            }],
-            vec![
-                FilterSpec {
-                    id: FILTER_LZMA1,
-                    ..FilterSpec::default()
-                },
-                FilterSpec {
-                    id: FILTER_LZMA1,
-                    ..FilterSpec::default()
-                },
-            ],
+            vec![FilterSpec { id: FILTER_LZMA2, ..FilterSpec::default() }],
+            vec![FilterSpec { id: FILTER_LZMA1, ..FilterSpec::default() }, FilterSpec { id: FILTER_LZMA1, ..FilterSpec::default() }],
         ] {
             assert!(matches!(
                 Compressor::new(FORMAT_ALONE, CHECK_NONE, PRESET_DEFAULT, Some(filters)),

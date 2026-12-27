@@ -1,8 +1,7 @@
 use super::Diagnostic;
 use crate::util::{
-    ALL_ALLOWED_NAMES, ClassItemMeta, ContentItem, ContentItemInner, ErrorVec, ExceptionItemMeta,
-    ItemMeta, ItemMetaInner, ItemNursery, SimpleItemMeta, infer_native_call_flags,
-    internal_doc_tokens, pyclass_ident_and_attrs, pyexception_ident_and_attrs,
+    ALL_ALLOWED_NAMES, ClassItemMeta, ContentItem, ContentItemInner, ErrorVec, ExceptionItemMeta, ItemMeta, ItemMetaInner, ItemNursery,
+    SimpleItemMeta, infer_native_call_flags, internal_doc_tokens, pyclass_ident_and_attrs, pyexception_ident_and_attrs,
 };
 use core::str::FromStr;
 use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
@@ -77,22 +76,15 @@ struct ImplContext {
     self_is_payload: bool,
 }
 
-fn extract_items_into_context<'a, Item>(
-    context: &mut ImplContext,
-    items: impl Iterator<Item = &'a mut Item>,
-) where
+fn extract_items_into_context<'a, Item>(context: &mut ImplContext, items: impl Iterator<Item = &'a mut Item>)
+where
     Item: ItemLike + ToTokens + GetIdent + syn_ext::ext::ItemAttrExt + 'a,
 {
     for item in items {
         let r = item.try_split_attr_mut(|attrs, item| {
             let (py_items, cfgs) = attrs_to_content_items(attrs, impl_item_new::<Item>)?;
             for py_item in py_items.iter().rev() {
-                let r = py_item.gen_impl_item(ImplItemArgs::<Item> {
-                    item,
-                    attrs,
-                    context,
-                    cfgs: cfgs.as_slice(),
-                });
+                let r = py_item.gen_impl_item(ImplItemArgs::<Item> { item, attrs, context, cfgs: cfgs.as_slice() });
                 context.errors.ok_or_push(r);
             }
             Ok(())
@@ -122,45 +114,30 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
 
             let attr_nonempty = !attr.is_empty();
             let (impl_ty, payload_guess, wrapped) = match imp.self_ty.as_ref() {
-                syn::Type::Path(syn::TypePath {
-                    path: syn::Path { segments, .. },
-                    ..
-                }) if segments.len() == 1 => {
+                syn::Type::Path(syn::TypePath { path: syn::Path { segments, .. }, .. }) if segments.len() == 1 => {
                     let segment = &segments[0];
                     let payload_ty = if segment.ident == "Py" || segment.ident == "PyRef" {
                         match &segment.arguments {
-                            syn::PathArguments::AngleBracketed(
-                                syn::AngleBracketedGenericArguments { args, .. },
-                            ) if args.len() == 1 => {
+                            syn::PathArguments::AngleBracketed(syn::AngleBracketedGenericArguments { args, .. }) if args.len() == 1 => {
                                 let arg = &args[0];
                                 match arg {
-                                    syn::GenericArgument::Type(syn::Type::Path(
-                                        syn::TypePath {
-                                            path: syn::Path { segments, .. },
-                                            ..
-                                        },
-                                    )) if segments.len() == 1 => segments[0].ident.clone(),
+                                    syn::GenericArgument::Type(syn::Type::Path(syn::TypePath { path: syn::Path { segments, .. }, .. }))
+                                        if segments.len() == 1 =>
+                                    {
+                                        segments[0].ident.clone()
+                                    }
                                     _ => {
-                                        return Err(syn::Error::new_spanned(
-                                            segment,
-                                            "Py{Ref}<T> is expected but Py{Ref}<?> is found",
-                                        ));
+                                        return Err(syn::Error::new_spanned(segment, "Py{Ref}<T> is expected but Py{Ref}<?> is found"));
                                     }
                                 }
                             }
                             _ => {
-                                return Err(syn::Error::new_spanned(
-                                    segment,
-                                    "Py{Ref}<T> is expected but Py{Ref}? is found",
-                                ));
+                                return Err(syn::Error::new_spanned(segment, "Py{Ref}<T> is expected but Py{Ref}? is found"));
                             }
                         }
                     } else {
                         if !matches!(segment.arguments, syn::PathArguments::None) {
-                            return Err(syn::Error::new_spanned(
-                                segment,
-                                "PyImpl can only be implemented for Py{Ref}<T> or T",
-                            ));
+                            return Err(syn::Error::new_spanned(segment, "PyImpl can only be implemented for Py{Ref}<T> or T"));
                         }
                         segment.ident.clone()
                     };
@@ -168,10 +145,7 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
                     (segment.ident.clone(), payload_ty, wrapped)
                 }
                 _ => {
-                    return Err(syn::Error::new_spanned(
-                        imp.self_ty,
-                        "PyImpl can only be implemented for Py{Ref}<T> or T",
-                    ));
+                    return Err(syn::Error::new_spanned(imp.self_ty, "PyImpl can only be implemented for Py{Ref}<T> or T"));
                 }
             };
 
@@ -226,11 +200,7 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
             // A bare `#[pyclass] impl Py<T>` stays a method extension pulled in
             // by `with(Py)` on the payload impl.
             let is_main_impl = !wrapped || attr_nonempty;
-            let holder = if wrapped {
-                quote!(#impl_ty::<#payload_ty>)
-            } else {
-                quote!(#impl_ty)
-            };
+            let holder = if wrapped { quote!(#impl_ty::<#payload_ty>) } else { quote!(#impl_ty) };
             if is_main_impl {
                 let method_defs = if with_method_defs.is_empty() {
                     quote!(#holder::__OWN_METHOD_DEFS)
@@ -248,12 +218,7 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
                         >(&[#holder::__OWN_METHOD_DEFS, #(#with_method_defs,)*])
                     }))
                 };
-                let internal_doc = class_internal_doc(
-                    &payload_ty,
-                    sig_initializer,
-                    sig_constructor,
-                    sig_structseq,
-                );
+                let internal_doc = class_internal_doc(&payload_ty, sig_initializer, sig_constructor, sig_structseq);
                 quote! {
                     #imp
                     impl ::rustpython_vm::class::PyClassImpl for #payload_ty {
@@ -297,11 +262,7 @@ pub(crate) fn impl_pyclass_impl(attr: PunctuatedNestedMeta, item: Item) -> Resul
             }
             extract_items_into_context(&mut context, trai.items.iter_mut());
 
-            let ExtractedImplAttrs {
-                with_impl,
-                with_slots,
-                ..
-            } = extract_impl_attrs(attr, &trai.ident)?;
+            let ExtractedImplAttrs { with_impl, with_slots, .. } = extract_impl_attrs(attr, &trai.ident)?;
 
             let method_def = &context.method_items;
             let getset_impl = &context.getset_items;
@@ -363,10 +324,7 @@ fn validate_base_field(item: &Item, base_path: &syn::Path) -> Result<TokenStream
     };
 
     // Get the base type name for error messages
-    let base_name = base_path
-        .segments
-        .last()
-        .map_or_else(|| quote!(#base_path).to_string(), |s| s.ident.to_string());
+    let base_name = base_path.segments.last().map_or_else(|| quote!(#base_path).to_string(), |s| s.ident.to_string());
 
     match &item_struct.fields {
         syn::Fields::Named(fields) => {
@@ -377,15 +335,9 @@ fn validate_base_field(item: &Item, base_path: &syn::Path) -> Result<TokenStream
                 );
             };
             if !type_matches_path(&first_field.ty, base_path) {
-                bail_span!(
-                    first_field,
-                    "#[pyclass] with base = {base_name} requires the first field to be of type {base_name}"
-                );
+                bail_span!(first_field, "#[pyclass] with base = {base_name} requires the first field to be of type {base_name}");
             }
-            let ident = first_field
-                .ident
-                .as_ref()
-                .expect("named fields always have identifiers");
+            let ident = first_field.ident.as_ref().expect("named fields always have identifiers");
             Ok(quote! { #ident })
         }
         syn::Fields::Unnamed(fields) => {
@@ -396,10 +348,7 @@ fn validate_base_field(item: &Item, base_path: &syn::Path) -> Result<TokenStream
                 );
             };
             if !type_matches_path(&first_field.ty, base_path) {
-                bail_span!(
-                    first_field,
-                    "#[pyclass] with base = {base_name} requires the first field to be of type {base_name}"
-                );
+                bail_span!(first_field, "#[pyclass] with base = {base_name} requires the first field to be of type {base_name}");
             }
             Ok(quote! { 0 })
         }
@@ -485,11 +434,7 @@ fn attr_doc_expr(self_ty: Option<&syn::Type>, attr: &str, rust_doc: Option<Strin
 /// True when the method body is still taken from the owning class's table.
 /// A non-empty Rust doc is the body. Otherwise the span is resolved here when
 /// the impl can name its class; a missing class or a missing span stays pending.
-fn doc_body_pending_expr(
-    self_ty: Option<&syn::Type>,
-    attr: &str,
-    rust_doc: Option<String>,
-) -> TokenStream {
+fn doc_body_pending_expr(self_ty: Option<&syn::Type>, attr: &str, rust_doc: Option<String>) -> TokenStream {
     if rust_doc.as_ref().is_some_and(|doc| !doc.is_empty()) {
         return quote!(false);
     }
@@ -557,32 +502,18 @@ fn generate_class_def(
     let module_key = module_name.unwrap_or("builtins");
     let (attr_docs, attr_names) = crate::class_docs::attr_docs_tokens(module_name, name);
     let rust_doc = attrs.doc().filter(|doc| !doc.is_empty());
-    let db_doc = if rust_doc.is_some() {
-        None
-    } else {
-        rustpython_doc::get_qualified(module_key, name, None, true)
-    };
+    let db_doc = if rust_doc.is_some() { None } else { rustpython_doc::get_qualified(module_key, name, None, true) };
     let doc = crate::class_docs::item_doc_tokens(db_doc, rust_doc);
-    let module_class_name = if let Some(module_name) = module_name {
-        format!("{module_name}.{name}")
-    } else {
-        name.to_owned()
-    };
+    let module_class_name = if let Some(module_name) = module_name { format!("{module_name}.{name}") } else { name.to_owned() };
     let module_name = match module_name {
         Some(v) => quote!(Some(#v) ),
         None => quote!(None),
     };
-    let unhashable = if unhashable {
-        quote!(true)
-    } else {
-        quote!(false)
-    };
+    let unhashable = if unhashable { quote!(true) } else { quote!(false) };
     let is_pystruct = attrs.iter().any(|attr| {
         attr.path().is_ident("derive")
             && if let Ok(Meta::List(l)) = attr.parse_meta() {
-                l.nested
-                    .into_iter()
-                    .any(|n| n.get_ident().is_some_and(|p| p == "PyStructSequence"))
+                l.nested.into_iter().any(|n| n.get_ident().is_some_and(|p| p == "PyStructSequence"))
             } else {
                 false
             }
@@ -592,9 +523,7 @@ fn generate_class_def(
     let is_repr_transparent = attrs.iter().any(|attr| {
         attr.path().is_ident("repr")
             && if let Ok(Meta::List(l)) = attr.parse_meta() {
-                l.nested
-                    .into_iter()
-                    .any(|n| n.get_ident().is_some_and(|p| p == "transparent"))
+                l.nested.into_iter().any(|n| n.get_ident().is_some_and(|p| p == "transparent"))
             } else {
                 false
             }
@@ -663,11 +592,7 @@ fn generate_class_def(
         None
     };
 
-    let MemberTableTokens {
-        members,
-        parts: member_parts_impl,
-        checks: member_checks,
-    } = extras.member_table;
+    let MemberTableTokens { members, parts: member_parts_impl, checks: member_checks } = extras.member_table;
 
     let tokens = quote! {
         impl ::rustpython_vm::class::PyClassDef for #ident {
@@ -725,14 +650,7 @@ pub(crate) fn impl_pyclass(attr: PunctuatedNestedMeta, item: Item) -> Result<Tok
         let base = class_meta.base()?;
         let metaclass = class_meta.metaclass()?;
         let unhashable = class_meta.unhashable()?;
-        (
-            class_meta,
-            class_name,
-            module_name,
-            base,
-            metaclass,
-            unhashable,
-        )
+        (class_meta, class_name, module_name, base, metaclass, unhashable)
     };
 
     // When a base is specified:
@@ -743,17 +661,9 @@ pub(crate) fn impl_pyclass(attr: PunctuatedNestedMeta, item: Item) -> Result<Tok
     //      already carry an explicit repr that does not guarantee offset 0.
     //   4. Require the payload to start at the same offset in Py<Base> and Py<Derived>.
     //   5. Require Py<Derived> to meet Py<Base>'s alignment, including packed payloads.
-    let base_field_token = if let Some(ref base_path) = base {
-        Some(validate_base_field(&item, base_path)?)
-    } else {
-        None
-    };
+    let base_field_token = if let Some(ref base_path) = base { Some(validate_base_field(&item, base_path)?) } else { None };
 
-    let mut item = if base.is_some() {
-        ensure_repr_c(item)
-    } else {
-        item
-    };
+    let mut item = if base.is_some() { ensure_repr_c(item) } else { item };
     let (members, member_parts, member_checks) = extract_py_members(&mut item)?;
 
     let (ident, attrs) = pyclass_ident_and_attrs(&item)?;
@@ -798,14 +708,7 @@ pub(crate) fn impl_pyclass(attr: PunctuatedNestedMeta, item: Item) -> Result<Tok
         base.clone(),
         metaclass,
         unhashable,
-        ClassDefExtras {
-            attrs,
-            member_table: MemberTableTokens {
-                members: &members,
-                parts: &member_parts,
-                checks: &member_checks,
-            },
-        },
+        ClassDefExtras { attrs, member_table: MemberTableTokens { members: &members, parts: &member_parts, checks: &member_checks } },
     )?;
 
     const ALLOWED_TRAVERSE_OPTS: &[&str] = &["manual"];
@@ -835,10 +738,7 @@ pub(crate) fn impl_pyclass(attr: PunctuatedNestedMeta, item: Item) -> Result<Tok
         let value = class_meta.inner()._optional_str("traverse").ok().flatten();
         if let Some(s) = value {
             if !ALLOWED_TRAVERSE_OPTS.contains(&s.as_str()) {
-                bail_span!(
-                    item,
-                    "traverse attribute only accept {ALLOWED_TRAVERSE_OPTS:?} as value or no value at all",
-                );
+                bail_span!(item, "traverse attribute only accept {ALLOWED_TRAVERSE_OPTS:?} as value or no value at all",);
             }
             assert_eq!(s, "manual");
             quote! {}
@@ -1016,11 +916,7 @@ pub(crate) fn impl_pyexception_impl(attr: PunctuatedNestedMeta, item: Item) -> T
                 }
                 continue;
             }
-            extra_attrs.push(NestedMeta::Meta(Meta::List(MetaList {
-                path: path.clone(),
-                paren_token: Default::default(),
-                nested: nested.clone(),
-            })));
+            extra_attrs.push(NestedMeta::Meta(Meta::List(MetaList { path: path.clone(), paren_token: Default::default(), nested: nested.clone() })));
         }
     }
 
@@ -1029,12 +925,7 @@ pub(crate) fn impl_pyexception_impl(attr: PunctuatedNestedMeta, item: Item) -> T
         with_items.iter().any(|ident| ident == s)
     };
 
-    let syn::ItemImpl {
-        generics,
-        self_ty,
-        items,
-        ..
-    } = &imp;
+    let syn::ItemImpl { generics, self_ty, items, .. } = &imp;
 
     let slot_new = if with_contains(&with_items, "Constructor") {
         quote!()
@@ -1168,10 +1059,7 @@ where
     Item: ItemLike + ToTokens + GetIdent,
 {
     fn gen_impl_item(&self, args: ImplItemArgs<'_, Item>) -> Result<()> {
-        let func = args
-            .item
-            .function_or_method()
-            .map_err(|_| self.new_syn_error(args.item.span(), "can only be on a method"))?;
+        let func = args.item.function_or_method().map_err(|_| self.new_syn_error(args.item.span(), "can only be on a method"))?;
         let ident = &func.sig().ident;
 
         let item_attr = args.attrs.remove(self.index());
@@ -1271,10 +1159,7 @@ where
                 ("__ge__", "Comparable"),
             ];
 
-            if let Some((_, trait_name)) = FORBIDDEN_SLOT_METHODS
-                .iter()
-                .find(|(method, _)| *method == py_name.as_str())
-            {
+            if let Some((_, trait_name)) = FORBIDDEN_SLOT_METHODS.iter().find(|(method, _)| *method == py_name.as_str()) {
                 return Err(syn::Error::new(
                     ident.span(),
                     format!(
@@ -1290,11 +1175,7 @@ where
         }
 
         let raw = item_meta.raw()?;
-        let has_receiver = func
-            .sig()
-            .inputs
-            .iter()
-            .any(|arg| matches!(arg, syn::FnArg::Receiver(_)));
+        let has_receiver = func.sig().inputs.iter().any(|arg| matches!(arg, syn::FnArg::Receiver(_)));
         // Without a `&self` receiver the first argument is the one the call
         // binds to, and CPython names it $self for a method and $type for a
         // classmethod.
@@ -1322,16 +1203,11 @@ where
             func.sig(),
             &py_name,
             implicit_self,
-            attr_doc_expr(
-                args.context.self_ty_subst.as_ref(),
-                &py_name,
-                rust_doc.clone(),
-            ),
+            attr_doc_expr(args.context.self_ty_subst.as_ref(), &py_name, rust_doc.clone()),
             args.context.self_ty_subst.as_ref(),
             None,
         );
-        let doc_body_pending =
-            doc_body_pending_expr(args.context.self_ty_subst.as_ref(), &py_name, rust_doc);
+        let doc_body_pending = doc_body_pending_expr(args.context.self_ty_subst.as_ref(), &py_name, rust_doc);
         args.context.method_items.add_item(MethodNurseryItem {
             py_name,
             cfgs: args.cfgs.to_vec(),
@@ -1352,10 +1228,7 @@ where
     Item: ItemLike + ToTokens + GetIdent,
 {
     fn gen_impl_item(&self, args: ImplItemArgs<'_, Item>) -> Result<()> {
-        let func = args
-            .item
-            .function_or_method()
-            .map_err(|_| self.new_syn_error(args.item.span(), "can only be on a method"))?;
+        let func = args.item.function_or_method().map_err(|_| self.new_syn_error(args.item.span(), "can only be on a method"))?;
         let ident = &func.sig().ident;
 
         let item_attr = args.attrs.remove(self.index());
@@ -1371,13 +1244,7 @@ where
         }
 
         let doc = args.attrs.doc();
-        args.context.getset_items.add_item(
-            &py_name,
-            args.cfgs.to_vec(),
-            kind,
-            ident.clone(),
-            doc,
-        )?;
+        args.context.getset_items.add_item(&py_name, args.cfgs.to_vec(), kind, ident.clone(), doc)?;
         Ok(())
     }
 }
@@ -1392,10 +1259,7 @@ where
         } else if let Ok(f) = args.item.function_or_method() {
             (&f.sig().ident, f.span())
         } else {
-            return Err(self.new_syn_error(
-                args.item.span(),
-                "can only be on a method or const function pointer",
-            ));
+            return Err(self.new_syn_error(args.item.span(), "can only be on a method or const function pointer"));
         };
 
         let item_attr = args.attrs.remove(self.index());
@@ -1432,13 +1296,7 @@ where
         };
 
         let pyname = format!("(slot {slot_name})");
-        args.context.extend_slots_items.add_item(
-            ident.clone(),
-            vec![pyname],
-            args.cfgs.to_vec(),
-            tokens,
-            2,
-        );
+        args.context.extend_slots_items.add_item(ident.clone(), vec![pyname], args.cfgs.to_vec(), tokens, 2);
 
         Ok(())
     }
@@ -1457,34 +1315,28 @@ where
             let py_name = item_meta.simple_name()?;
             Ok(py_name)
         };
-        let (ident, py_name, tokens) =
-            if args.item.function_or_method().is_ok() || args.item.constant().is_ok() {
-                let ident = args.item.get_ident().unwrap();
-                let py_name = get_py_name(&attr, ident)?;
+        let (ident, py_name, tokens) = if args.item.function_or_method().is_ok() || args.item.constant().is_ok() {
+            let ident = args.item.get_ident().unwrap();
+            let py_name = get_py_name(&attr, ident)?;
 
-                let value = if args.item.constant().is_ok() {
-                    // TODO: ctx.new_value
-                    quote_spanned!(ident.span() => ctx.new_int(Self::#ident).into())
-                } else {
-                    quote_spanned!(ident.span() => Self::#ident(ctx))
-                };
-                (
-                    ident,
-                    py_name.clone(),
-                    quote! {
-                        class.set_str_attr(#py_name, #value, ctx);
-                    },
-                )
+            let value = if args.item.constant().is_ok() {
+                // TODO: ctx.new_value
+                quote_spanned!(ident.span() => ctx.new_int(Self::#ident).into())
             } else {
-                return Err(self.new_syn_error(
-                    args.item.span(),
-                    "can only be on a const or an associated method without argument",
-                ));
+                quote_spanned!(ident.span() => Self::#ident(ctx))
             };
+            (
+                ident,
+                py_name.clone(),
+                quote! {
+                    class.set_str_attr(#py_name, #value, ctx);
+                },
+            )
+        } else {
+            return Err(self.new_syn_error(args.item.span(), "can only be on a const or an associated method without argument"));
+        };
 
-        args.context
-            .attribute_items
-            .add_item(ident.clone(), vec![py_name], cfgs, tokens, 1);
+        args.context.attribute_items.add_item(ident.clone(), vec![py_name], cfgs, tokens, 1);
 
         Ok(())
     }
@@ -1497,12 +1349,7 @@ where
     fn gen_impl_item(&self, args: ImplItemArgs<'_, Item>) -> Result<()> {
         args.attrs.remove(self.index());
 
-        let ident = &args
-            .item
-            .function_or_method()
-            .map_err(|_| self.new_syn_error(args.item.span(), "can only be on a method"))?
-            .sig()
-            .ident;
+        let ident = &args.item.function_or_method().map_err(|_| self.new_syn_error(args.item.span(), "can only be on a method"))?.sig().ident;
 
         args.context.class_extensions.push(quote! {
             Self::#ident(ctx, class);
@@ -1517,10 +1364,7 @@ where
     Item: ItemLike + ToTokens + GetIdent,
 {
     fn gen_impl_item(&self, args: ImplItemArgs<'_, Item>) -> Result<()> {
-        Err(self.new_syn_error(
-            args.item.span(),
-            "belongs on a payload field, not in an impl. Put #[pymember(...)] on the struct field",
-        ))
+        Err(self.new_syn_error(args.item.span(), "belongs on a payload field, not in an impl. Put #[pymember(...)] on the struct field"))
     }
 }
 
@@ -1596,11 +1440,7 @@ impl ToTokens for MethodNursery {
             // } else {
             //     quote_spanned! { ident.span() => #py_name }
             // };
-            let method_new = if item.raw {
-                quote!(new_raw_const)
-            } else {
-                quote!(new_const)
-            };
+            let method_new = if item.raw { quote!(new_raw_const) } else { quote!(new_const) };
             inner_tokens.extend(quote! [
                 #(#cfgs)*
                 {
@@ -1643,14 +1483,7 @@ enum GetSetItemKind {
 }
 
 impl GetSetNursery {
-    fn add_item(
-        &mut self,
-        name: &str,
-        cfgs: Vec<Attribute>,
-        kind: GetSetItemKind,
-        item_ident: Ident,
-        doc: Option<String>,
-    ) -> Result<()> {
+    fn add_item(&mut self, name: &str, cfgs: Vec<Attribute>, kind: GetSetItemKind, item_ident: Ident, doc: Option<String>) -> Result<()> {
         assert!(!self.validated, "new item is not allowed after validation");
         // Note: Both getter and setter can have #[cfg], but they must have matching cfgs
         // since the map key is (name, cfgs). This ensures getter and setter are paired correctly.
@@ -1660,11 +1493,7 @@ impl GetSetNursery {
             GetSetItemKind::Set => &mut entry.setter,
         };
         if func.is_some() {
-            bail_span!(
-                item_ident,
-                "Multiple property accessors with name '{}'",
-                name
-            );
+            bail_span!(item_ident, "Multiple property accessors with name '{}'", name);
         }
         *func = Some(item_ident);
         if matches!(kind, GetSetItemKind::Get)
@@ -1678,17 +1507,10 @@ impl GetSetNursery {
     fn validate(&mut self) -> Result<()> {
         let mut errors = Vec::new();
 
-        #[expect(
-            clippy::iter_over_hash_type,
-            reason = "Iteration order doesn't matter here"
-        )]
+        #[expect(clippy::iter_over_hash_type, reason = "Iteration order doesn't matter here")]
         for ((name, _cfgs), entry) in &self.map {
             if entry.getter.is_none() {
-                errors.push(err_span!(
-                    entry.setter.as_ref().unwrap(),
-                    "GetSet '{}' is missing a getter",
-                    name
-                ));
+                errors.push(err_span!(entry.setter.as_ref().unwrap(), "GetSet '{}' is missing a getter", name));
             };
         }
 
@@ -1703,9 +1525,7 @@ impl ToTokens for GetSetNursery {
         assert!(self.validated, "Call `validate()` before token generation");
         // Proc-macro HashMap order must not change the emitted initialization code.
         let mut ordered: Vec<_> = self.map.iter().collect();
-        ordered.sort_by_cached_key(|((name, cfgs), _)| {
-            (name.to_string(), quote!(#(#cfgs)*).to_string())
-        });
+        ordered.sort_by_cached_key(|((name, cfgs), _)| (name.to_string(), quote!(#(#cfgs)*).to_string()));
         let properties = ordered.into_iter().map(|((name, cfgs), entry)| {
             let getter = entry.getter.as_ref().unwrap();
             let setter = match &entry.setter {
@@ -1765,11 +1585,7 @@ impl MethodItemMeta {
     fn method_name(&self) -> Result<String> {
         let inner = self.inner();
         let name = inner._optional_str("name")?;
-        Ok(if let Some(name) = name {
-            name
-        } else {
-            inner.item_name()
-        })
+        Ok(if let Some(name) = name { name } else { inner.item_name() })
     }
 }
 
@@ -1790,11 +1606,7 @@ impl ItemMeta for GetSetItemMeta {
 impl GetSetItemMeta {
     fn getset_name(&self) -> Result<(String, GetSetItemKind)> {
         let inner = self.inner();
-        let kind = if inner._bool("setter")? {
-            GetSetItemKind::Set
-        } else {
-            GetSetItemKind::Get
-        };
+        let kind = if inner._bool("setter")? { GetSetItemKind::Set } else { GetSetItemKind::Get };
         let name = inner._optional_str("name")?;
         let py_name = if let Some(name) = name {
             name
@@ -1842,29 +1654,14 @@ impl ItemMeta for SlotItemMeta {
         I: core::iter::Iterator<Item = NestedMeta>,
     {
         let meta_map = if let Some(nested_meta) = nested.next() {
-            if let NestedMeta::Meta(meta) = nested_meta {
-                Some(
-                    core::iter::once(&("name".to_owned(), (0, meta)))
-                        .cloned()
-                        .collect(),
-                )
-            } else {
-                None
-            }
+            if let NestedMeta::Meta(meta) = nested_meta { Some(core::iter::once(&("name".to_owned(), (0, meta))).cloned().collect()) } else { None }
         } else {
             Some(HashMap::default())
         };
         let (Some(meta_map), None) = (meta_map, nested.next()) else {
-            bail_span!(
-                meta_ident,
-                "#[pyslot] must be of the form #[pyslot] or #[pyslot(slot_name)]"
-            )
+            bail_span!(meta_ident, "#[pyslot] must be of the form #[pyslot] or #[pyslot(slot_name)]")
         };
-        Ok(Self::from_inner(ItemMetaInner {
-            item_ident,
-            meta_ident,
-            meta_map,
-        }))
+        Ok(Self::from_inner(ItemMetaInner { item_ident, meta_ident, meta_map }))
     }
 
     fn from_inner(inner: ItemMetaInner) -> Self {
@@ -1895,19 +1692,12 @@ impl SlotItemMeta {
             };
             Some(name)
         };
-        let method_name = method_name.ok_or_else(|| {
-            err_span!(
-                inner.meta_ident,
-                "#[pyslot] must be of the form #[pyslot] or #[pyslot(slot_name)]",
-            )
-        })?;
+        let method_name =
+            method_name.ok_or_else(|| err_span!(inner.meta_ident, "#[pyslot] must be of the form #[pyslot] or #[pyslot(slot_name)]",))?;
 
         // Strip double underscores from slot names like __init__ -> init
         let method_name_str = method_name.to_string();
-        let slot_name = if method_name_str.starts_with("__")
-            && method_name_str.ends_with("__")
-            && method_name_str.len() > 4
-        {
+        let slot_name = if method_name_str.starts_with("__") && method_name_str.ends_with("__") && method_name_str.len() > 4 {
             &method_name_str[2..method_name_str.len() - 2]
         } else {
             &method_name_str
@@ -1920,15 +1710,7 @@ impl SlotItemMeta {
 struct MemberItemMeta(ItemMetaInner);
 
 impl ItemMeta for MemberItemMeta {
-    const ALLOWED_NAMES: &'static [&'static str] = &[
-        "type",
-        "writable",
-        "audit_read",
-        "name",
-        "path",
-        "doc",
-        "offset",
-    ];
+    const ALLOWED_NAMES: &'static [&'static str] = &["type", "writable", "audit_read", "name", "path", "doc", "offset"];
 
     fn from_inner(inner: ItemMetaInner) -> Self {
         Self(inner)
@@ -1947,26 +1729,14 @@ impl MemberItemMeta {
     fn member_kind(&self) -> Result<Option<String>> {
         let kind = self.inner()._optional_str("type")?;
         if let Some(value) = &kind {
-            let span = self
-                .inner()
-                .meta_map
-                .get("type")
-                .map_or_else(|| self.inner().meta_ident.span(), |(_, meta)| meta.span());
+            let span = self.inner().meta_map.get("type").map_or_else(|| self.inner().meta_ident.span(), |(_, meta)| meta.span());
             match value.as_str() {
                 "object_ex" => {}
                 "object" | "bool" | "double" | "int" | "uint" | "py_ssize_t" => {
-                    return Err(syn::Error::new(
-                        span,
-                        format!(
-                            "member kind is inferred from the field type; remove `type = \"{value}\"`"
-                        ),
-                    ));
+                    return Err(syn::Error::new(span, format!("member kind is inferred from the field type; remove `type = \"{value}\"`")));
                 }
                 other => {
-                    return Err(syn::Error::new(
-                        span,
-                        format!("unknown member type '{other}'"),
-                    ));
+                    return Err(syn::Error::new(span, format!("unknown member type '{other}'")));
                 }
             }
         }
@@ -1978,10 +1748,7 @@ impl MemberItemMeta {
         let Some(value) = inner._optional_str("path")? else {
             return Ok(None);
         };
-        let span = inner
-            .meta_map
-            .get("path")
-            .map_or_else(|| inner.meta_ident.span(), |(_, meta)| meta.span());
+        let span = inner.meta_map.get("path").map_or_else(|| inner.meta_ident.span(), |(_, meta)| meta.span());
         parse_member_subpath(&value, span).map(Some)
     }
 
@@ -1998,10 +1765,7 @@ impl MemberItemMeta {
             return Ok(None);
         };
         let Meta::NameValue(name_value) = meta else {
-            return Err(syn::Error::new(
-                meta.span(),
-                "#[pymember(offset = ...)] must be an expression",
-            ));
+            return Err(syn::Error::new(meta.span(), "#[pymember(offset = ...)] must be an expression"));
         };
         Ok(Some(name_value.value.to_token_stream()))
     }
@@ -2014,36 +1778,22 @@ impl MemberItemMeta {
             return Ok(false);
         };
         match meta {
-            Meta::NameValue(syn::MetaNameValue {
-                value:
-                    syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Bool(lit),
-                        ..
-                    }),
-                ..
-            }) if !lit.value => Ok(true),
-            _ => Err(syn::Error::new(
-                meta.span(),
-                "#[pymember] docstring is the `///` comment; only `doc = false` is accepted",
-            )),
+            Meta::NameValue(syn::MetaNameValue { value: syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(lit), .. }), .. }) if !lit.value => {
+                Ok(true)
+            }
+            _ => Err(syn::Error::new(meta.span(), "#[pymember] docstring is the `///` comment; only `doc = false` is accepted")),
         }
     }
 }
 
 fn parse_member_subpath(value: &str, span: Span) -> Result<TokenStream> {
     if value.is_empty() {
-        return Err(syn::Error::new(
-            span,
-            "#[pymember(path = ...)] must name a subfield",
-        ));
+        return Err(syn::Error::new(span, "#[pymember(path = ...)] must name a subfield"));
     }
     let stream: TokenStream = value.parse().map_err(|err| syn::Error::new(span, err))?;
     let trees: Vec<TokenTree> = stream.into_iter().collect();
     if trees.is_empty() {
-        return Err(syn::Error::new(
-            span,
-            "#[pymember(path = ...)] must name a subfield",
-        ));
+        return Err(syn::Error::new(span, "#[pymember(path = ...)] must name a subfield"));
     }
     let mut expect_ident = true;
     for tree in &trees {
@@ -2053,18 +1803,12 @@ fn parse_member_subpath(value: &str, span: Span) -> Result<TokenStream> {
                 expect_ident = true;
             }
             _ => {
-                return Err(syn::Error::new(
-                    span,
-                    "#[pymember(path = ...)] must be a field path",
-                ));
+                return Err(syn::Error::new(span, "#[pymember(path = ...)] must be a field path"));
             }
         }
     }
     if expect_ident {
-        return Err(syn::Error::new(
-            span,
-            "#[pymember(path = ...)] must be a field path",
-        ));
+        return Err(syn::Error::new(span, "#[pymember(path = ...)] must be a field path"));
     }
     Ok(trees.into_iter().collect())
 }
@@ -2088,11 +1832,7 @@ fn doc_attr_line(attr: &Attribute) -> Option<String> {
     let syn::Meta::NameValue(name_value) = &attr.meta else {
         return None;
     };
-    let syn::Expr::Lit(syn::ExprLit {
-        lit: syn::Lit::Str(lit),
-        ..
-    }) = &name_value.value
-    else {
+    let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }) = &name_value.value else {
         return None;
     };
     Some(lit.value().trim().to_owned())
@@ -2116,11 +1856,7 @@ fn split_struct_pymembers(attrs: &mut Vec<Attribute>) -> Vec<(Attribute, Option<
             continue;
         }
         if attr.path().is_ident("pymember") {
-            let doc = if pending_docs.is_empty() {
-                None
-            } else {
-                Some(pending_docs.join("\n")).filter(|doc| !doc.is_empty())
-            };
+            let doc = if pending_docs.is_empty() { None } else { Some(pending_docs.join("\n")).filter(|doc| !doc.is_empty()) };
             pending_docs.clear();
             pending_doc_attrs.clear();
             members.push((attr, doc));
@@ -2154,10 +1890,7 @@ fn field_cfg_attrs(attrs: &[Attribute]) -> Result<Vec<Attribute>> {
     for attr in attrs {
         if attr.path().is_ident("cfg") {
             if !matches!(attr.meta, syn::Meta::List(_)) {
-                return Err(syn::Error::new(
-                    attr.span(),
-                    "#[cfg] on a #[pymember] field must have a predicate",
-                ));
+                return Err(syn::Error::new(attr.span(), "#[cfg] on a #[pymember] field must have a predicate"));
             }
             cfgs.push(attr.clone());
         }
@@ -2173,20 +1906,13 @@ fn cfg_not_all(cfgs: &[Attribute]) -> TokenStream {
     quote!(#[cfg(not(all(#(#preds),*)))] )
 }
 
-fn member_kind_tokens(
-    kind: Option<&str>,
-    field_tokens: Option<&TokenStream>,
-    span: Span,
-) -> Result<TokenStream> {
+fn member_kind_tokens(kind: Option<&str>, field_tokens: Option<&TokenStream>, span: Span) -> Result<TokenStream> {
     let Some(field_tokens) = field_tokens else {
         let name = match kind {
             None => "Object",
             Some("object_ex") => "ObjectEx",
             Some(other) => {
-                return Err(syn::Error::new(
-                    span,
-                    format!("unknown member type '{other}'"),
-                ));
+                return Err(syn::Error::new(span, format!("unknown member type '{other}'")));
             }
         };
         let ident = Ident::new(name, span);
@@ -2213,21 +1939,14 @@ fn member_kind_tokens(
             }
         },
         Some(other) => {
-            return Err(syn::Error::new(
-                span,
-                format!("unknown member type '{other}'"),
-            ));
+            return Err(syn::Error::new(span, format!("unknown member type '{other}'")));
         }
     };
     Ok(kind)
 }
 
 fn member_layout_tokens(readonly: bool) -> TokenStream {
-    let name = if readonly {
-        "MemberLayout"
-    } else {
-        "MemberCell"
-    };
+    let name = if readonly { "MemberLayout" } else { "MemberCell" };
     let ident = Ident::new(name, Span::call_site());
     quote!(::rustpython_vm::builtins::descriptor::#ident)
 }
@@ -2244,8 +1963,7 @@ fn member_flag_tokens(readonly: bool, audit_read: bool) -> TokenStream {
             quote!(::rustpython_vm::builtins::descriptor::PyMemberFlags::AUDIT_READ)
         }
         (true, true) => quote!(
-            ::rustpython_vm::builtins::descriptor::PyMemberFlags::READONLY
-                .union(::rustpython_vm::builtins::descriptor::PyMemberFlags::AUDIT_READ)
+            ::rustpython_vm::builtins::descriptor::PyMemberFlags::READONLY.union(::rustpython_vm::builtins::descriptor::PyMemberFlags::AUDIT_READ)
         ),
     }
 }
@@ -2270,9 +1988,7 @@ fn build_member(
     rust_doc: Option<String>,
     seen: &mut Vec<(String, Vec<Attribute>)>,
 ) -> Result<BuiltMember> {
-    let fallback_ident = field
-        .and_then(|(field, _)| field.ident.clone())
-        .unwrap_or_else(|| Ident::new("member", attr.span()));
+    let fallback_ident = field.and_then(|(field, _)| field.ident.clone()).unwrap_or_else(|| Ident::new("member", attr.span()));
     let meta = MemberItemMeta::from_attr(fallback_ident, attr)?;
     let explicit_name = meta.explicit_name()?;
     let name = if let Some(name) = explicit_name {
@@ -2282,26 +1998,12 @@ fn build_member(
             .ident
             .as_ref()
             .map(|ident| ident.to_string())
-            .ok_or_else(|| {
-                syn::Error::new(
-                    attr.span(),
-                    "#[pymember] on an unnamed field requires `name`",
-                )
-            })?
+            .ok_or_else(|| syn::Error::new(attr.span(), "#[pymember] on an unnamed field requires `name`"))?
     } else {
-        return Err(syn::Error::new(
-            attr.span(),
-            "#[pymember] on a struct requires `name`",
-        ));
+        return Err(syn::Error::new(attr.span(), "#[pymember] on a struct requires `name`"));
     };
-    if seen
-        .iter()
-        .any(|(seen_name, seen_cfgs)| seen_name == &name && seen_cfgs == cfgs)
-    {
-        return Err(syn::Error::new(
-            attr.span(),
-            format!("Multiple members with name '{name}'"),
-        ));
+    if seen.iter().any(|(seen_name, seen_cfgs)| seen_name == &name && seen_cfgs == cfgs) {
+        return Err(syn::Error::new(attr.span(), format!("Multiple members with name '{name}'")));
     }
     seen.push((name.clone(), cfgs.to_vec()));
 
@@ -2311,27 +2013,17 @@ fn build_member(
     let audit_read = meta.audit_read()?;
     let offset_expr = meta.offset_tokens()?;
     if field.is_some() && offset_expr.is_some() {
-        return Err(syn::Error::new(
-            attr.span(),
-            "#[pymember(offset = ...)] is only valid on a struct, not on a field",
-        ));
+        return Err(syn::Error::new(attr.span(), "#[pymember(offset = ...)] is only valid on a struct, not on a field"));
     }
     if field.is_none() && path.is_some() {
-        return Err(syn::Error::new(
-            attr.span(),
-            "#[pymember(path = ...)] is only valid on a field",
-        ));
+        return Err(syn::Error::new(attr.span(), "#[pymember(path = ...)] is only valid on a field"));
     }
     let (offset, check, kind_tokens, atomic_flag) = if let Some((field, index)) = field {
         let index_tokens = match &field.ident {
             Some(ident) => ident.to_token_stream(),
             None => syn::Index::from(index).into_token_stream(),
         };
-        let field_tokens = if let Some(path) = &path {
-            quote!(#index_tokens.#path)
-        } else {
-            index_tokens
-        };
+        let field_tokens = if let Some(path) = &path { quote!(#index_tokens.#path) } else { index_tokens };
         let offset = quote_spanned! { attr.span() =>
             ::rustpython_vm::object::payload_offset::<Self>() as isize
                 + ::core::mem::offset_of!(Self, #field_tokens) as isize
@@ -2353,24 +2045,12 @@ fn build_member(
         (offset, check, kind_tokens, atomic_flag)
     } else {
         let Some(offset_expr) = offset_expr else {
-            return Err(syn::Error::new(
-                attr.span(),
-                "#[pymember] on a struct requires `offset`",
-            ));
+            return Err(syn::Error::new(attr.span(), "#[pymember] on a struct requires `offset`"));
         };
         let kind_tokens = member_kind_tokens(kind.as_deref(), None, attr.span())?;
-        (
-            offset_expr,
-            quote!(),
-            kind_tokens,
-            quote!(::rustpython_vm::builtins::descriptor::PyMemberFlags::empty()),
-        )
+        (offset_expr, quote!(), kind_tokens, quote!(::rustpython_vm::builtins::descriptor::PyMemberFlags::empty()))
     };
-    let doc = if meta.suppress_doc()? {
-        quote!(::rustpython_vm::function::ItemDoc::NONE)
-    } else {
-        attr_doc_expr(Some(class_ty), &name, rust_doc)
-    };
+    let doc = if meta.suppress_doc()? { quote!(::rustpython_vm::function::ItemDoc::NONE) } else { attr_doc_expr(Some(class_ty), &name, rust_doc) };
     let base_flags = member_flag_tokens(readonly, audit_read);
     Ok(BuiltMember {
         name,
@@ -2384,10 +2064,7 @@ fn build_member(
     })
 }
 
-fn emit_member_table(
-    ident: &Ident,
-    members: &[BuiltMember],
-) -> (TokenStream, TokenStream, TokenStream) {
+fn emit_member_table(ident: &Ident, members: &[BuiltMember]) -> (TokenStream, TokenStream, TokenStream) {
     if members.is_empty() {
         return (quote!(&[]), quote!(), quote!());
     }
@@ -2449,14 +2126,7 @@ fn extract_py_members(item: &mut Item) -> Result<(TokenStream, TokenStream, Toke
     let mut seen = Vec::new();
     let mut built = Vec::new();
     for (attr, rust_doc) in split_struct_pymembers(&mut item_struct.attrs) {
-        built.push(build_member(
-            &attr,
-            None,
-            &[],
-            &class_ty,
-            rust_doc,
-            &mut seen,
-        )?);
+        built.push(build_member(&attr, None, &[], &class_ty, rust_doc, &mut seen)?);
     }
     let field_count = match &item_struct.fields {
         syn::Fields::Named(fields) => fields.named.len(),
@@ -2474,14 +2144,7 @@ fn extract_py_members(item: &mut Item) -> Result<(TokenStream, TokenStream, Toke
         let rust_doc = field.attrs.doc().filter(|doc| !doc.is_empty());
         let attrs = split_pymember_attrs(&mut field.attrs);
         for attr in &attrs {
-            built.push(build_member(
-                attr,
-                Some((field, index)),
-                &cfgs,
-                &class_ty,
-                rust_doc.clone(),
-                &mut seen,
-            )?);
+            built.push(build_member(attr, Some((field, index)), &cfgs, &class_ty, rust_doc.clone(), &mut seen)?);
         }
     }
     Ok(emit_member_table(&struct_ident, &built))
@@ -2515,12 +2178,8 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
             NestedMeta::Meta(Meta::List(MetaList { path, nested, .. })) => {
                 if path.is_ident("with") {
                     for meta in nested {
-                        let NestedMeta::Meta(Meta::Path(path)) = &meta else {
-                            bail_span!(meta, "#[pyclass(with(...))] arguments must be paths")
-                        };
-                        let (extend_class, method_defs, extend_slots) = if path.is_ident("PyRef")
-                            || path.is_ident("Py")
-                        {
+                        let NestedMeta::Meta(Meta::Path(path)) = &meta else { bail_span!(meta, "#[pyclass(with(...))] arguments must be paths") };
+                        let (extend_class, method_defs, extend_slots) = if path.is_ident("PyRef") || path.is_ident("Py") {
                             // special handling for PyRef
                             (
                                 quote!(#path::<Self>::__extend_py_class),
@@ -2573,12 +2232,8 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
                     }
                 } else if path.is_ident("flags") {
                     for meta in nested {
-                        let NestedMeta::Meta(Meta::Path(path)) = meta else {
-                            bail_span!(meta, "#[pyclass(flags(...))] arguments should be ident")
-                        };
-                        let ident = path.get_ident().ok_or_else(|| {
-                            err_span!(path, "#[pyclass(flags(...))] arguments should be ident")
-                        })?;
+                        let NestedMeta::Meta(Meta::Path(path)) = meta else { bail_span!(meta, "#[pyclass(flags(...))] arguments should be ident") };
+                        let ident = path.get_ident().ok_or_else(|| err_span!(path, "#[pyclass(flags(...))] arguments should be ident"))?;
                         flag_elems.push(quote_spanned! { ident.span() =>
                             ::rustpython_vm::types::PyTypeFlags::#ident
                         });
@@ -2592,11 +2247,7 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
             }
             NestedMeta::Meta(Meta::NameValue(syn::MetaNameValue { path, value, .. })) => {
                 if path.is_ident("payload") {
-                    if let syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(lit),
-                        ..
-                    }) = value
-                    {
+                    if let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }) = value {
                         payload = Some(Ident::new(&lit.value(), lit.span()));
                     } else {
                         bail_span!(value, "payload must be a string literal")
@@ -2634,12 +2285,7 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
     })
 }
 
-fn class_internal_doc(
-    payload: &Ident,
-    has_initializer: bool,
-    has_constructor: bool,
-    has_structseq: bool,
-) -> TokenStream {
+fn class_internal_doc(payload: &Ident, has_initializer: bool, has_constructor: bool, has_structseq: bool) -> TokenStream {
     let init_params = quote!(<<#payload as ::rustpython_vm::types::Initializer>::Args as ::rustpython_vm::function::FromArgs>::PARAMS);
     let ctor_params = quote!(<<#payload as ::rustpython_vm::types::Constructor>::Args as ::rustpython_vm::function::FromArgs>::PARAMS);
     let chosen = match (has_initializer, has_constructor) {
@@ -2712,41 +2358,23 @@ fn class_internal_doc(
     }
 }
 
-fn impl_item_new<Item>(
-    index: usize,
-    attr_name: AttrName,
-) -> Box<dyn ImplItem<Item, AttrName = AttrName>>
+fn impl_item_new<Item>(index: usize, attr_name: AttrName) -> Box<dyn ImplItem<Item, AttrName = AttrName>>
 where
     Item: ItemLike + ToTokens + GetIdent,
 {
     match attr_name {
         attr_name @ (AttrName::Method | AttrName::ClassMethod | AttrName::StaticMethod) => {
-            Box::new(MethodItem {
-                inner: ContentItemInner { index, attr_name },
-            })
+            Box::new(MethodItem { inner: ContentItemInner { index, attr_name } })
         }
-        AttrName::GetSet => Box::new(GetSetItem {
-            inner: ContentItemInner { index, attr_name },
-        }),
-        AttrName::Slot => Box::new(SlotItem {
-            inner: ContentItemInner { index, attr_name },
-        }),
-        AttrName::Attr => Box::new(AttributeItem {
-            inner: ContentItemInner { index, attr_name },
-        }),
-        AttrName::ExtendClass => Box::new(ExtendClassItem {
-            inner: ContentItemInner { index, attr_name },
-        }),
-        AttrName::Member => Box::new(MemberItem {
-            inner: ContentItemInner { index, attr_name },
-        }),
+        AttrName::GetSet => Box::new(GetSetItem { inner: ContentItemInner { index, attr_name } }),
+        AttrName::Slot => Box::new(SlotItem { inner: ContentItemInner { index, attr_name } }),
+        AttrName::Attr => Box::new(AttributeItem { inner: ContentItemInner { index, attr_name } }),
+        AttrName::ExtendClass => Box::new(ExtendClassItem { inner: ContentItemInner { index, attr_name } }),
+        AttrName::Member => Box::new(MemberItem { inner: ContentItemInner { index, attr_name } }),
     }
 }
 
-fn attrs_to_content_items<F, R>(
-    attrs: &[Attribute],
-    item_new: F,
-) -> Result<(Vec<R>, Vec<Attribute>)>
+fn attrs_to_content_items<F, R>(attrs: &[Attribute], item_new: F) -> Result<(Vec<R>, Vec<Attribute>)>
 where
     F: Fn(usize, AttrName) -> R,
 {
@@ -2796,22 +2424,11 @@ where
 }
 
 #[allow(dead_code)]
-fn parse_vec_ident(
-    attr: &[NestedMeta],
-    item: &Item,
-    index: usize,
-    message: &str,
-) -> Result<String> {
+fn parse_vec_ident(attr: &[NestedMeta], item: &Item, index: usize, message: &str) -> Result<String> {
     Ok(attr
         .get(index)
         .ok_or_else(|| err_span!(item, "We require {} argument to be set", message))?
         .get_ident()
-        .ok_or_else(|| {
-            err_span!(
-                item,
-                "We require {} argument to be ident or string",
-                message
-            )
-        })?
+        .ok_or_else(|| err_span!(item, "We require {} argument to be ident or string", message))?
         .to_string())
 }

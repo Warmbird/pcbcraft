@@ -1,22 +1,14 @@
 // spell-checker:ignore upgradably sharedly
 use core::{cell::Cell, num::NonZero};
-use lock_api::{
-    GetThreadId, RawMutex, RawRwLock, RawRwLockDowngrade, RawRwLockRecursive, RawRwLockUpgrade,
-    RawRwLockUpgradeDowngrade,
-};
+use lock_api::{GetThreadId, RawMutex, RawRwLock, RawRwLockDowngrade, RawRwLockRecursive, RawRwLockUpgrade, RawRwLockUpgradeDowngrade};
 
 pub struct RawCellMutex {
     locked: Cell<bool>,
 }
 
 unsafe impl RawMutex for RawCellMutex {
-    #[allow(
-        clippy::declare_interior_mutable_const,
-        reason = "const lock initializer intentionally uses interior mutability"
-    )]
-    const INIT: Self = Self {
-        locked: Cell::new(false),
-    };
+    #[allow(clippy::declare_interior_mutable_const, reason = "const lock initializer intentionally uses interior mutability")]
+    const INIT: Self = Self { locked: Cell::new(false) };
 
     type GuardMarker = lock_api::GuardNoSend;
 
@@ -63,13 +55,8 @@ impl RawCellRwLock {
 }
 
 unsafe impl RawRwLock for RawCellRwLock {
-    #[allow(
-        clippy::declare_interior_mutable_const,
-        reason = "const rwlock initializer intentionally uses interior mutability"
-    )]
-    const INIT: Self = Self {
-        state: Cell::new(0),
-    };
+    #[allow(clippy::declare_interior_mutable_const, reason = "const rwlock initializer intentionally uses interior mutability")]
+    const INIT: Self = Self { state: Cell::new(0) };
 
     type GuardMarker = <RawCellMutex as RawMutex>::GuardMarker;
 

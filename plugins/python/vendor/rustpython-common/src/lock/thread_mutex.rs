@@ -20,15 +20,8 @@ pub struct RawThreadMutex<R: RawMutex, G: GetThreadId> {
 }
 
 impl<R: RawMutex, G: GetThreadId> RawThreadMutex<R, G> {
-    #[allow(
-        clippy::declare_interior_mutable_const,
-        reason = "const initializer for lock primitive contains atomics by design"
-    )]
-    pub const INIT: Self = Self {
-        owner: AtomicUsize::new(0),
-        mutex: R::INIT,
-        get_thread_id: G::INIT,
-    };
+    #[allow(clippy::declare_interior_mutable_const, reason = "const initializer for lock primitive contains atomics by design")]
+    pub const INIT: Self = Self { owner: AtomicUsize::new(0), mutex: R::INIT, get_thread_id: G::INIT };
 
     #[inline]
     fn lock_internal<F: FnOnce() -> bool>(&self, try_lock: F) -> Option<bool> {
@@ -110,10 +103,7 @@ pub struct ThreadMutex<R: RawMutex, G: GetThreadId, T: ?Sized> {
 
 impl<R: RawMutex, G: GetThreadId, T> ThreadMutex<R, G, T> {
     pub const fn new(val: T) -> Self {
-        Self {
-            raw: RawThreadMutex::INIT,
-            data: UnsafeCell::new(val),
-        }
+        Self { raw: RawThreadMutex::INIT, data: UnsafeCell::new(val) }
     }
 
     pub fn into_inner(self) -> T {
@@ -137,38 +127,18 @@ impl<R: RawMutex, G: GetThreadId, T: ?Sized> ThreadMutex<R, G, T> {
     }
 
     pub fn lock(&self) -> Option<ThreadMutexGuard<'_, R, G, T>> {
-        if self.raw.lock() {
-            Some(ThreadMutexGuard {
-                mu: self,
-                marker: PhantomData,
-            })
-        } else {
-            None
-        }
+        if self.raw.lock() { Some(ThreadMutexGuard { mu: self, marker: PhantomData }) } else { None }
     }
 
     /// Like `lock()` but wraps the blocking wait in `wrap_fn`.
     /// The caller can use this to detach thread state while waiting.
-    pub fn lock_wrapped<F: FnOnce(&dyn Fn())>(
-        &self,
-        wrap_fn: F,
-    ) -> Option<ThreadMutexGuard<'_, R, G, T>> {
-        if self.raw.lock_wrapped(wrap_fn) {
-            Some(ThreadMutexGuard {
-                mu: self,
-                marker: PhantomData,
-            })
-        } else {
-            None
-        }
+    pub fn lock_wrapped<F: FnOnce(&dyn Fn())>(&self, wrap_fn: F) -> Option<ThreadMutexGuard<'_, R, G, T>> {
+        if self.raw.lock_wrapped(wrap_fn) { Some(ThreadMutexGuard { mu: self, marker: PhantomData }) } else { None }
     }
 
     pub fn try_lock(&self) -> Result<ThreadMutexGuard<'_, R, G, T>, TryLockThreadError> {
         match self.raw.try_lock() {
-            Some(true) => Ok(ThreadMutexGuard {
-                mu: self,
-                marker: PhantomData,
-            }),
+            Some(true) => Ok(ThreadMutexGuard { mu: self, marker: PhantomData }),
             Some(false) => Err(TryLockThreadError::Other),
             None => Err(TryLockThreadError::Current),
         }
@@ -194,63 +164,38 @@ impl fmt::Debug for LockedPlaceholder {
 impl<R: RawMutex, G: GetThreadId, T: ?Sized + fmt::Debug> fmt::Debug for ThreadMutex<R, G, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.try_lock() {
-            Ok(guard) => f
-                .debug_struct("ThreadMutex")
-                .field("data", &&*guard)
-                .finish(),
+            Ok(guard) => f.debug_struct("ThreadMutex").field("data", &&*guard).finish(),
             Err(e) => {
                 let msg = match e {
                     TryLockThreadError::Other => "<locked on other thread>",
                     TryLockThreadError::Current => "<locked on current thread>",
                 };
-                f.debug_struct("ThreadMutex")
-                    .field("data", &LockedPlaceholder(msg))
-                    .finish()
+                f.debug_struct("ThreadMutex").field("data", &LockedPlaceholder(msg)).finish()
             }
         }
     }
 }
 
-unsafe impl<R: RawMutex + Send, G: GetThreadId + Send, T: ?Sized + Send> Send
-    for ThreadMutex<R, G, T>
-{
-}
-unsafe impl<R: RawMutex + Sync, G: GetThreadId + Sync, T: ?Sized + Send> Sync
-    for ThreadMutex<R, G, T>
-{
-}
+unsafe impl<R: RawMutex + Send, G: GetThreadId + Send, T: ?Sized + Send> Send for ThreadMutex<R, G, T> {}
+unsafe impl<R: RawMutex + Sync, G: GetThreadId + Sync, T: ?Sized + Send> Sync for ThreadMutex<R, G, T> {}
 
 pub struct ThreadMutexGuard<'a, R: RawMutex, G: GetThreadId, T: ?Sized> {
     mu: &'a ThreadMutex<R, G, T>,
     marker: PhantomData<(&'a mut T, GuardNoSend)>,
 }
 impl<'a, R: RawMutex, G: GetThreadId, T: ?Sized> ThreadMutexGuard<'a, R, G, T> {
-    pub fn map<U, F: FnOnce(&mut T) -> &mut U>(
-        mut s: Self,
-        f: F,
-    ) -> MappedThreadMutexGuard<'a, R, G, U> {
+    pub fn map<U, F: FnOnce(&mut T) -> &mut U>(mut s: Self, f: F) -> MappedThreadMutexGuard<'a, R, G, U> {
         let data = f(&mut s).into();
         let mu = &s.mu.raw;
         core::mem::forget(s);
-        MappedThreadMutexGuard {
-            mu,
-            data,
-            marker: PhantomData,
-        }
+        MappedThreadMutexGuard { mu, data, marker: PhantomData }
     }
-    pub fn try_map<U, F: FnOnce(&mut T) -> Option<&mut U>>(
-        mut s: Self,
-        f: F,
-    ) -> Result<MappedThreadMutexGuard<'a, R, G, U>, Self> {
+    pub fn try_map<U, F: FnOnce(&mut T) -> Option<&mut U>>(mut s: Self, f: F) -> Result<MappedThreadMutexGuard<'a, R, G, U>, Self> {
         if let Some(data) = f(&mut s) {
             let data = data.into();
             let mu = &s.mu.raw;
             core::mem::forget(s);
-            Ok(MappedThreadMutexGuard {
-                mu,
-                data,
-                marker: PhantomData,
-            })
+            Ok(MappedThreadMutexGuard { mu, data, marker: PhantomData })
         } else {
             Err(s)
         }
@@ -272,16 +217,12 @@ impl<R: RawMutex, G: GetThreadId, T: ?Sized> Drop for ThreadMutexGuard<'_, R, G,
         unsafe { self.mu.raw.unlock() }
     }
 }
-impl<R: RawMutex, G: GetThreadId, T: ?Sized + fmt::Display> fmt::Display
-    for ThreadMutexGuard<'_, R, G, T>
-{
+impl<R: RawMutex, G: GetThreadId, T: ?Sized + fmt::Display> fmt::Display for ThreadMutexGuard<'_, R, G, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&**self, f)
     }
 }
-impl<R: RawMutex, G: GetThreadId, T: ?Sized + fmt::Debug> fmt::Debug
-    for ThreadMutexGuard<'_, R, G, T>
-{
+impl<R: RawMutex, G: GetThreadId, T: ?Sized + fmt::Debug> fmt::Debug for ThreadMutexGuard<'_, R, G, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&**self, f)
     }
@@ -292,32 +233,18 @@ pub struct MappedThreadMutexGuard<'a, R: RawMutex, G: GetThreadId, T: ?Sized> {
     marker: PhantomData<(&'a mut T, GuardNoSend)>,
 }
 impl<'a, R: RawMutex, G: GetThreadId, T: ?Sized> MappedThreadMutexGuard<'a, R, G, T> {
-    pub fn map<U, F: FnOnce(&mut T) -> &mut U>(
-        mut s: Self,
-        f: F,
-    ) -> MappedThreadMutexGuard<'a, R, G, U> {
+    pub fn map<U, F: FnOnce(&mut T) -> &mut U>(mut s: Self, f: F) -> MappedThreadMutexGuard<'a, R, G, U> {
         let data = f(&mut s).into();
         let mu = s.mu;
         core::mem::forget(s);
-        MappedThreadMutexGuard {
-            mu,
-            data,
-            marker: PhantomData,
-        }
+        MappedThreadMutexGuard { mu, data, marker: PhantomData }
     }
-    pub fn try_map<U, F: FnOnce(&mut T) -> Option<&mut U>>(
-        mut s: Self,
-        f: F,
-    ) -> Result<MappedThreadMutexGuard<'a, R, G, U>, Self> {
+    pub fn try_map<U, F: FnOnce(&mut T) -> Option<&mut U>>(mut s: Self, f: F) -> Result<MappedThreadMutexGuard<'a, R, G, U>, Self> {
         if let Some(data) = f(&mut s) {
             let data = data.into();
             let mu = s.mu;
             core::mem::forget(s);
-            Ok(MappedThreadMutexGuard {
-                mu,
-                data,
-                marker: PhantomData,
-            })
+            Ok(MappedThreadMutexGuard { mu, data, marker: PhantomData })
         } else {
             Err(s)
         }
@@ -339,16 +266,12 @@ impl<R: RawMutex, G: GetThreadId, T: ?Sized> Drop for MappedThreadMutexGuard<'_,
         unsafe { self.mu.unlock() }
     }
 }
-impl<R: RawMutex, G: GetThreadId, T: ?Sized + fmt::Display> fmt::Display
-    for MappedThreadMutexGuard<'_, R, G, T>
-{
+impl<R: RawMutex, G: GetThreadId, T: ?Sized + fmt::Display> fmt::Display for MappedThreadMutexGuard<'_, R, G, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&**self, f)
     }
 }
-impl<R: RawMutex, G: GetThreadId, T: ?Sized + fmt::Debug> fmt::Debug
-    for MappedThreadMutexGuard<'_, R, G, T>
-{
+impl<R: RawMutex, G: GetThreadId, T: ?Sized + fmt::Debug> fmt::Debug for MappedThreadMutexGuard<'_, R, G, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&**self, f)
     }

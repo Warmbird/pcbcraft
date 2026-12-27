@@ -63,11 +63,7 @@ pub trait DeduceStrKind {
 
 impl DeduceStrKind for str {
     fn str_kind(&self) -> StrKind {
-        if self.is_ascii() {
-            StrKind::Ascii
-        } else {
-            StrKind::Utf8
-        }
+        if self.is_ascii() { StrKind::Ascii } else { StrKind::Utf8 }
     }
 }
 
@@ -147,9 +143,7 @@ impl Wtf8IndexSlot {
 
     #[inline]
     fn get_or_build(&self, data: &Wtf8, char_len: usize) -> &Wtf8Index {
-        let index = self
-            .0
-            .get_or_init(|| Box::new(Wtf8Index::new(data, char_len)));
+        let index = self.0.get_or_init(|| Box::new(Wtf8Index::new(data, char_len)));
         // The slot owns the table, never replaces it, and outlives the borrow.
         unsafe { index.as_ref() }
     }
@@ -192,11 +186,7 @@ impl From<usize> for StrLen {
 impl fmt::Debug for StrLen {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let len = self.0.load(Relaxed);
-        if len == usize::MAX {
-            f.write_str("<uncomputed>")
-        } else {
-            len.fmt(f)
-        }
+        if len == usize::MAX { f.write_str("<uncomputed>") } else { len.fmt(f) }
     }
 }
 
@@ -220,12 +210,7 @@ impl Clone for StrLen {
 
 impl Default for StrData {
     fn default() -> Self {
-        Self {
-            data: <Box<Wtf8>>::default(),
-            kind: StrKind::Ascii,
-            len: StrLen::zero(),
-            index: Wtf8IndexSlot::new(),
-        }
+        Self { data: <Box<Wtf8>>::default(), kind: StrKind::Ascii, len: StrLen::zero(), index: Wtf8IndexSlot::new() }
     }
 }
 
@@ -251,12 +236,7 @@ impl From<Box<str>> for StrData {
 impl From<Box<AsciiStr>> for StrData {
     #[inline]
     fn from(value: Box<AsciiStr>) -> Self {
-        Self {
-            len: value.len().into(),
-            data: value.into(),
-            kind: StrKind::Ascii,
-            index: Wtf8IndexSlot::new(),
-        }
+        Self { len: value.len().into(), data: value.into(), kind: StrKind::Ascii, index: Wtf8IndexSlot::new() }
     }
 }
 
@@ -271,12 +251,7 @@ impl From<char> for StrData {
         if let Ok(ch) = ascii::AsciiChar::from_ascii(ch) {
             ch.into()
         } else {
-            Self {
-                data: ch.to_string().into(),
-                kind: StrKind::Utf8,
-                len: 1.into(),
-                index: Wtf8IndexSlot::new(),
-            }
+            Self { data: ch.to_string().into(), kind: StrKind::Utf8, len: 1.into(), index: Wtf8IndexSlot::new() }
         }
     }
 }
@@ -286,12 +261,7 @@ impl From<CodePoint> for StrData {
         if let Some(ch) = ch.to_char() {
             ch.into()
         } else {
-            Self {
-                data: Wtf8Buf::from(ch).into(),
-                kind: StrKind::Wtf8,
-                len: 1.into(),
-                index: Wtf8IndexSlot::new(),
-            }
+            Self { data: Wtf8Buf::from(ch).into(), kind: StrKind::Wtf8, len: 1.into(), index: Wtf8IndexSlot::new() }
         }
     }
 }
@@ -306,12 +276,7 @@ impl StrData {
             StrKind::Ascii => data.len().into(),
             _ => StrLen::uncomputed(),
         };
-        Self {
-            data,
-            kind,
-            len,
-            index: Wtf8IndexSlot::new(),
-        }
+        Self { data, kind, len, index: Wtf8IndexSlot::new() }
     }
 
     /// # Safety
@@ -319,12 +284,7 @@ impl StrData {
     /// `char_len` must be accurate.
     #[must_use]
     pub unsafe fn new_with_char_len(data: Box<Wtf8>, kind: StrKind, char_len: usize) -> Self {
-        Self {
-            data,
-            kind,
-            len: char_len.into(),
-            index: Wtf8IndexSlot::new(),
-        }
+        Self { data, kind, len: char_len.into(), index: Wtf8IndexSlot::new() }
     }
 
     #[inline]
@@ -335,15 +295,11 @@ impl StrData {
     // TODO: rename to to_str
     #[inline]
     pub fn as_str(&self) -> Option<&str> {
-        self.kind
-            .is_utf8()
-            .then(|| unsafe { core::str::from_utf8_unchecked(self.data.as_bytes()) })
+        self.kind.is_utf8().then(|| unsafe { core::str::from_utf8_unchecked(self.data.as_bytes()) })
     }
 
     pub fn as_ascii(&self) -> Option<&AsciiStr> {
-        self.kind
-            .is_ascii()
-            .then(|| unsafe { AsciiStr::from_ascii_unchecked(self.data.as_bytes()) })
+        self.kind.is_ascii().then(|| unsafe { AsciiStr::from_ascii_unchecked(self.data.as_bytes()) })
     }
 
     pub const fn kind(&self) -> StrKind {
@@ -353,12 +309,8 @@ impl StrData {
     #[inline]
     pub fn as_str_kind(&self) -> PyKindStr<'_> {
         match self.kind {
-            StrKind::Ascii => {
-                PyKindStr::Ascii(unsafe { AsciiStr::from_ascii_unchecked(self.data.as_bytes()) })
-            }
-            StrKind::Utf8 => {
-                PyKindStr::Utf8(unsafe { core::str::from_utf8_unchecked(self.data.as_bytes()) })
-            }
+            StrKind::Ascii => PyKindStr::Ascii(unsafe { AsciiStr::from_ascii_unchecked(self.data.as_bytes()) }),
+            StrKind::Utf8 => PyKindStr::Utf8(unsafe { core::str::from_utf8_unchecked(self.data.as_bytes()) }),
             StrKind::Wtf8 => PyKindStr::Wtf8(&self.data),
         }
     }
@@ -411,9 +363,7 @@ impl StrData {
         if index >= char_len {
             return self.data.len();
         }
-        self.index
-            .get_or_build(&self.data, char_len)
-            .byte_offset(&self.data, index)
+        self.index.get_or_build(&self.data, char_len).byte_offset(&self.data, index)
     }
 
     /// The byte offset of code point `index`, for a caller that resolves one
@@ -427,19 +377,11 @@ impl StrData {
     /// string indexed once in the middle tends to be indexed again.
     fn char_index_to_byte_once(&self, index: usize) -> usize {
         if index <= MAX_WALK_TO_INDEX {
-            return self
-                .data
-                .code_point_indices()
-                .nth(index)
-                .map_or(self.data.len(), |(byte, _)| byte);
+            return self.data.code_point_indices().nth(index).map_or(self.data.len(), |(byte, _)| byte);
         }
         let from_end = self.char_len() - index;
         if from_end <= MAX_WALK_TO_INDEX {
-            return self
-                .data
-                .code_point_indices()
-                .nth_back(from_end - 1)
-                .map_or(self.data.len(), |(byte, _)| byte);
+            return self.data.code_point_indices().nth_back(from_end - 1).map_or(self.data.len(), |(byte, _)| byte);
         }
         self.char_index_to_byte(index)
     }
@@ -460,18 +402,10 @@ impl StrData {
             // Two walks over disjoint ends, each of at most MAX_WALK_TO_INDEX
             // steps -- one iterator driven from both sides would have them meet
             // on a short string.
-            let start = self
-                .data
-                .code_point_indices()
-                .nth(range.start)
-                .map_or(self.data.len(), |(byte, _)| byte);
+            let start = self.data.code_point_indices().nth(range.start).map_or(self.data.len(), |(byte, _)| byte);
             let end = match from_end {
                 0 => self.data.len(),
-                n => self
-                    .data
-                    .code_point_indices()
-                    .nth_back(n - 1)
-                    .map_or(self.data.len(), |(byte, _)| byte),
+                n => self.data.code_point_indices().nth_back(n - 1).map_or(self.data.len(), |(byte, _)| byte),
             };
             return start..end;
         }
@@ -492,18 +426,13 @@ impl StrData {
             return bytepos;
         }
         let char_len = self.char_len();
-        self.index
-            .get_or_build(&self.data, char_len)
-            .char_index_at_byte(&self.data, bytepos, char_len)
+        self.index.get_or_build(&self.data, char_len).char_index_at_byte(&self.data, bytepos, char_len)
     }
 
     pub fn nth_char(&self, index: usize) -> CodePoint {
         match self.as_str_kind() {
             PyKindStr::Ascii(s) => s[index].into(),
-            _ => self.data[self.char_index_to_byte_once(index)..]
-                .code_points()
-                .next()
-                .unwrap(),
+            _ => self.data[self.char_index_to_byte_once(index)..].code_points().next().unwrap(),
         }
     }
 }
@@ -686,10 +615,7 @@ pub mod levenshtein {
             a_end -= 1;
             b_end -= 1;
         }
-        while a_end > 0
-            && b_end > 0
-            && (a_bytes[a_begin + a_end - 1] == b_bytes[b_begin + b_end - 1])
-        {
+        while a_end > 0 && b_end > 0 && (a_bytes[a_begin + a_end - 1] == b_bytes[b_begin + b_end - 1]) {
             a_end -= 1;
             b_end -= 1;
         }
@@ -858,10 +784,7 @@ mod tests {
     #[test]
     fn transform_decimal_and_space() {
         // ASCII input is passed through untouched, without allocating.
-        assert!(matches!(
-            transform_decimal_and_space_to_ascii("123"),
-            Cow::Borrowed("123")
-        ));
+        assert!(matches!(transform_decimal_and_space_to_ascii("123"), Cow::Borrowed("123")));
         // Decimal digits from any script fold to ASCII.
         assert_eq!(transform_decimal_and_space_to_ascii("١٢٣"), "123");
         assert_eq!(transform_decimal_and_space_to_ascii("１２३"), "123");

@@ -4,10 +4,9 @@ use memchr::memchr2;
 use rustpython_wtf8::{CodePoint, Wtf8, Wtf8Buf};
 
 pub static ESCAPE_CHARS: [&str; 0x20] = [
-    "\\u0000", "\\u0001", "\\u0002", "\\u0003", "\\u0004", "\\u0005", "\\u0006", "\\u0007", "\\b",
-    "\\t", "\\n", "\\u000b", "\\f", "\\r", "\\u000e", "\\u000f", "\\u0010", "\\u0011", "\\u0012",
-    "\\u0013", "\\u0014", "\\u0015", "\\u0016", "\\u0017", "\\u0018", "\\u0019", "\\u001a",
-    "\\u001b", "\\u001c", "\\u001d", "\\u001e", "\\u001f",
+    "\\u0000", "\\u0001", "\\u0002", "\\u0003", "\\u0004", "\\u0005", "\\u0006", "\\u0007", "\\b", "\\t", "\\n", "\\u000b", "\\f", "\\r", "\\u000e",
+    "\\u000f", "\\u0010", "\\u0011", "\\u0012", "\\u0013", "\\u0014", "\\u0015", "\\u0016", "\\u0017", "\\u0018", "\\u0019", "\\u001a", "\\u001b",
+    "\\u001c", "\\u001d", "\\u001e", "\\u001f",
 ];
 
 #[must_use]
@@ -64,17 +63,8 @@ where
 {
     let mut value = 0u16;
     for _ in 0..4 {
-        let (_, (_, cp)) = chars.next().ok_or_else(|| DecodeError {
-            msg: "Invalid \\uXXXX escape".to_owned(),
-            pos,
-        })?;
-        let digit = cp
-            .to_char()
-            .and_then(|c| c.to_digit(16))
-            .ok_or_else(|| DecodeError {
-                msg: "Invalid \\uXXXX escape".to_owned(),
-                pos,
-            })?;
+        let (_, (_, cp)) = chars.next().ok_or_else(|| DecodeError { msg: "Invalid \\uXXXX escape".to_owned(), pos })?;
+        let digit = cp.to_char().and_then(|c| c.to_digit(16)).ok_or_else(|| DecodeError { msg: "Invalid \\uXXXX escape".to_owned(), pos })?;
         value = (value << 4) | digit as u16;
     }
     Ok(value.into())
@@ -82,15 +72,8 @@ where
 
 /// CPython `_json.scanstring`, expressed over WTF-8 so lone surrogates retain
 /// their Python `str` identity rather than being lossily converted to UTF-8.
-pub fn scan_string(
-    value: &Wtf8,
-    char_offset: usize,
-    strict: bool,
-) -> Result<(Wtf8Buf, usize, usize), DecodeError> {
-    let unterminated = || DecodeError {
-        msg: "Unterminated string starting at".to_owned(),
-        pos: char_offset.saturating_sub(1),
-    };
+pub fn scan_string(value: &Wtf8, char_offset: usize, strict: bool) -> Result<(Wtf8Buf, usize, usize), DecodeError> {
+    let unterminated = || DecodeError { msg: "Unterminated string starting at".to_owned(), pos: char_offset.saturating_sub(1) };
     // A string with no escape and no closing-quote surprise is the common one,
     // so find that quote and take everything before it in one copy.
     let bytes = value.as_bytes();
@@ -101,11 +84,7 @@ pub fn scan_string(
         let content = &value[..end];
         let mut out = Wtf8Buf::with_capacity(end);
         out.push_wtf8(content);
-        return Ok((
-            out,
-            char_offset + content.code_points().count() + 1,
-            end + 1,
-        ));
+        return Ok((out, char_offset + content.code_points().count() + 1, end + 1));
     }
 
     let mut out = Wtf8Buf::new();
@@ -128,8 +107,7 @@ pub fn scan_string(
                         let mut decoded = decode_hex(&mut chars, char_offset + escape_i)?;
                         if let Some(lead) = decoded.to_lead_surrogate() {
                             let mut lookahead = chars.clone();
-                            if let (Some((_, (_, slash))), Some((u_i, (_, u)))) =
-                                (lookahead.next(), lookahead.next())
+                            if let (Some((_, (_, slash))), Some((u_i, (_, u)))) = (lookahead.next(), lookahead.next())
                                 && slash == '\\'
                                 && u == 'u'
                             {
@@ -143,18 +121,12 @@ pub fn scan_string(
                         out.push(decoded);
                     }
                     _ => {
-                        return Err(DecodeError {
-                            msg: format!("Invalid \\escape: {escaped:?}"),
-                            pos: char_offset + char_i,
-                        });
+                        return Err(DecodeError { msg: format!("Invalid \\escape: {escaped:?}"), pos: char_offset + char_i });
                     }
                 }
             }
             '\x00'..='\x1f' if strict => {
-                return Err(DecodeError {
-                    msg: format!("Invalid control character {cp:?} at"),
-                    pos: char_offset + char_i,
-                });
+                return Err(DecodeError { msg: format!("Invalid control character {cp:?} at"), pos: char_offset + char_i });
             }
             _ => out.push(cp),
         }

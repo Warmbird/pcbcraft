@@ -48,20 +48,12 @@ pub struct EscapeNote {
 }
 
 fn invalid_escape_warning(prefix: &str, sequence: &str, octal: bool) -> String {
-    let kind = if octal {
-        "an invalid octal escape sequence"
-    } else {
-        "an invalid escape sequence"
-    };
+    let kind = if octal { "an invalid octal escape sequence" } else { "an invalid escape sequence" };
     format!("{prefix}\"\\{sequence}\" is {kind}. Such sequences will not work in the future. ")
 }
 
 /// Incremental unicode-escape decode.
-pub fn decode<Ctx, E>(
-    mut ctx: Ctx,
-    errors: &E,
-    final_decode: bool,
-) -> Result<(Wtf8Buf, usize, Option<EscapeNote>), Ctx::Error>
+pub fn decode<Ctx, E>(mut ctx: Ctx, errors: &E, final_decode: bool) -> Result<(Wtf8Buf, usize, Option<EscapeNote>), Ctx::Error>
 where
     Ctx: DecodeContext,
     E: DecodeErrorHandler<Ctx>,
@@ -87,8 +79,7 @@ where
                 break;
             }
             let end = ctx.full_data().len();
-            let replace =
-                ctx.handle_error(errors, escape_start..end, Some("\\ at end of string"))?;
+            let replace = ctx.handle_error(errors, escape_start..end, Some("\\ at end of string"))?;
             out.push_wtf8(replace.as_ref());
             continue;
         }
@@ -148,9 +139,7 @@ where
                 }
                 if value > 0o377 && warning.is_none() {
                     let seq = &ctx.full_data()[octal_start..ctx.position()];
-                    warning = Some(EscapeNote {
-                        message: invalid_escape_warning("", &String::from_utf8_lossy(seq), true),
-                    });
+                    warning = Some(EscapeNote { message: invalid_escape_warning("", &String::from_utf8_lossy(seq), true) });
                 }
                 if let Some(cp) = CodePoint::from_u32(value) {
                     out.push(cp);
@@ -168,9 +157,7 @@ where
                 ctx.advance(2);
                 let rest = ctx.remaining_data();
                 if rest.len() >= digits && rest[..digits].iter().all(u8::is_ascii_hexdigit) {
-                    let value =
-                        u32::from_str_radix(core::str::from_utf8(&rest[..digits]).unwrap(), 16)
-                            .unwrap();
+                    let value = u32::from_str_radix(core::str::from_utf8(&rest[..digits]).unwrap(), 16).unwrap();
                     if let Some(cp) = CodePoint::from_u32(value) {
                         out.push(cp);
                         ctx.advance(digits);
@@ -178,8 +165,7 @@ where
                     }
                     let start = escape_start;
                     let end = ctx.position() + digits;
-                    let replace =
-                        ctx.handle_error(errors, start..end, Some("illegal Unicode character"))?;
+                    let replace = ctx.handle_error(errors, start..end, Some("illegal Unicode character"))?;
                     out.push_wtf8(replace.as_ref());
                     continue;
                 }
@@ -208,22 +194,14 @@ where
                         }
                         let start = escape_start;
                         let end = ctx.full_data().len();
-                        let replace = ctx.handle_error(
-                            errors,
-                            start..end,
-                            Some("malformed \\N character escape"),
-                        )?;
+                        let replace = ctx.handle_error(errors, start..end, Some("malformed \\N character escape"))?;
                         out.push_wtf8(replace.as_ref());
                         continue;
                     }
                     if look == name_start {
                         let start = escape_start;
                         let end = ctx.position() + name_start;
-                        let replace = ctx.handle_error(
-                            errors,
-                            start..end,
-                            Some("malformed \\N character escape"),
-                        )?;
+                        let replace = ctx.handle_error(errors, start..end, Some("malformed \\N character escape"))?;
                         out.push_wtf8(replace.as_ref());
                         continue;
                     }
@@ -237,11 +215,7 @@ where
                         None => {
                             let start = escape_start;
                             let end = ctx.position() + look + 1;
-                            let replace = ctx.handle_error(
-                                errors,
-                                start..end,
-                                Some("unknown Unicode character name"),
-                            )?;
+                            let replace = ctx.handle_error(errors, start..end, Some("unknown Unicode character name"))?;
                             out.push_wtf8(replace.as_ref());
                             continue;
                         }
@@ -250,15 +224,12 @@ where
                 ctx.advance(2);
                 let start = escape_start;
                 let end = ctx.position();
-                let replace =
-                    ctx.handle_error(errors, start..end, Some("malformed \\N character escape"))?;
+                let replace = ctx.handle_error(errors, start..end, Some("malformed \\N character escape"))?;
                 out.push_wtf8(replace.as_ref());
             }
             other => {
                 if warning.is_none() {
-                    warning = Some(EscapeNote {
-                        message: invalid_escape_warning("", &char::from(other).to_string(), false),
-                    });
+                    warning = Some(EscapeNote { message: invalid_escape_warning("", &char::from(other).to_string(), false) });
                 }
                 out.push_char('\\');
                 if let Some(cp) = CodePoint::from_u32(other as u32) {

@@ -146,9 +146,7 @@ mod no_std {
     impl<T> StaticCell<T> {
         #[doc(hidden)]
         pub const fn _from_once_cell(inner: OnceCell<T>) -> Self {
-            Self {
-                inner: SyncOnceCell(inner),
-            }
+            Self { inner: SyncOnceCell(inner) }
         }
 
         pub fn get(&'static self) -> Option<&'static T> {

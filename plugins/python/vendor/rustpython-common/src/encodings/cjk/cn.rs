@@ -1,9 +1,8 @@
 //! Line-by-line Rust port of PyPy cjkcodecs `_codecs_cn.c` stateless codecs.
 
 use super::mappings_cn::{
-    GB2312_DECMAP, GB2312_DECMAP_DATA, GB18030_TO_UNIBMP_RANGES, GB18030EXT_DECMAP,
-    GB18030EXT_DECMAP_DATA, GB18030EXT_ENCMAP, GB18030EXT_ENCMAP_DATA, GBCOMMON_ENCMAP,
-    GBCOMMON_ENCMAP_DATA, GBKEXT_DECMAP, GBKEXT_DECMAP_DATA, MapIndex, NOCHAR, UNIINV,
+    GB2312_DECMAP, GB2312_DECMAP_DATA, GB18030_TO_UNIBMP_RANGES, GB18030EXT_DECMAP, GB18030EXT_DECMAP_DATA, GB18030EXT_ENCMAP,
+    GB18030EXT_ENCMAP_DATA, GBCOMMON_ENCMAP, GBCOMMON_ENCMAP_DATA, GBKEXT_DECMAP, GBKEXT_DECMAP_DATA, MapIndex, NOCHAR, UNIINV,
 };
 use super::{DecodeOne, EncodeOne};
 
@@ -61,11 +60,7 @@ fn ascii(c: u32) -> Option<EncodeOne> {
 fn dbcs(code: u16) -> EncodeOne {
     let mut output = [0; 8];
     output[0] = (code >> 8) as u8 | 0x80;
-    output[1] = if code & 0x8000 != 0 {
-        code as u8
-    } else {
-        code as u8 | 0x80
-    };
+    output[1] = if code & 0x8000 != 0 { code as u8 } else { code as u8 | 0x80 };
     EncodeOne::Bytes(output, 2, 1)
 }
 
@@ -90,13 +85,7 @@ pub(super) fn decode_gb2312(input: &[u8]) -> DecodeOne {
     if input.len() < 2 {
         return DecodeOne::Incomplete;
     }
-    try_map_decode(
-        &GB2312_DECMAP,
-        &GB2312_DECMAP_DATA,
-        c ^ 0x80,
-        input[1] ^ 0x80,
-    )
-    .map_or(DecodeOne::Illegal(1), |value| DecodeOne::Char(value, 2))
+    try_map_decode(&GB2312_DECMAP, &GB2312_DECMAP_DATA, c ^ 0x80, input[1] ^ 0x80).map_or(DecodeOne::Illegal(1), |value| DecodeOne::Char(value, 2))
 }
 
 pub(super) fn encode_gbk(c: u32) -> EncodeOne {
@@ -139,9 +128,7 @@ pub(super) fn encode_gb18030(c: u32) -> EncodeOne {
     if c >= 0x10000 {
         return four_bytes(c - 0x10000, 0x90);
     }
-    if let Some(code) =
-        gbk_encode(c).or_else(|| try_map_encode(&GB18030EXT_ENCMAP, &GB18030EXT_ENCMAP_DATA, c))
-    {
+    if let Some(code) = gbk_encode(c).or_else(|| try_map_encode(&GB18030EXT_ENCMAP, &GB18030EXT_ENCMAP_DATA, c)) {
         return dbcs(code);
     }
     for range in &GB18030_TO_UNIBMP_RANGES {
@@ -170,10 +157,7 @@ pub(super) fn decode_gb18030(input: &[u8]) -> DecodeOne {
         }
         let c3 = input[2];
         let c4 = input[3];
-        if !(0x81..=0xfe).contains(&c)
-            || !(0x81..=0xfe).contains(&c3)
-            || !(0x30..=0x39).contains(&c4)
-        {
+        if !(0x81..=0xfe).contains(&c) || !(0x81..=0xfe).contains(&c3) || !(0x30..=0x39).contains(&c4) {
             return DecodeOne::Illegal(1);
         }
         let lead = c - 0x81;
@@ -181,9 +165,7 @@ pub(super) fn decode_gb18030(input: &[u8]) -> DecodeOne {
         let third = c3 - 0x81;
         let fourth = c4 - 0x30;
         if lead < 4 {
-            let sequence = (u32::from(lead) * 10 + u32::from(second)) * 1260
-                + u32::from(third) * 10
-                + u32::from(fourth);
+            let sequence = (u32::from(lead) * 10 + u32::from(second)) * 1260 + u32::from(third) * 10 + u32::from(fourth);
             if sequence < 39420 {
                 let mut range = &GB18030_TO_UNIBMP_RANGES[0];
                 for next in &GB18030_TO_UNIBMP_RANGES[1..] {
@@ -195,10 +177,7 @@ pub(super) fn decode_gb18030(input: &[u8]) -> DecodeOne {
                 return DecodeOne::Char(range.first - range.base + sequence, 4);
             }
         } else if lead >= 15 {
-            let value = 0x10000
-                + ((u32::from(lead) - 15) * 10 + u32::from(second)) * 1260
-                + u32::from(third) * 10
-                + u32::from(fourth);
+            let value = 0x10000 + ((u32::from(lead) - 15) * 10 + u32::from(second)) * 1260 + u32::from(third) * 10 + u32::from(fourth);
             if value <= 0x10ffff {
                 return DecodeOne::Char(value, 4);
             }
@@ -295,8 +274,7 @@ pub(super) fn decode_hz(input: &[u8], state: &mut [u8; 8]) -> DecodeOne {
     if input.len() < 2 {
         return DecodeOne::Incomplete;
     }
-    try_map_decode(&GB2312_DECMAP, &GB2312_DECMAP_DATA, c, input[1])
-        .map_or(DecodeOne::Illegal(1), |value| DecodeOne::Char(value, 2))
+    try_map_decode(&GB2312_DECMAP, &GB2312_DECMAP_DATA, c, input[1]).map_or(DecodeOne::Illegal(1), |value| DecodeOne::Char(value, 2))
 }
 
 #[cfg(test)]
@@ -343,10 +321,7 @@ mod tests {
         assert_eq!(&reset[..length], b"~}");
         assert_eq!(state[0], 0);
 
-        assert!(matches!(
-            decode_one(Codec::Hz, b"~{", &mut state),
-            DecodeOne::Skip(2)
-        ));
+        assert!(matches!(decode_one(Codec::Hz, b"~{", &mut state), DecodeOne::Skip(2)));
         assert_eq!(state[0], 1);
         assert!(matches!(
             decode_one(Codec::Hz, b"AD", &mut state),

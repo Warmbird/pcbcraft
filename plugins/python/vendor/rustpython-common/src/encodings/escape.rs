@@ -52,10 +52,7 @@ pub enum EscapeDecodeError {
 /// Decode a Python bytes-literal escape sequence.
 ///
 /// `warning` is the first invalid-escape deprecation text, if any.
-pub fn decode(
-    data: &[u8],
-    errors: EscapeErrorMode,
-) -> Result<(Vec<u8>, Option<String>), EscapeDecodeError> {
+pub fn decode(data: &[u8], errors: EscapeErrorMode) -> Result<(Vec<u8>, Option<String>), EscapeDecodeError> {
     let mut out = Vec::with_capacity(data.len());
     let mut pos = 0usize;
     let mut warning = None;
@@ -86,38 +83,25 @@ pub fn decode(
             b'a' => out.push(0x07),
             b'0'..=b'7' => {
                 let octal_start = pos - 1;
-                while pos < data.len()
-                    && pos < octal_start + 3
-                    && (b'0'..=b'7').contains(&data[pos])
-                {
+                while pos < data.len() && pos < octal_start + 3 && (b'0'..=b'7').contains(&data[pos]) {
                     pos += 1;
                 }
-                let raw = data[octal_start..pos]
-                    .iter()
-                    .fold(0u16, |value, digit| value * 8 + u16::from(digit - b'0'));
+                let raw = data[octal_start..pos].iter().fold(0u16, |value, digit| value * 8 + u16::from(digit - b'0'));
                 if raw >= 256 && warning.is_none() {
-                    warning = Some(invalid_escape_warning(
-                        "b",
-                        &String::from_utf8_lossy(&data[octal_start..pos]),
-                        true,
-                    ));
+                    warning = Some(invalid_escape_warning("b", &String::from_utf8_lossy(&data[octal_start..pos]), true));
                 }
                 out.push(raw as u8);
             }
             b'x' => {
                 let hi = data.get(pos).and_then(|byte| (*byte as char).to_digit(16));
-                let lo = data
-                    .get(pos + 1)
-                    .and_then(|byte| (*byte as char).to_digit(16));
+                let lo = data.get(pos + 1).and_then(|byte| (*byte as char).to_digit(16));
                 if let (Some(hi), Some(lo)) = (hi, lo) {
                     out.push((hi * 16 + lo) as u8);
                     pos += 2;
                 } else {
                     match errors {
                         EscapeErrorMode::Strict => {
-                            return Err(EscapeDecodeError::InvalidHex {
-                                position: escape_start,
-                            });
+                            return Err(EscapeDecodeError::InvalidHex { position: escape_start });
                         }
                         EscapeErrorMode::Replace => out.push(b'?'),
                         EscapeErrorMode::Ignore => {}
@@ -131,11 +115,7 @@ pub fn decode(
                 out.push(b'\\');
                 pos -= 1;
                 if warning.is_none() {
-                    warning = Some(invalid_escape_warning(
-                        "b",
-                        &char::from(other).to_string(),
-                        false,
-                    ));
+                    warning = Some(invalid_escape_warning("b", &char::from(other).to_string(), false));
                 }
             }
         }
@@ -144,10 +124,6 @@ pub fn decode(
 }
 
 fn invalid_escape_warning(prefix: &str, sequence: &str, octal: bool) -> String {
-    let kind = if octal {
-        "an invalid octal escape sequence"
-    } else {
-        "an invalid escape sequence"
-    };
+    let kind = if octal { "an invalid octal escape sequence" } else { "an invalid escape sequence" };
     format!("{prefix}\"\\{sequence}\" is {kind}. Such sequences will not work in the future. ")
 }

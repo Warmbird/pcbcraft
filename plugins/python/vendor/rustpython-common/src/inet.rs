@@ -34,11 +34,7 @@ pub fn aton(text: &[u8]) -> Option<[u8; 4]> {
     let leading = parts.len().checked_sub(1)?;
     let mut address: u32 = 0;
     for (index, part) in parts.iter().enumerate() {
-        let width = if index == leading {
-            32 - 8 * leading
-        } else {
-            8
-        };
+        let width = if index == leading { 32 - 8 * leading } else { 8 };
         if width < 32 && *part >= 1 << width {
             return None;
         }
@@ -112,11 +108,7 @@ pub fn pton_v6(text: &[u8]) -> Option<[u8; 16]> {
 
     let mut address = [0u8; 16];
     let mut out = address.iter_mut();
-    for group in leading
-        .iter()
-        .chain(core::iter::repeat_n(&0u16, elided))
-        .chain(trailing.iter())
-    {
+    for group in leading.iter().chain(core::iter::repeat_n(&0u16, elided)).chain(trailing.iter()) {
         *out.next()? = (group >> 8) as u8;
         *out.next()? = *group as u8;
     }
@@ -189,10 +181,7 @@ pub fn ntop_v6(packed: &[u8]) -> String {
             packed[15]
         )
     } else {
-        (0..8)
-            .map(|i| format!("{:x}", group(i)))
-            .collect::<Vec<_>>()
-            .join(":")
+        (0..8).map(|i| format!("{:x}", group(i))).collect::<Vec<_>>().join(":")
     };
 
     // The longest run of `:` and `0` that starts the string or starts at a
@@ -203,10 +192,7 @@ pub fn ntop_v6(packed: &[u8]) -> String {
         if start != 0 && bytes[start] != b':' {
             continue;
         }
-        let run = bytes[start..]
-            .iter()
-            .take_while(|b| **b == b':' || **b == b'0')
-            .count();
+        let run = bytes[start..].iter().take_while(|b| **b == b':' || **b == b'0').count();
         // An interior run includes the colon before its first zero while a
         // leading run does not.  Once the leading run is best, make an
         // interior candidate beat it by that extra byte as well; equal-size
@@ -237,20 +223,11 @@ mod tests {
             // A dotted quad directly after a compressed run: the colon the
             // quad is cut from is that run's own second colon.
             ("::192.0.2.1", Some("000000000000000000000000c0000201")),
-            (
-                "2001:db8::192.0.2.1",
-                Some("20010db80000000000000000c0000201"),
-            ),
+            ("2001:db8::192.0.2.1", Some("20010db80000000000000000c0000201")),
             ("::ffff:192.0.2.1", Some("00000000000000000000ffffc0000201")),
-            (
-                "0:0:0:0:0:ffff:192.0.2.1",
-                Some("00000000000000000000ffffc0000201"),
-            ),
+            ("0:0:0:0:0:ffff:192.0.2.1", Some("00000000000000000000ffffc0000201")),
             ("1::2:192.0.2.1", Some("000100000000000000000002c0000201")),
-            (
-                "1:2:3:4:5:6:1.2.3.4",
-                Some("00010002000300040005000601020304"),
-            ),
+            ("1:2:3:4:5:6:1.2.3.4", Some("00010002000300040005000601020304")),
             ("1:2:3:4:5:6:7:8", Some("00010002000300040005000600070008")),
             ("fe80::1", Some("fe800000000000000000000000000001")),
             ("1:2:3:4:5:6:7::", Some("00010002000300040005000600070000")),
@@ -294,11 +271,7 @@ mod tests {
             ("1.2.3.256", None),
             ("1.2.3.", None),
         ] {
-            assert_eq!(
-                pton_v4(text.as_bytes()),
-                want,
-                "inet_pton(AF_INET, {text:?})"
-            );
+            assert_eq!(pton_v4(text.as_bytes()), want, "inet_pton(AF_INET, {text:?})");
         }
     }
 
@@ -342,18 +315,10 @@ mod tests {
             ("00000000000000000000ffffc0000201", "::ffff:192.0.2.1"),
             ("fe800000000000000000000000000001", "fe80::1"),
         ] {
-            let bytes: Vec<u8> = (0..16)
-                .map(|i| u8::from_str_radix(&packed[2 * i..2 * i + 2], 16).unwrap())
-                .collect();
+            let bytes: Vec<u8> = (0..16).map(|i| u8::from_str_radix(&packed[2 * i..2 * i + 2], 16).unwrap()).collect();
             let text = ntop_v6(&bytes);
             assert_eq!(text, want, "inet_ntop({packed})");
-            assert_eq!(
-                pton_v6(text.as_bytes())
-                    .as_ref()
-                    .map(|address| &address[..]),
-                Some(&bytes[..]),
-                "round trip of {text}"
-            );
+            assert_eq!(pton_v6(text.as_bytes()).as_ref().map(|address| &address[..]), Some(&bytes[..]), "round trip of {text}");
         }
     }
 }
