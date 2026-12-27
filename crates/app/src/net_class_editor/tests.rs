@@ -1008,3 +1008,95 @@ fn net_rules_ui_inspects_via_policies_and_reuses_cached_report() {
     h.run();
     assert!(h.query_by_label("Conflicting via types").is_some());
 }
+
+/// Inherited class bindings require review while still surfacing contradictory via targets in both
+/// MCP inspection and the Rules editor UI.
+#[test]
+fn net_rules_ui_and_mcp_report_inherited_class_via_conflicts_under_review() {
+    use pcbcraft_engine::design_rules::layers;
+    use pcbcraft_mcp::Backend;
+
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    for (x, y) in [(0, 0), (25_400_000, 0), (0, 25_400_000), (25_400_000, 25_400_000)] {
+        app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":y,"expected_revision":app.session.revision()}));
+    }
+    let symbols: Vec<_> = app.session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    let pin = |i: usize| json!({"symbol":symbols[i],"terminal":"1"});
+    app.run(pcbcraft_engine::CONNECT_PINS, &json!({"from":pin(0),"to":pin(1),"expected_revision":app.session.revision()}));
+    app.run(pcbcraft_engine::CONNECT_PINS, &json!({"from":pin(2),"to":pin(3),"expected_revision":app.session.revision()}));
+    app.run(pcbcraft_engine::board::identity::CREATE_BOARD, &json!({"expected_revision":app.session.revision()}));
+    app.run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":app.session.revision()}));
+    app.run(net_classes::CREATE, &json!({"name":"InheritedVia","rules":{},"expected_revision":app.session.revision()}));
+    app.run(net_classes::CREATE, &json!({"name":"OtherVia","rules":{},"expected_revision":app.session.revision()}));
+    let class = app.session.project().unwrap().net_classes().definitions[0].id;
+    let other = app.session.project().unwrap().net_classes().definitions[1].id;
+    let project = app.session.project().unwrap().id();
+    let board = app.session.project().unwrap().board_target().unwrap().board;
+    let registry = app.session.project().unwrap().inspect_net_registry().unwrap();
+    let nets = registry["nets"].as_array().unwrap();
+    assert_eq!(nets.len(), 2);
+    let first_target = json!({"kind":"derived","anchor":nets[0]["anchor"]});
+    let second_target = json!({"kind":"derived","anchor":nets[1]["anchor"]});
+    app.run(pcbcraft_engine::nets::SET_CLASSES, &json!({"target":first_target,"classes":[class],"expected_revision":app.session.revision()}));
+    app.run(pcbcraft_engine::nets::SET_CLASSES, &json!({"target":second_target,"classes":[other],"expected_revision":app.session.revision()}));
+
+    // Merge the two nets so the successor inherits `class` from its retired parent.
+    app.run(pcbcraft_engine::CONNECT_PINS, &json!({"from":pin(0),"to":pin(2),"expected_revision":app.session.revision()}));
+    let merged_registry = app.session.project().unwrap().inspect_net_registry().unwrap();
+    let active = merged_registry["nets"].as_array().unwrap();
+    assert_eq!(active.len(), 1);
+    let successor: Uuid = serde_json::from_value(active[0]["id"].clone()).unwrap();
+    let wire_id = app.session.project().unwrap().wires()[0].id();
+    let inspect_params = json!({"project":project,"board":board,"net":successor});
+
+    // Compatible sets on the inherited class require review without reporting a conflict.
+    app.run(
+        layers::SET_VIAS,
+        &json!({"project":project,"kind":"net_class","owner":class,"vias":["through","blind"],"expected_revision":app.session.revision()}),
+    );
+    app.run(
+        layers::SET_VIAS,
+        &json!({"project":project,"board":board,"kind":"net_class","owner":class,"vias":["through"],"expected_revision":app.session.revision()}),
+    );
+    assert!(app.message.is_none());
+    app.views.active.schematic.selection.wires.insert(wire_id);
+    app.begin_net_rules();
+    h.run();
+
+    let mut headless = pcbcraft_mcp::Headless::with_project(h.state().session.snapshot().unwrap());
+    let mcp_ok = headless.call("engine.execute", json!({"command":layers::INSPECT_VIAS,"params":inspect_params,"inspect":false})).unwrap();
+    assert_eq!(mcp_ok["requires_review"], true);
+    assert_eq!(mcp_ok["conflict"], false);
+    assert!(mcp_ok["allowed_vias"].is_null());
+    assert!(h.query_by_label("Review changed via policy sources").is_some());
+    assert!(h.query_by_label("Conflicting via types").is_none());
+    assert!(h.query_by_label("Net and classes (before regions): through").is_none());
+    assert!(h.query_by_label(&format!("Project net_class {class}: through, blind · review")).is_some());
+    assert!(h.query_by_label(&format!("Board net_class {class}: through · review")).is_some());
+    click(&mut h, "Cancel");
+
+    // Incompatible sets on the same inherited class must report conflict alongside review.
+    let app = h.state_mut();
+    app.run(
+        layers::SET_VIAS,
+        &json!({"project":project,"kind":"net_class","owner":class,"vias":["through"],"expected_revision":app.session.revision()}),
+    );
+    app.run(
+        layers::SET_VIAS,
+        &json!({"project":project,"board":board,"kind":"net_class","owner":class,"vias":["blind"],"expected_revision":app.session.revision()}),
+    );
+    assert!(app.message.is_none());
+    app.begin_net_rules();
+    h.run();
+
+    let mut headless = pcbcraft_mcp::Headless::with_project(h.state().session.snapshot().unwrap());
+    let mcp_conflict = headless.call("engine.execute", json!({"command":layers::INSPECT_VIAS,"params":inspect_params,"inspect":false})).unwrap();
+    assert_eq!(mcp_conflict["requires_review"], true);
+    assert_eq!(mcp_conflict["conflict"], true);
+    assert!(mcp_conflict["allowed_vias"].is_null());
+    assert!(h.query_by_label("Conflicting via types").is_some());
+    assert!(h.query_by_label("Review changed via policy sources").is_some());
+    assert!(h.query_by_label(&format!("Project net_class {class}: through · review")).is_some());
+    assert!(h.query_by_label(&format!("Board net_class {class}: blind · review")).is_some());
+}

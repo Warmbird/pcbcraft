@@ -137,6 +137,9 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
         for (path, document) in &mut their_json {
             new.document(path, document)?;
         }
+        if let Some(entry) = their_json.get_mut(ENTRY_POINT) {
+            renumber_policy_endpoints(entry, &their_project, &new)?;
+        }
     }
 
     // The counter is set below; until then it must not look like an edit.
@@ -228,6 +231,39 @@ fn parse(documents: &Documents) -> Result<Parsed, String> {
         .filter(|(path, _)| path.ends_with(".json"))
         .map(|(path, bytes)| serde_json::from_slice(bytes).map(|value| (path.clone(), value)).map_err(|error| format!("{path}: {error}")))
         .collect()
+}
+
+/// Translate saved net-endpoint fingerprints for routing policies that were current in `theirs`
+/// before object renumbering. Stale or inactive-net policies keep their saved digest so merge
+/// never blesses an unreviewed change.
+fn renumber_policy_endpoints(entry: &mut Value, their_project: &Project, renumber: &identity::Renumber) -> Result<(), String> {
+    let lists = ["routing_layers_v1", "routing_vias_v1"];
+    let mut ids = BTreeSet::new();
+    for key in lists {
+        for row in entry.get(key).and_then(Value::as_array).into_iter().flatten() {
+            if row["kind"] == "net"
+                && let Some(owner) = row["owner"].as_str().and_then(|text| uuid::Uuid::parse_str(text).ok())
+            {
+                ids.insert(owner);
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let translated = their_project.translate_routing_endpoints(ids, |object| renumber.moved(object)).map_err(|error| error.to_string())?;
+    for key in lists {
+        for row in entry.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
+            if row["kind"] == "net"
+                && let Some(owner) = row["owner"].as_str().and_then(|text| uuid::Uuid::parse_str(text).ok())
+                && let Some((current, next)) = translated.get(&owner)
+                && row["endpoints"].as_str() == Some(current.as_str())
+            {
+                row["endpoints"] = json!(next);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The folders of pinned library files. A reference names its item but not always its kind, so a

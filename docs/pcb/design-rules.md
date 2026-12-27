@@ -97,7 +97,9 @@ board to include its sources too; `regions` requires this selection. Each
 source reports its board UUID or `null` for project intent. The
 `allowed_vias` intersection starts with all four categories and narrows with
 each applicable source. A through-only class and a buried-only region conflict.
-No selection or an applicable source requiring review gives `null`, not a
+Contradictory applicable via targets still report `conflict: true` even when a
+source requires review. No selection or an applicable source requiring review
+gives `null`, not a
 promise that any type works. Reauthoring a layer set does not confirm a stale
 via set, or vice versa. In **Effective net rules**, select a persistent net to
 inspect saved targets before regions and see conditional region sources.

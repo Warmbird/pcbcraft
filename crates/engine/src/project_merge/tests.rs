@@ -1306,3 +1306,86 @@ fn routing_via_policies_merge_one_by_one() {
     let none = merge(&both, &no_proj, &no_board, None).unwrap().documents;
     assert!(parse(&none).unwrap()[ENTRY_POINT].get("routing_vias_v1").is_none());
 }
+
+/// When `theirs` adds a colliding new part wired to a registered base net and authors a current
+/// net via policy after connecting it, renumbering translates that policy's endpoint fingerprint so
+/// reopening the merged project keeps the policy valid. Previously stale policies and nets also
+/// edited by `ours` still require review.
+#[test]
+fn routing_via_policy_translates_renumbered_endpoints_without_blessing_stale_or_changed_nets() {
+    let base = edited(&base(), |session| {
+        apply(session, crate::net_classes::CREATE, json!({"name":"ViaNet","rules":{}}));
+        let class = session.project().unwrap().net_classes().definitions[0].id;
+        let anchor = session.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+        apply(session, crate::nets::SET_CLASSES, json!({"target":{"kind":"derived","anchor":anchor},"classes":[class]}));
+    });
+    let session = open(&base);
+    let project = session.project().unwrap().id();
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let first = session.project().unwrap().symbols()[0].id();
+    let net = saved_net(&session);
+    let query = json!({"project":project,"board":board,"net":net});
+
+    let ours_unrelated = edited(&base, |session| {
+        let part = resistor(session, 3);
+        rename(session, &part, "R50");
+        update_board(session);
+    });
+    let theirs_connected = edited(&base, |session| {
+        let part = resistor(session, 4);
+        rename(session, &part, "R60");
+        connect(session, &first, "2", &part, "1");
+        update_board(session);
+        set_vias(session, "net", &net, json!({"vias":["through","blind"]}));
+        set_vias(session, "net", &net, json!({"board":board,"vias":["through"]}));
+    });
+
+    // Colliding new part wired in theirs: current policies stay valid after merge and reopen.
+    let merged = merge(&base, &ours_unrelated, &theirs_connected, None).unwrap();
+    assert!(merged.renumbered > 0 && merged.settled.is_empty());
+    let reopened = open(&merged.documents);
+    assert_eq!(save(&reopened), merged.documents);
+    let report = reopened.execute(crate::design_rules::layers::INSPECT_VIAS, &query).unwrap();
+    assert_eq!(report["requires_review"], false);
+    assert_eq!(report["conflict"], false);
+    assert_eq!(report["allowed_vias"], json!(["through"]));
+    assert_eq!(report["evaluation"], "not_evaluated");
+    assert_eq!(report["sources"].as_array().unwrap().len(), 2);
+    assert!(report["sources"].as_array().unwrap().iter().all(|src| src["applies"] == true && src["requires_review"] == false));
+
+    // Control 1: a previously stale policy in theirs is never blessed by merge renumbering.
+    let base_with_policy = edited(&base, |session| {
+        set_vias(session, "net", &net, json!({"vias":["through","blind"]}));
+    });
+    let ours_stale_base = edited(&base_with_policy, |session| {
+        let part = resistor(session, 3);
+        rename(session, &part, "R50");
+        update_board(session);
+    });
+    let theirs_stale = edited(&base_with_policy, |session| {
+        let part = resistor(session, 4);
+        rename(session, &part, "R60");
+        connect(session, &first, "2", &part, "1");
+        update_board(session);
+    });
+    let merged_stale = merge(&base_with_policy, &ours_stale_base, &theirs_stale, None).unwrap();
+    assert!(merged_stale.renumbered > 0 && merged_stale.settled.is_empty());
+    let stale_report = open(&merged_stale.documents).execute(crate::design_rules::layers::INSPECT_VIAS, &query).unwrap();
+    assert_eq!(stale_report["requires_review"], true);
+    assert!(stale_report["allowed_vias"].is_null());
+    assert_eq!(stale_report["sources"][0]["requires_review"], true);
+
+    // Control 2: if ours also changed the policy net's endpoints, the merged policy requires review.
+    let ours_wired = edited(&base, |session| {
+        let part = resistor(session, 3);
+        rename(session, &part, "R50");
+        connect(session, &first, "2", &part, "1");
+        update_board(session);
+    });
+    let merged_changed = merge(&base, &ours_wired, &theirs_connected, None).unwrap();
+    assert!(merged_changed.renumbered > 0 && merged_changed.settled.is_empty());
+    let changed_report = open(&merged_changed.documents).execute(crate::design_rules::layers::INSPECT_VIAS, &query).unwrap();
+    assert_eq!(changed_report["requires_review"], true);
+    assert!(changed_report["allowed_vias"].is_null());
+    assert!(changed_report["sources"].as_array().unwrap().iter().all(|src| src["requires_review"] == true));
+}

@@ -645,6 +645,83 @@ fn via_types_intersect_and_round_trip_without_claiming_process_support() {
 }
 
 #[test]
+fn inherited_class_via_policies_report_conflicts_while_withholding_effective_set() {
+    let mut s = board_fixture();
+    for (x, y) in [(0, 0), (10_000_000, 0), (0, 10_000_000), (10_000_000, 10_000_000)] {
+        edit(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":x,"y_nm":y})).unwrap();
+    }
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    let pin = |i: usize| json!({"symbol":symbols[i],"terminal":"1"});
+    edit(&mut s, crate::CONNECT_PINS, json!({"from":pin(0),"to":pin(1)})).unwrap();
+    edit(&mut s, crate::CONNECT_PINS, json!({"from":pin(2),"to":pin(3)})).unwrap();
+    edit(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2})).unwrap();
+    let inherited_class = class(&mut s, "InheritedVia");
+    let other_class = class(&mut s, "OtherVia");
+    let registry = s.project().unwrap().inspect_net_registry().unwrap();
+    let nets = registry["nets"].as_array().unwrap();
+    assert_eq!(nets.len(), 2);
+    let project = s.project().unwrap().id();
+    let board = board_id(&s);
+    let first_target = json!({"kind":"derived","anchor":nets[0]["anchor"]});
+    let second_target = json!({"kind":"derived","anchor":nets[1]["anchor"]});
+    edit(&mut s, crate::nets::SET_CLASSES, json!({"target":first_target,"classes":[inherited_class]})).unwrap();
+    edit(&mut s, crate::nets::SET_CLASSES, json!({"target":second_target,"classes":[other_class]})).unwrap();
+    let origin_net: Uuid = serde_json::from_value(s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["id"].clone()).unwrap();
+
+    // Merge the two authored nets so the successor inherits `inherited_class` with its prior origin.
+    edit(&mut s, crate::CONNECT_PINS, json!({"from":pin(0),"to":pin(2)})).unwrap();
+    let merged_registry = s.project().unwrap().inspect_net_registry().unwrap();
+    let active = merged_registry["nets"].as_array().unwrap();
+    assert_eq!(active.len(), 1);
+    let successor: Uuid = serde_json::from_value(active[0]["id"].clone()).unwrap();
+    assert_ne!(successor, origin_net);
+    assert!(
+        s.project()
+            .unwrap()
+            .net_registry
+            .record(successor)
+            .unwrap()
+            .class_bindings
+            .iter()
+            .any(|binding| binding.class == inherited_class && binding.origin == origin_net)
+    );
+
+    let query = json!({"project":project,"board":board,"net":successor});
+    // Compatible project and board policies on the inherited class withhold the effective set without flagging conflict.
+    edit(&mut s, layers::SET_VIAS, json!({"project":project,"kind":"net_class","owner":inherited_class,"vias":["through","blind"]})).unwrap();
+    edit(&mut s, layers::SET_VIAS, json!({"project":project,"board":board,"kind":"net_class","owner":inherited_class,"vias":["through"]})).unwrap();
+    let compatible = s.execute(layers::INSPECT_VIAS, &query).unwrap();
+    assert_eq!(compatible["requires_review"], true);
+    assert_eq!(compatible["conflict"], false);
+    assert!(compatible["allowed_vias"].is_null());
+    assert_eq!(compatible["evaluation"], "not_evaluated");
+    assert_eq!(compatible["sources"].as_array().unwrap().len(), 2);
+    assert!(compatible["sources"].as_array().unwrap().iter().all(|src| src["applies"] == true && src["requires_review"] == true));
+
+    // Incompatible project and board policies on the same inherited class must flag conflict while still requiring review.
+    edit(&mut s, layers::SET_VIAS, json!({"project":project,"kind":"net_class","owner":inherited_class,"vias":["through"]})).unwrap();
+    edit(&mut s, layers::SET_VIAS, json!({"project":project,"board":board,"kind":"net_class","owner":inherited_class,"vias":["blind"]})).unwrap();
+    let incompatible = s.execute(layers::INSPECT_VIAS, &query).unwrap();
+    assert_eq!(incompatible["requires_review"], true);
+    assert_eq!(incompatible["conflict"], true);
+    assert!(incompatible["allowed_vias"].is_null());
+    assert_eq!(incompatible["evaluation"], "not_evaluated");
+    assert_eq!(incompatible["sources"].as_array().unwrap().len(), 2);
+    assert!(incompatible["sources"].as_array().unwrap().iter().all(|src| src["applies"] == true && src["requires_review"] == true));
+
+    // Deterministic save/reopen preserves both the conflict and unresolved review state.
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    assert_eq!(docs, encode_documents(reopened.clone()).unwrap());
+    let mut reopened_session = Session::default();
+    reopened_session.open_snapshot(reopened);
+    let after_reopen = reopened_session.execute(layers::INSPECT_VIAS, &query).unwrap();
+    assert_eq!(after_reopen["conflict"], true);
+    assert_eq!(after_reopen["requires_review"], true);
+    assert!(after_reopen["allowed_vias"].is_null());
+}
+
+#[test]
 fn routing_layers_intersect_preserve_intent_and_recheck_endpoints() {
     let (mut s, project, board, class, area, net) = policy_fixture();
     let copper = crate::board::track::tests::copper_layers(&s);

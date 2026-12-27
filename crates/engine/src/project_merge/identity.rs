@@ -93,6 +93,11 @@ impl Renumber {
         number > self.after && number <= self.last
     }
 
+    /// The object number after applying this renumbering.
+    pub fn moved(&self, number: u64) -> u64 {
+        if self.moves(number) { number + self.shift } else { number }
+    }
+
     /// Renumber one document in place. Pinned library files hold their own numbering and are
     /// left alone. Fails with the field's path when a number or text ID cannot be told apart.
     pub fn document(&self, path: &str, document: &mut Value) -> Result<(), String> {

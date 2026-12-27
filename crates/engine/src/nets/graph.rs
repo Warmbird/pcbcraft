@@ -94,11 +94,20 @@ enum Group {
 }
 
 impl Project {
+    fn anchor_digest(anchors: &BTreeSet<Anchor>) -> Result<String, CommandError> {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for a in anchors {
+            let key = serde_json::to_vec(&(a.kind, a.occurrence, a.object, &a.terminal)).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+            digest.update(key);
+        }
+        Ok(digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
     /// Compare the complete logical membership, not just the retained registry anchors.
     /// Project and board are already qualified by the policy key and can change on template copy.
     /// The result is lowercase SHA-256 hex, as saved.
     pub(crate) fn routing_endpoints(&self, ids: impl IntoIterator<Item = uuid::Uuid>) -> Result<BTreeMap<uuid::Uuid, String>, CommandError> {
-        use sha2::{Digest, Sha256};
         let mut result = BTreeMap::new();
         let mut ids = ids.into_iter().peekable();
         if ids.peek().is_none() {
@@ -110,13 +119,41 @@ impl Project {
                 && matches!(record.state, State::Active {})
                 && let Some(index) = graph.network(&record.primary)
             {
-                let mut digest = Sha256::new();
-                for a in &graph.networks[index].anchors {
-                    let key =
-                        serde_json::to_vec(&(a.kind, a.occurrence, a.object, &a.terminal)).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
-                    digest.update(key);
-                }
-                result.insert(id, digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect());
+                result.insert(id, Self::anchor_digest(&graph.networks[index].anchors)?);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Compute `(current, translated)` endpoint fingerprints for active nets under a numeric
+    /// object-ID renumbering so project merge only translates policies that were already current.
+    pub(crate) fn translate_routing_endpoints(
+        &self,
+        ids: impl IntoIterator<Item = uuid::Uuid>,
+        map_object: impl Fn(u64) -> u64,
+    ) -> Result<BTreeMap<uuid::Uuid, (String, String)>, CommandError> {
+        let mut result = BTreeMap::new();
+        let mut ids = ids.into_iter().peekable();
+        if ids.peek().is_none() {
+            return Ok(result);
+        }
+        let graph = Graph::build(self).map_err(CommandError::InvalidParams)?;
+        for id in ids {
+            if let Some(record) = self.net_registry.record(id)
+                && matches!(record.state, State::Active {})
+                && let Some(index) = graph.network(&record.primary)
+            {
+                let current = Self::anchor_digest(&graph.networks[index].anchors)?;
+                let translated: BTreeSet<Anchor> = graph.networks[index]
+                    .anchors
+                    .iter()
+                    .map(|anchor| {
+                        let mut mapped = anchor.clone();
+                        mapped.object = map_object(mapped.object);
+                        mapped
+                    })
+                    .collect();
+                result.insert(id, (current, Self::anchor_digest(&translated)?));
             }
         }
         Ok(result)

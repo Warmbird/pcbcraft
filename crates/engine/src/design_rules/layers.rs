@@ -327,9 +327,7 @@ impl Project {
                 || (p.kind == Kind::Net && endpoints.get(&p.owner) != p.endpoints.as_ref());
             if applies {
                 review_needed |= review;
-                if !review {
-                    vias.retain(|via| p.vias.contains(via));
-                }
+                vias.retain(|via| p.vias.contains(via));
             }
             sources.push(json!({
                 "board": p.board,
@@ -341,7 +339,8 @@ impl Project {
             }));
         }
         let resolved = !targets.is_empty() && !review_needed;
-        // An unresolved source cannot widen an already empty intersection of current policies.
+        // Applicable authored sets still intersect for conflict detection while review withholds
+        // the effective set (`allowed_vias: null`).
         Ok(json!({
             "project": self.id(),
             "board": context.board,
