@@ -658,3 +658,18 @@ fn adopt_forwards_model_not_embedded_warnings_for_commit_and_dry_run() {
         assert_eq!(live.lock().unwrap().model_notices(), real.outcome.warnings.as_slice());
     }
 }
+
+#[test]
+fn python_command_bindings_match_allowlist() {
+    let generated = include_str!("../../../../plugins/python/pcbcraft_commands.py");
+    let mut expected: Vec<&str> = COMMANDS.to_vec();
+    expected.sort_unstable();
+    let rendered = expected.iter().map(|id| format!("'{id}'")).collect::<Vec<_>>().join(", ");
+    let expected_line = if expected.len() == 1 { format!("COMMANDS = ({rendered},)") } else { format!("COMMANDS = ({rendered})") };
+    let actual_line = generated.lines().find(|line| line.starts_with("COMMANDS = ("));
+    assert_eq!(
+        actual_line,
+        Some(expected_line.as_str()),
+        "pcbcraft_commands.py drifted from plugin_host::COMMANDS; run `python -B scripts/generate_python_command_bindings.py --write`"
+    );
+}

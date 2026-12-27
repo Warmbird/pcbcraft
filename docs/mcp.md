@@ -1074,7 +1074,9 @@ Review the manifest's commands and limits. If you approve the package, substitut
 
 `result` is the last expression converted to JSON. Omitted `args` is `None`. `print` goes to `logs` (up to 1,024 UTF-8 bytes in total; `⏎` marks a newline). There is no standard library, file access or browser execution. Scripts have the five commands listed in the manifest, not the full editor API. Use the revision returned by one edit as `expected_revision` for the next where required. A successful sequence of edits adds one Undo step, not a save; read-only scripts add none. A failed command poisons the transaction even if caught. An uncaught exception, trap, cancellation or stale live revision also discards the edits. Use Stop in the editor to cancel.
 
-See [building and verifying the component](../plugins/python/README.md) for resource budgets and reproducibility.
+Instead of calling `run(name, args)` by hand, scripts can import the preloaded `pcbcraft_commands` module (for example `from pcbcraft_commands import project, schematic` then `sheet = schematic.inspect_sheet()` and `project.rename(name="Demo")`). Every wrapper calls `run(name, args)` after refusing positional, unknown, or missing required keyword arguments in Python with the contract's parameter names. Type annotations (`TypedDict`, `Literal`, optional and nullable fields) live in [`plugins/python/pcbcraft_commands.pyi`](../plugins/python/pcbcraft_commands.pyi) for editors and type checkers.
+
+See [building and verifying the component](../plugins/python/README.md) for resource budgets, binding regeneration and reproducibility.
 
 ## Ordered batches
 

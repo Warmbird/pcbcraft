@@ -21,6 +21,7 @@ use craft::plugin::{
 const HASH_SEED: u32 = 42;
 const OUTPUT_BYTES: usize = 1024; // one Craft log message per script, not per print
 const TRACE_BYTES: usize = 4096;
+const COMMAND_BINDINGS: &str = include_str!("../pcbcraft_commands.py");
 
 thread_local! {
     static PYTHON: OnceCell<(Interpreter, Scope)> = const { OnceCell::new() };
@@ -83,10 +84,26 @@ fn interpreter() -> (Interpreter, Scope) {
     let python = Interpreter::without_stdlib(settings);
     let scope = python.enter(|vm| {
         let scope = vm.new_scope_with_builtins();
-        scope.globals.set_item("run", vm.new_function("run", run).into(), vm).unwrap();
+        let run_fn: PyObjectRef = vm.new_function("run", run).into();
+        scope.globals.set_item("run", run_fn.clone(), vm).unwrap();
         scope.globals.set_item("_capture", vm.new_function("_capture", capture).into(), vm).unwrap();
         let out = vm.run_block_expr(scope.clone(), "type('Output', (), {'write': staticmethod(_capture), 'flush': lambda self: None})()").unwrap();
         vm.sys_module.set_attr("stdout", out, vm).unwrap();
+        let bootstrap = vm.new_scope_with_builtins();
+        bootstrap.globals.set_item("_run", run_fn, vm).unwrap();
+        bootstrap.globals.set_item("_source", py_serde::deserialize(vm, Value::String(COMMAND_BINDINGS.into())).unwrap(), vm).unwrap();
+        vm.run_block_expr(
+            bootstrap,
+            concat!(
+                "import sys\n",
+                "_mod = type(sys)('pcbcraft_commands')\n",
+                "_mod.__dict__['run'] = _run\n",
+                "exec(_source, _mod.__dict__)\n",
+                "sys.modules['pcbcraft_commands'] = _mod\n",
+                "None",
+            ),
+        )
+        .unwrap();
         scope
     });
     (python, scope)
@@ -146,7 +163,10 @@ export!(Python);
 #[unsafe(export_name = "verify.seed")]
 pub extern "C" fn verify_seed() -> i64 {
     use exports::craft::plugin::entry::Guest;
-    let input = r#"{"script":"d = dict.fromkeys(args)\n[hash('x'), list(d), list(set(args)), sum(range(101))]", "args":["z","x","y"]}"#;
+    let input = concat!(
+        r#"{"script":"import pcbcraft_commands\nassert pcbcraft_commands.COMMANDS\n"#,
+        r#"d = dict.fromkeys(args)\n[hash('x'), list(d), list(set(args)), sum(range(101))]", "args":["z","x","y"]}"#,
+    );
     let encoded = Python::execute("run".into(), input.into()).unwrap();
     let expected = rustpython_vm::common::hash::HashSecret::new(HASH_SEED).hash_str("x");
     assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap(), serde_json::json!([expected, ["z", "x", "y"], ["z", "x", "y"], 5050]));

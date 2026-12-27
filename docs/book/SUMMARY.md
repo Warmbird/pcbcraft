@@ -36,7 +36,6 @@
 
 - [Contributing to PCBcraft](../../CONTRIBUTING.md)
 - [Command API](../automation/command-api.md)
-  - [Typed command interface and JavaScript script API](../automation/script-api.md)
   - [Board and connectivity commands](../automation/board-commands.md)
   - [Part commands](../automation/part-commands.md)
 - [Native project storage](../formats/native-project-storage.md)

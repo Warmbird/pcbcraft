@@ -186,3 +186,65 @@ fn python_non_finite_floats_reject_and_rollback_while_none_succeeds() {
     assert_eq!(session.undo.len(), before.undo + 1);
     assert_eq!(session.redo.len(), 0);
 }
+
+#[test]
+fn python_typed_command_bindings_read_edit_one_undo_and_refusals() {
+    let mut session = open_session(SessionScope::Edit);
+    let original_name = session.project().unwrap().name.clone();
+    let before = SnapshotBefore::capture(&session);
+    let package = bundled_python();
+    let hash = approval_hash(&package.manifest_bytes, &package.component_bytes);
+
+    let script = concat!(
+        "from pcbcraft_commands import project, schematic\n",
+        "sheet = schematic.inspect_sheet()\n",
+        "refusals = []\n",
+        "for call in (\n",
+        "    lambda: project.rename(),\n",
+        "    lambda: project.rename(name='x', bogus=1),\n",
+        "    lambda: project.rename('positional'),\n",
+        "):\n",
+        "    try:\n",
+        "        call()\n",
+        "    except TypeError as err:\n",
+        "        refusals.append(str(err))\n",
+        "renamed = project.rename(name='Typed Python')\n",
+        "placed = schematic.place_symbol(\n",
+        "    definition='resistor',\n",
+        "    x_nm=0,\n",
+        "    y_nm=0,\n",
+        "    expected_revision=renamed['revision'],\n",
+        ")\n",
+        "{'sheet_ok': isinstance(sheet, dict) and len(sheet) > 0, 'refusals': refusals, 'revision': placed['revision']}\n",
+    );
+    let input = json!({"script": script});
+    let outcome = run_package_on_session(&mut session, &package, &hash, "run", &input, Arc::default(), |_| {}).unwrap();
+    assert!(outcome.changed);
+    assert_eq!(outcome.result["sheet_ok"], json!(true));
+    let refusals = outcome.result["refusals"].as_array().unwrap();
+    assert_eq!(refusals.len(), 3, "{refusals:?}");
+    assert!(refusals[0].as_str().unwrap().contains("missing required") && refusals[0].as_str().unwrap().contains("name"), "{refusals:?}");
+    assert!(
+        refusals[1].as_str().unwrap().contains("unknown")
+            && refusals[1].as_str().unwrap().contains("bogus")
+            && refusals[1].as_str().unwrap().contains("name"),
+        "{refusals:?}"
+    );
+    assert!(refusals[2].as_str().unwrap().contains("positional") && refusals[2].as_str().unwrap().contains("name"), "{refusals:?}");
+    assert_eq!(session.project().unwrap().name, "Typed Python");
+    assert_eq!(session.project().unwrap().symbols().len(), 1);
+    assert_eq!(session.undo.len(), before.undo + 1);
+    assert_eq!(session.redo.len(), 0);
+
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(session.project().unwrap().name, original_name);
+    assert_eq!(session.project().unwrap().symbols().len(), 0);
+    assert_eq!(session.undo.len(), before.undo);
+    assert_eq!(session.redo.len(), 1);
+
+    session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(session.project().unwrap().name, "Typed Python");
+    assert_eq!(session.project().unwrap().symbols().len(), 1);
+    assert_eq!(session.undo.len(), before.undo + 1);
+    assert_eq!(session.redo.len(), 0);
+}

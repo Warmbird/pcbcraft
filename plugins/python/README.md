@@ -19,6 +19,20 @@ cargo build --locked -p pcbcraft --features plugins
 
 `build.py` always runs Wizer and validates the wrapped component before writing `plugin.wasm`. With `--verify` it also compares two clean builds and injects forbidden entropy and host calls into separate negative controls. Plain and snapshot cores run the same expression twice each in fresh instances. `hash('x')` must match RustPython's `HashSecret::new(42).hash_str("x")` on wasm32; both dict and set iterate the probe's `z, x, y` in that order. The build uses a fixed hash seed, not random data. No WASI is linked, and both Craft imports trap during snapshotting. The guest-only compiler wrapper normalizes RustPython's build timestamp strings. A [build-only derive patch](vendor/rustpython-derive-impl/PATCH.md) orders macro-generated property registrations and frozen modules. The app links neither the wrapper nor Wizer.
 
+## Typed command bindings
+
+`pcbcraft_commands.py` (pure Python, no imports) and `pcbcraft_commands.pyi` (type stub for editors and type checkers) are generated from `docs/schemas/command-contracts.json` and the plugin allowlist constant `COMMANDS` in `crates/engine/src/plugin_host.rs`. Window commands and commands outside `COMMANDS` are omitted. The guest compiles and registers `pcbcraft_commands` in `sys.modules` inside `wizer.initialize`.
+
+Regenerate and check freshness after changing `command-contracts.json` or `plugin_host::COMMANDS`:
+
+```sh
+python -B scripts/generate_python_command_bindings.py --write
+python -B scripts/generate_python_command_bindings.py --check
+python -B -m unittest discover -s scripts -p 'test_python_command_bindings.py'
+```
+
+Rebuild `plugin.wasm` with `python3 plugins/python/build.py --verify` whenever `pcbcraft_commands.py` changes.
+
 ## Runtime limits
 
 The manifest requests 1 billion fuel (about four times the 259,521,945-fuel JSON qualification task), 64 MiB linear memory, 5 seconds of guest runtime and 256 host calls. Successful runs report fuel in `run_usage` and a debug log. Craft does not supply a usage record for a failed guest. Script exceptions return at most 4,096 UTF-8 bytes of traceback. Command arguments and returns cross `commands.run` as JSON; use JSON-compatible values and integers representable as signed or unsigned 64-bit numbers. Commands, including annotation approval checks, are enforced by the host. The contract and transaction tests exercise real package bytes.
