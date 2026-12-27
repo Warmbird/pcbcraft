@@ -41,6 +41,15 @@ impl Review {
             self.unverified.push(format!("{label}: {:?} via capability unspecified", t.kind));
             return;
         };
+        let span = ViaLayerSpan { start_copper_index: (start + 1) as u16, end_copper_index: (end + 1) as u16 };
+        let blind = (!through).then(|| caps.and_then(|c| c.blind_buried.as_ref())).flatten();
+        if let Some(blind) = blind {
+            let micro = caps.and_then(|c| c.microvia.as_ref()).is_some_and(|c| c.supported && c.permitted_spans.contains(&span));
+            if !(blind.supported && blind.permitted_spans.contains(&span)) && micro {
+                self.unverified.push(format!("{label}: span {}:{} offered for microvias only; drilling method unspecified", start + 1, end + 1));
+                return;
+            }
+        }
         if !supported {
             self.conflicts.push(format!("{label}: {:?} vias not supported", t.kind));
             return;
@@ -53,11 +62,10 @@ impl Review {
         {
             self.unverified.push(format!("{label}: via tool drill minimum {min} nm; only finished hole specified"));
         }
-        if !through && let Some(c) = caps.and_then(|c| c.blind_buried.as_ref()) {
-            let span = ViaLayerSpan { start_copper_index: (start + 1) as u16, end_copper_index: (end + 1) as u16 };
-            if !c.permitted_spans.contains(&span) {
-                self.conflicts.push(format!("{label}: span {}:{} not in permitted_spans", start + 1, end + 1));
-            }
+        if let Some(blind) = blind
+            && !blind.permitted_spans.contains(&span)
+        {
+            self.conflicts.push(format!("{label}: span {}:{} not in permitted_spans", start + 1, end + 1));
         }
         if let Some(max) = ratio.and_then(|s| s.parse::<f64>().ok()) {
             let depth = if through {

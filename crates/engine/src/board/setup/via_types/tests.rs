@@ -352,6 +352,81 @@ fn compare_enforce_and_unknown_are_distinct() {
 }
 
 #[test]
+fn microvia_only_spans_stay_unverified_without_hiding_explicit_conflicts() {
+    let mut s = board();
+    let ids = order(setup(&s).stackup());
+    let blind_1_2 = json!([{"id":Uuid::from_u128(20),"name":"Blind 1:2","kind":"blind","start":ids[0],"end":ids[1],"diameter_nm":500000,"drill_nm":200000}]);
+    let blind_2_3 = json!({"supported":true,"permitted_spans":[{"start_copper_index":2,"end_copper_index":3}],"min_finished_hole_nm":250000,"min_land_diameter_nm":600000});
+    let micro_1_2 = json!({"supported":true,"permitted_spans":[{"start_copper_index":1,"end_copper_index":2}],"min_diameter_nm":100000,"min_land_diameter_nm":250000,"max_aspect_ratio":"1"});
+
+    let mut mixed = process();
+    mixed["constraints"] = json!({"via_capabilities":{"blind_buried":blind_2_3,"microvia":micro_1_2}});
+    let compare = run(&mut s, json!({"via_types":blind_1_2,"profile":mixed,"dry_run":true})).unwrap();
+    assert_eq!(compare["allowed"], true);
+    assert_eq!(compare["review"]["conflicts"], json!([]));
+    let unverified = compare["review"]["unverified"].as_array().unwrap();
+    assert_eq!(unverified.len(), 1);
+    assert!(unverified[0].as_str().unwrap().contains("microvias only"));
+    let enforced = run(&mut s, json!({"via_types":blind_1_2,"profile":mixed,"enforce":true})).unwrap();
+    assert_eq!(enforced["allowed"], true);
+    assert_eq!(enforced["review"]["conflicts"], json!([]));
+    assert_eq!(enforced["review"]["unverified"], compare["review"]["unverified"]);
+
+    let mut unsupported_blind = process();
+    unsupported_blind["constraints"] = json!({"via_capabilities":{"blind_buried":{"supported":false},"microvia":micro_1_2}});
+    for enforce in [false, true] {
+        let reply = run(&mut s, json!({"via_types":blind_1_2,"profile":unsupported_blind,"dry_run":true,"enforce":enforce})).unwrap();
+        assert_eq!(reply["allowed"], true);
+        assert_eq!(reply["review"]["conflicts"], json!([]));
+        assert_eq!(reply["review"]["unverified"].as_array().unwrap().len(), 1);
+    }
+
+    let mut with_hole_conflict = mixed.clone();
+    with_hole_conflict["constraints"]["holes"] = json!({"min_via_land_diameter_nm":600000});
+    let compare_hole = run(&mut s, json!({"via_types":blind_1_2,"profile":with_hole_conflict,"dry_run":true})).unwrap();
+    assert_eq!(compare_hole["allowed"], true);
+    let hole_conflicts = compare_hole["review"]["conflicts"].as_array().unwrap();
+    assert_eq!(hole_conflicts.len(), 1);
+    assert!(hole_conflicts[0].as_str().unwrap().contains("600000"));
+    assert_eq!(compare_hole["review"]["unverified"].as_array().unwrap().len(), 1);
+    let rev = s.revision();
+    let hole_err = run(&mut s, json!({"via_types":blind_1_2,"profile":with_hole_conflict,"enforce":true})).unwrap_err().to_string();
+    assert!(hole_err.contains("600000") && !hole_err.contains("permitted_spans"), "{hole_err}");
+    assert_eq!(s.revision(), rev);
+
+    let with_companion = json!([
+        blind_1_2[0],
+        {"id":Uuid::from_u128(21),"name":"Buried 2:3","kind":"buried","start":ids[1],"end":ids[2],"diameter_nm":500000,"drill_nm":200000}
+    ]);
+    let compare_pair = run(&mut s, json!({"via_types":with_companion,"profile":mixed,"dry_run":true})).unwrap();
+    let pair_conflicts = compare_pair["review"]["conflicts"].as_array().unwrap();
+    assert_eq!(pair_conflicts.len(), 2);
+    assert!(pair_conflicts.iter().all(|c| c.as_str().unwrap().contains("Buried 2:3")));
+    assert_eq!(compare_pair["review"]["unverified"].as_array().unwrap().len(), 1);
+    let pair_err = run(&mut s, json!({"via_types":with_companion,"profile":mixed,"enforce":true})).unwrap_err().to_string();
+    assert!(pair_err.contains("Buried 2:3") && !pair_err.contains("permitted_spans"), "{pair_err}");
+    assert_eq!(s.revision(), rev);
+
+    let mut restricted = process();
+    restricted["constraints"] = json!({"via_capabilities":{"blind_buried":blind_2_3,"microvia":{"supported":true,"permitted_spans":[{"start_copper_index":3,"end_copper_index":4}],"min_diameter_nm":100000,"min_land_diameter_nm":250000,"max_aspect_ratio":"1"}}});
+    let compare_restricted = run(&mut s, json!({"via_types":blind_1_2,"profile":restricted,"dry_run":true})).unwrap();
+    assert_eq!(compare_restricted["allowed"], true);
+    assert_eq!(compare_restricted["review"]["unverified"], json!([]));
+    assert!(compare_restricted["review"]["conflicts"].to_string().contains("permitted_spans"));
+    let restricted_err = run(&mut s, json!({"via_types":blind_1_2,"profile":restricted,"enforce":true})).unwrap_err().to_string();
+    assert!(restricted_err.contains("permitted_spans"), "{restricted_err}");
+    assert_eq!(s.revision(), rev);
+
+    let mut no_micro = process();
+    no_micro["constraints"] = json!({"via_capabilities":{"blind_buried":{"supported":false}}});
+    let compare_unsupported = run(&mut s, json!({"via_types":blind_1_2,"profile":no_micro,"dry_run":true})).unwrap();
+    assert!(compare_unsupported["review"]["conflicts"].to_string().contains("not supported"));
+    let unsupported_err = run(&mut s, json!({"via_types":blind_1_2,"profile":no_micro,"enforce":true})).unwrap_err().to_string();
+    assert!(unsupported_err.contains("not supported"), "{unsupported_err}");
+    assert_eq!(s.revision(), rev);
+}
+
+#[test]
 fn named_via_types_coexist_with_outline_tied_plane_zones() {
     use crate::board::plane_zone::{APPLY_PLANE_ZONE, PREVIEW_PLANE_ZONE, PlaneZoneReview};
     use crate::board::setup::LayerPurpose;
