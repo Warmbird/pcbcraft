@@ -388,7 +388,7 @@ pub(crate) fn validate_intent(value: &Value) -> Result<(), &'static str> {
 
 impl ExactDecimal {
     /// Strictly positive, canonical and exact, for dimensioned intent such as branch current.
-    pub(crate) fn positive(&self) -> bool {
+    pub(crate) fn is_positive(&self) -> bool {
         self.0 != "0" && self.valid(false)
     }
 

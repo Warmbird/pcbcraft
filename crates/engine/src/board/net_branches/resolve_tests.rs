@@ -1,6 +1,6 @@
 //! Comprehensive tests for Net Branch sizing resolution and contact-aware queries.
 use super::{
-    APPLY, BranchHealth, CREATE, CandidateStatus, INSPECT, PadRef, SelectedSource,
+    APPLY, BranchHealth, CREATE, CandidateStatus, INSPECT, PadRef, SelectedSource, TempRiseSource,
     resolve::{branches_for_copper, branches_for_pad, branches_for_pad_pair, resolve_branch},
 };
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
         update::INITIALIZE_BASELINE,
         view::BoardView,
     },
-    design_rules,
+    design_rules, net_classes,
     persistence::{encode_documents, test_board_path},
     schematic::Point,
 };
