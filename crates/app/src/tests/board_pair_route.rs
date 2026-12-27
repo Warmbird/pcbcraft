@@ -1268,7 +1268,15 @@ fn history_actor_follows_pending_pair_finish() {
         panic!("pair edit not published: {:?}", h.state().views.active.board.tracks.preparation_status());
     };
 
-    for mode in ["live_idle", "live_other_move", "manual_other_move", "backspace_clears"] {
+    #[derive(Clone, Copy, Debug)]
+    enum Mode {
+        LiveIdle,
+        LiveOtherMove,
+        ManualOtherMove,
+        BackspaceClears,
+    }
+
+    for mode in [Mode::LiveIdle, Mode::LiveOtherMove, Mode::ManualOtherMove, Mode::BackspaceClears] {
         let mut h = pair_board(true);
         let ctx = h.ctx.clone();
         h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
@@ -1285,50 +1293,49 @@ fn history_actor_follows_pending_pair_finish() {
         h.run_steps(1);
         h.drop_at(pos);
         h.run_steps(1);
-        assert!(h.state().views.active.board.tracks.pair.click_pending(), "{mode}: the click waits for its dry run");
+        assert!(h.state().views.active.board.tracks.pair.click_pending(), "{mode:?}: the click waits for its dry run");
 
         let expected_source = match mode {
-            "live_idle" | "live_other_move" => {
+            Mode::LiveIdle | Mode::LiveOtherMove => {
                 let source = {
                     let live = h.state().live_control.as_ref().unwrap();
                     live.automation_owner(false, live.current()).source
                 };
                 dispatch_input(&mut h, "ui.key", json!({"window":0,"key":"Enter"}));
-                assert!(h.state().views.active.board.tracks.pair.click_pending(), "{mode}: ticket retired before settling");
+                assert!(h.state().views.active.board.tracks.pair.click_pending(), "{mode:?}: ticket retired before settling");
                 Some(source)
             }
-            "manual_other_move" => {
+            Mode::ManualOtherMove => {
                 h.key_press(Key::Enter);
                 h.run_steps(1);
-                assert!(h.state().views.active.board.tracks.pair.click_pending(), "{mode}: manual Enter latched before settling");
+                assert!(h.state().views.active.board.tracks.pair.click_pending(), "{mode:?}: manual Enter latched before settling");
                 None
             }
-            "backspace_clears" => {
+            Mode::BackspaceClears => {
                 dispatch_input(&mut h, "ui.key", json!({"window":0,"key":"Enter"}));
-                assert!(h.state().views.active.board.tracks.pair.click_pending(), "{mode}: live Enter latched");
+                assert!(h.state().views.active.board.tracks.pair.click_pending(), "{mode:?}: live Enter latched");
                 h.key_press(Key::Backspace);
                 h.run_steps(2);
-                assert!(!h.state().views.active.board.tracks.pair.click_pending(), "{mode}: Backspace cleared the pending click");
+                assert!(!h.state().views.active.board.tracks.pair.click_pending(), "{mode:?}: Backspace cleared the pending click");
                 h.state_mut().views.active.board.tracks.pair.hold_click = false;
                 click_board(&mut h, p(VERTICES[1].0, VERTICES[1].1));
                 h.key_press(Key::Enter);
                 wait_published(&mut h, revision);
                 let label = HistoryLabel { title: "Route Differential Pair", source: None };
                 assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
-                assert_eq!(h.state().session.undo_labels().next(), Some(label), "{mode}");
+                assert_eq!(h.state().session.undo_labels().next(), Some(label), "{mode:?}");
                 continue;
             }
-            _ => unreachable!(),
         };
 
         wait_dry_run(&mut h);
         match mode {
-            "live_idle" => {
+            Mode::LiveIdle => {
                 h.state_mut().live_control = None;
                 h.state_mut().views.active.board.tracks.pair.hold_click = false;
                 wait_published(&mut h, revision);
             }
-            "live_other_move" | "manual_other_move" => {
+            Mode::LiveOtherMove | Mode::ManualOtherMove => {
                 let live = h.state().live_control.as_ref().unwrap();
                 live.renew_history_session();
                 assert_ne!(Some(live.automation_owner(false, live.current()).source), expected_source);
@@ -1336,15 +1343,15 @@ fn history_actor_follows_pending_pair_finish() {
                 dispatch_input(&mut h, "ui.move", json!({"window":0,"target":{"x":10,"y":10}}));
                 wait_published(&mut h, revision);
             }
-            _ => unreachable!(),
+            Mode::BackspaceClears => continue,
         }
 
         let label = HistoryLabel { title: "Route Differential Pair", source: expected_source };
-        assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1), "{mode}");
-        assert_eq!(h.state().session.undo_labels().next(), Some(label), "{mode}");
+        assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1), "{mode:?}");
+        assert_eq!(h.state().session.undo_labels().next(), Some(label), "{mode:?}");
         h.state_mut().run("edit.undo", &Value::Null);
-        assert_eq!(h.state().session.undo_labels().collect::<Vec<_>>(), before, "{mode}");
+        assert_eq!(h.state().session.undo_labels().collect::<Vec<_>>(), before, "{mode:?}");
         h.state_mut().run("edit.redo", &Value::Null);
-        assert_eq!(h.state().session.undo_labels().next(), Some(label), "{mode}");
+        assert_eq!(h.state().session.undo_labels().next(), Some(label), "{mode:?}");
     }
 }

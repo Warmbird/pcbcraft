@@ -280,7 +280,15 @@ fn history_actor_follows_pending_track_group_finish() {
         panic!("pending group dry run never answered: {:?}", h.state().views.active.board.tracks.preparation_status());
     };
 
-    for mode in ["live_idle", "live_other_move", "manual_other_move", "backspace_clears"] {
+    #[derive(Clone, Copy, Debug)]
+    enum Mode {
+        LiveIdle,
+        LiveOtherMove,
+        ManualOtherMove,
+        BackspaceClears,
+    }
+
+    for mode in [Mode::LiveIdle, Mode::LiveOtherMove, Mode::ManualOtherMove, Mode::BackspaceClears] {
         let mut h = armed();
         let ctx = h.ctx.clone();
         h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
@@ -296,30 +304,30 @@ fn history_actor_follows_pending_track_group_finish() {
         h.run_steps(1);
         h.drop_at(pos);
         h.run_steps(1);
-        assert!(group(&h).fixed_centerline().1, "{mode}: the click waits for its dry run");
+        assert!(group(&h).fixed_centerline().1, "{mode:?}: the click waits for its dry run");
 
         let expected_source = match mode {
-            "live_idle" | "live_other_move" => {
+            Mode::LiveIdle | Mode::LiveOtherMove => {
                 let source = {
                     let live = h.state().live_control.as_ref().unwrap();
                     live.automation_owner(false, live.current()).source
                 };
                 dispatch_input(&mut h, "ui.key", json!({"window":0,"key":"Enter"}));
-                assert!(group(&h).fixed_centerline().1, "{mode}: ticket retired before settling");
+                assert!(group(&h).fixed_centerline().1, "{mode:?}: ticket retired before settling");
                 Some(source)
             }
-            "manual_other_move" => {
+            Mode::ManualOtherMove => {
                 h.key_press(Key::Enter);
                 h.run_steps(1);
-                assert!(group(&h).fixed_centerline().1, "{mode}: manual Enter latched before settling");
+                assert!(group(&h).fixed_centerline().1, "{mode:?}: manual Enter latched before settling");
                 None
             }
-            "backspace_clears" => {
+            Mode::BackspaceClears => {
                 dispatch_input(&mut h, "ui.key", json!({"window":0,"key":"Enter"}));
-                assert!(group(&h).fixed_centerline().1, "{mode}: live Enter latched");
+                assert!(group(&h).fixed_centerline().1, "{mode:?}: live Enter latched");
                 h.key_press(Key::Backspace);
                 h.run_steps(2);
-                assert!(!group(&h).fixed_centerline().1, "{mode}: Backspace cleared the pending click");
+                assert!(!group(&h).fixed_centerline().1, "{mode:?}: Backspace cleared the pending click");
                 h.state_mut().views.active.board.tracks.bundle.hold_click = false;
                 click_board(&mut h, p(0, -2_540_000));
                 settled(&mut h);
@@ -327,20 +335,19 @@ fn history_actor_follows_pending_track_group_finish() {
                 published(&mut h, revision);
                 let label = HistoryLabel { title: "Route Nets Side by Side", source: None };
                 assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
-                assert_eq!(h.state().session.undo_labels().next(), Some(label), "{mode}");
+                assert_eq!(h.state().session.undo_labels().next(), Some(label), "{mode:?}");
                 continue;
             }
-            _ => unreachable!(),
         };
 
         wait_dry_run(&mut h);
         match mode {
-            "live_idle" => {
+            Mode::LiveIdle => {
                 h.state_mut().live_control = None;
                 h.state_mut().views.active.board.tracks.bundle.hold_click = false;
                 published(&mut h, revision);
             }
-            "live_other_move" | "manual_other_move" => {
+            Mode::LiveOtherMove | Mode::ManualOtherMove => {
                 let live = h.state().live_control.as_ref().unwrap();
                 live.renew_history_session();
                 assert_ne!(Some(live.automation_owner(false, live.current()).source), expected_source);
@@ -348,16 +355,16 @@ fn history_actor_follows_pending_track_group_finish() {
                 dispatch_input(&mut h, "ui.move", json!({"window":0,"target":{"x":10,"y":10}}));
                 published(&mut h, revision);
             }
-            _ => unreachable!(),
+            Mode::BackspaceClears => continue,
         }
 
         let label = HistoryLabel { title: "Route Nets Side by Side", source: expected_source };
-        assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1), "{mode}");
-        assert_eq!(h.state().session.undo_labels().next(), Some(label), "{mode}");
+        assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1), "{mode:?}");
+        assert_eq!(h.state().session.undo_labels().next(), Some(label), "{mode:?}");
         h.state_mut().run("edit.undo", &Value::Null);
-        assert_eq!(h.state().session.undo_labels().collect::<Vec<_>>(), before, "{mode}");
+        assert_eq!(h.state().session.undo_labels().collect::<Vec<_>>(), before, "{mode:?}");
         h.state_mut().run("edit.redo", &Value::Null);
-        assert_eq!(h.state().session.undo_labels().next(), Some(label), "{mode}");
+        assert_eq!(h.state().session.undo_labels().next(), Some(label), "{mode:?}");
     }
 }
 
