@@ -575,10 +575,8 @@ fn resolve_temp_rise(project: &Project, branch: &NetBranch, classes: &BTreeSet<U
         }
         return Some((rise.to_owned(), TempRiseSource::Net));
     }
-    let class_rises: BTreeSet<&str> = classes
-        .iter()
-        .filter_map(|id| project.net_classes().get(*id)?.authored_intent.width_inputs().and_then(|(_, rise)| rise))
-        .collect();
+    let class_rises: BTreeSet<&str> =
+        classes.iter().filter_map(|id| project.net_classes().get(*id)?.authored_intent.width_inputs().and_then(|(_, rise)| rise)).collect();
     if class_rises.len() == 1 {
         let rise = *class_rises.iter().next()?;
         return Some((rise.to_owned(), TempRiseSource::NetClass));
