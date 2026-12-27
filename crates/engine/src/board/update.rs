@@ -713,19 +713,55 @@ impl crate::Session {
 /// state. A fresh incarnation is attached only after hashing, so repeated previews
 /// of equal input have equal digests without recursively including their new ID.
 pub(crate) fn capture_source(project: &Project) -> Result<SourceCapture, crate::CommandError> {
+    use std::task::{Context, Poll, Waker};
+    let mut capture = std::pin::pin!(capture_source_batched(Arc::new(project.clone())));
+    loop {
+        if let Poll::Ready(result) = capture.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            return result;
+        }
+    }
+}
+
+/// The same canonical capture for cooperative hosts. Borrow retained assets rather than
+/// copying an entire embedded model, and yield between record and digest batches.
+pub(super) async fn capture_source_batched(project: Arc<Project>) -> Result<SourceCapture, crate::CommandError> {
+    use super::work::yield_unit;
     use sha2::{Digest, Sha256};
+    const BATCH_BYTES: usize = 256 * 1024;
     #[cfg(test)]
     super::relations::probes::hit(super::relations::probes::Op::SourceEncode);
-    let documents = crate::persistence::encode_documents(Arc::new(project.clone())).map_err(crate::CommandError::InvalidParams)?;
+    let mut encoder = crate::persistence::DocumentsEncoder::validate_save(project.clone());
+    let documents = loop {
+        if let Some(documents) = encoder.step(32).map_err(crate::CommandError::InvalidParams)? {
+            break documents;
+        }
+        yield_unit().await;
+    };
+    yield_unit().await;
     #[cfg(test)]
     super::relations::probes::hit(super::relations::probes::Op::SourceDigest);
     let mut digest = Sha256::new();
     digest.update(b"pcbcraft-board-source-bundle/1\0");
-    for (path, bytes) in &documents {
+    let mut remaining = BATCH_BYTES;
+    for (index, (path, encoded)) in documents.iter().enumerate() {
+        if index > 0 && index.is_multiple_of(32) {
+            yield_unit().await;
+            remaining = BATCH_BYTES;
+        }
+        let mut bytes = if encoded.is_empty() { project.asset_payload(path).unwrap_or(encoded) } else { encoded.as_slice() };
         digest.update((path.len() as u64).to_be_bytes());
         digest.update(path.as_bytes());
         digest.update((bytes.len() as u64).to_be_bytes());
-        digest.update(bytes);
+        while !bytes.is_empty() {
+            if remaining == 0 {
+                yield_unit().await;
+                remaining = BATCH_BYTES;
+            }
+            let (chunk, rest) = bytes.split_at(remaining.min(bytes.len()));
+            digest.update(chunk);
+            remaining -= chunk.len();
+            bytes = rest;
+        }
     }
     Ok(SourceCapture { capture_id: crate::fresh_id()?, content_digest: format!("{:x}", digest.finalize()) })
 }

@@ -229,7 +229,7 @@ impl TerminalSwapJob {
                     self.candidate = None;
                     match result {
                         Ok(preview) => {
-                            let encoder = DocumentsEncoder::new(preview.plan.next.clone());
+                            let encoder = DocumentsEncoder::validate_save(preview.plan.next.clone());
                             self.pending = Some((preview, encoder));
                             return false;
                         }
@@ -266,7 +266,9 @@ impl TerminalSwapJob {
             || !snapshot.board.arcs.is_empty()
             || !snapshot.board.zones.is_empty();
         let (copper, touches_routed) = if has_copper {
-            let presentation = board_view.copper_presentation(!snapshot.board.zones.is_empty()).map_err(CommandError::Unavailable)?;
+            // Only fixed physical contacts survive the exchange. A ready pour belongs to the old
+            // net assignments and is not present in the browser worker's decoded snapshot.
+            let presentation = board_view.copper_presentation_with_fill(!snapshot.board.zones.is_empty(), None).map_err(CommandError::Unavailable)?;
             let copper = presentation.copper;
             let routed_islands: BTreeSet<usize> = copper.tracks.values().chain(copper.vias.values()).chain(copper.arcs.values()).copied().collect();
             let zone_nets: BTreeSet<Uuid> = snapshot.board.zones.iter().map(|zone| zone.net).collect();
@@ -358,7 +360,7 @@ impl TerminalSwapJob {
         let before_nets = affected_net_indices(accepted, &swap);
         let before_ratsnest = board_view.build_ratsnest::<true>(&copper, Some(&before_nets)).await.map_err(CommandError::Unavailable)?;
         yield_unit().await;
-        after.source = update::capture_source(&next)?;
+        after.source = update::capture_source_batched(Arc::new(next.clone())).await?;
         Arc::make_mut(&mut next.board).baseline = Some(Arc::new(after));
         let after_nets = next.board.baseline.as_deref().map(|baseline| affected_net_indices(baseline, &swap)).unwrap_or_default();
         let after_view = next.board_view(board).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;

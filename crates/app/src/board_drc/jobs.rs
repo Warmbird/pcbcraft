@@ -247,8 +247,13 @@ impl Work for pcbcraft_engine::TerminalSwapJob {
         self.capture_browser_request(budget)
     }
     #[cfg(target_arch = "wasm32")]
+    fn browser_prepares(&self) -> bool {
+        true
+    }
+    #[cfg(target_arch = "wasm32")]
     fn browser_response(&mut self, response: &str) -> Result<Option<Self::Output>, String> {
-        self.accept_browser_response(response).map(Some)
+        self.accept_browser_response(response)?;
+        Ok(None)
     }
     fn source(&self) -> &CheckSource {
         self.source()

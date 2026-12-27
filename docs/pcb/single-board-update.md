@@ -418,7 +418,13 @@ or `gate`), `from`, `to`, optional `allow_routed` (default `false`), and
 members in the same group. The report identifies the part instance and the
 terminal and pad exchanges, with old and new net labels, any before/after
 no-connect marker state, `before_length_nm`, `after_length_nm`,
-`estimated_length_saved_nm`, and `touches_routed_copper`. A gate swap exchanges
+`estimated_length_saved_nm`, and `touches_routed_copper`. Lengths sum the
+remaining airwires on the affected nets before and after the exchange. The
+estimate uses fixed pad and routed copper contacts, ignoring zone fills even
+when a pour is ready: the old pour may not match the proposed connections.
+Zones on exchanged nets still require explicit opt-in.
+
+A gate swap exchanges
 the two placed unit identities at their existing locations and keeps shared
 terminals fixed. A pin swap exchanges logical pin roles at fixed drawing slots
 so existing schematic wire paths and symbol geometry stay unchanged. The

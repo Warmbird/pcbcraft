@@ -125,7 +125,8 @@ struct SerializeRequest {
     nonce: Uuid,
     out: String,
     pending: VecDeque<(String, Vec<u8>)>,
-    binary: VecDeque<(String, Vec<u8>)>,
+    binary: VecDeque<(String, Arc<[u8]>)>,
+    current_binary: Option<(Arc<[u8]>, usize)>,
     in_binary: bool,
     current: Option<(Vec<u8>, usize)>,
     first: bool,
@@ -192,7 +193,7 @@ impl SerializeRequest {
                     return Ok(false);
                 }
             } else {
-                if self.current.is_none() {
+                if self.current_binary.is_none() {
                     let Some((path, bytes)) = self.binary.pop_front() else {
                         return Ok(true);
                     };
@@ -203,9 +204,9 @@ impl SerializeRequest {
                     let key = serde_json::to_string(&path).map_err(|error| error.to_string())?;
                     self.out.push_str(&key);
                     self.out.push_str(":\"");
-                    self.current = Some((bytes, 0));
+                    self.current_binary = Some((bytes, 0));
                 }
-                let Some((bytes, offset)) = &mut self.current else {
+                let Some((bytes, offset)) = &mut self.current_binary else {
                     return Ok(true);
                 };
                 let avail = bytes.len().saturating_sub(*offset);
@@ -228,14 +229,14 @@ impl SerializeRequest {
                 }
                 if *offset >= bytes.len() {
                     self.out.push('"');
-                    self.current = None;
+                    self.current_binary = None;
                     if self.out.len() > PREFIX.len() + MAX_WIRE_BYTES {
                         return Err(WIRE_LIMIT_ERROR.into());
                     }
                 }
             }
         }
-        Ok(self.in_binary && self.current.is_none() && self.binary.is_empty())
+        Ok(self.in_binary && self.current_binary.is_none() && self.binary.is_empty())
     }
 }
 
@@ -251,12 +252,13 @@ pub(super) struct Bridge {
     defer_net_reconciliation: bool,
     relation_stage: RelationStage,
     capture: CaptureState,
+    retained_models: bool,
     nonce: Option<Uuid>,
 }
 
 impl Bridge {
     pub(super) fn new(request: Arc<()>, params: Value, defer_net_reconciliation: bool, relation_stage: RelationStage) -> Self {
-        Self { request, params, defer_net_reconciliation, relation_stage, capture: CaptureState::Idle, nonce: None }
+        Self { request, params, defer_net_reconciliation, relation_stage, capture: CaptureState::Idle, retained_models: false, nonce: None }
     }
 }
 
@@ -264,7 +266,7 @@ impl TerminalSwapJob {
     /// Advance source-document capture or request JSON serialization by one bounded batch.
     /// The worker performs the complete candidate transformation, graph validation and encode.
     pub fn capture_browser_request(&mut self, budget: usize) -> Result<Option<String>, String> {
-        if self.browser.nonce.is_some() {
+        if self.browser.nonce.is_some() || self.browser.params.is_null() {
             return Err("Terminal swap worker request already sent".into());
         }
         if budget == 0 {
@@ -273,7 +275,7 @@ impl TerminalSwapJob {
         // Do not run the native candidate continuation on the browser editor thread.
         self.candidate = None;
         if matches!(self.browser.capture, CaptureState::Idle) {
-            self.browser.capture = CaptureState::Encoding(Box::new(DocumentsEncoder::new(self.source.snapshot.clone())));
+            self.browser.capture = CaptureState::Encoding(Box::new(DocumentsEncoder::validate_save(self.source.snapshot.clone())));
         }
         if let CaptureState::Encoding(encoder) = &mut self.browser.capture {
             let Some(documents) = encoder.step(budget)? else { return Ok(None) };
@@ -300,16 +302,26 @@ impl TerminalSwapJob {
             let mut binary = VecDeque::new();
             for (path, bytes) in documents {
                 if assets::is_model_asset_path(&path) {
+                    self.browser.retained_models = true;
                     continue;
                 }
                 if assets::is_asset_path(&path) {
-                    binary.push_back((path, bytes));
+                    let payload = self.source.snapshot.asset_payloads.get(&path).ok_or("Missing swap asset payload")?;
+                    binary.push_back((path, payload.clone()));
                 } else {
                     pending.push_back((path, bytes));
                 }
             }
-            self.browser.capture =
-                CaptureState::Serializing(SerializeRequest { nonce, out, pending, binary, in_binary: false, current: None, first: true });
+            self.browser.capture = CaptureState::Serializing(SerializeRequest {
+                nonce,
+                out,
+                pending,
+                binary,
+                current_binary: None,
+                in_binary: false,
+                current: None,
+                first: true,
+            });
             return Ok(None);
         }
         if let CaptureState::Serializing(state) = &mut self.browser.capture {
@@ -336,9 +348,9 @@ impl TerminalSwapJob {
         Ok(None)
     }
 
-    /// Preserve the original project allocation and request authority. No save codec, graph
-    /// reconciliation, registry validation or full-project baseline decode runs here.
-    pub fn accept_browser_response(&mut self, response: &str) -> Result<Result<PreparedTerminalSwap, CommandError>, String> {
+    /// Preserve the original project allocation and request authority. The host resumes
+    /// `step` after this call, including for a refusal, and collects the result once.
+    pub fn accept_browser_response(&mut self, response: &str) -> Result<(), String> {
         if self.browser.nonce.is_none() {
             return Err("Obsolete or foreign terminal swap worker reply".into());
         }
@@ -353,13 +365,30 @@ impl TerminalSwapJob {
         self.browser.nonce = None;
         let Checked { patch, highest, mut report } = match result {
             Ok(checked) => checked,
-            Err(error) => return Ok(Err(error.into())),
+            Err(error) => {
+                self.result = Some(Err(error.into()));
+                self.done = true;
+                return Ok(());
+            }
         };
-        let next = patch.apply(&self.source.snapshot, highest)?;
+        let (mut next, mut baseline) = patch.apply(&self.source.snapshot, highest)?;
         let token = crate::fresh_id().map_err(|error| error.to_string())?;
         report["back_annotation_preview"]["plan_token"] = json!(token);
-        let plan = CachedSwap { source: self.source.clone(), token, next, highest };
-        Ok(Ok(PreparedTerminalSwap { plan, request: self.browser.request.clone(), report }))
+        let source = self.source.clone();
+        let request = self.browser.request.clone();
+        let retained_models = self.browser.retained_models;
+        self.candidate = Some(Box::pin(async move {
+            // The isolated worker could hash only the transported documents. Capture the
+            // reconstructed schematic with the *previous* baseline and original model bytes
+            // before attaching the new one, just as in native preparation.
+            if retained_models {
+                baseline.source = update::capture_source_batched(next.clone()).await?;
+            }
+            Arc::make_mut(&mut Arc::make_mut(&mut next).board).baseline = Some(Arc::new(baseline));
+            let plan = CachedSwap { source, token, next, highest };
+            Ok(PreparedTerminalSwap { plan, request, report })
+        }));
+        Ok(())
     }
 }
 
@@ -591,7 +620,7 @@ impl Patch {
         })
     }
 
-    fn apply(self, source: &Project, highest: u64) -> Result<Arc<Project>, String> {
+    fn apply(self, source: &Project, highest: u64) -> Result<(Arc<Project>, Baseline), String> {
         let mut next = source.clone();
         // Remove both old role indices before installing the replacements (the keys are swapped).
         let mut units = Vec::new();
@@ -652,7 +681,6 @@ impl Patch {
         }
         let accepted = source.board.baseline.as_deref().ok_or("Missing accepted swap baseline")?;
         let baseline = self.baseline.apply(accepted)?;
-        Arc::make_mut(&mut next.board).baseline = Some(Arc::new(baseline));
         if self.adopt_no_connect_metadata {
             if next.layout.is_none() {
                 next = next.with_board_folders(".")?;
@@ -665,6 +693,6 @@ impl Patch {
         if next.numeric_id_high_water.is_some() || self.adopt_watermark {
             next.numeric_id_high_water = Some(next.numeric_id_high_water.unwrap_or(0).max(highest));
         }
-        Ok(Project::with_allocation_watermark(Arc::new(next), source.numeric_id_high_water))
+        Ok((Project::with_allocation_watermark(Arc::new(next), source.numeric_id_high_water), baseline))
     }
 }

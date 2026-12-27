@@ -1073,10 +1073,16 @@ impl Work for RemoteEditJob {
     }
 
     #[cfg(target_arch = "wasm32")]
+    fn browser_prepares(&self) -> bool {
+        matches!(self, Self::Swap(_))
+    }
+
+    #[cfg(target_arch = "wasm32")]
     fn browser_response(&mut self, response: &str) -> Result<Option<Self::Output>, String> {
         match self {
             Self::Swap(job) => {
-                job.accept_browser_response(response).map(|result| Some(result.map(|review| PreparedRemoteEdit::Swap(Box::new(review)))))
+                job.accept_browser_response(response)?;
+                Ok(None)
             }
             _ => Err("Unexpected isolated edit reply".into()),
         }

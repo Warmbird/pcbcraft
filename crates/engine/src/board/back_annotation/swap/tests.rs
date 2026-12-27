@@ -191,6 +191,15 @@ fn assert_browser_matches_native(browser: &Arc<Project>, native: &Arc<Project>) 
     assert_eq!(encode_documents(Arc::new(aligned)).unwrap(), encode_documents(native.clone()).unwrap());
 }
 
+/// Mirror the browser host: dispatch is followed by cooperative finalization, not publication.
+fn finish_browser(mut job: TerminalSwapJob, response: &str) -> PreparedTerminalSwap {
+    job.accept_browser_response(response).unwrap();
+    assert!(!job.step(0));
+    assert!(job.take_result().unwrap().is_none());
+    while !job.step(32) {}
+    job.take_result().unwrap().unwrap()
+}
+
 /// Evaluate the exact committed JSON Schema contract for `plan_token` without extra crates.
 fn matches_plan_token_schema(schema: &Value, text: &str) -> bool {
     let lengths: Vec<(usize, usize)> = schema["anyOf"]
@@ -373,13 +382,13 @@ fn large_browser_swap_capture_yields_and_matches_native_after_replacement() {
     assert!(batches > 1000 / 32, "large capture must yield repeatedly");
     let foreign = worker::execute(&capture(&mut retired).1).unwrap();
     assert!(successor.accept_browser_response(&foreign).is_err());
-    assert!(s.install_terminal_swap_preview(retired.accept_browser_response(&foreign).unwrap().unwrap()).is_err());
+    assert!(s.install_terminal_swap_preview(finish_browser(retired, &foreign)).is_err());
     assert!(s.swap_plan.is_none());
     assert!(Arc::ptr_eq(&base, &s.snapshot().unwrap()));
     assert_eq!(s.revision(), rev);
     let response = worker::execute(&request).unwrap();
     assert!(response.len() < 16_384, "browser reply must carry only the swap delta, got {} bytes", response.len());
-    let report = s.install_terminal_swap_preview(successor.accept_browser_response(&response).unwrap().unwrap()).unwrap();
+    let report = s.install_terminal_swap_preview(finish_browser(successor, &response)).unwrap();
     let mut native = Session::default();
     native.open_snapshot(base);
     let expected = run(&mut native, PREVIEW_SWAP, params);
@@ -469,7 +478,7 @@ fn browser_swap_matches_native_on_unsaved_multisheet_with_no_connect_and_reports
     let mut job = browser.prepare_terminal_swap(&swap_params).unwrap();
     let request = (1..256).find_map(|_| job.capture_browser_request(32).unwrap()).unwrap();
     let response = worker::execute(&request).unwrap();
-    let report = browser.install_terminal_swap_preview(job.accept_browser_response(&response).unwrap().unwrap()).unwrap();
+    let report = browser.install_terminal_swap_preview(finish_browser(job, &response)).unwrap();
     let expected = run(&mut native, PREVIEW_SWAP, swap_params.clone());
     assert_eq!(report["back_annotation_preview"]["changes"], expected["back_annotation_preview"]["changes"]);
 
@@ -499,16 +508,45 @@ fn browser_swap_matches_native_on_unsaved_multisheet_with_no_connect_and_reports
 /// packaged project assets so valid projects never fail UTF-8 validation.
 #[test]
 fn browser_swap_handles_binary_assets_and_skips_step_models() {
+    use crate::board::footprint_assets::{Asset, BodyModel, MediaType, Storage};
+    use sha2::{Digest, Sha256};
+
     let (s, params) = fixture(true, true);
     let mut snapshot = s.snapshot().unwrap().as_ref().clone();
     let payloads = Arc::make_mut(&mut snapshot.asset_payloads);
     let binary_asset = b"\x89PNG\r\n\x1a\n\xff\x00\xfe\x80packaged-binary-asset".to_vec();
     let (asset_path, _) = crate::persistence::assets::store(payloads, binary_asset.clone()).unwrap();
-    let model_sha = "a".repeat(64);
-    let model_bytes: Arc<[u8]> = Arc::from(b"\xff\xfeISO-10303-21;\x00\x80binary-step".as_slice());
+    let model_bytes: Arc<[u8]> = Arc::from(include_bytes!("../../../../../geometry/tests/fixtures/step/box.step").as_slice());
+    let model_sha = format!("{:x}", Sha256::digest(&model_bytes));
     crate::persistence::assets::insert_model(payloads, &model_sha, model_bytes.clone()).unwrap();
     let model_path = crate::persistence::assets::model_asset_path(&model_sha);
+    let key = snapshot.board.footprints()[0].key().unwrap();
+    let mut definition = (*snapshot.board.definitions[&key]).clone();
+    definition.format = crate::board::definition::CURRENT_FORMAT.into();
+    definition.assets.push(Asset {
+        id: "body".into(),
+        sha256: model_sha,
+        path: model_path.clone(),
+        media_type: MediaType::Step,
+        storage: Storage::Packaged,
+    });
+    definition.imported_body_models.push(BodyModel {
+        asset: Some("body".into()),
+        source_path: None,
+        offset: None,
+        rotation_mdeg: None,
+        scale_ppm: None,
+        opacity_ppm: None,
+        visible: None,
+    });
+    let definition = Arc::new(definition);
+    Arc::make_mut(&mut snapshot.board).definitions.insert(key.clone(), definition.clone());
+    if let Some(package) = Arc::make_mut(&mut snapshot.schematic_packages).definitions.get_mut(&key) {
+        *package = definition;
+    }
     let base = Arc::new(snapshot);
+    let previous = base.board.baseline.clone();
+    assert_eq!(encode_documents(base.clone()).unwrap()[&model_path], model_bytes.as_ref());
 
     let mut browser = Session::default();
     browser.open_snapshot(base.clone());
@@ -519,12 +557,14 @@ fn browser_swap_handles_binary_assets_and_skips_step_models() {
     swap_params["expected_revision"] = json!(browser.revision());
     let mut job = browser.prepare_terminal_swap(&swap_params).unwrap();
     let request = (1..256).find_map(|_| job.capture_browser_request(1).unwrap()).unwrap();
-    assert!(request.contains("\"binary_documents\":{"), "expected binary_documents in request");
-    assert!(request.contains(&asset_path), "expected packaged binary asset in worker request");
-    assert!(!request.contains(&model_path), "STEP model assets must be omitted from worker request");
-
+    let wire: Value = serde_json::from_str(request.strip_prefix("terminal-swap\n").unwrap()).unwrap();
+    assert!(wire["binary_documents"][&asset_path].is_string());
+    // The footprint still names the model; neither document map transports the payload.
+    for map in ["documents", "binary_documents"] {
+        assert!(wire[map].get(&model_path).is_none());
+    }
     let response = worker::execute(&request).unwrap();
-    let report = browser.install_terminal_swap_preview(job.accept_browser_response(&response).unwrap().unwrap()).unwrap();
+    let report = browser.install_terminal_swap_preview(finish_browser(job, &response)).unwrap();
     let expected = run(&mut native, PREVIEW_SWAP, swap_params);
     assert_eq!(report["back_annotation_preview"]["changes"], expected["back_annotation_preview"]["changes"]);
 
@@ -535,6 +575,22 @@ fn browser_swap_handles_binary_assets_and_skips_step_models() {
     assert_eq!(browser_after.asset_payload(&asset_path), Some(binary_asset.as_slice()));
     assert_eq!(browser_after.asset_payload(&model_path), Some(model_bytes.as_ref()));
     assert_browser_matches_native(&browser_after, &native_after);
+    let saved = encode_documents(browser_after.clone()).unwrap();
+    assert_eq!(saved[&model_path], model_bytes.as_ref());
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+
+    // Independent oracle: frame the full native documents, not the borrowed placeholders.
+    let mut input = browser_after.as_ref().clone();
+    Arc::make_mut(&mut input.board).baseline = previous;
+    let mut digest = Sha256::new();
+    digest.update(b"pcbcraft-board-source-bundle/1\0");
+    for (path, bytes) in encode_documents(Arc::new(input)).unwrap() {
+        digest.update((path.len() as u64).to_be_bytes());
+        digest.update(path.as_bytes());
+        digest.update((bytes.len() as u64).to_be_bytes());
+        digest.update(bytes);
+    }
+    assert_eq!(browser_after.board.baseline.as_ref().unwrap().source.content_digest, format!("{:x}", digest.finalize()));
 }
 
 /// Browser preparation must refuse teardrops in O(1) before creating a job or starting capture.
@@ -1005,6 +1061,65 @@ fn swap_respects_unrelated_routing_and_requires_opt_in_for_routed_connections() 
     gate_params["allow_routed"] = json!(true);
     let preview = run(&mut s, PREVIEW_SWAP, gate_params);
     assert_eq!(preview["back_annotation_preview"]["changes"][0]["touches_routed_copper"], true);
+}
+
+/// A completed solid pour really joins the exchanged pad to its peer, but it is not
+/// a stable contact for either side of an estimate. Both hosts must ignore it.
+#[test]
+fn swap_lengths_match_the_browser_with_a_ready_pour_and_after_unfill() {
+    use crate::{
+        ADD_DRAWING, INITIALIZE_BOARD_SETUP,
+        board::{
+            fill::{REFILL_ZONES, UNFILL_ZONES},
+            setup::{LayerPurpose, Side},
+            zones::{ADD_ZONE, Connection, Options},
+        },
+        schematic::Point,
+    };
+    let (mut s, params) = fixture(true, true);
+    let board = &params["board"];
+    run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":board,"copper_layers":2,"resolve_existing_footprints":true}));
+    let view = s.project().unwrap().boards().next().unwrap();
+    let layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+    let outline = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let ids: Vec<_> = view.footprint_ids().collect();
+    let target = view.net_class_target_for_copper(&format!("{}:2", ids[0])).unwrap().unwrap();
+    let rect =
+        |left: i64, right: i64, half: i64| [[left, -half], [right, -half], [right, half], [left, half]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let boundary = rect(-10_000_000, 80_000_000, 15_000_000);
+    run(&mut s, ADD_DRAWING, json!({"board":board,"layer":outline,"points":boundary,"closed":true}));
+    let direct = run(&mut s, PREVIEW_SWAP, pin_swap_params(params.clone()));
+    let direct_change = &direct["back_annotation_preview"]["changes"][0];
+    run(&mut s, CANCEL_SWAP, json!({"plan_token":direct["back_annotation_preview"]["plan_token"]}));
+    let points = rect(-5_000_000, 40_000_000, 8_000_000);
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    run(&mut s, ADD_ZONE, json!({"board":board,"layer":layer,"target":target,"points":points,"options":options}));
+    let mut swap = pin_swap_params(params.clone());
+    let mut reports = Vec::new();
+    for command in [REFILL_ZONES, UNFILL_ZONES] {
+        run(&mut s, command, json!({"board":board}));
+        let view = s.project().unwrap().boards().next().unwrap();
+        let pads = view.copper_presentation(false).unwrap().copper.pads;
+        assert_eq!(pads[&(ids[0].clone(), "2".into())] == pads[&(ids[1].clone(), "2".into())], command == REFILL_ZONES);
+        swap["allow_routed"] = json!(false);
+        assert_preview_refused(&mut s, swap.clone(), "swap touches routed copper; pass allow_routed: true to include routed connections");
+        swap["allow_routed"] = json!(true);
+        let native = run(&mut s, PREVIEW_SWAP, swap.clone());
+        let expected = &native["back_annotation_preview"]["changes"];
+        assert_eq!(expected[0]["touches_routed_copper"], true);
+        for field in ["before_length_nm", "after_length_nm", "estimated_length_saved_nm"] {
+            assert_eq!(expected[0][field], direct_change[field]);
+        }
+        swap["expected_revision"] = json!(s.revision());
+        let mut job = s.prepare_terminal_swap(&swap).unwrap();
+        let request = (1..256).find_map(|_| job.capture_browser_request(32).unwrap()).unwrap();
+        let response = worker::execute(&request).unwrap();
+        let browser = s.install_terminal_swap_preview(finish_browser(job, &response)).unwrap();
+        assert_eq!(&browser["back_annotation_preview"]["changes"], expected);
+        reports.push(expected.clone());
+        run(&mut s, CANCEL_SWAP, json!({"plan_token":browser["back_annotation_preview"]["plan_token"]}));
+    }
+    assert_eq!(reports[0], reports[1]);
 }
 
 /// Preview reports exact before/after accepted-ratsnest airwire length and estimated length saved.
