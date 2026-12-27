@@ -639,7 +639,8 @@ fn command_search_runs_string_view_reveal_commands_with_focused_view() {
 
     // Return to root sheet and run `view.reveal_schematic_note` without passing `view`.
     let source = h.state().views.active.id();
-    h.state_mut().views.open_document(source, DocumentTarget::Sheet(root), &h.state().session).unwrap();
+    let app = h.state_mut();
+    app.views.open_document(source, DocumentTarget::Sheet(root), &app.session).unwrap();
     h.run();
     assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(root)));
 
