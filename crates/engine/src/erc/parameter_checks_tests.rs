@@ -204,7 +204,7 @@ fn parameter_waivers_accept_survive_irrelevant_edits_and_stale_on_change() {
     let first_symbol = s.project().unwrap().symbols()[0].id();
     let mut metadata = Metadata::default();
     metadata.fields.insert("2b6f0c1e-4a57-4d3e-9a51-0c8e2f7d1a01".into(), Field { name: "Tolerance".into(), value: "very tight".into() });
-    apply(&mut s, SET_SYMBOL_FIELDS, json!({"symbol":first_symbol,"reference":"R1","value":"10k","metadata":metadata}));
+    apply(&mut s, SET_SYMBOL_FIELDS, json!({"sheet":sheet.id(),"symbol":first_symbol,"reference":"R1","value":"10k","metadata":metadata}));
     apply(&mut s, crate::parameters::SET, json!({"scope":"sheet","sheet":sheet.id(),"name":"Title","value":"Main @project.REV"}));
     let after_change = erc::run(s.project().unwrap(), s.revision());
     assert_eq!(after_change.parameters().unwrap().total_findings, 2);
@@ -215,7 +215,7 @@ fn parameter_waivers_accept_survive_irrelevant_edits_and_stale_on_change() {
     // Fixing both findings turns the waivers into NotFound.
     let mut fixed_meta = Metadata::default();
     fixed_meta.fields.insert("2b6f0c1e-4a57-4d3e-9a51-0c8e2f7d1a01".into(), Field { name: "Tolerance".into(), value: "2 %".into() });
-    apply(&mut s, SET_SYMBOL_FIELDS, json!({"symbol":first_symbol,"reference":"R1","value":"10k","metadata":fixed_meta}));
+    apply(&mut s, SET_SYMBOL_FIELDS, json!({"sheet":sheet.id(),"symbol":first_symbol,"reference":"R1","value":"10k","metadata":fixed_meta}));
     apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"REV","value":"A"}));
     let after_fix = erc::run(s.project().unwrap(), s.revision());
     assert_eq!(after_fix.parameters().unwrap().total_findings, 0);
@@ -324,7 +324,7 @@ fn channel_parameter_type_mismatch_expands_occurrences_and_scopes_waivers() {
     assert_eq!(after_fresh.stale_waivers[0].status, waivers::Stale::Changed);
 
     // Unrelated edit returns to native scope with occurrence: None.
-    apply(&mut s, "project.rename", json!({"name":"Native again"}));
+    s.apply("project.rename", &json!({"name":"Native again"})).unwrap();
     s.execute(erc::RUN, &json!({})).unwrap();
     let (native, _) = s.erc_report().unwrap();
     let native_finding = &native.parameters().unwrap().findings[0];

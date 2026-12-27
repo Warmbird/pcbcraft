@@ -2753,7 +2753,7 @@ fn erc_dialog_navigates_unresolved_title_block_reference() {
 #[test]
 fn erc_dialog_navigates_and_waives_parameter_findings() {
     use pcbcraft_engine::{
-        PLACE_SYMBOL, SET_SYMBOL_FIELDS, parameters,
+        DRAW_WIRE, PLACE_SYMBOL, SET_SYMBOL_FIELDS, parameters,
         schematic::fields::{Field, Metadata},
     };
     let mut h = editor(1400., true);
@@ -2791,9 +2791,9 @@ fn erc_dialog_navigates_and_waives_parameter_findings() {
     click(&mut h, "Close");
     let rev = h.state().session.revision();
     h.state_mut().run(parameters::SET, &json!({"scope":"project","name":"REV","value":"A","expected_revision":rev}));
-    for x_nm in [0, 25_400_000] {
+    for y_nm in [0, 25_400_000] {
         let rev = h.state().session.revision();
-        h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x_nm,"y_nm":0,"expected_revision":rev}));
+        h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":y_nm,"expected_revision":rev}));
     }
     let symbols: Vec<String> = h.state().session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
     for (symbol, (reference, value, id)) in symbols.iter().zip([
@@ -2807,6 +2807,15 @@ fn erc_dialog_navigates_and_waives_parameter_findings() {
             SET_SYMBOL_FIELDS,
             &json!({"symbol":symbol,"reference":reference,"value":"10k","metadata":metadata,"expected_revision":rev}),
         );
+    }
+    // Wire the two resistors together so no unconnected-pin rows precede the parameter finding.
+    let pairs: Vec<_> = {
+        let syms = h.state().session.project().unwrap().symbols();
+        syms[0].terminals().into_iter().zip(syms[1].terminals()).collect()
+    };
+    for (from, to) in pairs {
+        let rev = h.state().session.revision();
+        h.state_mut().run(DRAW_WIRE, &json!({"from":from.inspect(),"to":to.inspect(),"bends":[],"expected_revision":rev}));
     }
     h.run();
     open_erc(&mut h);
