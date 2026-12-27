@@ -160,10 +160,7 @@ fn python_non_finite_floats_reject_and_rollback_while_none_succeeds() {
     ] {
         let input = json!({"script": format!("run('project.rename', {{'name': 'scratch'}})\n{tail}")});
         let (err, _) = *run_package_on_session(&mut session, &package, &hash, "run", &input, Arc::default(), |_| {}).unwrap_err();
-        assert!(
-            matches!(&err, HostError::InvalidInput { field, reason } if field == "script" && reason.contains("non-finite")),
-            "{tail}: {err:?}"
-        );
+        assert!(matches!(&err, HostError::InvalidInput { field, reason } if field == "script" && reason.contains("non-finite")), "{tail}: {err:?}");
         before.assert_unchanged(&session);
     }
 
