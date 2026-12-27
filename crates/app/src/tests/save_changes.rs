@@ -207,7 +207,7 @@ fn shortcut_closes(h: &mut Harness<'_, PcbApp>, modifiers: Modifiers, key: Key) 
 
 /// Click a control and report whether that frame asked the window to close.
 fn click_closes(h: &mut Harness<'_, PcbApp>, label: &str) -> bool {
-    h.get_by_label(label).click();
+    queue_click(h, label);
     h.step();
     let closes = sent(h, |command| matches!(command, ViewportCommand::Close));
     settle(h);

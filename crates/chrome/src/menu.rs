@@ -117,9 +117,18 @@ pub fn labeled_action(ui: &mut Ui, icon: MenuIcon, label: &str) -> Response {
 /// The inner response contains the popup content's return value when it is shown.
 pub fn file<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
     let t = Tokens::get();
+    // Keep the first row below the trigger and native title-bar hit targets, even when
+    // the full list (including Undo History) would push the popup up over the bar.
+    let below_bar = ui.ctx().content_rect().bottom() - ui.max_rect().bottom() - frame().total_margin().sum().y;
     top(ui, "File", |ui| {
         ui.set_width(t.control_height * 8.0 + t.space_12);
-        add(ui)
+        egui::ScrollArea::vertical()
+            .max_height(below_bar.max(t.control_height))
+            .show(ui, |ui| {
+                crate::workspace::describe_scroll_viewport(ui);
+                add(ui)
+            })
+            .inner
     })
 }
 

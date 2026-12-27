@@ -916,6 +916,29 @@ fn integrated_titlebar_keeps_window_controls_accessible() {
     assert!(commands.contains(&egui::ViewportCommand::Maximized(true)));
 }
 
+/// The taller File menu must leave its first row clickable below the native drag areas,
+/// and its Undo History submenu must expose the actor even on a short window.
+#[test]
+fn integrated_titlebar_leaves_agent_undo_history_reachable() {
+    let mut h = harness();
+    h.state_mut().integrated_titlebar = true;
+    h.set_size(egui::vec2(1000., 520.));
+    h.run();
+    click(&mut h, "File");
+    assert!(h.get_by_label("New Project").rect().top() >= h.get_by_label("File").rect().bottom());
+    click(&mut h, "New Project");
+    pcbcraft_engine::edits::with_input_source(Some(pcbcraft_engine::edits::EditSource::Mcp(37)), || {
+        h.state_mut().run("project.rename", &json!({"name":"Agent edit"}));
+    });
+    h.run();
+    click(&mut h, "File");
+    h.get_by_label("Undo History").scroll_to_me();
+    h.run();
+    h.get_by_label("Undo History").hover();
+    h.run();
+    h.get_by_label("Rename Project — MCP session 37");
+}
+
 /// Project titles use free bar space and truncate only when utilities need the room.
 #[test]
 fn project_title_uses_available_space_without_covering_controls() {
