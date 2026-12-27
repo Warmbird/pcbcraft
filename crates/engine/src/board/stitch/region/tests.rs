@@ -1288,3 +1288,155 @@ fn incremental_fill_and_diagnostics_enforce_curved_and_open_outline_clearance() 
         }
     }
 }
+
+/// With a ready cached fill and nonempty board rule areas, incremental diagnostics and cached-fill
+/// stitching step in bounded, cancellable polls without invoking synchronous whole-board geometry
+/// or draining contacts in one poll, and match synchronous fill diagnostics.
+#[test]
+fn cached_fill_with_rule_areas_steps_incrementally_without_whole_board_contacts() {
+    use crate::board::{
+        clearance::{BoardGeometry, FORBID_SYNCHRONOUS_GEOMETRY},
+        fill::{ProblemKind, diagnostics_for_fill},
+        track::WHOLE_BOARD_ISLANDS,
+    };
+
+    struct ForbidGuard(bool);
+    impl ForbidGuard {
+        fn enter() -> Self {
+            Self(FORBID_SYNCHRONOUS_GEOMETRY.replace(true))
+        }
+    }
+    impl Drop for ForbidGuard {
+        fn drop(&mut self) {
+            FORBID_SYNCHRONOUS_GEOMETRY.set(self.0);
+        }
+    }
+
+    let (mut s, zones, _) = two_zone_fixture();
+    let front = copper_layers(&s)[0];
+    let board_id = view(&s).target.board;
+    // Add an unassigned foreign track inside the front zone so rule-area diagnostics inspect it.
+    s.apply(
+        crate::ADD_TRACKS,
+        &json!({
+            "layer": front,
+            "width_nm": 200_000,
+            "points": [{"x_nm": 4_000_000, "y_nm": 12_000_000}, {"x_nm": 12_000_000, "y_nm": 12_000_000}],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    // Populate the cached fill BEFORE adding the tighter area to exercise both stale-fill parity
+    // and cached-fill stitching.
+    let cached_before_area = view(&s).fill_for_check().unwrap();
+    let area = json!({
+        "id": Uuid::from_u128(0xBEEF),
+        "name": "Stitch Area",
+        "outline": {"min": {"x_nm": -5_000_000, "y_nm": -5_000_000}, "max": {"x_nm": 25_000_000, "y_nm": 35_000_000}},
+        "layers": [front],
+        "containment": "entire",
+        "clearance_nm": 500_000
+    });
+    s.apply(
+        crate::SET_RULES,
+        &json!({"board": board_id, "rules": Rules::default(), "rule_areas": [area], "expected_revision": s.revision()}),
+    )
+    .unwrap();
+
+    // Verify diagnostic parity and bounded, zero-whole-board-contact polling on the stale fill.
+    let v = view(&s);
+    let expected = diagnostics_for_fill(v, &BoardGeometry::try_with_arcs(v).unwrap(), v.effective_rules().values, &cached_before_area);
+    assert!(expected.iter().any(|p| p.kind == ProblemKind::Clearance && p.rule_area), "expected rule-area clearance problem: {expected:?}");
+
+    let (inc_problems, polls) = {
+        let _guard = ForbidGuard::enter();
+        let before_islands = WHOLE_BOARD_ISLANDS.get();
+        let canceled = AtomicBool::new(false);
+        let mut work = std::pin::pin!(diagnostics_for_fill_incremental(v, &cached_before_area, &canceled));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut polls = 0usize;
+        let result = loop {
+            polls += 1;
+            assert!(polls < 10_000);
+            if let Poll::Ready(result) = Future::poll(work.as_mut(), &mut cx) {
+                break result.unwrap();
+            }
+        };
+        assert_eq!(WHOLE_BOARD_ISLANDS.get(), before_islands, "incremental diagnostics must not trigger synchronous whole-board contacts");
+        (result, polls)
+    };
+    assert!(polls > 5, "expected multi-step incremental preparation + island checks, got {polls}");
+    assert_eq!(inc_problems, expected);
+
+    // Mid-preparation cancellation stops on the next poll without synchronous contact builds.
+    {
+        let _guard = ForbidGuard::enter();
+        let before_islands = WHOLE_BOARD_ISLANDS.get();
+        let canceled = AtomicBool::new(false);
+        let mut work = std::pin::pin!(diagnostics_for_fill_incremental(v, &cached_before_area, &canceled));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(Future::poll(work.as_mut(), &mut cx), Poll::Pending));
+        assert!(matches!(Future::poll(work.as_mut(), &mut cx), Poll::Pending));
+        canceled.store(true, Ordering::Release);
+        assert!(matches!(Future::poll(work.as_mut(), &mut cx), Poll::Ready(Err(_))));
+        assert_eq!(WHOLE_BOARD_ISLANDS.get(), before_islands);
+    }
+
+    // Now populate the live board's cached fill under the rule area and run cached-fill stitching
+    // with browser isolation and step(1) under the synchronous-geometry guard.
+    assert!(view(&s).fill_for_check().is_ok());
+    assert!(view(&s).filled_zones().is_some_and(Result::is_ok));
+    let params = json!({
+        "zones": zones,
+        "board": board_id,
+        "expected_revision": s.revision(),
+        "pitch_nm": 2_000_000,
+        "group": Uuid::from_u128(0xCACE),
+        "dry_run": true
+    });
+
+    // Cancellation during cached-fill browser-isolated step(1) stops immediately without whole-board contacts.
+    {
+        let _guard = ForbidGuard::enter();
+        let before_islands = WHOLE_BOARD_ISLANDS.get();
+        let mut canceled_job = s.prepare_copper_edit(STITCH_ZONES, &params).unwrap().with_browser_fill(true);
+        let flag = canceled_job.cancellation();
+        assert!(!canceled_job.step(1));
+        assert!(!canceled_job.step(1));
+        flag.store(true, Ordering::Release);
+        assert!(canceled_job.step(1));
+        assert!(canceled_job.take_result().unwrap().is_none());
+        assert_eq!(WHOLE_BOARD_ISLANDS.get(), before_islands);
+    }
+
+    // Full cached-fill browser-isolated stitch job stepped by 1 never invokes synchronous geometry
+    // or whole-board contacts on the caller, and matches native stitching.
+    let mut browser_job = s.prepare_copper_edit(STITCH_ZONES, &params).unwrap().with_browser_fill(true);
+    let mut browser_steps = 0usize;
+    let mut worker_calls = 0usize;
+    loop {
+        let done = {
+            let _guard = ForbidGuard::enter();
+            let before_islands = WHOLE_BOARD_ISLANDS.get();
+            let done = browser_job.step(1);
+            assert_eq!(WHOLE_BOARD_ISLANDS.get(), before_islands, "browser step(1) must not run synchronous whole-board contacts");
+            done
+        };
+        if done {
+            break;
+        }
+        browser_steps += 1;
+        assert!(browser_steps < 200_000);
+        if let Some(request) = browser_job.next_browser_fill_request() {
+            let response = worker::execute(&request);
+            browser_job.accept_browser_fill(&response).unwrap();
+            worker_calls += 1;
+        }
+    }
+    assert!(browser_steps > 20, "expected bounded incremental stepping on cached fill, got {browser_steps}");
+    assert!(worker_calls >= 1, "expected isolated worker for candidate trial");
+    let browser_prepared = browser_job.take_result().unwrap().unwrap();
+    let (_, browser_report) = s.commit_copper_edit_with_report(browser_prepared).unwrap();
+    let native_report = s.stitch_zones(&params).unwrap();
+    assert_eq!(browser_report.unwrap(), native_report);
+}

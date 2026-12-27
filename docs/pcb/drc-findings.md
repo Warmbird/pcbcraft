@@ -33,7 +33,9 @@ value as the board. Use the source, not value equality, to distinguish those two
 - `rule_areas`: a board rule area in `design_check.rule_areas` supplies the
   copper gap requirement for the pair (overriding inherited board and class
   clearance unless a pad minimum is higher). The finding's `message` names the
-  winning area and `measure.limit` gives its clearance.
+  winning area; measured copper pairs give its clearance in `measure.limit`,
+  while filled copper tested by exact region operations omits `measure` and
+  cannot be waived.
 - `zone_region`: a stricter request tested filled copper by exact region operations.
   Read the minimum at `rules[rule_id]` and its source at `sources[rule_id]`.
   There is no measured gap, no `measure` and no waiver for that comparison.

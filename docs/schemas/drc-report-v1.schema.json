@@ -340,7 +340,7 @@
           "properties": {
             "kind": {"const": "clearance"},
             "rule_id": {"const": "clearance_nm"},
-            "rule_source": {"const": "zone_region"},
+            "rule_source": {"enum": ["zone_region", "rule_areas"]},
             "measure": false,
             "rule_index": false
           }

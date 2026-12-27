@@ -1498,8 +1498,8 @@ impl IslandBuilder {
         self.finish_with_arcs(CopperItems { lands, tracks, vias, arcs: &[] })
     }
 
-    /// Canonicalize completed roots to pad/track/via/arc identity maps.
-    pub(super) fn finish_with_arcs(mut self, items: CopperItems<'_>) -> (Copper, Vec<Vec<usize>>) {
+    /// Canonicalize current roots to pad/track/via/arc identity maps without consuming the builder.
+    pub(super) fn snapshot_with_arcs(&mut self, items: CopperItems<'_>) -> (Copper, Vec<Vec<usize>>) {
         let parent = &mut self.parent;
         let mut roots = BTreeMap::new();
         let mut members: Vec<Vec<usize>> = Vec::new();
@@ -1524,6 +1524,11 @@ impl IslandBuilder {
             }
         }
         (copper, members)
+    }
+
+    /// Canonicalize completed roots to pad/track/via/arc identity maps.
+    pub(super) fn finish_with_arcs(mut self, items: CopperItems<'_>) -> (Copper, Vec<Vec<usize>>) {
+        self.snapshot_with_arcs(items)
     }
 }
 

@@ -1023,8 +1023,9 @@ impl BoardView<'_> {
             };
             let mut items = vec![problem.zone.to_string()];
             items.extend(problem.items);
+            let origin = if problem.kind == ProblemKind::Clearance && problem.rule_area { Origin::RuleArea } else { Origin::Standard };
             found.push(Violation {
-                origin: Origin::Standard,
+                origin,
                 kind,
                 message: problem.message,
                 at: problem.at,

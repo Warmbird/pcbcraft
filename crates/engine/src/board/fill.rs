@@ -85,6 +85,9 @@ pub struct Problem {
     /// The measured value and its limit, for problems that have one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measure: Option<super::drc::waivers::Measure>,
+    /// True when a board rule area supplied the clearance requirement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rule_area: bool,
 }
 
 /// One retained material island with exact geometry and display-only triangles.
@@ -293,6 +296,32 @@ pub(super) fn persistent_memberships(view: BoardView<'_>) -> Result<BTreeMap<usi
     Ok(membership)
 }
 
+/// Maximum footprints, validation items, contact steps, or obstacles processed per incremental poll.
+const INCREMENTAL_BATCH: usize = 32;
+
+/// Pair one projected copper or mechanical object with its fill net and effective clearance.
+fn make_obstacle(
+    geometry: &BoardGeometry,
+    node: usize,
+    object: Object,
+    membership: &BTreeMap<usize, Option<Uuid>>,
+    process: &BTreeMap<String, (Process, bool)>,
+    class_rules: Option<&super::class_rules::NetRules>,
+    default_clearance: i64,
+) -> Obstacle {
+    let intended_nets = geometry.fill_intended_nets(node);
+    let net = match intended_nets {
+        [index] => membership.get(index).copied().flatten(),
+        _ => None,
+    };
+    let pad = object.kind == ObjectKind::Pad;
+    let spacing_nets = geometry.spacing_memberships(node);
+    let clearance_nm = class_rules.map_or(default_clearance, |rules| rules.clearance(spacing_nets)).max(object.local_clearance_nm);
+    let (process, through_hole) = process.get(&object.name).copied().unwrap_or_default();
+    let classes = class_rules.map_or_else(Vec::new, |rules| rules.classes(spacing_nets));
+    Obstacle { object, net, pad, process, through_hole, classes, clearance_nm }
+}
+
 /// Pair each shared copper or mechanical contour with its fill net and effective clearance.
 fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstacle>, String> {
     let membership = persistent_memberships(view)?;
@@ -310,20 +339,107 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
         .iter()
         .cloned()
         .enumerate()
-        .map(|(node, object)| {
-            let intended_nets = geometry.fill_intended_nets(node);
-            let net = match intended_nets {
-                [index] => membership.get(index).copied().flatten(),
-                _ => None,
-            };
-            let pad = object.kind == ObjectKind::Pad;
-            let spacing_nets = geometry.spacing_memberships(node);
-            let clearance_nm = class_rules.as_ref().map_or(default_clearance, |rules| rules.clearance(spacing_nets)).max(object.local_clearance_nm);
-            let (process, through_hole) = process.get(&object.name).copied().unwrap_or_default();
-            let classes = class_rules.as_ref().map_or_else(Vec::new, |rules| rules.classes(spacing_nets));
-            Obstacle { object, net, pad, process, through_hole, classes, clearance_nm }
-        })
+        .map(|(node, object)| make_obstacle(geometry, node, object, &membership, &process, class_rules.as_ref(), default_clearance))
         .collect())
+}
+
+/// Prepare board obstacles in bounded, cancellable batches without draining whole-board
+/// contacts synchronously. Outer `Err` signals cancellation; inner `Err` is a geometry refusal.
+async fn prepare_obstacles_incremental(view: BoardView<'_>, canceled: &AtomicBool) -> Result<Result<Vec<Obstacle>, String>, String> {
+    let mut projection = Default::default();
+    let mut lands = Vec::new();
+    let total_footprints = view.project().board.footprints.len();
+    let mut offset = 0;
+    while offset < total_footprints {
+        super::work::yield_unit().await;
+        check_cancel(Some(canceled))?;
+        lands.extend(super::track::lands_from_footprints(view.footprints_batch(&mut projection, offset, INCREMENTAL_BATCH)));
+        offset += INCREMENTAL_BATCH;
+    }
+    let mut arcs = Vec::new();
+    if !BoardGeometry::uses_linear_projection(view) {
+        super::work::yield_unit().await;
+        check_cancel(Some(canceled))?;
+        if let Err(message) = view.require_post_machining_support() {
+            return Ok(Err(message));
+        }
+        for chunk in lands.chunks(INCREMENTAL_BATCH) {
+            super::work::yield_unit().await;
+            check_cancel(Some(canceled))?;
+            if let Err(message) = chunk.iter().try_for_each(super::track::Land::validate_material) {
+                return Ok(Err(message));
+            }
+        }
+        for chunk in view.arc_tracks().chunks(INCREMENTAL_BATCH) {
+            super::work::yield_unit().await;
+            check_cancel(Some(canceled))?;
+            for arc in chunk {
+                match super::arc::ArcGeometry::from_track(arc) {
+                    Ok(geom) => arcs.push(geom),
+                    Err(message) => return Ok(Err(message)),
+                }
+            }
+        }
+    }
+    super::work::yield_unit().await;
+    check_cancel(Some(canceled))?;
+    let mut builder = if arcs.is_empty() {
+        super::track::IslandBuilder::new(&lands, view.tracks(), view.vias())
+    } else {
+        let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+        super::track::IslandBuilder::with_arc_geometries(items, &arcs)
+    };
+    while !builder.step(INCREMENTAL_BATCH) {
+        super::work::yield_unit().await;
+        check_cancel(Some(canceled))?;
+    }
+    let (copper, members) = {
+        let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+        builder.snapshot_with_arcs(items)
+    };
+    super::work::yield_unit().await;
+    check_cancel(Some(canceled))?;
+    builder.begin_pad_contacts();
+    {
+        let ties = super::pad_groups::DirectPadTies::capture(view);
+        builder.install_direct_pad_ties(&lands, &ties);
+    }
+    while !builder.step_pads(lands.len(), INCREMENTAL_BATCH) {
+        super::work::yield_unit().await;
+        check_cancel(Some(canceled))?;
+    }
+    let merged = builder.finish_members();
+    super::work::yield_unit().await;
+    check_cancel(Some(canceled))?;
+    let geometry = BoardGeometry::project_contacts(view, lands, copper, members, merged, arcs);
+    super::work::yield_unit().await;
+    check_cancel(Some(canceled))?;
+    let membership = match persistent_memberships(view) {
+        Ok(membership) => membership,
+        Err(message) => return Ok(Err(message)),
+    };
+    let effective = view.effective_rules();
+    let default_clearance = effective.values.clearance_nm;
+    let process = super::pad_process::projected(view, |process| {
+        process.zone_connection.is_some()
+            || process.thermal_gap_nm.is_some()
+            || process.thermal_spoke_width_nm.is_some()
+            || process.thermal_spoke_angle_mdeg.is_some()
+    });
+    let class_rules = match super::class_rules::NetRules::new(view, effective) {
+        Ok(rules) => rules,
+        Err(error) => return Ok(Err(error.to_string())),
+    };
+    let mut objects = Vec::with_capacity(geometry.items.len());
+    for (base, chunk) in geometry.items.chunks(INCREMENTAL_BATCH).enumerate() {
+        super::work::yield_unit().await;
+        check_cancel(Some(canceled))?;
+        let start = base * INCREMENTAL_BATCH;
+        for (index, object) in chunk.iter().enumerate() {
+            objects.push(make_obstacle(&geometry, start + index, object.clone(), &membership, &process, class_rules.as_ref(), default_clearance));
+        }
+    }
+    Ok(Ok(objects))
 }
 
 /// Exact board geometry for inspection and mass calculations, keeping original circular arcs
@@ -714,6 +830,7 @@ fn zone_fill(
                     at: zone.points[0],
                     items,
                     measure: None,
+                    rule_area: false,
                 });
             }
         } else if contacts.is_empty() && (zone.options.remove_unconnected_islands || area_nm2 < zone.options.min_unconnected_island_area_nm2 as f64) {
@@ -940,6 +1057,7 @@ fn starved_thermals<'a>(
                     layer: Some(layer),
                     crosses: false,
                 }),
+                rule_area: false,
             });
         }
     }
@@ -1125,6 +1243,7 @@ pub(in crate::board) fn compute_cancellable(
                         at: zone.points[0],
                         items: Vec::new(),
                         measure: None,
+                        rule_area: false,
                     });
                 }
                 completed += 1;
@@ -1175,6 +1294,7 @@ pub(in crate::board) async fn compute_incremental(view: BoardView<'_>, canceled:
                 at: zone.points[0],
                 items: Vec::new(),
                 measure: None,
+                rule_area: false,
             });
         } else {
             let inset = inset
@@ -1342,13 +1462,7 @@ pub(in crate::board) async fn diagnostics_for_fill_incremental(
     let objects = if areas.is_empty() {
         Vec::new()
     } else {
-        super::work::yield_unit().await;
-        check_cancel(Some(canceled))?;
-        let geometry = match BoardGeometry::try_with_arcs(view) {
-            Ok(geometry) => geometry,
-            Err(message) => return Ok(unavailable(view, message)),
-        };
-        match obstacles(view, &geometry) {
+        match prepare_obstacles_incremental(view, canceled).await? {
             Ok(objects) => objects,
             Err(message) => return Ok(unavailable(view, message)),
         }
@@ -1386,6 +1500,7 @@ pub(in crate::board) async fn diagnostics_for_fill_incremental(
                     at: authored.points[0],
                     items: Vec::new(),
                     measure: None,
+                    rule_area: false,
                 });
             }
             if !areas.is_empty() {
@@ -1416,6 +1531,7 @@ pub(in crate::board) async fn diagnostics_for_fill_incremental(
                                     at: authored.points[0],
                                     items: vec![other.id.to_string()],
                                     measure: None,
+                                    rule_area: rule.area.is_some(),
                                 }),
                                 Ok(false) => {}
                                 Err(message) => return Ok(unavailable(view, message)),
@@ -1438,6 +1554,7 @@ pub(in crate::board) async fn diagnostics_for_fill_incremental(
                                 at: other.object.at,
                                 items: vec![other.object.name.clone()],
                                 measure: None,
+                                rule_area: rule.area.is_some(),
                             }),
                             Ok(false) => {}
                             Err(e) => return Ok(unavailable(view, format!("Could not check clearance to {}: {e}", other.object.name))),
@@ -1463,6 +1580,7 @@ pub(in crate::board) async fn diagnostics_for_fill_incremental(
                     at: refusal.at,
                     items: Vec::new(),
                     measure: None,
+                    rule_area: false,
                 });
             }
         }
@@ -1699,6 +1817,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                         at: authored.points[0],
                         items: Vec::new(),
                         measure: None,
+                        rule_area: false,
                     });
                 }
                 let bounds = island.region.bounds_nm().ok_or("Retained island has no bounds.")?;
@@ -1726,6 +1845,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                                 at: authored.points[0],
                                 items: vec![other.id.to_string()],
                                 measure: None,
+                                rule_area: rule.area.is_some(),
                             });
                         }
                     }
@@ -1747,7 +1867,9 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                             ),
                         ),
                         at: refusal.at,
-                        items: Vec::new(), measure: None
+                        items: Vec::new(),
+                        measure: None,
+                        rule_area: false,
                     });
                 }
                 for other in objects.iter().filter(|o| o.net != Some(zone.net) && o.object.layers.contains(&zone.layer)) {
@@ -1770,6 +1892,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                             at: other.object.at,
                             items: vec![other.object.name.clone()],
                             measure: None,
+                            rule_area: rule.area.is_some(),
                         });
                     }
                 }
@@ -1790,6 +1913,16 @@ pub(super) fn unavailable(view: BoardView<'_>, message: String) -> Vec<Problem> 
     named
         .and_then(|id| zones.iter().find(|zone| zone.id == id))
         .or_else(|| zones.first())
-        .map(|zone| vec![Problem { kind: ProblemKind::Unavailable, zone: zone.id, message, at: zone.points[0], items: Vec::new(), measure: None }])
+        .map(|zone| {
+            vec![Problem {
+                kind: ProblemKind::Unavailable,
+                zone: zone.id,
+                message,
+                at: zone.points[0],
+                items: Vec::new(),
+                measure: None,
+                rule_area: false,
+            }]
+        })
         .unwrap_or_default()
 }

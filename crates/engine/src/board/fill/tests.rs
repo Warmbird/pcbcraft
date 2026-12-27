@@ -1568,6 +1568,7 @@ fn board_rule_area_checks_and_repours_foreign_islands_and_tracks() {
             let mut messages = problems.iter().filter(|p| p.message.contains(text)).peekable();
             assert_eq!(messages.peek().is_some(), layer == front, "{problems:?}");
             for problem in messages {
+                assert!(problem.rule_area, "expected rule_area provenance on {problem:?}");
                 assert!(problem.message.ends_with("(rule area \"Pour\" requires 500000 nm)"), "{problem:?}");
             }
         }
