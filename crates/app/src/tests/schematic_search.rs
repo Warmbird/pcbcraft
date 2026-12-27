@@ -1275,7 +1275,7 @@ fn search_jump_and_live_reveal_clear_selected_bus_and_inspection() {
     let history = h.state().session.inspect();
     let report = live(h.state_mut(), SEARCH, json!({"query":r#"value = "10k" and sheet = "Main""#,"mode":"query"})).unwrap();
     let symbol_hit = report["hits"].as_array().unwrap().iter().find(|hit| hit["object_id"] == target_symbol.id).unwrap();
-    let symbol_uuid = symbol_hit["object_uuid"].as_str().unwrap().to_owned();
+    let symbol_uuid = symbol_hit["uuid"].as_str().unwrap().to_owned();
 
     seed_bus_and_inspection(&mut h);
     let reveal_object = json!({"view":view_id.0.to_string(),"uuid":symbol_uuid,"expected_revision":revision.to_string()});
