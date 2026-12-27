@@ -235,10 +235,10 @@ pub(crate) struct NativeBudget {
 }
 
 impl NativeBudget {
-    /// Verify the candidate stays within the 16 MiB sheet and 48 MiB total native caps, reusing
-    /// prior encoded sizes across consecutive range-only edits of the same snapshot.
+    /// Check the native sheet and non-model folder limits, reusing the writer's byte counts
+    /// across consecutive range-only edits of the same snapshot.
     fn check(previous: &Arc<Project>, candidate: &Arc<Project>, sheet: usize, prior: Option<&Self>) -> Result<Self, String> {
-        use crate::persistence::{MAX_DOCUMENT_BYTES, MAX_DOCUMENTS_BYTES, annotation_range_bytes, encode_documents};
+        use crate::persistence::{DocumentsEncoder, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS_BYTES, annotation_range_bytes};
         let before = &previous.sheets[sheet];
         let after = &candidate.sheets[sheet];
         if let Some(prior) = prior.filter(|prior| prior.snapshot.as_ptr() == Arc::as_ptr(previous))
@@ -248,7 +248,7 @@ impl NativeBudget {
             let new = annotation_range_bytes(&after.annotation_ranges)?;
             let sheet_len = before_len - old + new;
             if sheet_len > MAX_DOCUMENT_BYTES {
-                return Err("sheet document exceeds the 16 MiB native limit".into());
+                return Err(format!("sheet document exceeds the {} MiB native limit", MAX_DOCUMENT_BYTES / (1024 * 1024)));
             }
             let total = prior.total - old + new;
             if total <= MAX_DOCUMENTS_BYTES {
@@ -257,22 +257,14 @@ impl NativeBudget {
                 return Ok(Self { snapshot: Arc::downgrade(candidate), sheets, total });
             }
             if candidate.part_group_memberships.is_empty() {
-                return Err("project documents exceed the 48 MiB native limit".into());
+                return Err(format!("project documents exceed the {} MiB native limit", MAX_DOCUMENTS_BYTES / (1024 * 1024)));
             }
             // Save can switch to the compact membership representation at this boundary.
         }
         #[cfg(test)]
         super::tests::count_work(|work| work.range_native_encodes += 1);
-        let documents = encode_documents(candidate.clone())?;
-        let sheets = candidate
-            .sheets
-            .iter()
-            .map(|sheet| {
-                let id = sheet.sheet_id;
-                (id, documents[&format!("sheets/{id}.json")].len())
-            })
-            .collect();
-        Ok(Self { snapshot: Arc::downgrade(candidate), sheets, total: documents.values().map(Vec::len).sum() })
+        let (sheets, total) = DocumentsEncoder::annotation_budget(candidate.clone())?;
+        Ok(Self { snapshot: Arc::downgrade(candidate), sheets, total })
     }
 }
 
@@ -656,4 +648,21 @@ pub(crate) fn in_range(reference: &str, prefix: &str, range: &Range, children: &
 fn number_in_range(reference: &str, prefix: &str, start: usize, end: usize, children: &[(usize, usize)]) -> Option<usize> {
     let (p, n) = displayed_slot(reference)?;
     (p == prefix && (start..=end).contains(&n) && skip_children(n, children) == n).then_some(n)
+}
+
+/// Simulate a full sheet without allocating a document-sized fixture. The diagnostic must
+/// name the same limit the cached edit enforces, even when the project has ample room.
+#[test]
+fn range_command_reports_the_native_sheet_limit() {
+    use crate::persistence::MAX_DOCUMENT_BYTES;
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let snapshot = session.snapshot().unwrap();
+    let sheet = snapshot.sheets[0].sheet_id;
+    session.annotation_range_budget =
+        Some(NativeBudget { snapshot: Arc::downgrade(&snapshot), sheets: BTreeMap::from([(sheet, MAX_DOCUMENT_BYTES)]), total: MAX_DOCUMENT_BYTES });
+    let params = json!({"sheet":sheet,"ranges":[{"start":1,"end":1}],"expected_revision":session.revision()});
+    let expected = format!("sheet document exceeds the {} MiB native limit", MAX_DOCUMENT_BYTES / (1024 * 1024));
+    assert!(matches!(session.apply(SET, &params), Err(CommandError::InvalidParams(message)) if message == expected));
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
 }

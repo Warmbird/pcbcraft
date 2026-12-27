@@ -14,6 +14,7 @@ mod fields;
 mod library_fields;
 mod metadata;
 mod model_storage;
+pub(crate) use model_storage::embedded_body_fixture;
 mod models;
 mod retained;
 mod supply_range;

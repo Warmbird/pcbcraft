@@ -128,13 +128,19 @@ fn zip(entries: &Documents) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
+/// A placed part with its STEP bytes embedded and the source library removed.
+pub(crate) fn embedded_body_fixture() -> Session {
+    let mut session = fixture(&[("resistor-body", BODY, "allowed")], library(&[BODY]));
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    session.execute(sources::REMOVE, &json!({"source":"native-parts"})).unwrap();
+    session
+}
+
 /// Embed saves the record and the bytes once, under project/72 and container/4; the project
 /// reopens offline from a folder or an archive, and an unchanged save changes no byte.
 #[test]
 fn embedded_models_save_their_bytes_and_reopen_offline() {
-    let mut session = fixture(&[("resistor-body", BODY, "allowed")], library(&[BODY]));
-    try_set(&mut session, json!({"default":"embed"})).unwrap();
-    session.execute(sources::REMOVE, &json!({"source":"native-parts"})).unwrap();
+    let session = embedded_body_fixture();
     let native = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry = String::from_utf8(native[ENTRY_POINT].clone()).unwrap();
     assert_eq!(document_format(&native[ENTRY_POINT]).as_deref(), Some(STORAGE_FORMAT));

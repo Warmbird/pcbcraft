@@ -4490,6 +4490,25 @@ impl DocumentsEncoder {
         Self { borrow_assets: true, ..Self::new(project) }
     }
 
+    /// Return the encoded sheet lengths and the writer's non-model folder total for range edits.
+    /// Borrow assets during validation: ordinary payloads count at full size, STEP bytes separately.
+    pub(crate) fn annotation_budget(project: Arc<Project>) -> Result<(BTreeMap<Uuid, usize>, usize), String> {
+        let mut encoder = Self::validate_save(project);
+        loop {
+            let Some(documents) = encoder.step(256)? else { continue };
+            let sheets = encoder
+                .project
+                .sheets
+                .iter()
+                .map(|sheet| {
+                    let id = sheet.sheet_id;
+                    (id, documents[&format!("sheets/{id}.json")].len())
+                })
+                .collect();
+            return Ok((sheets, encoder.folder_bytes));
+        }
+    }
+
     pub(crate) fn size_preflight(project: Arc<Project>) -> Self {
         Self { registry_check: RegistryCheck::ReuseProof, borrow_assets: true, ..Self::new(project) }
     }
