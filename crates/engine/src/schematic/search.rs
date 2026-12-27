@@ -1346,12 +1346,8 @@ mod tests {
             .unwrap();
 
         let project = session.project().unwrap();
-        let full = project
-            .search_schematic(
-                session.revision(),
-                &Request { query: "A".into(), mode: Mode::Text, case_sensitive: true, limit: MAX_RESULTS },
-            )
-            .unwrap();
+        let req = Request { query: "A".into(), mode: Mode::Text, case_sensitive: true, limit: MAX_RESULTS };
+        let full = project.search_schematic(session.revision(), &req).unwrap();
         assert_eq!(full.total_hits, 4);
         assert_eq!(full.hits.len(), 4);
         assert!(!full.truncated);
@@ -1359,13 +1355,7 @@ mod tests {
         // Choose a budget that fits the envelope plus the first two escaped hits, not the third.
         let two_hits_report = Report { hits: full.hits[..2].to_vec(), truncated: true, ..full.clone() };
         let two_hits_frame = REPLY_ENVELOPE_BYTES + json_bytes(&two_hits_report) + 32;
-        let bounded = project
-            .search_schematic_within(
-                session.revision(),
-                &Request { query: "A".into(), mode: Mode::Text, case_sensitive: true, limit: MAX_RESULTS },
-                two_hits_frame,
-            )
-            .unwrap();
+        let bounded = project.search_schematic_within(session.revision(), &req, two_hits_frame).unwrap();
         assert_eq!(bounded.total_hits, 4);
         assert!(bounded.truncated);
         assert_eq!(bounded.hits, full.hits[..2]);
@@ -1375,12 +1365,8 @@ mod tests {
         // into every hit and stays well inside the frame budget.
         let long_query = format!("true{}or false", "\t".repeat(9_000));
         assert!(long_query.len() <= query::MAX_QUERY_BYTES);
-        let boolean_report = project
-            .search_schematic(
-                session.revision(),
-                &Request { query: long_query.clone(), mode: Mode::Query, case_sensitive: false, limit: MAX_RESULTS },
-            )
-            .unwrap();
+        let bool_req = Request { query: long_query.clone(), mode: Mode::Query, case_sensitive: false, limit: MAX_RESULTS };
+        let boolean_report = project.search_schematic(session.revision(), &bool_req).unwrap();
         assert_eq!(boolean_report.parsed_mode, ParsedMode::Query);
         assert_eq!(boolean_report.total_hits, 12);
         assert_eq!(boolean_report.query, long_query);
