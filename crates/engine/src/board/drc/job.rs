@@ -195,6 +195,8 @@ impl CheckJob {
             work: 0,
             projection: Default::default(),
             found,
+            core_scan: None,
+            core_report: None,
             courtyards: Vec::new(),
             silk: None,
             silk_check: None,
