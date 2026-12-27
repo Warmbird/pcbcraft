@@ -58,7 +58,15 @@ fn python_errors_and_resource_limits_discard_earlier_edits() {
         } else {
             assert!(
                 matches!(&err, HostError::Exhausted { .. } | HostError::Trap { .. } | HostError::LimitExceeded { .. })
-                    || matches!(&err, HostError::InvalidInput { reason, .. } if reason.contains("RecursionError") || reason.contains("MemoryError")),
+                    || matches!(
+                        &err,
+                        HostError::InvalidInput { field, reason }
+                            if field == "script"
+                                && reason.len() <= 4096
+                                && (reason.contains("RecursionError")
+                                    || reason.contains("MemoryError")
+                                    || (tail.contains("again") && reason.matches("in again").count() > 20))
+                    ),
                 "{tail}: {err:?}"
             );
         }
