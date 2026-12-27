@@ -1,7 +1,5 @@
 //! JSON-RPC 2.0 framing and the MCP lifecycle / tools / resources methods.
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Arc;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -60,14 +58,14 @@ the view, and leave unrelated panes alone.";
 #[cfg(not(target_arch = "wasm32"))]
 mod cancellation;
 #[cfg(not(target_arch = "wasm32"))]
-use cancellation::SharedOutput;
+use cancellation::{FrameFlags, SharedOutput};
 
 pub struct Server {
     backend: Box<dyn Backend>,
     initialized: bool,
     timing: Option<TimingSink>,
     #[cfg(not(target_arch = "wasm32"))]
-    batch_transport: Option<(Vec<(String, Arc<std::sync::atomic::AtomicBool>)>, SharedOutput)>,
+    batch_transport: Option<(FrameFlags, SharedOutput)>,
 }
 
 fn response(id: Value, result: Value) -> Value {
