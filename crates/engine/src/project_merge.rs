@@ -138,7 +138,7 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
             new.document(path, document)?;
         }
         if let Some(entry) = their_json.get_mut(ENTRY_POINT) {
-            renumber_policy_endpoints(entry, &their_project, &new)?;
+            renumber_policy_endpoints(base_json.get(ENTRY_POINT), entry, &their_project, &new)?;
         }
     }
 
@@ -233,10 +233,18 @@ fn parse(documents: &Documents) -> Result<Parsed, String> {
         .collect()
 }
 
-/// Translate saved net-endpoint fingerprints for routing policies that were current in `theirs`
-/// before object renumbering. Stale or inactive-net policies keep their saved digest so merge
-/// never blesses an unreviewed change.
-fn renumber_policy_endpoints(entry: &mut Value, their_project: &Project, renumber: &identity::Renumber) -> Result<(), String> {
+/// Translate saved net-endpoint fingerprints for routing policies in `theirs` when colliding new
+/// objects are renumbered. Policies that were current in `theirs` take the renumbered digest;
+/// policies added or edited in `theirs` that were already stale or inactive take a domain-separated
+/// unresolved digest so a renumbered copy cannot spuriously match a different part in `ours` at the
+/// same old object number. Unchanged rows copied from `base` stay untouched so three-way merge sees
+/// no spurious edit.
+fn renumber_policy_endpoints(
+    base_entry: Option<&Value>,
+    entry: &mut Value,
+    their_project: &Project,
+    renumber: &identity::Renumber,
+) -> Result<(), String> {
     let lists = ["routing_layers_v1", "routing_vias_v1"];
     let mut ids = BTreeSet::new();
     for key in lists {
@@ -253,17 +261,37 @@ fn renumber_policy_endpoints(entry: &mut Value, their_project: &Project, renumbe
     }
     let translated = their_project.translate_routing_endpoints(ids, |object| renumber.moved(object)).map_err(|error| error.to_string())?;
     for key in lists {
+        let base_rows = base_entry.and_then(|base| base.get(key)).and_then(Value::as_array);
         for row in entry.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
-            if row["kind"] == "net"
-                && let Some(owner) = row["owner"].as_str().and_then(|text| uuid::Uuid::parse_str(text).ok())
-                && let Some((current, next)) = translated.get(&owner)
-                && row["endpoints"].as_str() == Some(current.as_str())
+            if row["kind"] != "net" {
+                continue;
+            }
+            let Some(owner) = row["owner"].as_str().and_then(|text| uuid::Uuid::parse_str(text).ok()) else { continue };
+            let Some(saved) = row["endpoints"].as_str() else { continue };
+            if let Some((current, next)) = translated.get(&owner)
+                && saved == current.as_str()
             {
                 row["endpoints"] = json!(next);
+            } else if !base_rows.is_some_and(|rows| rows.iter().any(|base_row| base_row == row)) {
+                row["endpoints"] = json!(unresolved_renumbered_endpoints(saved, renumber));
             }
         }
     }
     Ok(())
+}
+
+/// Domain-separated 64-hex-char digest preserving unresolved provenance for a stale `theirs` net
+/// policy across numeric object renumbering. The `"pcbcraft-renumbered-stale-endpoints/1"` prefix
+/// cannot collide with any live anchor-tuple digest (`[kind,occurrence,object,terminal]` JSON).
+fn unresolved_renumbered_endpoints(saved: &str, renumber: &identity::Renumber) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"pcbcraft-renumbered-stale-endpoints/1\0");
+    digest.update(saved.as_bytes());
+    digest.update(b"\0");
+    digest.update(renumber.after.to_le_bytes());
+    digest.update(renumber.shift.to_le_bytes());
+    format!("{:x}", digest.finalize())
 }
 
 /// The folders of pinned library files. A reference names its item but not always its kind, so a

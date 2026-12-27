@@ -1307,10 +1307,12 @@ fn routing_via_policies_merge_one_by_one() {
     assert!(parse(&none).unwrap()[ENTRY_POINT].get("routing_vias_v1").is_none());
 }
 
-/// When `theirs` adds a colliding new part wired to a registered base net and authors a current
-/// net via policy after connecting it, renumbering translates that policy's endpoint fingerprint so
-/// reopening the merged project keeps the policy valid. Previously stale policies and nets also
-/// edited by `ours` still require review.
+/// When `theirs` adds a colliding new part wired to a registered base net and authors current
+/// routing policies after connecting it, renumbering translates those endpoint fingerprints so
+/// reopening the merged project keeps them valid. Previously stale policies, nets also edited by
+/// `ours`, and stale `theirs` policies authored on a colliding part before disconnecting it still
+/// require review across project and board scopes (both via and layer policies) without
+/// invalidating unaffected current rows.
 #[test]
 fn routing_via_policy_translates_renumbered_endpoints_without_blessing_stale_or_changed_nets() {
     let base = edited(&base(), |session| {
@@ -1322,8 +1324,12 @@ fn routing_via_policy_translates_renumbered_endpoints_without_blessing_stale_or_
     let session = open(&base);
     let project = session.project().unwrap().id();
     let board = session.project().unwrap().board_target().unwrap().board;
+    let copper = session.project().unwrap().boards().next().unwrap().setup().unwrap().copper_stack().next().unwrap().layer;
+    let class = session.project().unwrap().net_classes().definitions[0].id;
     let first = session.project().unwrap().symbols()[0].id();
     let net = saved_net(&session);
+    let net_id: uuid::Uuid = serde_json::from_value(net.clone()).unwrap();
+    let query_project = json!({"project":project,"net":net});
     let query = json!({"project":project,"board":board,"net":net});
 
     let ours_unrelated = edited(&base, |session| {
@@ -1338,9 +1344,10 @@ fn routing_via_policy_translates_renumbered_endpoints_without_blessing_stale_or_
         update_board(session);
         set_vias(session, "net", &net, json!({"vias":["through","blind"]}));
         set_vias(session, "net", &net, json!({"board":board,"vias":["through"]}));
+        set_layers(session, "net", &net, json!({"board":board,"layers":[copper]}));
     });
 
-    // Colliding new part wired in theirs: current policies stay valid after merge and reopen.
+    // Colliding new part wired in theirs: current via and layer policies stay valid after merge and reopen.
     let merged = merge(&base, &ours_unrelated, &theirs_connected, None).unwrap();
     assert!(merged.renumbered > 0 && merged.settled.is_empty());
     let mut reopened = open(&merged.documents);
@@ -1352,10 +1359,18 @@ fn routing_via_policy_translates_renumbered_endpoints_without_blessing_stale_or_
     assert_eq!(report["evaluation"], "not_evaluated");
     assert_eq!(report["sources"].as_array().unwrap().len(), 2);
     assert!(report["sources"].as_array().unwrap().iter().all(|src| src["applies"] == true && src["requires_review"] == false));
+    let project_report = reopened.execute(crate::design_rules::layers::INSPECT_VIAS, &query_project).unwrap();
+    assert_eq!(project_report["requires_review"], false);
+    assert_eq!(project_report["allowed_vias"], json!(["through", "blind"]));
+    let layer_report = reopened.execute(crate::design_rules::layers::INSPECT, &query).unwrap();
+    assert_eq!(layer_report["requires_review"], false);
+    assert_eq!(layer_report["allowed_layers"], json!([copper]));
 
-    // Control 1: a previously stale policy in theirs is never blessed by merge renumbering.
+    // Control 1: a previously stale base policy untouched in theirs is never blessed, and ours
+    // clearing that unchanged base policy merges cleanly without a false conflict.
     let base_with_policy = edited(&base, |session| {
         set_vias(session, "net", &net, json!({"vias":["through","blind"]}));
+        set_layers(session, "net", &net, json!({"board":board,"layers":[copper]}));
     });
     let ours_stale_base = edited(&base_with_policy, |session| {
         let part = resistor(session, 3);
@@ -1370,12 +1385,24 @@ fn routing_via_policy_translates_renumbered_endpoints_without_blessing_stale_or_
     });
     let merged_stale = merge(&base_with_policy, &ours_stale_base, &theirs_stale, None).unwrap();
     assert!(merged_stale.renumbered > 0 && merged_stale.settled.is_empty());
-    let stale_report = open(&merged_stale.documents).execute(crate::design_rules::layers::INSPECT_VIAS, &query).unwrap();
+    let mut reopened_stale = open(&merged_stale.documents);
+    let stale_report = reopened_stale.execute(crate::design_rules::layers::INSPECT_VIAS, &query).unwrap();
     assert_eq!(stale_report["requires_review"], true);
     assert!(stale_report["allowed_vias"].is_null());
     assert_eq!(stale_report["sources"][0]["requires_review"], true);
+    let stale_layers = reopened_stale.execute(crate::design_rules::layers::INSPECT, &query).unwrap();
+    assert_eq!(stale_layers["requires_review"], true);
+    assert!(stale_layers["allowed_layers"].is_null());
+    let ours_cleared = edited(&ours_stale_base, |session| {
+        set_vias(session, "net", &net, json!({"vias":[]}));
+        set_layers(session, "net", &net, json!({"board":board,"layers":[]}));
+    });
+    let merged_cleared = merge(&base_with_policy, &ours_cleared, &theirs_stale, None).unwrap();
+    assert!(merged_cleared.renumbered > 0 && merged_cleared.settled.is_empty());
+    assert!(parse(&merged_cleared.documents).unwrap()[ENTRY_POINT].get("routing_vias_v1").is_none());
+    assert!(parse(&merged_cleared.documents).unwrap()[ENTRY_POINT].get("routing_layers_v1").is_none());
 
-    // Control 2: if ours also changed the policy net's endpoints, the merged policy requires review.
+    // Control 2: if ours also changed the policy net's endpoints, the merged policies require review.
     let ours_wired = edited(&base, |session| {
         let part = resistor(session, 3);
         rename(session, &part, "R50");
@@ -1384,8 +1411,89 @@ fn routing_via_policy_translates_renumbered_endpoints_without_blessing_stale_or_
     });
     let merged_changed = merge(&base, &ours_wired, &theirs_connected, None).unwrap();
     assert!(merged_changed.renumbered > 0 && merged_changed.settled.is_empty());
-    let changed_report = open(&merged_changed.documents).execute(crate::design_rules::layers::INSPECT_VIAS, &query).unwrap();
+    let mut reopened_changed = open(&merged_changed.documents);
+    let changed_report = reopened_changed.execute(crate::design_rules::layers::INSPECT_VIAS, &query).unwrap();
     assert_eq!(changed_report["requires_review"], true);
     assert!(changed_report["allowed_vias"].is_null());
     assert!(changed_report["sources"].as_array().unwrap().iter().all(|src| src["requires_review"] == true));
+    let changed_layers = reopened_changed.execute(crate::design_rules::layers::INSPECT, &query).unwrap();
+    assert_eq!(changed_layers["requires_review"], true);
+    assert!(changed_layers["allowed_layers"].is_null());
+
+    // Control 3: theirs authors via and layer policies while colliding R60 is connected, then
+    // disconnects R60 so the policies are stale before save. Renumbering must not let the stale
+    // digest spuriously match ours's R50 at the same old component number, while an unaffected
+    // current net policy in the same merge stays valid across reopen.
+    let mut other_net = Value::Null;
+    let theirs_stale_colliding = edited(&theirs_connected, |session| {
+        assert_eq!(session.project().unwrap().wires().len(), 2);
+        let added_wire = session.project().unwrap().wires().last().unwrap().id();
+        apply(session, crate::DELETE_WIRE, json!({"wire":added_wire}));
+        let extra_a = resistor(session, 6);
+        rename(session, &extra_a, "R61");
+        let extra_b = resistor(session, 7);
+        rename(session, &extra_b, "R62");
+        connect(session, &extra_a, "2", &extra_b, "1");
+        update_board(session);
+        let registry = session.project().unwrap().inspect_net_registry().unwrap();
+        let anchor = registry["nets"].as_array().unwrap().iter().find(|entry| entry["id"].is_null()).unwrap()["anchor"].clone();
+        apply(session, crate::nets::SET_CLASSES, json!({"target":{"kind":"derived","anchor":anchor},"classes":[class]}));
+        let registry = session.project().unwrap().inspect_net_registry().unwrap();
+        other_net = registry["nets"].as_array().unwrap().iter().map(|entry| &entry["id"]).find(|id| id.is_string() && **id != net).unwrap().clone();
+        set_vias(session, "net", &other_net, json!({"vias":["through","blind"]}));
+        set_vias(session, "net", &other_net, json!({"board":board,"vias":["through"]}));
+        set_layers(session, "net", &other_net, json!({"board":board,"layers":[copper]}));
+    });
+    // Confirm the exact F1 precondition: R50 and R60 share the same pre-merge component number,
+    // theirs needs review on net before merge, and its stale digest equals ours_wired's live digest.
+    let component_id = |documents: &Documents, reference: &str| {
+        decode_documents(documents).unwrap().components.iter().find(|(_, part)| part.reference() == reference).map(|(id, _)| *id).unwrap()
+    };
+    assert_eq!(component_id(&ours_wired, "R50"), component_id(&theirs_stale_colliding, "R60"));
+    let mut theirs_before = open(&theirs_stale_colliding);
+    assert_eq!(theirs_before.execute(crate::design_rules::layers::INSPECT_VIAS, &query_project).unwrap()["requires_review"], true);
+    assert_eq!(theirs_before.execute(crate::design_rules::layers::INSPECT_VIAS, &query).unwrap()["requires_review"], true);
+    assert_eq!(theirs_before.execute(crate::design_rules::layers::INSPECT, &query).unwrap()["requires_review"], true);
+    let ours_digest = decode_documents(&ours_wired).unwrap().routing_endpoints([net_id]).unwrap()[&net_id].clone();
+    let theirs_entry = parse(&theirs_stale_colliding).unwrap()[ENTRY_POINT].clone();
+    for key in ["routing_vias_v1", "routing_layers_v1"] {
+        let rows: Vec<_> = theirs_entry[key].as_array().unwrap().iter().filter(|row| row["owner"] == net).collect();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|row| row["endpoints"] == json!(ours_digest)));
+    }
+
+    let merged_colliding = merge(&base, &ours_wired, &theirs_stale_colliding, None).unwrap();
+    assert!(merged_colliding.renumbered > 0 && merged_colliding.settled.is_empty());
+    let mut reopened_colliding = open(&merged_colliding.documents);
+    assert_eq!(save(&reopened_colliding), merged_colliding.documents);
+    // Project scope via policy on net stays flagged for review.
+    let proj_vias = reopened_colliding.execute(crate::design_rules::layers::INSPECT_VIAS, &query_project).unwrap();
+    assert_eq!(proj_vias["requires_review"], true);
+    assert!(proj_vias["allowed_vias"].is_null());
+    assert!(proj_vias["sources"].as_array().unwrap().iter().filter(|src| src["applies"] == true).all(|src| src["requires_review"] == true));
+    // Project + board scope via policies on net both stay flagged for review.
+    let board_vias = reopened_colliding.execute(crate::design_rules::layers::INSPECT_VIAS, &query).unwrap();
+    assert_eq!(board_vias["requires_review"], true);
+    assert!(board_vias["allowed_vias"].is_null());
+    assert_eq!(board_vias["sources"].as_array().unwrap().iter().filter(|src| src["applies"] == true).count(), 2);
+    assert!(board_vias["sources"].as_array().unwrap().iter().filter(|src| src["applies"] == true).all(|src| src["requires_review"] == true));
+    // Shared board-mapped layer policy on net also stays flagged for review.
+    let board_layers = reopened_colliding.execute(crate::design_rules::layers::INSPECT, &query).unwrap();
+    assert_eq!(board_layers["requires_review"], true);
+    assert!(board_layers["allowed_layers"].is_null());
+    let applied_layers: Vec<_> = board_layers["sources"].as_array().unwrap().iter().filter(|src| src["applies"] == true).collect();
+    assert_eq!(applied_layers.len(), 1);
+    assert!(applied_layers.iter().all(|src| src["mapped"] == true && src["requires_review"] == true));
+    // Unaffected current policies on other_net stay valid across both scopes and both policy paths.
+    let other_project = json!({"project":project,"net":other_net});
+    let other_board = json!({"project":project,"board":board,"net":other_net});
+    let other_proj_vias = reopened_colliding.execute(crate::design_rules::layers::INSPECT_VIAS, &other_project).unwrap();
+    assert_eq!(other_proj_vias["requires_review"], false);
+    assert_eq!(other_proj_vias["allowed_vias"], json!(["through", "blind"]));
+    let other_board_vias = reopened_colliding.execute(crate::design_rules::layers::INSPECT_VIAS, &other_board).unwrap();
+    assert_eq!(other_board_vias["requires_review"], false);
+    assert_eq!(other_board_vias["allowed_vias"], json!(["through"]));
+    let other_board_layers = reopened_colliding.execute(crate::design_rules::layers::INSPECT, &other_board).unwrap();
+    assert_eq!(other_board_layers["requires_review"], false);
+    assert_eq!(other_board_layers["allowed_layers"], json!([copper]));
 }
