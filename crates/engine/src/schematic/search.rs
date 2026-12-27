@@ -17,7 +17,7 @@ use crate::{
     CommandError, Project, Session, SheetTarget,
     identity::Kind,
     query::{self, Comparison, Expression, ExpressionKind, Predicate, TextField},
-    schematic::{Point, WireEndpoint, navigation},
+    schematic::{Connectivity, Point, WireEndpoint, navigation},
 };
 
 /// Unified read-only cross-sheet schematic search command.
@@ -569,6 +569,21 @@ fn push_unique(list: &mut Vec<MatchDetail>, detail: MatchDetail) {
     }
 }
 
+/// Collect actual authored or generated net names for one connectivity group, excluding
+/// display-only fallback status text such as `"Unconnected"` on unnamed placeholder stubs.
+fn insert_connectivity_nets(connectivity: &Connectivity, net_index: usize, nets: &mut BTreeSet<String>) {
+    if let Some(primary) = connectivity.borrowed_net_name(net_index)
+        && !primary.is_empty()
+    {
+        nets.insert(primary.to_owned());
+    }
+    for name in connectivity.net_names(net_index) {
+        if !name.is_empty() {
+            nets.insert(name.clone());
+        }
+    }
+}
+
 /// Count compact JSON bytes, including string escaping, without allocating an encoded buffer.
 fn json_bytes(value: &impl Serialize) -> usize {
     struct Counter(usize);
@@ -771,15 +786,7 @@ impl Project {
                 let mut net_classes = BTreeSet::new();
                 for terminal in symbol.terminals() {
                     if let Some(net_index) = connectivity.net_index_for(terminal) {
-                        let primary = connectivity.net_name(net_index);
-                        if !primary.is_empty() {
-                            nets.insert(primary);
-                        }
-                        for name in connectivity.net_names(net_index) {
-                            if !name.is_empty() {
-                                nets.insert(name.clone());
-                            }
-                        }
+                        insert_connectivity_nets(connectivity, net_index, &mut nets);
                     }
                 }
                 for pin in symbol.unit_definition().pins() {
@@ -827,10 +834,7 @@ impl Project {
             for label in sheet.net_labels.iter() {
                 let mut nets = BTreeSet::from([label.name.clone()]);
                 if let Some(net_index) = connectivity.overview_net_index(WireEndpoint::NetLabel(label.id)) {
-                    nets.insert(connectivity.net_name(net_index));
-                    for name in connectivity.net_names(net_index) {
-                        nets.insert(name.clone());
-                    }
+                    insert_connectivity_nets(connectivity, net_index, &mut nets);
                 }
                 let mut numbers = BTreeMap::new();
                 numbers.insert("x_nm", label.at.x_nm);
@@ -864,10 +868,7 @@ impl Project {
             for port in sheet.labels.iter() {
                 let mut nets = BTreeSet::from([port.name.clone()]);
                 if let Some(net_index) = connectivity.overview_net_index(WireEndpoint::Label(port.id)) {
-                    nets.insert(connectivity.net_name(net_index));
-                    for name in connectivity.net_names(net_index) {
-                        nets.insert(name.clone());
-                    }
+                    insert_connectivity_nets(connectivity, net_index, &mut nets);
                 }
                 let mut numbers = BTreeMap::new();
                 numbers.insert("x_nm", port.at.x_nm);
@@ -905,10 +906,7 @@ impl Project {
                     authored_net_names.push(("sheet_pin", "Sheet pin", pin.label.name.clone()));
                     nets.insert(pin.label.name.clone());
                     if let Some(net_index) = connectivity.overview_net_index(WireEndpoint::SheetPin(pin.label.id)) {
-                        nets.insert(connectivity.net_name(net_index));
-                        for name in connectivity.net_names(net_index) {
-                            nets.insert(name.clone());
-                        }
+                        insert_connectivity_nets(connectivity, net_index, &mut nets);
                     }
                 }
                 let mut numbers = BTreeMap::new();
@@ -1427,5 +1425,104 @@ mod tests {
         let oversized_err = session.execute(SEARCH, &json!({"query": " ".repeat(query::MAX_QUERY_BYTES + 1), "mode": "query"})).unwrap_err();
         assert_eq!(oversized_err.code(), crate::error_codes::ErrorCode::InvalidParams);
         assert!(oversized_err.to_string().contains(&query::MAX_QUERY_BYTES.to_string()), "{oversized_err}");
+    }
+
+    /// A dangling wire stub has a connectivity group without a real net name; structured `net`
+    /// queries must never match its display-only `"Unconnected"` fallback, while preserving both
+    /// real generated net names and authored nets literally named `"Unconnected"`.
+    #[test]
+    fn dangling_wire_stub_does_not_match_unconnected_net_name() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let root = session.project().unwrap().sheet_target();
+        for x_nm in [0, 30_480_000, 60_960_000] {
+            let rev = session.revision();
+            session.apply(PLACE_RESISTOR, &json!({"sheet": root.id(), "x_nm": x_nm, "y_nm": 0, "expected_revision": rev})).unwrap();
+        }
+        let symbols: Vec<_> = session.project().unwrap().for_sheet(root).unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+        let terminal = |s: &Session, symbol: &str, number: &str| {
+            let projection = s.project().unwrap().for_sheet(root).unwrap();
+            let placed = projection.symbols().iter().find(|placed| placed.id() == symbol).unwrap();
+            WireEndpoint::Terminal(placed.terminals()[placed.unit_definition().pin_index(number).unwrap()])
+        };
+        let at = |s: &Session, end: WireEndpoint| s.project().unwrap().for_sheet(root).unwrap().endpoint_position(end).unwrap();
+
+        // R1.2 gets a wire that leaves the part and ends in free space (unnamed placeholder stub).
+        let stub = terminal(&session, &symbols[0], "2");
+        let start = at(&session, stub);
+        let centre = session.project().unwrap().for_sheet(root).unwrap().symbols()[0].position;
+        let away = if start.x_nm < centre.x_nm { -7_620_000 } else { 7_620_000 };
+        let rev = session.revision();
+        let stub_wire = json!({
+            "sheet": root.id(),
+            "from": stub.inspect(),
+            "to": {"x_nm": start.x_nm + away, "y_nm": start.y_nm},
+            "bends": [],
+            "expected_revision": rev,
+        });
+        session.apply_fixture(crate::DRAW_WIRE, &stub_wire).unwrap();
+
+        // Confirm R1.2 belongs to an unnamed connectivity group whose display fallback is `Unconnected`.
+        {
+            let projected = session.project().unwrap().for_sheet(root).unwrap();
+            let connectivity = projected.connectivity();
+            let WireEndpoint::Terminal(pin) = stub else { unreachable!() };
+            let index = connectivity.net_index_for(pin).unwrap();
+            assert_eq!(connectivity.borrowed_net_name(index), None);
+            assert_eq!(connectivity.net_name(index), "Unconnected");
+        }
+
+        let symbol_ids = |reply: &Value| -> Vec<String> {
+            reply["hits"].as_array().unwrap().iter().map(|hit| hit["object_id"].as_str().unwrap().to_owned()).collect()
+        };
+
+        // Before adding labels literally named `Unconnected`, equality finds none and inequality finds all three.
+        let before_eq = session.execute(SEARCH, &json!({"query": r#"kind = "symbol" and net = "Unconnected""#, "mode": "query"})).unwrap();
+        assert_eq!(before_eq["total_hits"], 0);
+        let before_ne = session.execute(SEARCH, &json!({"query": r#"kind = "symbol" and net != "Unconnected""#, "mode": "query"})).unwrap();
+        assert_eq!(symbol_ids(&before_ne), symbols);
+
+        // R2.2 and R3.1 share local labels literally named `Unconnected`.
+        for end in [terminal(&session, &symbols[1], "2"), terminal(&session, &symbols[2], "1")] {
+            let point = at(&session, end);
+            let rev = session.revision();
+            let params = json!({
+                "sheet": root.id(),
+                "name": "Unconnected",
+                "style": "local",
+                "x_nm": point.x_nm,
+                "y_nm": point.y_nm,
+                "expected_revision": rev,
+            });
+            session.apply(net_labels::ADD, &params).unwrap();
+        }
+
+        let eq = session.execute(SEARCH, &json!({"query": r#"kind = "symbol" and net = "Unconnected""#, "mode": "query"})).unwrap();
+        assert_eq!(symbol_ids(&eq), vec![symbols[1].clone(), symbols[2].clone()]);
+        let ne = session.execute(SEARCH, &json!({"query": r#"kind = "symbol" and net != "Unconnected""#, "mode": "query"})).unwrap();
+        assert_eq!(symbol_ids(&ne), vec![symbols[0].clone()]);
+
+        // Real generated net names (two wired terminals with no label) remain searchable.
+        let r1_p1 = terminal(&session, &symbols[0], "1");
+        let r2_p1 = terminal(&session, &symbols[1], "1");
+        let rev = session.revision();
+        let wire_params = json!({"sheet": root.id(), "from": r1_p1.inspect(), "to": r2_p1.inspect(), "expected_revision": rev});
+        session.apply_fixture(crate::CONNECT_PINS, &wire_params).unwrap();
+        let generated_name = {
+            let projected = session.project().unwrap().for_sheet(root).unwrap();
+            let connectivity = projected.connectivity();
+            let WireEndpoint::Terminal(pin) = r1_p1 else { unreachable!() };
+            let index = connectivity.net_index_for(pin).unwrap();
+            connectivity.borrowed_net_name(index).unwrap().to_owned()
+        };
+        assert_ne!(generated_name, "Unconnected");
+        let gen_query = format!(r#"kind = "symbol" and net = "{generated_name}""#);
+        let by_generated = session.execute(SEARCH, &json!({"query": gen_query, "mode": "query"})).unwrap();
+        assert_eq!(symbol_ids(&by_generated), vec![symbols[0].clone(), symbols[1].clone()]);
+        // Adding a generated net on R1.1 still never makes R1.2's dangling stub match `Unconnected`.
+        let eq_after = session.execute(SEARCH, &json!({"query": r#"kind = "symbol" and net = "Unconnected""#, "mode": "query"})).unwrap();
+        assert_eq!(symbol_ids(&eq_after), vec![symbols[1].clone(), symbols[2].clone()]);
+        let ne_after = session.execute(SEARCH, &json!({"query": r#"kind = "symbol" and net != "Unconnected""#, "mode": "query"})).unwrap();
+        assert_eq!(symbol_ids(&ne_after), vec![symbols[0].clone()]);
     }
 }
