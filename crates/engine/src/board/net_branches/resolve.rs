@@ -15,7 +15,7 @@ use crate::{
         Pad,
         arc::geometry::ArcGeometry,
         clearance::index::Tree as BoundsIndex,
-        fill::cache::Observation as FillObservation,
+        fill::FillObservation,
         geometry::Contour,
         power::{
             self, CopperClass, IPC2221_K_INNER, IPC2221_K_OUTER,
@@ -272,7 +272,7 @@ fn collect_layer_facts(view: BoardView<'_>, layer_filter: Option<Uuid>) -> Vec<L
         return facts;
     };
     let names: BTreeMap<Uuid, String> =
-        setup.layers().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| (layer.id, layer.name.clone())).collect();
+        setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| (layer.id, layer.name.clone())).collect();
     let stack: Vec<_> = setup.copper_stack().collect();
     let first = stack.first().map(|c| c.layer);
     let last = stack.last().map(|c| c.layer);
@@ -479,7 +479,7 @@ fn inherited_preference(
     }
 
     let dr_level = top_rules.first().map(|r| r.scope.level());
-    let dr_agreed = if top_rules.is_empty() {
+    let mut dr_agreed = if top_rules.is_empty() {
         None
     } else if top_rules.iter().all(|r| r.value_nm == top_rules[0].value_nm) {
         Some(Ok(DimensionProvenance {
@@ -495,7 +495,7 @@ fn inherited_preference(
 
     // Level::Net design rule beats NetClass and Board.
     if dr_level == Some(Level::Net) {
-        return match dr_agreed.unwrap() {
+        return match dr_agreed.take().unwrap() {
             Ok(prov) => InheritedPreference::Resolved(prov),
             Err(msg) => InheritedPreference::Conflict(msg),
         };
@@ -532,7 +532,7 @@ fn inherited_preference(
             }
         }
         if dr_level == Some(Level::Class) {
-            match dr_agreed.unwrap() {
+            match dr_agreed.take().unwrap() {
                 Err(msg) => return InheritedPreference::Conflict(msg),
                 Ok(prov) => {
                     if let Some(prev) = &agreed_val {
@@ -551,7 +551,7 @@ fn inherited_preference(
     }
 
     if dr_level == Some(Level::Board) {
-        return match dr_agreed.unwrap() {
+        return match dr_agreed.take().unwrap() {
             Ok(prov) => InheritedPreference::Resolved(prov),
             Err(msg) => InheritedPreference::Conflict(msg),
         };
@@ -569,7 +569,7 @@ fn inherited_preference(
         });
     }
     if dr_level == Some(Level::Project) {
-        return match dr_agreed.unwrap() {
+        return match dr_agreed.take().unwrap() {
             Ok(prov) => InheritedPreference::Resolved(prov),
             Err(msg) => InheritedPreference::Conflict(msg),
         };
@@ -1733,12 +1733,12 @@ fn collect_connected_component(
         let max_y = t.start.y_nm.max(t.end.y_nm) as f64 + half;
         track_bounds.push([min_x, min_y, max_x, max_y]);
     }
-    let mut arc_geoms: Vec<Option<ArcGeometry>> = Vec::with_capacity(arcs.len());
+    let mut arc_contours: Vec<Contour> = Vec::with_capacity(arcs.len());
     let mut arc_bounds = Vec::with_capacity(arcs.len());
     for a in arcs {
         let geom = ArcGeometry::from_track(a).map_err(CommandError::Unavailable)?;
         arc_bounds.push(geom.bounds());
-        arc_geoms.push(Some(geom));
+        arc_contours.push(Contour::circular(a)?);
     }
     let mut via_bounds = Vec::with_capacity(vias.len());
     for v in vias {
@@ -1766,8 +1766,7 @@ fn collect_connected_component(
     };
     let build_arc = |i: usize| -> CopperItem {
         let a = &arcs[i];
-        let contour = Contour::arc(arc_geoms[i].as_ref().expect("arc geometry built").clone());
-        CopperItem { layers: vec![a.layer], contour, bounds: arc_bounds[i], via_net: None }
+        CopperItem { layers: vec![a.layer], contour: arc_contours[i].clone(), bounds: arc_bounds[i], via_net: None }
     };
     let build_via = |i: usize| -> CopperItem {
         let v = &vias[i];
@@ -2143,8 +2142,8 @@ pub(crate) fn branches_for_point(
         if layer.is_some_and(|l| l != a.layer) {
             continue;
         }
-        if let Ok(geom) = ArcGeometry::from_track(a) {
-            if Contour::arc(geom).touches(&contact) {
+        if let Ok(contour) = Contour::circular(a) {
+            if contour.touches(&contact) {
                 return branches_for_copper(view, a.id, Some(a.layer));
             }
         }
