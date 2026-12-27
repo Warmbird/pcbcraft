@@ -168,8 +168,11 @@ impl ScopedRule {
 
     /// Portable formats do not map layer selectors or class-pair cells between projects.
     fn check_scope(&self) -> Result<(), String> {
-        if self.scope.layer.is_some() || self.scope.layer_group.is_some() {
-            return Err(format!("Portable rule sets cannot represent the layer selector in \"{}\".", self.name));
+        if self.scope.layer.is_some() {
+            return Err(format!("Portable rule sets cannot represent the `layer` selector in \"{}\".", self.name));
+        }
+        if self.scope.layer_group.is_some() {
+            return Err(format!("Portable rule sets cannot represent the `layer_group` selector in \"{}\".", self.name));
         }
         if self.scope.class_pair.is_some() {
             return Err(format!("Portable rule sets cannot represent the `class_pair` scope in \"{}\".", self.name));

@@ -104,9 +104,9 @@ fn portable_rules_preserve_native_sets_and_refuse_lossy_changes() {
     replacement["scoped_rules"][0]["id"] = json!(borrowed.id);
     let review = preview(&mut session, &replacement, &json!({"apply_looser_limits":true}));
     assert!(review["errors"].to_string().contains("named set reference"));
-    for scope in [json!({"layer":Uuid::from_u128(1)}), json!({"layer_group":"outer"})] {
+    for (selector, scope) in [("layer", json!({"layer":Uuid::from_u128(1)})), ("layer_group", json!({"layer_group":"outer"}))] {
         document["scoped_rules"][0]["scope"] = scope;
-        assert!(RuleSet::from_value(&document).unwrap_err().contains("layer selector"));
+        assert!(RuleSet::from_value(&document).unwrap_err().contains(selector));
     }
     rule(&mut other, "Outer", json!({"layer_group":"outer"}));
     assert!(other.execute(EXPORT, &json!({"name":"Shared rules"})).is_err());
