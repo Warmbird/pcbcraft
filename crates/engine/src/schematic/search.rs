@@ -1481,6 +1481,8 @@ mod tests {
         assert_eq!(before_eq["total_hits"], 0);
         let before_ne = session.execute(SEARCH, &json!({"query": r#"kind = "symbol" and net != "Unconnected""#, "mode": "query"})).unwrap();
         assert_eq!(symbol_ids(&before_ne), symbols);
+        let before_text = session.execute(SEARCH, &json!({"query": "Unconnected", "mode": "text"})).unwrap();
+        assert_eq!(before_text["total_hits"], 0);
 
         // R2.2 and R3.1 share local labels literally named `Unconnected`.
         for end in [WireEndpoint::Terminal(pin(&session, &symbols[1], "2")), WireEndpoint::Terminal(pin(&session, &symbols[2], "1"))] {
@@ -1501,6 +1503,9 @@ mod tests {
         assert_eq!(symbol_ids(&eq), vec![symbols[1].clone(), symbols[2].clone()]);
         let ne = session.execute(SEARCH, &json!({"query": r#"kind = "symbol" and net != "Unconnected""#, "mode": "query"})).unwrap();
         assert_eq!(symbol_ids(&ne), vec![symbols[0].clone()]);
+        let after_text = session.execute(SEARCH, &json!({"query": "Unconnected", "mode": "text"})).unwrap();
+        assert_eq!(after_text["total_hits"], 2);
+        assert!(after_text["hits"].as_array().unwrap().iter().all(|hit| hit["kind"] == "net_label"));
 
         // Real generated net names (two wired terminals with no label) remain searchable.
         let r1_p1_pin = pin(&session, &symbols[0], "1");
