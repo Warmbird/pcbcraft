@@ -224,7 +224,7 @@ pub(crate) fn screen(project: &Project, libraries: &Catalog, revision: u64, scre
 /// Resumable, bounded part-footprint evaluation over immutable project and catalog snapshots.
 pub(crate) struct CheckJob {
     project: Arc<Project>,
-    libraries: Arc<Catalog>,
+    pub(super) libraries: Arc<Catalog>,
     phase: u8,
     sheet_index: usize,
     symbol_index: usize,

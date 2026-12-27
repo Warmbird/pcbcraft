@@ -13,8 +13,10 @@
 //! nets whose drivers conflict ([`multiply_driven::check`]). The sixth checks per-net pin-type and
 //! hierarchical-interface conflicts ([`Project::check_pin_conflicts`]). The seventh compares part
 //! voltage ratings with declared net voltages ([`voltage_rating::check`]). The eighth compares
-//! the signed DC potentials of polarized capacitor terminals ([`capacitor_polarity`]). The ninth
-//! checks part footprints against pinned copies, built-ins and active libraries ([`footprint::screen`]).
+//! the signed DC potentials of polarized capacitor terminals ([`capacitor_polarity`]).
+//! The ninth reports nets that carry more than one authored name ([`multiple_net_names::check`]).
+//! The tenth checks open-collector or open-emitter nets without a pull resistor ([`missing_pull::check`]).
+//! The eleventh checks part footprints against pinned copies, built-ins and active libraries ([`footprint`]).
 //! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
 //! `schematic.check_no_connects` ignores waivers and still reports them.
 
@@ -29,9 +31,12 @@ pub mod capacitor_polarity;
 pub mod conflict_table;
 pub mod footprint;
 pub mod hierarchy_pairing;
+pub mod missing_pull;
+pub mod multiple_net_names;
 pub mod multiply_driven;
 mod net_pins;
 pub mod pin_conflict;
+pub mod power_tree;
 pub mod undriven_input;
 pub mod voltage_rating;
 pub mod waivers;
@@ -93,9 +98,26 @@ pub const CAPACITOR_POLARITY: Rule = Rule { id: capacitor_polarity::RULE_ID, tit
 /// pinned copies, built-in definitions or active libraries.
 pub const FOOTPRINT: Rule = Rule { id: "footprint", title: "Part footprints", evaluate: footprint_rule };
 
+/// Report nets that carry more than one authored name, once per resolved net.
+pub const MULTIPLE_NET_NAMES: Rule = Rule { id: multiple_net_names::RULE_ID, title: "Nets with several names", evaluate: multiple_net_names_rule };
+
+/// Warn once per resolved net with open-collector or open-emitter pins and no pull resistor.
+pub const MISSING_PULL: Rule = Rule { id: missing_pull::RULE_ID, title: "Missing pull resistors", evaluate: missing_pull_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] =
-    &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, PIN_CONFLICT, VOLTAGE_RATING, CAPACITOR_POLARITY, FOOTPRINT];
+static RULES: &[Rule] = &[
+    NO_CONNECT,
+    BUS,
+    HIERARCHY_PAIRING,
+    UNDRIVEN_INPUT,
+    MULTIPLY_DRIVEN,
+    PIN_CONFLICT,
+    VOLTAGE_RATING,
+    CAPACITOR_POLARITY,
+    MULTIPLE_NET_NAMES,
+    MISSING_PULL,
+    FOOTPRINT,
+];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -147,6 +169,16 @@ fn capacitor_polarity_rule(project: &Project, _libraries: &Catalog, revision: u6
     capacitor_polarity::evaluate(project, revision, screen)
 }
 
+/// Report nets with more than one authored name.
+fn multiple_net_names_rule(project: &Project, _libraries: &Catalog, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::MultipleNetNamesCheck(multiple_net_names::screen(project, revision, screen))
+}
+
+/// Report open outputs without a pull resistor.
+fn missing_pull_rule(project: &Project, _libraries: &Catalog, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::MissingPullCheck(missing_pull::screen(project, revision, screen))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -169,6 +201,10 @@ pub enum RuleResult {
     CapacitorPolarity(capacitor_polarity::Report),
     /// Missing or unresolved part footprints.
     FootprintCheck(footprint::Report),
+    /// Nets that carry more than one authored name.
+    MultipleNetNamesCheck(multiple_net_names::Report),
+    /// Open-collector and open-emitter nets without a pull resistor.
+    MissingPullCheck(missing_pull::Report),
 }
 
 impl RuleResult {
@@ -184,6 +220,8 @@ impl RuleResult {
             Self::VoltageRating(report) => report.total_findings,
             Self::CapacitorPolarity(report) => report.total_findings,
             Self::FootprintCheck(report) => report.total_findings,
+            Self::MultipleNetNamesCheck(report) => report.total_findings,
+            Self::MissingPullCheck(report) => report.total_findings,
         }
     }
 
@@ -200,6 +238,8 @@ impl RuleResult {
             Self::VoltageRating(report) => report.total_errors,
             Self::CapacitorPolarity(report) => report.total_findings,
             Self::FootprintCheck(report) => report.total_findings,
+            Self::MultipleNetNamesCheck(report) => report.total_errors,
+            Self::MissingPullCheck(_) => 0,
         }
     }
 
@@ -215,6 +255,8 @@ impl RuleResult {
             Self::VoltageRating(report) => report.truncated,
             Self::CapacitorPolarity(report) => report.truncated,
             Self::FootprintCheck(report) => report.truncated,
+            Self::MultipleNetNamesCheck(report) => report.truncated,
+            Self::MissingPullCheck(report) => report.truncated,
         }
     }
 
@@ -258,6 +300,14 @@ impl RuleResult {
         }
     }
 
+    /// Return the missing-pull report for this rule only.
+    pub fn missing_pull(&self) -> Option<&missing_pull::Report> {
+        match self {
+            Self::MissingPullCheck(report) => Some(report),
+            _ => None,
+        }
+    }
+
     /// Return the pin-conflict report for this rule only.
     pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
         match self {
@@ -278,6 +328,14 @@ impl RuleResult {
     pub fn footprint(&self) -> Option<&footprint::Report> {
         match self {
             Self::FootprintCheck(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the multiple-net-names report, when it is that rule's result.
+    pub fn multiple_net_names(&self) -> Option<&multiple_net_names::Report> {
+        match self {
+            Self::MultipleNetNamesCheck(report) => Some(report),
             _ => None,
         }
     }
@@ -360,6 +418,11 @@ impl Report {
         self.rules.iter().find_map(|run| run.result.undriven_input())
     }
 
+    /// The missing-pull rule's report, if present in this run.
+    pub fn missing_pull(&self) -> Option<&missing_pull::Report> {
+        self.rules.iter().find_map(|run| run.result.missing_pull())
+    }
+
     /// The pin-conflict rule's report.
     pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
         self.rules.iter().find_map(|run| run.result.pin_conflict())
@@ -428,6 +491,11 @@ pub struct Progress {
     pub stage: &'static str,
     pub completed: usize,
     pub total: usize,
+
+    /// The multiple-net-names rule's report, which the schematic findings list navigates.
+    pub fn multiple_net_names(&self) -> Option<&multiple_net_names::Report> {
+        self.rules.iter().find_map(|run| run.result.multiple_net_names())
+    }
 }
 
 /// Resumable ERC evaluation over one immutable project and catalog snapshot.
@@ -466,8 +534,8 @@ impl RunJob {
     /// Advance no-connect or footprint work by `budget` units (at least one). Yield once
     /// more before finalization so callers can cancel by dropping the job. The final call
     /// ignores `budget`: bus entries can initialize the entire named connectivity graph,
-    /// hierarchy pairing sorts unmatched labels, and driver, pin-conflict and voltage-rating
-    /// checks scan the nets. None yields.
+    /// hierarchy pairing sorts unmatched labels, and other registry checks scan the nets.
+    /// None of the remaining rules yields.
     pub fn step(&mut self, budget: usize) -> bool {
         let budget = budget.max(1);
         match self.phase {
@@ -486,94 +554,14 @@ impl RunJob {
             }
             2 => {
                 if let (Some(nc), Some(fp)) = (self.no_connect_report.take(), self.footprint.take_report()) {
-                    let project = &self.source.snapshot;
-                    let revision = self.source.revision;
-                    let bus = project.check_buses(&mut self.screen);
-                    let pairing = hierarchy_pairing::screen(project, revision, &mut self.screen);
-                    let inputs = undriven_input::screen(project, revision, &mut self.screen);
-                    let drivers = multiply_driven::screen(project, revision, &mut self.screen);
-                    let conflicts = project.screen_pin_conflicts(revision, &ConflictTable::defaults(), &mut self.screen);
-                    let ratings = voltage_rating::screen(project, revision, &mut self.screen);
-                    let polarity = capacitor_polarity::evaluate(project, revision, &mut self.screen);
-                    self.screen.merge_tail(std::mem::take(&mut self.footprint_screen));
-                    let rules = vec![
-                        RuleRun {
-                            rule: NO_CONNECT.id,
-                            title: NO_CONNECT.title,
-                            total_findings: nc.total_findings,
-                            truncated: nc.truncated,
-                            result: RuleResult::NoConnectCheck(nc),
-                        },
-                        RuleRun {
-                            rule: BUS.id,
-                            title: BUS.title,
-                            total_findings: bus.total_findings,
-                            truncated: bus.truncated,
-                            result: RuleResult::BusCheck(bus),
-                        },
-                        RuleRun {
-                            rule: HIERARCHY_PAIRING.id,
-                            title: HIERARCHY_PAIRING.title,
-                            total_findings: pairing.total_findings,
-                            truncated: pairing.truncated,
-                            result: RuleResult::HierarchyPairing(pairing),
-                        },
-                        RuleRun {
-                            rule: UNDRIVEN_INPUT.id,
-                            title: UNDRIVEN_INPUT.title,
-                            total_findings: inputs.total_findings,
-                            truncated: inputs.truncated,
-                            result: RuleResult::UndrivenInputCheck(inputs),
-                        },
-                        RuleRun {
-                            rule: MULTIPLY_DRIVEN.id,
-                            title: MULTIPLY_DRIVEN.title,
-                            total_findings: drivers.total_findings,
-                            truncated: drivers.truncated,
-                            result: RuleResult::MultiplyDrivenCheck(drivers),
-                        },
-                        RuleRun {
-                            rule: PIN_CONFLICT.id,
-                            title: PIN_CONFLICT.title,
-                            total_findings: conflicts.total_findings,
-                            truncated: conflicts.truncated,
-                            result: RuleResult::PinConflictCheck(conflicts),
-                        },
-                        RuleRun {
-                            rule: VOLTAGE_RATING.id,
-                            title: VOLTAGE_RATING.title,
-                            total_findings: ratings.total_findings,
-                            truncated: ratings.truncated,
-                            result: RuleResult::VoltageRating(ratings),
-                        },
-                        RuleRun {
-                            rule: CAPACITOR_POLARITY.id,
-                            title: CAPACITOR_POLARITY.title,
-                            total_findings: polarity.total_findings(),
-                            truncated: polarity.truncated(),
-                            result: polarity,
-                        },
-                        RuleRun {
-                            rule: FOOTPRINT.id,
-                            title: FOOTPRINT.title,
-                            total_findings: fp.total_findings,
-                            truncated: fp.truncated,
-                            result: RuleResult::FootprintCheck(fp),
-                        },
-                    ];
-                    let total_findings = rules.iter().map(|run| run.total_findings).sum();
-                    let (waived, stale_waivers) = std::mem::take(&mut self.screen).finish();
-                    let mut report = Report {
-                        project: self.source.snapshot.id(),
-                        revision,
-                        rules,
-                        total_findings,
-                        waived,
-                        waived_truncated: false,
-                        stale_waivers,
-                    };
-                    budget::fit(&mut report, budget::MAX_FRAME_BYTES);
-                    self.report = Some(report);
+                    self.report = Some(run_registry(
+                        &self.source.snapshot,
+                        &self.footprint.libraries,
+                        self.source.revision,
+                        std::mem::take(&mut self.screen),
+                        Some(nc),
+                        Some((fp, std::mem::take(&mut self.footprint_screen))),
+                    ));
                 }
                 self.phase = 3;
                 true
@@ -591,11 +579,30 @@ impl RunJob {
 /// Evaluate every registered rule on `project` against `libraries`, stamped with `revision`, and
 /// apply its waivers. Read-only.
 pub fn run(project: &Project, libraries: &Catalog, revision: u64) -> Report {
-    let mut screen = Screen::new(project.erc_waivers());
+    run_registry(project, libraries, revision, Screen::new(project.erc_waivers()), None, None)
+}
+
+/// Consume stepped results in registry order. The first rule already used `screen`;
+/// splice in the footprint waivers only at that rule's turn, after the intervening rules.
+fn run_registry(
+    project: &Project,
+    libraries: &Catalog,
+    revision: u64,
+    mut screen: Screen,
+    mut no_connect: Option<no_connect::Report>,
+    mut footprint: Option<(footprint::Report, Screen)>,
+) -> Report {
     let rules = RULES
         .iter()
         .map(|rule| {
-            let result = rule.screened(project, libraries, revision, &mut screen);
+            let result = if rule.id == NO_CONNECT.id && let Some(report) = no_connect.take() {
+                RuleResult::NoConnectCheck(report)
+            } else if rule.id == FOOTPRINT.id && let Some((report, tail)) = footprint.take() {
+                screen.merge_tail(tail);
+                RuleResult::FootprintCheck(report)
+            } else {
+                rule.screened(project, libraries, revision, &mut screen)
+            };
             RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
         })
         .collect::<Vec<_>>();
