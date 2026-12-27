@@ -366,4 +366,9 @@ fn fiducial_openings_measure_physical_contours_in_local_axes() {
             ["FO", "Bottom", "25", "10", "Dia 1", "Dia 1.2"],
         ]
     );
+    let drawing = view(&s).fabrication_drawing().unwrap();
+    let words: Vec<_> = (0..drawing.pages).flat_map(|page| texts(&drawing.bytes, page)).map(|(t, _)| t).collect();
+    for expected in ["1.4 × 1", "1.3 × 1.2", "0.8 × 0.6", "1.1 × 0.8", "0.9 × 0.5", "Dia 1.2"] {
+        assert!(words.iter().any(|word| word == expected), "{expected}: {words:?}");
+    }
 }

@@ -47,9 +47,7 @@ fn circle_diameter_nm(boundaries: &[Boundary]) -> Option<i64> {
     if !boundary.holes.is_empty() || boundary.outer.is_empty() {
         return None;
     }
-    let Edge::Arc { center_nm: center, radius_nm: radius, sweep_rad: first_sweep, .. } = *boundary.outer.first()? else {
-        return None;
-    };
+    let Edge::Arc { center_nm: center, radius_nm: radius, sweep_rad: first_sweep, .. } = *boundary.outer.first()? else { return None };
     if !radius.is_finite() || radius <= 0.0 || !first_sweep.is_finite() || first_sweep == 0.0 {
         return None;
     }
