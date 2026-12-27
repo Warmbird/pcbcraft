@@ -925,7 +925,9 @@ fn integrated_titlebar_leaves_agent_undo_history_reachable() {
     h.set_size(egui::vec2(1000., 520.));
     h.run();
     click(&mut h, "File");
-    assert!(h.get_by_label("New Project").rect().top() >= h.get_by_label("File").rect().bottom());
+    let first = h.get_by_label("New Project").rect();
+    let trigger = h.get_by_label("File").rect();
+    assert!(first.top() >= trigger.bottom(), "first row {first:?} overlaps File trigger {trigger:?}");
     click(&mut h, "New Project");
     pcbcraft_engine::edits::with_input_source(Some(pcbcraft_engine::edits::EditSource::Mcp(37)), || {
         h.state_mut().run("project.rename", &json!({"name":"Agent edit"}));

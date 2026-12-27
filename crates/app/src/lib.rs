@@ -1570,11 +1570,11 @@ impl PcbApp {
         }
 
         if !self.home {
-            self.undo_history_menu(ui);
             let tabs = self.arrangements.tabs();
             if let Some(intent) = pcbcraft_chrome::arrangements::menu(ui, &tabs, self.arrangements.active()) {
                 self.arrangement_intent(ui.ctx(), intent);
             }
+            self.undo_history_menu(ui);
         }
 
         // SolidCraft ends File with Preferences and Keyboard Shortcuts, above Quit.

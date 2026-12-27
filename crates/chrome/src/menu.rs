@@ -120,7 +120,10 @@ pub fn file<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerRespon
     // Keep the first row below the trigger and native title-bar hit targets, even when
     // the full list (including Undo History) would push the popup up over the bar.
     let bar_height = t.control_height + t.space_6;
-    let room = (ui.ctx().content_rect().height() - bar_height - frame().total_margin().sum().y).max(t.control_height);
+    // Keep the same edge clearance as the Layouts popup so egui can place the menu
+    // below the button without flipping it over the title bar on a short host.
+    let clearance = 2.0 * t.space_12 + frame().total_margin().sum().y;
+    let room = (ui.ctx().content_rect().height() - bar_height - clearance).max(t.control_height);
     top(ui, "File", |ui| {
         ui.set_width(t.control_height * 8.0 + t.space_12);
         // The popup's provisional height is smaller than the viewport. Use the full
