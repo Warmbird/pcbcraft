@@ -595,9 +595,13 @@ fn run_registry(
     let rules = RULES
         .iter()
         .map(|rule| {
-            let result = if rule.id == NO_CONNECT.id && let Some(report) = no_connect.take() {
+            let result = if rule.id == NO_CONNECT.id
+                && let Some(report) = no_connect.take()
+            {
                 RuleResult::NoConnectCheck(report)
-            } else if rule.id == FOOTPRINT.id && let Some((report, tail)) = footprint.take() {
+            } else if rule.id == FOOTPRINT.id
+                && let Some((report, tail)) = footprint.take()
+            {
                 screen.merge_tail(tail);
                 RuleResult::FootprintCheck(report)
             } else {
