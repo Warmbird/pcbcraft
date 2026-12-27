@@ -333,37 +333,54 @@ fn short_stepped_neck_coalesces_to_narrowest_throat() {
         assert!(findings(&both, "copper_sliver").is_empty(), "case={label}: {both:#}");
     }
 
-    // Two distinct short necks separated by an intervening legal shoulder (both symmetric 0.150 mm
-    // middle lobe and one-sided flush-bottom 0.300 mm lobe) must retain both findings.
+    // Two distinct short necks separated by an intervening legal shoulder (symmetric 0.150 mm
+    // middle lobe, flush-bottom 0.300 mm middle lobe, and flush-bottom triangular middle lobe
+    // with no parallel middle walls) must retain both findings.
+    let triangular_middle: Vec<[i64; 2]> = [
+        [-MM, -50_000],
+        [MM + 228_000, -50_000],
+        [MM + 228_000, 450_000],
+        [228_000, 450_000],
+        [228_000, 51_000],
+        [210_000, 51_000],
+        [110_000, 250_000],
+        [10_000, 50_000],
+        [0, 50_000],
+        [0, 450_000],
+        [-MM, 450_000],
+    ]
+    .into_iter()
+    .map(|[dx, dy]| [origin[0] + dx, origin[1] + dy])
+    .collect();
     let distinct_neck_cases = [
         (
             "symmetric_legal_middle",
-            vec![
+            stepped_zone(&[
                 (-MM, 0, -250_000, 250_000),
                 (0, 10_000, -50_000, 50_000),
                 (10_000, 210_000, -75_000, 75_000),
                 (210_000, 228_000, -50_500, 50_500),
                 (228_000, MM + 228_000, -250_000, 250_000),
-            ],
+            ]),
             [(6_005_000_i64, 5_250_000_i64, 100_000_i64), (6_219_000, 5_250_000, 101_000)],
         ),
         (
             "flush_bottom_legal_middle",
-            vec![
+            stepped_zone(&[
                 (-MM, 0, -50_000, 450_000),
                 (0, 10_000, -50_000, 50_000),
                 (10_000, 210_000, -50_000, 250_000),
                 (210_000, 228_000, -50_000, 51_000),
                 (228_000, MM + 228_000, -50_000, 450_000),
-            ],
+            ]),
             [(6_005_000, 5_250_000, 100_000), (6_219_000, 5_250_500, 101_000)],
         ),
+        ("flush_bottom_triangular_middle", triangular_middle, [(6_005_000, 5_250_000, 100_000), (6_219_000, 5_250_500, 101_000)]),
     ];
 
-    for (label, spans, expected) in distinct_neck_cases {
+    for (label, outline, expected) in distinct_neck_cases {
         let (mut s, target) = board_with_net();
         let top = copper_layers(&s)[0];
-        let outline = stepped_zone(&spans);
         let zone_id = add_zone(&mut s, top, &target, &outline, &[], solid());
         let params = json!({"min_connection_width_nm":150_000});
         let report = check(&s, params.clone());

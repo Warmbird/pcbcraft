@@ -611,6 +611,8 @@ struct DirectThroat {
     mid: [f64; 2],
     /// Optional straight-run interval `(origin, unit_dir, lo, hi)` for marker containment.
     run: Option<([f64; 2], [f64; 2], f64, f64)>,
+    /// Legal shoulder disk centers discovered while validating each side of this throat.
+    shoulders: [[f64; 2]; 2],
 }
 
 impl DirectThroat {
@@ -679,11 +681,11 @@ async fn grazing_necks(
                 let Some(others) = cells.get(&(x.saturating_add(dx), y.saturating_add(dy))) else { continue };
                 for &other_idx in others {
                     yield_unit().await;
-                    let Some((width, mid)) = grazing_throat(ctx, boundaries, lines, shoulder_centers, corner, &all_corners[other_idx], markers).await
+                    let Some(throat) = grazing_throat(ctx, boundaries, lines, shoulder_centers, corner, &all_corners[other_idx], markers).await
                     else {
                         continue;
                     };
-                    candidates.push(DirectThroat { width, mid, run: None });
+                    candidates.push(throat);
                 }
             }
         }
@@ -705,7 +707,7 @@ async fn grazing_throat(
     a: &Corner,
     b: &Corner,
     markers: &[[f64; 2]],
-) -> Option<(f64, [f64; 2])> {
+) -> Option<DirectThroat> {
     let limit = ctx.limit as f64;
     let width = dist(a.at, b.at);
     if width <= WIDTH_TOL_NM || width + WIDTH_TOL_NM >= limit {
@@ -729,13 +731,12 @@ async fn grazing_throat(
         None => shoulder_centers.insert(collect_shoulder_centers(ctx.island, boundaries, lines, limit).await).as_slice(),
     };
     // Require a legal disk reachable through copper on each side of the chord.
-    for dir in [[-axis[1], axis[0]], [axis[1], -axis[0]]] {
+    let mut shoulders = [[0.0; 2]; 2];
+    for (slot, dir) in shoulders.iter_mut().zip([[-axis[1], axis[0]], [axis[1], -axis[0]]]) {
         let probe = ShoulderProbe { end: mid, dir, axis, radius: limit * 0.5, travel: (limit - width) * 0.5 };
-        if !connected_shoulder_fits(ctx.island, boundaries, centers, &probe).await {
-            return None;
-        }
+        *slot = connected_shoulder_fits(ctx.island, boundaries, centers, &probe).await?;
     }
-    Some((width, mid))
+    Some(DirectThroat { width, mid, run: None, shoulders })
 }
 
 async fn is_duplicate_neck(candidate: Option<&Regions>, at: [f64; 2], markers: &[[f64; 2]], reported_regions: &[Regions]) -> bool {
@@ -920,32 +921,55 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
         let corner = &all_corners[idx];
         for &(a, b) in &lines {
             yield_unit().await;
-            if let Some((width, mid)) = corner_edge_throat(ctx, &boundaries, &lines, &mut shoulder_centers, corner, (a, b), markers).await {
-                candidates.push(DirectThroat { width, mid, run: None });
+            if let Some(throat) = corner_edge_throat(ctx, &boundaries, &lines, &mut shoulder_centers, corner, (a, b), markers).await {
+                candidates.push(throat);
             }
         }
     }
+    let mut witness_centers = Vec::new();
+    for throat in &candidates {
+        yield_unit().await;
+        witness_centers.extend_from_slice(&throat.shoulders);
+    }
+    let mut coalesced = Vec::with_capacity(markers.len());
+    for &marker in markers.iter() {
+        yield_unit().await;
+        coalesced.push(marker);
+    }
     let centers = shoulder_centers.as_deref().unwrap_or(&[]);
-    let legal_radius = ctx.limit as f64 * 0.5;
-    let sublimit_radius = legal_radius - SUBLIMIT_CLEARANCE_MARGIN_NM;
     while let Some(throat) = candidates.pop() {
         yield_unit().await;
         let mut duplicate = false;
         for &marker in markers.iter() {
             yield_unit().await;
-            if throat.contains_marker(marker)
-                || same_sublimit_constriction(ctx.island, &boundaries, centers, throat.mid, marker, legal_radius, sublimit_radius).await
-            {
+            if throat.contains_marker(marker) {
                 duplicate = true;
                 break;
             }
         }
+        if !duplicate {
+            for &marker in &coalesced {
+                yield_unit().await;
+                if same_sublimit_constriction(ctx, &boundaries, centers, &witness_centers, throat.mid, marker).await {
+                    duplicate = true;
+                    break;
+                }
+            }
+        }
         if duplicate {
+            coalesced.push(throat.mid);
             continue;
         }
         let items = items_at(throat.mid, ctx.members).await;
         markers.push(throat.mid);
+        coalesced.push(throat.mid);
         publish(found, width_finding(Kind::ConnectionWidth, ctx.layer, throat.width, ctx.limit, point_round(throat.mid), items)).await;
+    }
+    while coalesced.pop().is_some() {
+        yield_unit().await;
+    }
+    while witness_centers.pop().is_some() {
+        yield_unit().await;
     }
     if let Some(mut centers) = shoulder_centers {
         while centers.pop().is_some() {
@@ -972,7 +996,7 @@ async fn corner_edge_throat(
     corner: &Corner,
     (a, b): ([f64; 2], [f64; 2]),
     markers: &[[f64; 2]],
-) -> Option<(f64, [f64; 2])> {
+) -> Option<DirectThroat> {
     let limit = ctx.limit as f64;
     let ab = sub(b, a);
     let len = hypot(ab);
@@ -1008,13 +1032,12 @@ async fn corner_edge_throat(
     };
     let radius = limit * 0.5;
     let axis = [-u[1], u[0]];
-    for dir in [[-u[0], -u[1]], u] {
+    let mut shoulders = [[0.0; 2]; 2];
+    for (slot, dir) in shoulders.iter_mut().zip([[-u[0], -u[1]], u]) {
         let probe = ShoulderProbe { end: mid, dir, axis, radius, travel: radius - width * 0.5 };
-        if !connected_shoulder_fits(ctx.island, boundaries, centers, &probe).await {
-            return None;
-        }
+        *slot = connected_shoulder_fits(ctx.island, boundaries, centers, &probe).await?;
     }
-    Some((width, mid))
+    Some(DirectThroat { width, mid, run: None, shoulders })
 }
 
 async fn straight_throat(
@@ -1045,7 +1068,7 @@ async fn straight_throat(
     let width = gap;
     let point = |along: f64, across: f64| [a[0] + u[0] * along - u[1] * across, a[1] + u[1] * along + u[0] * across];
     let mid = point((lo + hi) / 2.0, gap / 2.0);
-    let throat = DirectThroat { width, mid, run: Some((a, u, lo, hi)) };
+    let mut throat = DirectThroat { width, mid, run: Some((a, u, lo, hi)), shoulders: [[0.0; 2]; 2] };
     for &marker in markers {
         yield_unit().await;
         if throat.contains_marker(marker) {
@@ -1069,11 +1092,9 @@ async fn straight_throat(
     let radius = limit / 2.0;
     let axis = [-u[1], u[0]];
     let ends = [(point(lo, gap / 2.0), [-u[0], -u[1]]), (point(hi, gap / 2.0), u)];
-    for (end, dir) in ends {
+    for (slot, (end, dir)) in throat.shoulders.iter_mut().zip(ends) {
         let probe = ShoulderProbe { end, dir, axis, radius, travel: radius - width / 2.0 };
-        if !connected_shoulder_fits(ctx.island, boundaries, centers, &probe).await {
-            return None;
-        }
+        *slot = connected_shoulder_fits(ctx.island, boundaries, centers, &probe).await?;
     }
     Some(throat)
 }
@@ -1112,19 +1133,20 @@ impl Ord for SublimitInterval {
 }
 
 /// Whether `p` and `q` lie in the same contiguous sub-limit constriction: the straight segment
-/// `p..q` stays continuously inside `island` copper, every point on `p..q` lies within
-/// `sublimit_radius` of some boundary edge (proving clearance `< limit / 2` along the segment),
-/// and no legal shoulder disk (`clearance >= legal_radius`) covers an interior projection `wp`
-/// strictly between `p` and `q`.
+/// `p..q` stays continuously inside `ctx.island` copper, every point on `p..q` lies within
+/// `limit / 2 - SUBLIMIT_CLEARANCE_MARGIN_NM` of some boundary edge (proving clearance `< limit / 2`
+/// along the segment), and no legal shoulder disk (`clearance >= limit / 2`) covers an interior
+/// projection `wp` strictly between `p` and `q`.
 async fn same_sublimit_constriction(
-    island: &Regions,
+    ctx: &StraightNeckContext<'_>,
     boundaries: &[Boundary],
     shoulder_centers: &[[f64; 2]],
+    witness_centers: &[[f64; 2]],
     p: [f64; 2],
     q: [f64; 2],
-    legal_radius: f64,
-    sublimit_radius: f64,
 ) -> bool {
+    let legal_radius = ctx.limit as f64 * 0.5;
+    let sublimit_radius = legal_radius - SUBLIMIT_CLEARANCE_MARGIN_NM;
     if sublimit_radius <= 0.0 {
         return false;
     }
@@ -1133,11 +1155,11 @@ async fn same_sublimit_constriction(
     if len <= CONTACT_TOL_NM {
         return true;
     }
-    if !segment_inside_island(island, boundaries, p, q).await {
+    if !segment_inside_island(ctx.island, boundaries, p, q).await {
         return false;
     }
     let u = [d[0] / len, d[1] / len];
-    for &center in shoulder_centers {
+    for &center in shoulder_centers.iter().chain(witness_centers) {
         yield_unit().await;
         let s = dot(sub(center, p), u);
         if s <= 1e-6 || s >= len - 1e-6 {
@@ -1153,8 +1175,8 @@ async fn same_sublimit_constriction(
             [wp[0] + to_center[0] * scale, wp[1] + to_center[1] * scale]
         };
         yield_unit().await;
-        if island.signed_point_margin_nm(probe_pt).ok().flatten().is_some_and(|m| -m + 1e-6 >= legal_radius)
-            && segment_inside_island(island, boundaries, wp, probe_pt).await
+        if ctx.island.signed_point_margin_nm(probe_pt).ok().flatten().is_some_and(|m| -m + 1e-6 >= legal_radius)
+            && segment_inside_island(ctx.island, boundaries, wp, probe_pt).await
         {
             return false;
         }
@@ -1293,10 +1315,15 @@ fn push_edge_sublimit_intervals(p: [f64; 2], u: [f64; 2], len: f64, edge: GeomEd
 
 /// Find a legal shoulder disk (`clearance >= radius`) on the outgoing side of `probe.end`
 /// connected continuously through `island` copper without crossing air or cutouts.
-async fn connected_shoulder_fits(island: &Regions, boundaries: &[Boundary], shoulder_centers: &[[f64; 2]], probe: &ShoulderProbe) -> bool {
+async fn connected_shoulder_fits(
+    island: &Regions,
+    boundaries: &[Boundary],
+    shoulder_centers: &[[f64; 2]],
+    probe: &ShoulderProbe,
+) -> Option<[f64; 2]> {
     let plane_origin = [probe.end[0] + probe.dir[0] * probe.radius, probe.end[1] + probe.dir[1] * probe.radius];
-    if shoulder_fits_on_plane(island, boundaries, probe, plane_origin, probe.travel).await {
-        return true;
+    if let Some(p) = shoulder_fits_on_plane(island, boundaries, probe, plane_origin, probe.travel).await {
+        return Some(p);
     }
     let s_hit = ray_first_hit(boundaries, probe.end, probe.dir).await;
     for &center in shoulder_centers {
@@ -1306,12 +1333,12 @@ async fn connected_shoulder_fits(island: &Regions, boundaries: &[Boundary], shou
             continue;
         }
         if segment_inside_island(island, boundaries, probe.end, center).await {
-            return true;
+            return Some(center);
         }
         if s_hit.is_none_or(|h| s < h - 1e-6) {
             let wp = [probe.end[0] + probe.dir[0] * s, probe.end[1] + probe.dir[1] * s];
             if segment_inside_island(island, boundaries, probe.end, wp).await && segment_inside_island(island, boundaries, wp, center).await {
-                return true;
+                return Some(center);
             }
         }
         if let Some(h) = s_hit
@@ -1319,7 +1346,7 @@ async fn connected_shoulder_fits(island: &Regions, boundaries: &[Boundary], shou
         {
             let wp = [probe.end[0] + probe.dir[0] * (h * 0.5), probe.end[1] + probe.dir[1] * (h * 0.5)];
             if segment_inside_island(island, boundaries, probe.end, wp).await && segment_inside_island(island, boundaries, wp, center).await {
-                return true;
+                return Some(center);
             }
         }
     }
@@ -1332,21 +1359,21 @@ async fn connected_shoulder_fits(island: &Regions, boundaries: &[Boundary], shou
             if island.signed_point_margin_nm(p).ok().flatten().is_some_and(|m| -m + 1e-6 >= probe.radius)
                 && segment_inside_island(island, boundaries, probe.end, p).await
             {
-                return true;
+                return Some(p);
             }
         }
         let far_origin = [probe.end[0] + probe.dir[0] * (s_hit - probe.radius), probe.end[1] + probe.dir[1] * (s_hit - probe.radius)];
-        if shoulder_fits_on_plane(island, boundaries, probe, far_origin, probe.travel).await {
-            return true;
+        if let Some(p) = shoulder_fits_on_plane(island, boundaries, probe, far_origin, probe.travel).await {
+            return Some(p);
         }
     }
-    false
+    None
 }
 
 /// Slide the disk transversely on one plane while its projection still covers the throat. If
 /// neither extreme fits, a feasible interval (even a single point) must end at a tangency to a
 /// line, arc or vertex. Every accepted disk must also connect continuously through copper to `probe.end`.
-async fn shoulder_fits_on_plane(island: &Regions, boundaries: &[Boundary], probe: &ShoulderProbe, origin: [f64; 2], travel: f64) -> bool {
+async fn shoulder_fits_on_plane(island: &Regions, boundaries: &[Boundary], probe: &ShoulderProbe, origin: [f64; 2], travel: f64) -> Option<[f64; 2]> {
     let (end, axis, radius) = (probe.end, probe.axis, probe.radius);
     let candidate = |t: f64| -> Option<[f64; 2]> {
         if t.abs() > travel + 1e-6 {
@@ -1360,7 +1387,7 @@ async fn shoulder_fits_on_plane(island: &Regions, boundaries: &[Boundary], probe
         if let Some(p) = candidate(t)
             && segment_inside_island(island, boundaries, end, p).await
         {
-            return true;
+            return Some(p);
         }
     }
     let circle = |center, r: f64| {
@@ -1398,13 +1425,13 @@ async fn shoulder_fits_on_plane(island: &Regions, boundaries: &[Boundary], probe
                     if let Some(p) = candidate(t)
                         && segment_inside_island(island, boundaries, end, p).await
                     {
-                        return true;
+                        return Some(p);
                     }
                 }
             }
         }
     }
-    false
+    None
 }
 
 /// Whether the closed segment `p..q` stays continuously within `island` copper (never crossing
