@@ -501,7 +501,7 @@ fn length_limits_preserve_sizing_targets_and_review_baselines() {
         })
     );
     assert_eq!(after_lengths["requirement"], review(json!(["net_split"])));
-    assert_eq!(session.project().unwrap().inspect_length_requirement(&target).unwrap(), current);
+    assert_eq!(after_lengths["length_requirement"], current);
     assert_eq!(session.project().unwrap().inspect_working_voltage_requirement(&target).unwrap(), review(json!(["net_split"])));
 
     // Reaffirming sizing via `only: "working_voltage"` clears the remaining split review while
@@ -511,6 +511,7 @@ fn length_limits_preserve_sizing_targets_and_review_baselines() {
     let after_sizing = report(&mut session, &target);
     assert_eq!(after_sizing["intent"], after_lengths["intent"]);
     assert_eq!(after_sizing["requirement"], current);
+    assert_eq!(after_sizing["length_requirement"], current);
 
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let mut reopened = Session::default();

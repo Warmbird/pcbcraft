@@ -1273,12 +1273,65 @@ fn length_limits_share_live_and_headless_intent_and_check() {
         assert_eq!(headless.call("engine.execute", query).unwrap(), read);
         assert_eq!(read["intent"]["min_length_nm"], json!(min));
         assert_eq!(read["intent"]["max_length_nm"], json!(max));
+        assert_eq!(read.get("length_requirement").is_some(), min.is_some() || max.is_some());
         let check = json!({"command":"pcb.check_design","inspect":false,"params":{}});
         let report = call_editor(&mut live, &json!({"method":"engine.execute","params":check})).unwrap();
         assert_eq!(headless.call("engine.execute", check).unwrap(), report);
         let counts = &report["design_check"]["counts"];
         assert!(counts.is_object(), "{report}");
         assert_eq!(counts["net_length_unchecked"].as_u64().unwrap_or_default(), u64::from(min.is_some()) + u64::from(max.is_some()));
+    }
+}
+
+/// The aggregate remains pending whichever section is reaffirmed. Both MCP hosts and the
+/// in-process Rules report identify the particular review state of the length limit.
+#[test]
+fn length_review_survives_independent_reaffirmation_and_reopen_on_both_hosts() {
+    use pcbcraft_engine::{
+        DELETE_WIRE,
+        nets::intent,
+        persistence::{decode_documents, encode_documents},
+    };
+    let mut setup = circuit(4);
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":"symbol-3","terminal":"1"},"to":{"symbol":"symbol-4","terminal":"1"}}));
+    let middle = setup.project().unwrap().wires().last().unwrap().id();
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":"symbol-4","terminal":"1"},"to":{"symbol":"symbol-5","terminal":"1"}}));
+    apply(&mut setup, nets::PROMOTE, json!({"anchor":{"symbol":"symbol-2","terminal":"1"}}));
+    let project = setup.project().unwrap();
+    let registry = project.inspect_net_registry().unwrap();
+    let target = json!({"kind":"net","address":{"project":project.id(),"scope":registry["scope"],"net":registry["records"][0]["id"]}});
+    let current = json!({"value":"2","unit":"A"});
+    let initial = json!({"maximum_continuous_current":current,"max_length_nm":25_000_000});
+    apply(&mut setup, intent::SET, json!({"version":1,"target":target,"intent":initial}));
+    apply(&mut setup, DELETE_WIRE, json!({"wire":middle}));
+    let split = setup.snapshot().unwrap();
+    let query = json!({"command":intent::INSPECT,"inspect":false,"params":{"version":1,"target":target}});
+    for (only, patch, review, reasons) in [
+        ("length_limits", json!({"max_length_nm":25_000_000}), "current", json!([])),
+        ("working_voltage", json!({"maximum_continuous_current":current}), "needs_review", json!(["net_split"])),
+    ] {
+        let mut session = Session::default();
+        session.open_snapshot(split.clone());
+        let mut live = OpenEditor { session, blocked: false };
+        let mut headless = Headless::with_project(split.clone());
+        let edit = json!({"command":intent::SET,"inspect":false,"params":{"version":1,"expected_revision":live.session.revision(),"target":target,"only":only,"intent":patch}});
+        let saved = call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).unwrap();
+        assert_eq!(headless.call("engine.execute", edit).unwrap(), saved);
+        for reopen in [false, true] {
+            if reopen {
+                let documents = encode_documents(live.session.snapshot().unwrap()).unwrap();
+                let reopened = decode_documents(&documents).unwrap();
+                headless = Headless::with_project(reopened.clone());
+                live.session = Session::default();
+                live.session.open_snapshot(reopened);
+            }
+            let read = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+            assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), read);
+            let rules = live.session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+            assert_eq!(read["length_requirement"], rules["length_requirement"]);
+            assert_eq!(read["requirement"]["reasons"], json!(["net_split"]));
+            assert_eq!(read["length_requirement"], json!({"source":"authored_on_net","verification":"unverified","review":review,"reasons":reasons}));
+        }
     }
 }
 

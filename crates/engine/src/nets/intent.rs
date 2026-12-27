@@ -991,22 +991,19 @@ impl Project {
         Ok(target.existing(self, false)?.voltage_requirement(self, target))
     }
 
-    /// Read the length section's review state independently of voltage and its reference.
-    pub fn inspect_length_requirement(&self, target: &Value) -> Result<Value, CommandError> {
-        let target: Target = named(target.clone()).map_err(|error: serde_json::Error| CommandError::InvalidParams(error.to_string()))?;
-        let intent = target.existing(self, false)?;
-        let Target::Net { address } = target else { return Ok(Value::Null) };
-        if intent.length_limits().next().is_none() {
-            return Ok(Value::Null);
-        }
-        let reasons = net_review_reason(self, address.net, intent.length_splits_seen, "net").into_iter().collect();
-        Ok(requirement_json("authored_on_net", reasons))
-    }
-
     /// Share one read path between the command adapter and in-process editors.
     fn electrical_intent(&self, target: Target) -> Result<Value, CommandError> {
         let intent = target.existing(self, false)?;
-        Ok(json!({"target":target, "intent": intent.inspect(self), "requirement": intent.requirement(self, target)}))
+        let mut report = json!({"target":target, "intent": intent.inspect(self), "requirement": intent.requirement(self, target)});
+        // Keep the aggregate for existing clients. A scoped save can acknowledge the owner's
+        // split for length without acknowledging it for sizing or voltage (or vice versa).
+        if let Target::Net { address } = target
+            && intent.has_lengths()
+        {
+            let reasons = net_review_reason(self, address.net, intent.length_splits_seen, "net").into_iter().collect();
+            report["length_requirement"] = requirement_json("authored_on_net", reasons);
+        }
+        Ok(report)
     }
 }
 

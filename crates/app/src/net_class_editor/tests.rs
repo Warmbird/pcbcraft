@@ -808,13 +808,9 @@ fn working_voltage_page_preserves_authored_length_limits() {
     assert_eq!(report["intent"]["working_voltage"]["magnitude"]["value"], "3.3");
 }
 
-/// Adding working voltage on a length-only split survivor through the Working voltage page
-/// preserves the length limits and their pending `net_split` review across save and reopen.
-#[test]
-fn working_voltage_page_preserves_length_split_review_across_save_and_reopen() {
+/// Split a four-terminal net so its surviving owner needs review for the supplied sections.
+fn split_owner(app: &mut PcbApp, intent: Value) -> Value {
     use pcbcraft_engine::{CONNECT_PINS, DELETE_WIRE, PLACE_RESISTOR, nets};
-    let mut h = harness(1200.);
-    let app = h.state_mut();
     let mut pins = Vec::new();
     for index in 0..4 {
         app.run(PLACE_RESISTOR, &json!({"x_nm":index * 25_400_000,"y_nm":0,"expected_revision":app.session.revision()}));
@@ -832,12 +828,53 @@ fn working_voltage_page_preserves_length_split_review_across_save_and_reopen() {
     let registry = project.inspect_net_registry().unwrap();
     let net = registry["nets"].as_array().unwrap().iter().find(|row| row["id"].is_string()).unwrap()["id"].clone();
     let target = json!({"kind":"net","address":{"project":project.id(),"scope":registry["scope"],"net":net}});
-    app.run(
-        nets::intent::SET,
-        &json!({"version":1,"expected_revision":app.session.revision(),"target":target,"intent":{"min_length_nm":10_000_000,"max_length_nm":25_000_000}}),
-    );
+    app.run(nets::intent::SET, &json!({"version":1,"expected_revision":app.session.revision(),"target":target,"intent":intent}));
     app.run(DELETE_WIRE, &json!({"wire":middle,"expected_revision":app.session.revision()}));
     assert!(app.message.is_none());
+    target
+}
+
+#[test]
+fn length_review_is_independent_of_sizing_in_schematic_and_reopened_pcb_rules() {
+    let mut h = harness(1200.);
+    let target = split_owner(h.state_mut(), json!({"max_length_nm":25_000_000,"maximum_continuous_current":{"value":"2","unit":"A"}}));
+    for reopened in [false, true] {
+        let app = h.state_mut();
+        if reopened {
+            let saved = encode_documents(app.session.snapshot().unwrap()).unwrap();
+            app.session.open_snapshot(decode_documents(&saved).unwrap());
+            app.views.active.switch(crate::Workspace::Board, &app.session);
+        }
+        app.begin_rules();
+        h.run();
+        click(&mut h, "Net lengths");
+        let Dialog::Rules(edit) = &mut h.state_mut().dialog else { panic!("rules") };
+        let index = edit.owners.iter().position(|owner| owner.target == target).unwrap();
+        edit.load_voltage(index).unwrap();
+        h.run();
+        if !reopened {
+            assert!(h.query_by_label("This net was split; another branch now has its own identity.").is_some());
+            click(&mut h, "Save length limits");
+        }
+        let report = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+        assert_eq!(report["requirement"]["reasons"], json!(["net_split"]));
+        assert_eq!(report["length_requirement"]["review"], "current");
+        assert!(status_shown(&h, "Requirement source: Entered on this net"));
+        assert!(status_shown(&h, "Verification: Unverified: run Design Check to compare the route"));
+        assert!(status_shown(&h, "Review: Current"));
+        assert!(h.query_by_label("Needs review").is_none());
+        assert!(h.get_by_role_and_label(egui::Role::Button, "Save length limits").accesskit_node().is_disabled());
+        click(&mut h, "Cancel");
+    }
+}
+
+/// Adding working voltage on a length-only split survivor through the Working voltage page
+/// preserves the length limits and their pending `net_split` review across save and reopen.
+#[test]
+fn working_voltage_page_preserves_length_split_review_across_save_and_reopen() {
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    let target = split_owner(app, json!({"min_length_nm":10_000_000,"max_length_nm":25_000_000}));
     let before = app.session.project().unwrap().inspect_electrical_intent(&target).unwrap();
     assert_eq!(before["requirement"]["review"], "needs_review");
     assert_eq!(before["requirement"]["reasons"], json!(["net_split"]));
@@ -868,6 +905,9 @@ fn working_voltage_page_preserves_length_split_review_across_save_and_reopen() {
         "working voltage itself is current; do not offer a no-op reaffirmation"
     );
     assert!(h.query_by_label("Authored length limits on this net still need review; saving working voltage leaves them unchanged.").is_some());
+    click(&mut h, "Net lengths");
+    assert_eq!(report["length_requirement"]["reasons"], json!(["net_split"]));
+    assert!(h.query_by_label("This net was split; another branch now has its own identity.").is_some());
     let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&saved).unwrap().inspect_electrical_intent(&target).unwrap();
     assert_eq!(reopened, report);
@@ -915,6 +955,10 @@ fn working_voltage_page_clears_voltage_on_retired_and_ambiguous_nets_with_length
     assert_eq!(h.state().session.revision(), revision + 1);
     let report = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
     assert_eq!(report["intent"], json!({"working_voltage":null,"max_length_nm":25_000_000}));
+    click(&mut h, "Net lengths");
+    assert!(h.query_by_label("This net no longer exists in the design.").is_some());
+    assert!(status_shown(&h, "Requirement source: Entered on this net"));
+    assert_eq!(report["length_requirement"]["reasons"], json!(["net_retired"]));
     assert_eq!(report["requirement"]["review"], "needs_review");
     assert_eq!(report["requirement"]["reasons"], json!(["net_retired"]));
     let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();

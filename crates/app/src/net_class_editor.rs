@@ -144,7 +144,6 @@ struct VoltageDraft {
     report: Value,
     /// Review status for working voltage alone, independent of unreviewed length limits.
     voltage_requirement: Value,
-    length_requirement: Value,
     lengths: [String; 2],
     original_lengths: [String; 2],
 }
@@ -468,7 +467,6 @@ impl Edit {
                 reference,
             }
         };
-        let length_requirement = self.project.inspect_length_requirement(&owner.target).map_err(|error| error.to_string())?;
         let lengths = LENGTH_KEYS.map(|key| report["intent"][key].as_i64().map(|nm| units::edit_label(nm, self.unit)).unwrap_or_default());
         self.voltage = Some(VoltageDraft {
             owner: index,
@@ -476,7 +474,6 @@ impl Edit {
             fields,
             report,
             voltage_requirement,
-            length_requirement,
             original_lengths: lengths.clone(),
             lengths,
         });
@@ -845,9 +842,56 @@ fn split_review(requirement: &Value, historical: bool) -> bool {
     reasons.is_some_and(|reasons| reasons.iter().any(|reason| reason.as_str().is_some_and(|r| r.ends_with("_split"))))
 }
 
-/// Author and inspect voltage, current and rise through `electrical_intent`. The
-/// status rows repeat the shared inspection report: where the value came from, that nothing
-/// verifies it yet, and whether its owner or reference needs review. A retained reference
+/// Show the saved section's status, not a compliance verdict or another section's review.
+fn requirement_status(ui: &mut egui::Ui, draft: &VoltageDraft, lengths: bool, historical: bool, dirty: bool) {
+    form::section(ui, "Status", |ui| {
+        let length_requirement = &draft.report["length_requirement"];
+        let requirement = if lengths { length_requirement } else { &draft.voltage_requirement };
+        let source = match requirement["source"].as_str() {
+            Some("authored_on_net") => "Entered on this net",
+            Some("authored_on_net_class") => "Entered on this class",
+            _ => "Not declared",
+        };
+        properties::field(ui, "Source", |ui| ui.label(source).accessible_name(format!("Requirement source: {source}")));
+        if !requirement.is_null() {
+            let verification =
+                if lengths { "Unverified: run Design Check to compare the route" } else { "Unverified: no ERC, DRC or solver checks this value yet" };
+            properties::field(ui, "Checked", |ui| ui.label(shell::dim(verification)).accessible_name(format!("Verification: {verification}")));
+            if requirement["review"] == "current" {
+                properties::field(ui, "Review", |ui| ui.label("Current").accessible_name("Review: Current"));
+            } else {
+                form::conflict(ui, |ui| {
+                    ui.strong("Needs review");
+                    for reason in requirement["reasons"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        ui.label(if lengths && reason == "net_resolved" {
+                            "Resolving a split restored the original net identity. Re-declare the limits on that net if they still apply."
+                        } else {
+                            review_reason(reason)
+                        });
+                    }
+                    if !lengths {
+                        ui.label("The original declaration and reference are kept until you change them.");
+                    }
+                    if split_review(requirement, historical) {
+                        ui.label(if lengths {
+                            "Review both limits, then choose Save length limits to record the split review."
+                        } else {
+                            "After checking it, choose Save working voltage to record the split review."
+                        });
+                    }
+                });
+            }
+        }
+        if !lengths && length_requirement["review"] == "needs_review" && requirement["review"] != "needs_review" {
+            ui.label(shell::dim("Authored length limits on this net still need review; saving working voltage leaves them unchanged."));
+        }
+        if dirty {
+            ui.label(shell::dim(if lengths { "Unsaved length limits" } else { "Unsaved working voltage" }));
+        }
+    });
+}
+
+/// Author and inspect voltage, sizing and length through `electrical_intent`. A retained reference
 /// that is no longer current stays selectable so editing the value does not silently drop it.
 /// Returns whether the designer asked to revert this page's draft.
 fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mut Option<usize>, scope: &str) -> bool {
@@ -891,8 +935,6 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
         ui.label("Two-pad route, including swept arc centerlines and excluding via barrels. Leave a field blank to clear it.");
         if historical {
             ui.label("This former net can only be cleared.");
-        } else if split_review(&draft.length_requirement, historical) {
-            ui.label("This net split. Review both limits before saving them again.");
         }
         for (index, label) in ["Minimum length", "Maximum length"].iter().enumerate() {
             ui.horizontal(|ui| {
@@ -907,6 +949,7 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
         if let Err(error) = draft.length_intent(edit.unit) {
             ui.label(shell::error(error));
         }
+        requirement_status(ui, draft, lengths, historical, dirty);
         return discard;
     }
     form::section(ui, "Requirement", |ui| {
@@ -974,41 +1017,7 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
             });
         });
     });
-    form::section(ui, "Status", |ui| {
-        let requirement = &draft.voltage_requirement;
-        let source = match requirement["source"].as_str() {
-            Some("authored_on_net") => "Entered on this net",
-            Some("authored_on_net_class") => "Entered on this class",
-            _ => "Not declared",
-        };
-        properties::field(ui, "Source", |ui| ui.label(source).accessible_name(format!("Requirement source: {source}")));
-        if !requirement.is_null() {
-            let verification = "Unverified: no ERC, DRC or solver checks this value yet";
-            properties::field(ui, "Checked", |ui| ui.label(shell::dim(verification)).accessible_name(format!("Verification: {verification}")));
-            let reasons: Vec<_> = requirement["reasons"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            if reasons.is_empty() {
-                properties::field(ui, "Review", |ui| ui.label("Current").accessible_name("Review: Current"));
-            } else {
-                form::conflict(ui, |ui| {
-                    ui.strong("Needs review");
-                    for reason in reasons {
-                        ui.label(review_reason(reason));
-                    }
-                    ui.label("The original declaration and reference are kept until you change them.");
-                    if split_review(requirement, historical) {
-                        ui.label("After checking it, choose Save working voltage to record the split review.");
-                    }
-                });
-            }
-        }
-        let has_length_limits = !draft.report["intent"]["min_length_nm"].is_null() || !draft.report["intent"]["max_length_nm"].is_null();
-        if has_length_limits && draft.report["requirement"]["review"] == "needs_review" && requirement["review"] != "needs_review" {
-            ui.label(shell::dim("Authored length limits on this net still need review; saving working voltage leaves them unchanged."));
-        }
-        if dirty {
-            ui.label(shell::dim("Unsaved working voltage"));
-        }
-    });
+    requirement_status(ui, draft, lengths, historical, dirty);
     form::section(ui, "Current sizing targets", |ui| {
         for (label, field, unit, id) in
             [("Continuous current", &mut draft.fields.current, "A", "current"), ("Allowed rise", &mut draft.fields.rise, "K", "rise")]
@@ -1077,7 +1086,7 @@ impl Edit {
             Page::Lengths => self.voltage.as_ref().is_some_and(|draft| {
                 let historical = self.owners[draft.owner].historical;
                 self.owners[draft.owner].net.is_some()
-                    && (self.changed() || split_review(&draft.length_requirement, historical))
+                    && (self.changed() || split_review(&draft.report["length_requirement"], historical))
                     && draft.length_intent(self.unit).is_ok()
             }),
             Page::Voltage => self.voltage.as_ref().is_some_and(|draft| {
