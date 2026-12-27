@@ -77,6 +77,11 @@ a footprint does not change its ID. Update PCB does not repair or delete a
 branch. Look for `needs_review` and check **all** reasons: `NetInactive`,
 `NetSplit` (even if the UUID survived), `PadMissing`, `PadUnassigned` or
 `PadNetChanged`. Pad reasons identify the affected pad and its current net.
+In a live editor session, the complete `net_branches.inspect` reply frame must
+fit the 16 MiB live reply limit; larger reports return `cap_exceeded` rather
+than truncating or dropping review reasons. Narrow the query with `net`, omit
+`include_uncovered_pads`, or run `net_branches.inspect` in a headless session
+for a single oversized net.
 
 `net_branches.update` takes `id` and the complete replacement fields, not a
 patch. Recheck the net and submit the intended pads again to confirm the

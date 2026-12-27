@@ -2266,6 +2266,71 @@ fn net_branches_share_live_and_headless_edits() {
     assert_eq!(run(&mut editor, &mut headless, INSPECT, json!({}))["net_branches"], json!([]));
 }
 
+/// Live `net_branches.inspect` checks the complete serialized frame on both untimed and timed
+/// paths, returning `cap_exceeded` with narrowing/headless guidance rather than exceeding the
+/// socket limit, while keeping the full unmodified report (including review reasons) when it fits
+/// or runs headless.
+#[test]
+fn net_branch_inspection_checks_the_complete_live_reply_limit() {
+    use pcbcraft_engine::{DELETE_FOOTPRINTS, board::net_branches};
+    let RoutedPair { project, source, load, target, .. } = routed_pair();
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    apply(&mut session, net_branches::CREATE, json!({"net":target["net"],"pads":[source,load.clone()],"name":"Trunk","current_a":"3"}));
+    apply(&mut session, DELETE_FOOTPRINTS, json!({"footprints":[load["footprint"]]}));
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let mut editor = OpenEditor { session, blocked: false };
+    let mut headless = Headless::with_project(snapshot.clone());
+
+    for params in [json!({}), json!({"include_uncovered_pads":true})] {
+        let call = json!({"command":net_branches::INSPECT,"inspect":false,"params":params});
+        let wire = json!({"method":"engine.execute","params":call});
+        let expected = headless.call("engine.execute", call.clone()).unwrap();
+        assert_eq!(expected["net_branches"][0]["health"], "needs_review", "{expected}");
+        let reasons = expected["net_branches"][0]["review_reasons"].as_array().unwrap();
+        assert!(reasons.iter().any(|reason| reason["kind"] == "PadMissing"), "{expected}");
+        assert_eq!(expected.get("uncovered_pads").is_some(), params["include_uncovered_pads"] == true, "{expected}");
+
+        let ordinary = remote_tool(&mut editor, &call);
+        assert_ne!(ordinary["isError"], true, "{ordinary}");
+        assert_eq!(serde_json::from_str::<Value>(ordinary["content"][0]["text"].as_str().unwrap()).unwrap(), expected);
+
+        let exact = serde_json::to_vec(&crate::live::success_reply(&wire, expected.clone())).unwrap().len();
+        for timed in [false, true] {
+            let mut run = |limit| {
+                let authorize = || panic!("net_branches.inspect requested commit authority");
+                if timed {
+                    let mut timing = crate::timing::EditorTiming::default();
+                    let result = crate::live::call_editor_with_commit_limit_timed(&mut editor, &wire, limit, &mut timing, authorize);
+                    assert!(timing.reply_size_check_ns > 0);
+                    result
+                } else {
+                    crate::live::call_editor_with_commit_limit(&mut editor, &wire, limit, authorize)
+                }
+            };
+            assert_eq!(run(exact).unwrap(), expected, "timed={timed} params={params}");
+            let refused = run(exact - 1).unwrap_err();
+            assert_eq!(refused.code(), "cap_exceeded", "timed={timed} params={params}");
+            assert!(refused.message().contains("16 MiB"), "{}", refused.message());
+            assert!(refused.message().contains("`net`"), "{}", refused.message());
+            assert!(refused.message().contains("`include_uncovered_pads`"), "{}", refused.message());
+            assert!(refused.message().contains("headless"), "{}", refused.message());
+        }
+
+        let wire_refusal = remote_reply(&call, |authenticated| {
+            let authorize = || panic!("net_branches.inspect requested commit authority");
+            let failure = crate::live::call_editor_with_commit_limit(&mut editor, authenticated, exact - 1, authorize).unwrap_err();
+            json!({"error":failure.message(),"code":failure.code(),"details":failure.details()})
+        });
+        assert_eq!(wire_refusal["isError"], true, "{wire_refusal}");
+        assert_eq!(wire_refusal["structuredContent"]["error"]["code"], "cap_exceeded", "{wire_refusal}");
+        assert_eq!(headless.call("engine.execute", call).unwrap(), expected);
+        assert_eq!(editor.session.revision(), revision);
+        assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+    }
+}
+
 /// The signal-path measurement is one engine command on both hosts: live and
 /// headless MCP list it with its required pads and return the same report with
 /// inspection suppressed. Two pads of one net are a path with no series parts.
