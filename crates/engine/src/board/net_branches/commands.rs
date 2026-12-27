@@ -33,7 +33,7 @@ pub(crate) const COMMANDS: [Command; 5] = [
     Command {
         id: CREATE,
         title: "Create Net Branch",
-        summary: "Record sizing or current intent for a subset of pads on one net without changing connectivity.",
+        summary: "Create sizing or current intent for pads on one net. Does not alter electrical connectivity.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -58,7 +58,7 @@ pub(crate) const COMMANDS: [Command; 5] = [
     Command {
         id: UPDATE,
         title: "Update Net Branch",
-        summary: "Replace the authored fields of a branch and confirm its net and pad membership.",
+        summary: "Replace a branch's authored fields and confirm membership. Refreshes its split watermark.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -84,13 +84,13 @@ pub(crate) const COMMANDS: [Command; 5] = [
     Command {
         id: REMOVE,
         title: "Remove Net Branch",
-        summary: "Remove a branch without changing the net or any copper.",
+        summary: "Remove a net branch without changing copper or nets. Leaves all tracks, vias and connectivity intact.",
         params: &[BOARD, EXPECTED_REVISION, DRY, ID],
     },
     Command {
         id: INSPECT,
         title: "Inspect Net Branches",
-        summary: "List branch intent, live pad membership and review reasons on a board.",
+        summary: "Inspect branch intent, live pads and review reasons. Read-only snapshot of a board.",
         params: &[
             BOARD,
             Param { required: false, ..NET },
@@ -105,7 +105,7 @@ pub(crate) const COMMANDS: [Command; 5] = [
     Command {
         id: APPLY,
         title: "Apply Net Branch Edits",
-        summary: "Preview or commit ordered branch edits across nets in one Undo step.",
+        summary: "Preview or commit ordered branch edits in one Undo step. Supports create, update and remove across nets.",
         params: &[BOARD, EXPECTED_REVISION, DRY, field("operations", true, "One to 256 ordered create, update or remove operations")],
     },
 ];
