@@ -2217,8 +2217,7 @@ pub(crate) fn copper_component_memberships(view: BoardView<'_>, copper_id: Uuid,
     };
     let mut fp_cache = BTreeMap::new();
     let trace = collect_connected_component_from_nodes(view, &snapshot, ready_fill.as_deref(), &[start_node], &mut fp_cache)?;
-    let has_unresolved =
-        trace.inactive_via_intent || !trace.active_unprojected_via_nets.is_empty() || !trace.unresolved_zone_nets.is_empty();
+    let has_unresolved = trace.inactive_via_intent || !trace.active_unprojected_via_nets.is_empty() || !trace.unresolved_zone_nets.is_empty();
     if has_unresolved && trace.memberships.len() <= 1 {
         return Ok(Vec::new());
     }
@@ -2235,8 +2234,7 @@ enum ComponentNet {
 }
 
 fn classify_component_net(snapshot: &BranchSnapshotIndex, trace: &ComponentTrace) -> ComponentNet {
-    let distinct_named_sources =
-        trace.memberships.len() + trace.unresolved_zone_nets.len() + trace.active_unprojected_via_nets.len();
+    let distinct_named_sources = trace.memberships.len() + trace.unresolved_zone_nets.len() + trace.active_unprojected_via_nets.len();
     if distinct_named_sources == 0 && !trace.inactive_via_intent {
         return ComponentNet::Unassigned;
     }
