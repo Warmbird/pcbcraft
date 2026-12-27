@@ -417,14 +417,16 @@ fn relabel(saved: &crate::persistence::Documents, format: &str) -> crate::persis
 }
 
 /// Imported copper on a persistent net, mask openings and unassigned pours are written as board
-/// format 101, which earlier formats (including hatched-zone format 95 and jumper-waiver format
-/// 100) refuse; format 101 also carries hatched zones, jumper waivers and sticky
-/// `pad_override_format`, and removing the artwork returns the board to its earlier format.
+/// format 102, which earlier formats (including hatched-zone format 95, jumper-waiver format 100
+/// and outline-tied-plane format 101) refuse; format 102 also carries hatched zones, jumper
+/// waivers, outline-tied planes and sticky `pad_override_format`, and removing the artwork returns
+/// the board to its earlier format.
 #[test]
-fn imported_artwork_needs_board_format_101() {
+fn imported_artwork_needs_board_format_102() {
     let newest = crate::persistence::ARTWORK_COPPER_BOARD_FORMAT;
     let hatched = crate::persistence::HATCHED_ZONE_BOARD_FORMAT;
     let jumper = crate::persistence::JUMPER_WAIVER_BOARD_FORMAT;
+    let tied = crate::persistence::TIED_PLANE_BOARD_FORMAT;
     let refusal = format!("requires board format {newest}");
     let (mut s, top, net) = assigned_board();
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -434,8 +436,8 @@ fn imported_artwork_needs_board_format_101() {
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_format(&saved), newest);
     assert_eq!(s.snapshot().unwrap().board_write_format(), newest);
-    // Earlier headers (including format 66 local nets, format 95 hatched zones and format 100 jumper waivers) refuse the track assignment.
-    for older in [board_format(&before).as_str(), crate::persistence::LOCAL_NETS_BOARD_FORMAT, hatched] {
+    // Earlier headers (including format 66 local nets, format 95 hatched zones, format 100 jumper waivers and format 101 outline ties) refuse the track assignment.
+    for older in [board_format(&before).as_str(), crate::persistence::LOCAL_NETS_BOARD_FORMAT, hatched, tied] {
         let error = decode_documents(&relabel(&saved, older)).unwrap_err();
         assert!(error.contains(&refusal), "{older}: {error}");
     }
@@ -445,8 +447,8 @@ fn imported_artwork_needs_board_format_101() {
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 
-    // An ordinary assigned zone alone does not upgrade the board to format 101; adding hatched fill
-    // saves as format 95, adding persistent-net tracks upgrades it to format 101 (preserving
+    // An ordinary assigned zone alone does not upgrade the board to format 102; adding hatched fill
+    // saves as format 95, adding persistent-net tracks upgrades it to format 102 (preserving
     // pad_override_format), and undoing the tracks steps back down to format 95.
     import(&mut s, json!({"layer":top,"net":net,"format":"dxf","text":dxf_text(&[LOGO],Some("4")),"origin":pt(0,20_000_000)})).unwrap();
     let assigned_logo_only = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -1047,7 +1049,7 @@ fn default_tolerance_is_one_micron_only_for_dxf_copper_and_mask() {
 }
 
 /// A board with both a jumper waiver (format 100) and imported DXF copper artwork upgrades cleanly
-/// to format 101, round-trips preserving both features, refuses format 100 while artwork is
+/// to format 102, round-trips preserving both features, refuses format 100 while artwork is
 /// present, and steps back down to format 100 when the artwork is undone.
 #[test]
 fn jumper_waiver_and_imported_artwork_work_together() {
@@ -1112,7 +1114,7 @@ fn jumper_waiver_and_imported_artwork_work_together() {
     let combined = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_format(&combined), crate::persistence::ARTWORK_COPPER_BOARD_FORMAT);
     let jumper_refusal = decode_documents(&relabel(&combined, crate::persistence::JUMPER_WAIVER_BOARD_FORMAT)).unwrap_err();
-    assert!(jumper_refusal.contains("requires board format pcbcraft-board/101"), "{jumper_refusal}");
+    assert!(jumper_refusal.contains("requires board format pcbcraft-board/102"), "{jumper_refusal}");
     let reopened = decode_documents(&combined).unwrap();
     assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
     let mut check_s = Session::default();
@@ -1122,4 +1124,46 @@ fn jumper_waiver_and_imported_artwork_work_together() {
 
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), with_jumper);
+}
+
+/// A board with an outline-tied plane (format 101) and imported DXF copper artwork upgrades cleanly
+/// to format 102, round-trips preserving and validating both features, refuses format 101 while
+/// artwork is present, and steps back down to format 101 when the artwork is undone.
+#[test]
+fn outline_tied_plane_and_imported_artwork_work_together() {
+    let (mut s, top, net) = assigned_board();
+    let bottom = copper_layers(&s)[1];
+    let (board, setup) = (view(&s).target.board, view(&s).setup().unwrap().clone());
+    run(
+        &mut s,
+        crate::SET_BOARD_SETUP,
+        json!({ "board": board, "setup": setup, "reference_intent": { "plane_defaults": [{ "layer": bottom, "net": net }] } }),
+    )
+    .unwrap();
+    let mut plane_args = json!({
+        "board": board,
+        "layer": bottom,
+        "options": crate::board::zones::Options::default(),
+        "pullback_nm": 500_000,
+        "tie_to_outline": true,
+    });
+    let preview = s.execute(crate::board::plane_zone::PREVIEW, &plane_args).unwrap();
+    plane_args["acceptance"] = preview["acceptance"].clone();
+    run(&mut s, crate::board::plane_zone::APPLY, plane_args).unwrap();
+    let with_tied = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_format(&with_tied), crate::persistence::TIED_PLANE_BOARD_FORMAT);
+
+    import(&mut s, json!({ "layer": top, "net": net, "format": "dxf", "text": dxf_text(&[ANTENNA], Some("4")), "stroke_nm": 250_000, "origin": pt(0, 20_000_000) }))
+        .unwrap();
+    let combined = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_format(&combined), crate::persistence::ARTWORK_COPPER_BOARD_FORMAT);
+    let tied_refusal = decode_documents(&relabel(&combined, crate::persistence::TIED_PLANE_BOARD_FORMAT)).unwrap_err();
+    assert!(tied_refusal.contains("requires board format pcbcraft-board/102"), "{tied_refusal}");
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(reopened.board.zones.iter().filter(|zone| zone.outline_tie.is_some()).count(), 1);
+    assert!(!reopened.board.local_nets.track_assignments().is_empty());
+    assert_eq!(encode_documents(reopened).unwrap(), combined);
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), with_tied);
 }

@@ -75,6 +75,7 @@ pub(super) fn plan(
                 points: group_slices[outer].to_vec(),
                 holes: holes.into_iter().map(|i| group_slices[i].to_vec()).collect(),
                 options: zones::Options { connection: zones::Connection::Solid, ..Default::default() },
+                outline_tie: None,
             };
             pours.push(json!({"points":zone.points,"holes":zone.holes}));
             zone_ids.push(id);
