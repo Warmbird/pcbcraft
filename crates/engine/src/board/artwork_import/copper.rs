@@ -151,10 +151,18 @@ fn conflicts(
     if !tracks.is_empty() && findings.iter().any(|issue| issue.kind == Kind::Short) {
         locate_shorts(before, after, tracks, net, &mut findings)?;
     }
+    if findings.iter().any(|issue| issue.clearance.is_some()) {
+        locate_clearances(after, &mut findings)?;
+    }
+    // Fresh IDs can change DRC's tie order. Order by the corrected locations instead.
+    findings.sort_by_key(|issue| (issue.kind != Kind::Short, issue.kind, issue.at.x_nm, issue.at.y_nm));
     conflicts.extend(findings.into_iter().map(|issue| json!(issue)));
     if !zones.is_empty() && conflicts.is_empty() {
         let fill = after.filled_zones().unwrap_or_else(|| fill::compute(after)).map_err(invalid)?;
-        for zone in after.zones().iter().filter(|zone| zones.contains(&zone.id)) {
+        // Follow the preview's placement order, not the board's random UUID order.
+        for id in zones {
+            let index = after.zones().binary_search_by_key(id, |zone| zone.id).map_err(|_| invalid("Imported zone unavailable"))?;
+            let zone = &after.zones()[index];
             let mut missing = fill::zone_material(zone).map_err(invalid)?;
             if let Some(pour) = fill.zones.iter().find(|z| z.id == zone.id) {
                 for island in &pour.islands {
@@ -167,6 +175,25 @@ fn conflicts(
         }
     }
     Ok(conflicts)
+}
+
+/// Compare the original DRC markers first, then replace arc midpoints and material anchors
+/// with the measured gap for the candidate's pairwise clearance findings.
+fn locate_clearances(after: BoardView<'_>, findings: &mut [Violation]) -> Result<(), CommandError> {
+    let geometry = BoardGeometry::try_with_arcs(after).map_err(invalid)?;
+    let contours: BTreeMap<_, _> = geometry.items.iter().map(|item| (item.name.as_str(), &item.contour)).collect();
+    for issue in findings.iter_mut().filter(|issue| issue.clearance.is_some()) {
+        let [first, second] = issue.items.as_slice() else { continue };
+        let (Some(&a), Some(&b)) = (contours.get(first.as_str()), contours.get(second.as_str())) else { continue };
+        if let Some(point) = a.nearest_boundary_midpoint(b) {
+            issue.at = point;
+        } else if a.touches(b)
+            && let Some(point) = a.track_contact_point(b).or_else(|| b.track_contact_point(a))
+        {
+            issue.at = point;
+        }
+    }
+    Ok(())
 }
 
 /// DRC reports one representative item per shorted island, not necessarily the contact.
@@ -212,8 +239,6 @@ fn locate_shorts(
             issue.at = point;
         }
     }
-    // Pick the same refusal even if fresh IDs changed DRC's order of shorted islands.
-    findings.sort_by_key(|issue| if issue.kind == Kind::Short { (0, issue.at.x_nm, issue.at.y_nm) } else { (1, 0, 0) });
     Ok(())
 }
 

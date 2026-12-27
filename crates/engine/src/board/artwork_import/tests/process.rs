@@ -370,8 +370,7 @@ fn translated_spline_span_gap_uses_the_board_tolerance() {
     }
 }
 
-#[test]
-fn off_center_short_marks_the_contact_not_either_track_midpoint() {
+fn board_with_two_nets() -> (Session, Uuid, Uuid, Uuid) {
     let mut s = crate::board::track::tests::routed_fixture();
     drc::tests::outline(&mut s);
     let top = copper_layers(&s)[0];
@@ -385,6 +384,47 @@ fn off_center_short_marks_the_contact_not_either_track_midpoint() {
         net
     });
     assert_ne!(a, b);
+    (s, top, a, b)
+}
+
+#[test]
+fn clearance_marks_the_gap_at_an_arc_endpoint() {
+    use crate::board::{
+        arc::{self, ArcTrack, Direction},
+        local_nets::{LocalNets, Row},
+    };
+    let (mut s, top, a, b) = board_with_two_nets();
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xa11c),
+        layer: top,
+        width_nm: 250_000,
+        center: pt(10 * MM, 10 * MM),
+        start: pt(20 * MM, 10 * MM),
+        end: pt(10 * MM, 20 * MM),
+        direction: Direction::Clockwise,
+    };
+    let board = view(&s).target.board;
+    run(&mut s, arc::SET_ARCS, json!({"board":board,"arcs":[arc]})).unwrap();
+    let mut next = s.project().unwrap().clone();
+    let board = std::sync::Arc::make_mut(&mut next.board);
+    board.local_nets = LocalNets::from_rows(vec![Row::Track { object: arc.id, net: a }], board).unwrap().into();
+    s.change(next).unwrap();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let text = dxf_text(&[&[(0, "LINE"), (10, "20.35"), (20, "0"), (11, "22"), (21, "0")]], Some("4"));
+    let mut params = json!({"format":"dxf","layer":top,"net":b,"text":text,"stroke_nm":250_000,"origin":pt(0,10*MM),"dry_run":true});
+    let preview = import(&mut s, params.clone()).unwrap();
+    let issue = &preview["artwork_import"]["conflicts"][0];
+    assert_eq!(issue["kind"], "clearance", "{preview}");
+    assert_eq!(issue["at"], json!(pt(20_175_000, 10 * MM)));
+    params["dry_run"] = json!(false);
+    let refusal = message(import(&mut s, params).unwrap_err());
+    assert!(refusal.contains(&issue["at"].to_string()), "{refusal}");
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+#[test]
+fn off_center_short_marks_the_contact_not_either_track_midpoint() {
+    let (mut s, top, a, b) = board_with_two_nets();
     let mm = |x: i64, y: i64| pt(x * 1_000_000, y * 1_000_000);
     let horizontal = dxf_text(&[&[(0, "LINE"), (10, "0"), (20, "0"), (11, "20"), (21, "0")]], Some("4"));
     let vertical = dxf_text(&[&[(0, "LINE"), (10, "0"), (20, "0"), (11, "0"), (21, "-20")]], Some("4"));
@@ -675,6 +715,40 @@ fn outline_ends_join_within_the_file_distance() {
     let params = json!({"format":"dxf","layer":top,"text":text,"scale":0.5,"origin":pt(2_000_000,2_000_000),"stroke_nm":150_000,"dry_run":true});
     let report = &import(&mut s, params).unwrap()["artwork_import"];
     assert_eq!((report["tracks"].as_array().unwrap().len(), report["zones"].as_array().unwrap().len()), (1, 0), "{report}");
+}
+
+/// The shorter segment supplies the only authored net, even if merging deletes it without
+/// reshaping the unassigned covering track. Force both orders around the imported v4 UUID.
+#[test]
+fn merging_covered_antenna_keeps_its_net_in_either_id_order() {
+    for cover in [Uuid::from_u128(1), Uuid::from_u128(u128::MAX)] {
+        let (mut s, top, net) = assigned_board();
+        let start = pt(2 * MM, 20 * MM);
+        let end = pt(12 * MM, 20 * MM);
+        route(&mut s, top, &[start, end]).unwrap();
+        let mut next = s.project().unwrap().clone();
+        let tracks = &mut std::sync::Arc::make_mut(&mut next.board).tracks;
+        tracks.iter_mut().find(|track| track.start == start).unwrap().id = cover;
+        tracks.sort_by_key(|track| track.id);
+        s.change(next).unwrap();
+        let text = dxf_text(&[&[(0, "LINE"), (10, "4"), (20, "0"), (11, "8"), (21, "0")]], Some("4"));
+        let params = json!({"format":"dxf","layer":top,"net":net,"text":text,"stroke_nm":250_000,"origin":pt(0,20*MM)});
+        let reply = import(&mut s, params).unwrap();
+        let imported: Uuid = serde_json::from_value(reply["artwork_import"]["track_ids"][0].clone()).unwrap();
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let params = json!({"board":view(&s).target.board,"tracks":[cover,imported]});
+        let report = run(&mut s, crate::MERGE_TRACKS, params).unwrap();
+        assert_eq!(report["merge_tracks"]["removed"], json!([cover.max(imported)]));
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let reopened = decode_documents(&saved).unwrap();
+        assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+        let routed = reopened.boards().next().unwrap().inspect_routed();
+        let kept = routed.tracks.iter().find(|t| t["id"] == json!(cover.min(imported))).unwrap();
+        assert_eq!(kept["net_id"], json!(net), "{kept}");
+        assert_eq!((kept["start"].clone(), kept["end"].clone()), (json!(start), json!(end)));
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
 }
 
 /// Straightening a route that joins an imported persistent-net segment with unassigned tracks
@@ -1005,6 +1079,27 @@ fn clipped_pour_reports_witness_on_actual_clipped_patch() {
     let refused = message(import(&mut s, params).unwrap_err());
     assert!(refused.contains("clip"), "{refused}");
     assert!(refused.contains(&at.to_string()), "refusal must report the same witness {at}: {refused}");
+
+    // Give each pad cluster its own zone. Reversing placement order must also reverse the
+    // witnesses, independent of the zone IDs generated separately for preview and apply.
+    let square = |lo, hi| [(0, "LWPOLYLINE"), (70, "1"), (10, lo), (20, lo), (10, hi), (20, lo), (10, hi), (20, hi), (10, lo), (20, hi)];
+    let (first, second) = (square("2", "8"), square("12", "18"));
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    for (squares, centers) in [([&first, &second], [5, 15]), ([&second, &first], [15, 5])] {
+        let text = dxf_text(&squares.map(|square| square.as_slice()), Some("4"));
+        let mut params = json!({"format":"dxf","layer":top,"text":text,"origin":pt(0,20*MM),"dry_run":true});
+        let preview = import(&mut s, params.clone()).unwrap();
+        let conflicts = preview["artwork_import"]["conflicts"].as_array().unwrap();
+        assert_eq!(conflicts.len(), 2, "{preview}");
+        for (conflict, center) in conflicts.iter().zip(centers) {
+            let at: Point = serde_json::from_value(conflict["at"].clone()).unwrap();
+            assert!((at.x_nm - center * MM).abs() < 2 * MM && (at.y_nm - (20 - center) * MM).abs() < 2 * MM, "{preview}");
+        }
+        params["dry_run"] = json!(false);
+        let refused = message(import(&mut s, params).unwrap_err());
+        assert!(refused.contains(&conflicts[0]["at"].to_string()), "{refused}");
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
 }
 
 /// A solid HATCH whose inner hole collapses on the nanometre board grid must not silently emit its

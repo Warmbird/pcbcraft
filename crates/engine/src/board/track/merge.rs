@@ -94,6 +94,8 @@ pub(crate) struct Plan {
     after: Vec<Track>,
     /// Segments absorbed into a survivor, in UUID order.
     removed: Vec<Uuid>,
+    /// Unassigned survivors and the absorbed tracks supplying their authored nets.
+    carried: BTreeMap<Uuid, Uuid>,
     /// Addressed segments left alone because they are locked, in UUID order.
     locked: Vec<Uuid>,
 }
@@ -274,7 +276,7 @@ async fn selected_ids(params: &Value, tracks: &[Track]) -> Result<BTreeSet<Uuid>
 /// Plan the merge of the addressed segments on one board snapshot without changing it.
 /// `selected` holds existing track UUIDs; locked ones are reported and left alone. Track ends
 /// are counted over the whole board, so unaddressed and locked copper still blocks a join.
-async fn plan(project: &Project, view: BoardView<'_>, selected: &BTreeSet<Uuid>) -> Plan {
+async fn plan(project: &Project, view: BoardView<'_>, selected: &BTreeSet<Uuid>) -> Result<Plan, CommandError> {
     let tracks = view.tracks();
     let mut ends: BTreeMap<End, usize> = BTreeMap::new();
     let mut lines: BTreeMap<Line, Vec<Span>> = BTreeMap::new();
@@ -297,7 +299,7 @@ async fn plan(project: &Project, view: BoardView<'_>, selected: &BTreeSet<Uuid>)
         lines.entry(key).or_default().push(Span { id: track.id, forward, low_t: start_t.min(end_t), high_t: start_t.max(end_t), low, high });
     }
     let mut obstacles = None;
-    let mut removed = BTreeSet::new();
+    let mut removed = BTreeMap::new();
     // Repeat across all line groups until a full pass changes nothing, because absorbing a
     // covered segment on one line can drop a shared end's count to 2 and free a join on an
     // earlier line group. Every merge removes at least one span, so the loop always ends.
@@ -315,7 +317,24 @@ async fn plan(project: &Project, view: BoardView<'_>, selected: &BTreeSet<Uuid>)
     }
     let survivors = lines.into_values().flatten();
     let original = move |id: &Uuid| tracks.binary_search_by_key(id, |track| track.id).ok().map(|index| &tracks[index]);
-    let mut plan = Plan { locked, removed: removed.into_iter().collect(), ..Plan::default() };
+    // Every absorption points to a smaller ID. Visit largest first so an assignment travels
+    // through intermediate survivors even when the final survivor's ends never change.
+    let nets = &project.board.local_nets;
+    let mut carried = BTreeMap::new();
+    for (&id, &survivor) in removed.iter().rev() {
+        yield_unit().await;
+        let source = carried.remove(&id).unwrap_or(id);
+        let Some(net) = nets.authored(source) else { continue };
+        let target = carried.get(&survivor).copied().unwrap_or(survivor);
+        if let Some(existing) = nets.authored(target) {
+            if existing != net {
+                return Err(CommandError::InvalidParams("Cannot merge tracks assigned to different nets.".into()));
+            }
+        } else {
+            carried.insert(survivor, source);
+        }
+    }
+    let mut plan = Plan { locked, removed: removed.into_keys().collect(), carried, ..Plan::default() };
     for span in survivors {
         yield_unit().await;
         let Some(track) = original(&span.id) else { continue };
@@ -328,7 +347,7 @@ async fn plan(project: &Project, view: BoardView<'_>, selected: &BTreeSet<Uuid>)
     plan.before.extend(plan.removed.iter().filter_map(original).cloned());
     plan.before.sort_by_key(|track| track.id);
     plan.after.sort_by_key(|track| track.id);
-    plan
+    Ok(plan)
 }
 
 /// The layer, width and board copper shared by every span of one line.
@@ -350,7 +369,7 @@ impl Join<'_> {
     /// [`Self::free_end`]). Every merge removes a span, so the passes end; a later pass absorbs
     /// any intermediate overlapping spans now covered by the extended run and adds joins that
     /// earlier absorptions unblocked.
-    async fn merge_line(&mut self, spans: &mut Vec<Span>, ends: &mut BTreeMap<End, usize>, removed: &mut BTreeSet<Uuid>) -> bool {
+    async fn merge_line(&mut self, spans: &mut Vec<Span>, ends: &mut BTreeMap<End, usize>, removed: &mut BTreeMap<Uuid, Uuid>) -> bool {
         let mut any = false;
         loop {
             spans.sort_by(|a, b| a.low_t.cmp(&b.low_t).then(b.high_t.cmp(&a.high_t)).then(a.id.cmp(&b.id)));
@@ -405,7 +424,7 @@ impl Join<'_> {
 
     /// Fold `other` into `into`: the run covers both, the lower UUID survives, and the track
     /// end counts follow the copper that remains.
-    fn absorb(&self, into: &mut Span, other: Span, ends: &mut BTreeMap<End, usize>, removed: &mut BTreeSet<Uuid>) {
+    fn absorb(&self, into: &mut Span, other: Span, ends: &mut BTreeMap<End, usize>, removed: &mut BTreeMap<Uuid, Uuid>) {
         for end in [into.low, into.high, other.low, other.high] {
             if let Some(count) = ends.get_mut(&(self.layer, end.x_nm, end.y_nm)) {
                 *count = count.saturating_sub(1);
@@ -421,10 +440,10 @@ impl Join<'_> {
             *ends.entry((self.layer, end.x_nm, end.y_nm)).or_default() += 1;
         }
         if other.id < into.id {
-            removed.insert(into.id);
+            removed.insert(into.id, other.id);
             (into.id, into.forward) = (other.id, other.forward);
         } else {
-            removed.insert(other.id);
+            removed.insert(other.id, into.id);
         }
     }
 }
@@ -438,7 +457,7 @@ async fn prepare(project: &Project, target: BoardTarget, revision: u64, params: 
     if selected.is_empty() {
         return Err(CommandError::InvalidParams("name at least one track to merge".into()));
     }
-    let plan = plan(project, view, &selected).await;
+    let plan = plan(project, view, &selected).await?;
     let dry_run = params["dry_run"].as_bool().unwrap_or(false);
     let report = plan.report(target.board, dry_run);
     yield_unit().await;
@@ -487,6 +506,9 @@ async fn build_candidate(project: &Project, plan: &Plan) -> Result<(Option<Proje
     let board = Arc::make_mut(&mut next.board);
     board.tracks = tracks;
     board.vias = vias;
+    if let Some(nets) = board.local_nets.with_track_fragments_async(&plan.carried, loops::WORK_CHUNK).await {
+        board.local_nets = Arc::new(nets);
+    }
     protect_locked(project, &next)?;
     let added: BTreeSet<Uuid> = plan.after.iter().map(|track| track.id).collect();
     Ok((Some(next), added))
