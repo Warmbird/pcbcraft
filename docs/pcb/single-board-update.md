@@ -418,11 +418,17 @@ or `gate`), `from`, `to`, optional `allow_routed` (default `false`), and
 members in the same group. The report identifies the part instance and the
 terminal and pad exchanges, with old and new net labels, any before/after
 no-connect marker state, `before_length_nm`, `after_length_nm`,
-`estimated_length_saved_nm`, and `touches_routed_copper`. Lengths sum the
-remaining airwires on the affected nets before and after the exchange. The
+`estimated_length_saved_nm`, `length_estimate_partial`, `missing_endpoints`,
+and `touches_routed_copper`. Lengths sum the
+remaining airwires on the affected nets before and after the exchange; any
+affected peer that is unplaced or lacks a mapped pad is reported in
+`missing_endpoints` by stable `part_instance`, `terminal`, and `reason` with
+`length_estimate_partial` set to `true`. The
 estimate uses fixed pad and routed copper contacts, ignoring zone fills even
 when a pour is ready: the old pour may not match the proposed connections.
-Zones on exchanged nets still require explicit opt-in.
+Zones on exchanged nets and routed copper on internally jumpered pads still
+require explicit opt-in, and swaps that would split an internal jumper across
+different nets are refused.
 
 A gate swap exchanges
 the two placed unit identities at their existing locations and keeps shared

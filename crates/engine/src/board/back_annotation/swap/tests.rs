@@ -1261,3 +1261,156 @@ fn pin_slots_validation_and_gate_swap_after_pin_swap() {
     assert!(edit_sheet(&|v| v["symbols"][0]["pin_slots"] = json!({"2": "3"})).contains("bijection"));
     assert!(edit_sheet(&|v| v["symbols"][0]["pin_slots"] = json!({"1": "2", "2": "1"})).contains("do not share a pin swap group"));
 }
+
+/// An assigned but unplaced peer on an affected net is surfaced in `missing_endpoints` with
+/// `length_estimate_partial: true`, while unrelated unplaced peers are excluded.
+#[test]
+fn swap_preview_reports_affected_unplaced_peers_and_excludes_unrelated_ones() {
+    let (mut s, params) = fixture(true, false);
+    let board = params["board"].clone();
+    let u3 = s.project().unwrap().symbols()[0].id();
+
+    // Add an affected peer on U3.2: assigned to the board, but never placed.
+    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":60*GRID_NM,"y_nm":20*GRID_NM}));
+    let affected_sym = s.project().unwrap().symbols().last().unwrap().id();
+    let affected_part = s.project().unwrap().symbols().last().unwrap().component_id();
+    run(&mut s, CONNECT_PINS, json!({"from":{"symbol":u3,"terminal":"2"},"to":{"symbol":affected_sym,"terminal":"1"}}));
+    run(
+        &mut s,
+        ASSIGN_FOOTPRINT,
+        json!({"board":board,"component":affected_part,"definition":"resistor-0402","mapping":{"1":"1","2":"2"}}),
+    );
+
+    // Add an unrelated peer on U3.14 (not exchanged in 2<->3): assigned, unplaced.
+    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":80*GRID_NM,"y_nm":20*GRID_NM}));
+    let unrelated_sym = s.project().unwrap().symbols().last().unwrap().id();
+    let unrelated_part = s.project().unwrap().symbols().last().unwrap().component_id();
+    run(&mut s, CONNECT_PINS, json!({"from":{"symbol":u3,"terminal":"14"},"to":{"symbol":unrelated_sym,"terminal":"1"}}));
+    run(
+        &mut s,
+        ASSIGN_FOOTPRINT,
+        json!({"board":board,"component":unrelated_part,"definition":"resistor-0402","mapping":{"1":"1","2":"2"}}),
+    );
+
+    run(&mut s, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
+    let report = run(&mut s, PREVIEW_SWAP, pin_swap_params(params));
+    let change = &report["back_annotation_preview"]["changes"][0];
+    assert_eq!(change["length_estimate_partial"], true);
+    let missing = change["missing_endpoints"].as_array().unwrap();
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert_eq!(missing[0]["part_instance"], affected_part);
+    assert_eq!(missing[0]["terminal"], "1");
+    assert_eq!(missing[0]["reason"], "unplaced");
+}
+
+/// Swapping a pin that shares an internal jumper with a non-swapped pin on the same net would
+/// split the jumper across two different nets and must be refused even with `allow_routed: true`.
+#[test]
+fn swap_refuses_splitting_internal_jumper_across_different_nets() {
+    use crate::board::pad_groups::Group;
+    let (mut s, params) = fixture(true, false);
+    let board = params["board"].clone();
+    let u3_a = s.project().unwrap().symbols()[0].id();
+    let u3_b = s.project().unwrap().symbols()[1].id();
+    // Tie U3.4 to U3.2's net (Net A) while U3.3 remains on Net B.
+    run(&mut s, CONNECT_PINS, json!({"from":{"symbol":u3_a,"terminal":"2"},"to":{"symbol":u3_b,"terminal":"4"}}));
+    run(&mut s, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
+
+    // Add overlapping jumper groups 2-14 and 14-4 on the pinned footprint definition.
+    let mut snapshot = s.snapshot().unwrap();
+    let b = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+    let key = b.footprints[0].key().unwrap();
+    let def = Arc::make_mut(b.definitions.get_mut(&key).unwrap());
+    def.jumper_groups = vec![
+        Group { id: "j1".into(), pads: vec!["2".into(), "14".into()] },
+        Group { id: "j2".into(), pads: vec!["14".into(), "4".into()] },
+    ];
+    s.open_snapshot(snapshot);
+
+    let mut pin_params = pin_swap_params(params);
+    assert_preview_refused(&mut s, pin_params.clone(), "swap would split an internal jumper across different nets");
+    pin_params["allow_routed"] = json!(true);
+    assert_preview_refused(&mut s, pin_params, "swap would split an internal jumper across different nets");
+}
+
+/// A track attached to an unmapped auxiliary pad internally jumpered to an exchanged pad must
+/// require `allow_routed: true` and disclose the auxiliary pad's net change; an unrelated jumper
+/// must not trigger refusal or appear in the pad disclosure.
+#[test]
+fn swap_checks_and_discloses_jumper_connected_auxiliary_pads() {
+    use crate::{
+        ADD_TRACKS, INITIALIZE_BOARD_SETUP,
+        board::{pad_groups::Group, setup::LayerPurpose},
+    };
+    let setup_with_jumper = |jumper_pads: Vec<&str>| {
+        let mut s = Session::default();
+        run(&mut s, "project.new", json!({"create_board":true}));
+        place_with_package(&mut s, &quad_symbol(), &package_with_pad_count(15));
+        let first = s.project().unwrap().symbols()[0].id();
+        let part = s.project().unwrap().symbols()[0].component_id();
+        run(&mut s, SET_SYMBOL_FIELDS, json!({"symbol":first,"reference":"U3"}));
+        let board = s.project().unwrap().board_target().unwrap().board;
+        let mapping: serde_json::Map<String, Value> = (1..=14).map(|n| (n.to_string(), json!(n.to_string()))).collect();
+        run(
+            &mut s,
+            ASSIGN_FOOTPRINT,
+            json!({"board":board,"component":part,"library":"swap-tests","definition":"quad-package","definition_revision":1,"mapping":mapping}),
+        );
+        run(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"board":board,"component":part,"x_nm":0,"y_nm":0}));
+        let footprint = s.project().unwrap().boards().next().unwrap().footprint_ids().next().unwrap();
+        for i in 1..=2 {
+            run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":i*20*GRID_NM,"y_nm":20*GRID_NM}));
+            let peer = s.project().unwrap().symbols().last().unwrap().id();
+            run(&mut s, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":(i+1).to_string()},"to":{"symbol":peer,"terminal":"2"}}));
+            run(
+                &mut s,
+                PLACE_FOOTPRINT,
+                json!({"board":board,"symbol":peer,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":i*30_000_000,"y_nm":0}),
+            );
+        }
+        run(&mut s, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
+        run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":board,"copper_layers":2,"resolve_existing_footprints":true}));
+
+        let mut snapshot = s.snapshot().unwrap();
+        let b = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+        let key = b.footprints[0].key().unwrap();
+        let def = Arc::make_mut(b.definitions.get_mut(&key).unwrap());
+        def.jumper_groups = vec![Group { id: "aux".into(), pads: jumper_pads.into_iter().map(str::to_owned).collect() }];
+        s.open_snapshot(snapshot);
+
+        let p = s.project().unwrap();
+        let view = p.board_view(p.board_target().unwrap()).unwrap();
+        let pad15 = view.footprints().find(|f| f.id == footprint).unwrap().pads.iter().find(|p| p.number == "15").unwrap().center;
+        let layer = view.setup().layers.iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id.clone();
+        run(
+            &mut s,
+            ADD_TRACKS,
+            json!({"board":board,"layer":layer,"points":[{"x_nm":pad15.x_nm,"y_nm":pad15.y_nm},{"x_nm":pad15.x_nm,"y_nm":pad15.y_nm+5_000_000}]}),
+        );
+        let params = json!({"board":board,"footprint":footprint,"kind":"pin","from":"2","to":"3"});
+        (s, params)
+    };
+
+    // Affected jumper 2-15: refused by default, allowed with allow_routed: true, and pad 15 is disclosed.
+    let (mut s, mut params) = setup_with_jumper(vec!["2", "15"]);
+    assert_preview_refused(&mut s, params.clone(), "swap touches routed copper; pass allow_routed: true to include routed connections");
+    params["allow_routed"] = json!(true);
+    let report = run(&mut s, PREVIEW_SWAP, params);
+    let change = &report["back_annotation_preview"]["changes"][0];
+    assert_eq!(change["touches_routed_copper"], true);
+    let pads = change["pads"].as_array().unwrap();
+    let pad2 = pads.iter().find(|r| r["pad"] == "2").unwrap();
+    let pad15 = pads.iter().find(|r| r["pad"] == "15").unwrap();
+    assert!(pad15["terminal"].is_null());
+    assert_eq!(pad15["before_net"], pad2["before_net"]);
+    assert_eq!(pad15["after_net"], pad2["after_net"]);
+    assert_ne!(pad15["before_net"], pad15["after_net"]);
+
+    // Unrelated jumper 10-15: not refused and pad 15 is not in the disclosure.
+    let (mut s, params) = setup_with_jumper(vec!["10", "15"]);
+    let report = run(&mut s, PREVIEW_SWAP, params);
+    let change = &report["back_annotation_preview"]["changes"][0];
+    assert_eq!(change["touches_routed_copper"], false);
+    let pads = change["pads"].as_array().unwrap();
+    assert!(pads.iter().all(|r| r["pad"] != "15"), "{pads:?}");
+}

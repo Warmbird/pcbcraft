@@ -71,13 +71,24 @@ pub(super) fn show(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, body_heigh
             if let Some(change) = draft.review.as_ref().and_then(|review| review.get("changes")?.get(0)) {
                 let text = |key: &str| change.get(key).and_then(Value::as_str).unwrap_or_default();
                 ui.strong(format!("{} {}: {} ↔ {}", text("reference"), text("kind"), text("from"), text("to")));
+                let partial = change.get("length_estimate_partial").and_then(Value::as_bool).unwrap_or(false);
                 if let Some(saved_nm) = change.get("estimated_length_saved_nm").and_then(Value::as_i64) {
+                    let suffix = if partial { " (partial)" } else { "" };
                     let summary = if saved_nm >= 0 {
-                        format!("Estimated length saved: {}", units::label(saved_nm, edit.unit))
+                        format!("Estimated length saved: {}{suffix}", units::label(saved_nm, edit.unit))
                     } else {
-                        format!("Estimated length change: +{} longer", units::label(saved_nm.saturating_neg(), edit.unit))
+                        format!("Estimated length change: +{} longer{suffix}", units::label(saved_nm.saturating_neg(), edit.unit))
                     };
                     ui.label(summary);
+                }
+                if let Some(missing) = change.get("missing_endpoints").and_then(Value::as_array) {
+                    for endpoint in missing {
+                        let part = endpoint.get("part_instance").and_then(Value::as_str).unwrap_or("?");
+                        let terminal = endpoint.get("terminal").and_then(Value::as_str).unwrap_or("?");
+                        let reason = endpoint.get("reason").and_then(Value::as_str).unwrap_or("missing");
+                        let label = format!("Missing counterpart: {part} terminal {terminal} ({reason})");
+                        ui.label(&label).on_hover_text(label);
+                    }
                 }
                 if change.get("touches_routed_copper").and_then(Value::as_bool).unwrap_or(false) {
                     ui.label("Touches routed copper; existing routing is left unchanged.");

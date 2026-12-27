@@ -261,6 +261,20 @@ impl TerminalSwapJob {
         let SwapPreconditions { id, component, part, accepted, package, kind, from, to, allow_routed, swap } =
             check_swap_preconditions(snapshot, board, &params)?;
         let board_view = snapshot.board_view(board).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let placed = snapshot.board.footprint_for_part_instance(component);
+        let direct_pads: BTreeSet<&str> =
+            swap.exchange.keys().filter_map(|&terminal| package.mapping.get(terminal).and_then(|pads| pads.pads().first()).map(String::as_str)).collect();
+        let touched_jumpers: Vec<BTreeSet<&str>> = placed
+            .and_then(|fp| snapshot.board.definition_for(fp))
+            .map(|def| {
+                super::super::pad_groups::jumper_components(&def.jumper_groups)
+                    .into_iter()
+                    .filter(|comp| comp.pads.iter().any(|pad| direct_pads.contains(*pad)))
+                    .map(|comp| comp.pads)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let checked_pads: BTreeSet<&str> = direct_pads.iter().copied().chain(touched_jumpers.iter().flatten().copied()).collect();
         let has_copper = !snapshot.board.tracks.is_empty()
             || !snapshot.board.vias.is_empty()
             || !snapshot.board.arcs.is_empty()
@@ -278,11 +292,8 @@ impl TerminalSwapJob {
                     island_footprints.entry(island).or_default().insert(fp.as_str());
                 }
             }
-            let touches_routed = swap.exchange.keys().any(|&terminal| {
-                let Some(pad) = package.mapping.get(terminal).and_then(|pads| pads.pads().first()) else {
-                    return false;
-                };
-                let key = (id.to_owned(), pad.clone());
+            let touches_routed = checked_pads.iter().any(|&pad| {
+                let key = (id.to_owned(), pad.to_owned());
                 let on_routed_island = copper
                     .pads
                     .get(&key)
@@ -343,9 +354,45 @@ impl TerminalSwapJob {
                 "the schematic would not match the requested board swap; check its wire and label attachments".into(),
             ));
         }
+        let mut aux_pad_rows = Vec::new();
+        if !touched_jumpers.is_empty()
+            && let Some(placed) = placed
+        {
+            let pad_terminals = placed.terminals_by_pad();
+            let before_index = accepted.terminal_net_index();
+            let after_index = after.terminal_net_index();
+            for jumper_pads in &touched_jumpers {
+                let mut before_nets = BTreeSet::new();
+                let mut after_nets = BTreeSet::new();
+                for &pad in jumper_pads {
+                    if let Some(&term) = pad_terminals.get(pad) {
+                        if let Some(&net) = before_index.get(&(component, term)) {
+                            before_nets.insert(net);
+                        }
+                        if let Some(&net) = after_index.get(&(component, term)) {
+                            after_nets.insert(net);
+                        }
+                    }
+                }
+                if after_nets.len() > 1 {
+                    return Err(CommandError::Unavailable("swap would split an internal jumper across different nets".into()));
+                }
+                let before_net = (before_nets.len() == 1).then(|| before_nets.iter().next().and_then(|&n| accepted.net_name(n))).flatten();
+                let after_net = (after_nets.len() == 1).then(|| after_nets.iter().next().and_then(|&n| after.net_name(n))).flatten();
+                if before_net != after_net {
+                    for &pad in jumper_pads {
+                        if !direct_pads.contains(pad) {
+                            aux_pad_rows.push(json!({"terminal":Value::Null,"pad":pad,"from_terminal":Value::Null,
+                                "before_net":before_net,"after_net":after_net,
+                                "before_no_connect":false,"after_no_connect":false}));
+                        }
+                    }
+                }
+            }
+        }
         let old_names = net_labels(accepted, &swap);
         let new_names = net_labels(&after, &swap);
-        let rows = swap
+        let mut rows = swap
             .exchange
             .iter()
             .map(|(&a, &b)| {
@@ -357,6 +404,7 @@ impl TerminalSwapJob {
                 "before_no_connect":before_no_connect,"after_no_connect":after_no_connect})
             })
             .collect::<Vec<_>>();
+        rows.extend(aux_pad_rows);
         let before_nets = affected_net_indices(accepted, &swap);
         let before_ratsnest = board_view.build_ratsnest::<true>(&copper, Some(&before_nets)).await.map_err(CommandError::Unavailable)?;
         yield_unit().await;
@@ -365,6 +413,24 @@ impl TerminalSwapJob {
         let after_nets = next.board.baseline.as_deref().map(|baseline| affected_net_indices(baseline, &swap)).unwrap_or_default();
         let after_view = next.board_view(board).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         let after_ratsnest = after_view.build_ratsnest::<true>(&copper, Some(&after_nets)).await.map_err(CommandError::Unavailable)?;
+        let mut missing_map = BTreeMap::new();
+        for missing in before_ratsnest.missing.iter().chain(&after_ratsnest.missing) {
+            missing_map.entry((missing.terminal.component, missing.terminal.terminal.clone())).or_insert(missing.reason);
+        }
+        let missing_endpoints: Vec<Value> = missing_map
+            .into_iter()
+            .map(|((comp, term), reason)| {
+                let part_instance = snapshot.components.get(&comp).map(|p| p.id()).unwrap_or_else(|| format!("component-{comp}"));
+                let reference = snapshot.components.get(&comp).map(|p| p.reference());
+                let reason = match reason {
+                    super::super::ratsnest::MissingReason::Unplaced => "unplaced",
+                    super::super::ratsnest::MissingReason::MissingMapping => "missing_mapping",
+                    super::super::ratsnest::MissingReason::MissingPad => "missing_pad",
+                };
+                json!({"part_instance":part_instance,"reference":reference,"terminal":term,"reason":reason})
+            })
+            .collect();
+        let length_estimate_partial = !missing_endpoints.is_empty();
         let total_length_nm = |ratsnest: &super::super::ratsnest::Ratsnest| -> i64 {
             ratsnest
                 .lines
@@ -381,7 +447,8 @@ impl TerminalSwapJob {
         let report = json!({"revision":revision,"back_annotation_preview":{"board":board.board,"plan_token":token,"changes":[{
             "kind":kind,"part_instance":part.id(),"reference":part.reference(),"footprint":id,"from":from,"to":to,
             "before_length_nm":before_length_nm,"after_length_nm":after_length_nm,
-            "estimated_length_saved_nm":estimated_length_saved_nm,"touches_routed_copper":touches_routed,"pads":rows
+            "estimated_length_saved_nm":estimated_length_saved_nm,"length_estimate_partial":length_estimate_partial,
+            "missing_endpoints":missing_endpoints,"touches_routed_copper":touches_routed,"pads":rows
         }]}});
         let plan = CachedSwap { source, token, next, highest };
         Ok(PreparedTerminalSwap { plan, request, report })
