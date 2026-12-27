@@ -1980,7 +1980,7 @@ fn erc_dialog_waived_differential_pair_findings_enable_show_and_navigate() {
 
     // Only the two waived pin-2 findings have "Show U1 pin 2"; both must stay enabled and cross-probe to U1.
     for index in 0..2 {
-        h.state_mut().views.active.schematic.selection.clear();
+        h.state_mut().views.active.schematic.selection = Selection::default();
         let button = h.get_all_by_label("Show U1 pin 2").nth(index).expect("waived Show U1 pin 2 button");
         assert!(!button.accesskit_node().is_disabled(), "waived Show U1 pin 2 button #{index} must be enabled");
         button.click();
