@@ -1613,6 +1613,7 @@ fn verified_net_tie_bridge_is_measured_on_its_face_only() {
     assert!(Arc::ptr_eq(&before_snapshot, &session.snapshot().unwrap()));
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
 
+    let mains_key = if report["pairs"][0]["class_a"] == json!(mains) { "copper_a" } else { "copper_b" };
     let faces = report["pairs"][0]["faces"].as_array().unwrap();
     assert_eq!(faces.len(), 2);
     assert_eq!(faces[0]["layer"], json!(front));
@@ -1621,7 +1622,7 @@ fn verified_net_tie_bridge_is_measured_on_its_face_only() {
     assert_eq!(faces[0]["distance_nm"], 3_000_000, "{report}");
     assert_eq!(faces[0]["below_required_creepage"], true, "{report}");
     // 2 R1 pads + 2 R2 pads + 1 deduplicated bridge (not 2 despite both member nets in Mains).
-    assert_eq!(faces[0]["copper_a"], 5, "{report}");
+    assert_eq!(faces[0][mains_key], 5, "{report}");
 
     assert_eq!(faces[1]["layer"], json!(back));
     assert_eq!(faces[1]["state"], "measured");
@@ -1629,7 +1630,7 @@ fn verified_net_tie_bridge_is_measured_on_its_face_only() {
     assert_eq!(faces[1]["distance_nm"], 4_200_000, "front bridge must not leak to back: {report}");
     assert_eq!(faces[1]["below_required_creepage"], false, "{report}");
     // Only R1's 2 through-hole pads sit on back copper.
-    assert_eq!(faces[1]["copper_a"], 2, "{report}");
+    assert_eq!(faces[1][mains_key], 2, "{report}");
 
     let findings = report["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 1, "{report}");
@@ -1653,10 +1654,10 @@ fn verified_net_tie_bridge_is_measured_on_its_face_only() {
     let flipped_faces = flipped["pairs"][0]["faces"].as_array().unwrap();
     assert_eq!(flipped_faces[0]["distance_nm"], 4_200_000, "{flipped}");
     assert_eq!(flipped_faces[0]["below_required_creepage"], false, "{flipped}");
-    assert_eq!(flipped_faces[0]["copper_a"], 4, "{flipped}");
+    assert_eq!(flipped_faces[0][mains_key], 4, "{flipped}");
     assert_eq!(flipped_faces[1]["distance_nm"], 3_000_000, "{flipped}");
     assert_eq!(flipped_faces[1]["below_required_creepage"], true, "{flipped}");
-    assert_eq!(flipped_faces[1]["copper_a"], 3, "{flipped}");
+    assert_eq!(flipped_faces[1][mains_key], 3, "{flipped}");
     let flipped_findings = flipped["findings"].as_array().unwrap();
     assert_eq!(flipped_findings.len(), 1, "{flipped}");
     assert_eq!(flipped_findings[0]["layer"], json!(back));
