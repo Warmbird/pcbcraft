@@ -197,9 +197,9 @@ fn ipc2221_five_amps_ten_kelvin_35um_outer_vs_inner_and_base_foil_fallback() {
 
     let outer_expected = power::ipc2221_min_width_nm(5.0, 35_000, 10.0, CopperClass::Outer).unwrap();
     let inner_expected = power::ipc2221_min_width_nm(5.0, 35_000, 10.0, CopperClass::Inner).unwrap();
-    // Exact IPC-2221A inversion sanity: outer ~2.778 mm, inner ~7.227 mm; never rounds below 5 A.
-    assert!((2_770_000..=2_790_000).contains(&outer_expected), "outer={outer_expected}");
-    assert!((7_220_000..=7_240_000).contains(&inner_expected), "inner={inner_expected}");
+    // Exact IPC-2221A inversion: outer 2,765,522 nm, inner 7,194,338 nm; never rounds below 5 A.
+    assert_eq!(outer_expected, 2_765_522);
+    assert_eq!(inner_expected, 7_194_338);
     assert!(power::ipc2221_capacity_a(outer_expected, 35_000, 10.0, CopperClass::Outer) >= 5.0);
     assert!(power::ipc2221_capacity_a(outer_expected - 1, 35_000, 10.0, CopperClass::Outer) < 5.0);
     assert!(power::ipc2221_capacity_a(inner_expected, 35_000, 10.0, CopperClass::Inner) >= 5.0);
@@ -669,7 +669,7 @@ fn contact_aware_copper_half_routed_completed_tap_and_connectivity_recompute() {
     assert_eq!(tap_res.candidates[0].status, CandidateStatus::BelowMinimum);
 
     // Via touching the 2.0 mm half-routed track selects MainTrunk as unfinished compatible.
-    run(&mut s, ADD_VIA, json!({"board": board, "at": mid01, "diameter_nm": 800_000, "drill_nm": 400_000}));
+    run(&mut s, ADD_VIA, json!({"board": board, "at": mid01, "via_diameter_nm": 800_000, "via_drill_nm": 400_000}));
     let via_id = view(&s).vias()[0].id;
     let via_res = branches_for_copper(view(&s), via_id, None).unwrap();
     assert_eq!(
