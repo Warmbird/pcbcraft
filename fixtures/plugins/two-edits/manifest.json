@@ -1,0 +1,33 @@
+{
+  "id": "two-edits",
+  "name": "Rename and Place",
+  "version": "0.1.0",
+  "description": "Renames the open project and places one resistor symbol inside one transaction.",
+  "capabilities": [
+    "commands@0.2"
+  ],
+  "runtime": {
+    "module": "plugin.wasm",
+    "entries": [
+      {
+        "name": "rename-and-place",
+        "effect": "edit",
+        "input_schema": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        }
+      }
+    ],
+    "commands": [
+      "project.rename",
+      "schematic.place_symbol"
+    ],
+    "limits": {
+      "fuel": 2000000,
+      "memory_mib": 1,
+      "deadline_ms": 5000,
+      "host_calls": 16
+    }
+  }
+}

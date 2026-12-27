@@ -1,0 +1,35 @@
+// Command-only subset of SolidCraft's plugin.wit (revision in ATTRIBUTION.md).
+package craft:plugin@0.2.0;
+
+interface types {
+    type json = string;
+    record command-failure { command: string, reason: string }
+    record field-failure { field: string, reason: string }
+    variant plugin-error {
+        permission-denied(string),
+        command-failed(command-failure),
+        limit-exceeded(string),
+        invalid-manifest(field-failure),
+        invalid-input(field-failure),
+        trap(string),
+        cancelled,
+        unsupported(string),
+    }
+}
+interface commands {
+    use types.{json, plugin-error};
+    run: func(command: string, args: json) -> result<json, plugin-error>;
+}
+interface log {
+    enum level { debug, info, warn, error }
+    log: func(level: level, message: string);
+}
+interface entry {
+    use types.{json, plugin-error};
+    execute: func(entry: string, params: json) -> result<json, plugin-error>;
+}
+world command-plugin {
+    import commands;
+    import log;
+    export entry;
+}

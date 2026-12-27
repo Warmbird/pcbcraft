@@ -10,8 +10,21 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Shared Craft plugin contracts and native WASM execution (docs/RFC/plugin-host.md); off by default.
+plugins = ["pcbcraft-engine/plugins"]
+
 [dependencies]
 craft-control = { path = "../craft-control" }
 pcbcraft-engine = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = "=0.10.9"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Native headless MCP serves `engine.execute_batch` through the shared plugin-host transaction
+# adapter (no Wasmtime); the browser build omits it.
+pcbcraft-engine = { workspace = true, features = ["plugin-host"] }
+
+[dev-dependencies]
+base64 = "=0.22.1"

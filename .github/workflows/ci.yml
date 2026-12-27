@@ -1,4 +1,4 @@
-# Drafts skip builds; ordinary PR pushes run repository checks and a quick compile.
+# Drafts skip builds; ordinary PR pushes run repository checks and workspace Clippy.
 # approved-for-ci runs affected native checks; broad checks qualify main and release builds.
 # Release qualification uses Blacksmith, except the Windows desktop presentation smoke test.
 name: CI
@@ -83,13 +83,15 @@ jobs:
       - run: python -B scripts/check-footprint-schemas.py
       - run: python -B -m unittest discover -s scripts -p 'test_*.py'
       - run: node --no-warnings --experimental-vm-modules --test scripts/test-performance-page.cjs scripts/test-rendered-performance-page.cjs
+      - run: node --test scripts/test-part-field-name-contract.cjs
       - run: node scripts/test-native-library-picker.cjs
 
   quick-compile:
     needs: changes
     if: needs.changes.outputs.quick == 'true'
     runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 15
+    # The first run may have to fetch the Cargo sources and compile cold.
+    timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: ${{ github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS || '4' }}
     steps:
@@ -98,21 +100,19 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+          components: rustfmt, clippy
+      - uses: ./.github/actions/rust-build-cache
         with:
-          prefix-key: ci-profile-v2
-          shared-key: linux-native
-          cache-workspace-crates: false
-          save-if: false
+          target: native
+          publish: 'false'
       - run: cargo fmt --all --check
-      - run: cargo check --locked --profile ci --workspace
+      - run: cargo clippy --locked --profile ci --workspace --all-targets -- -D warnings
 
   linux-tests:
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: ${{ needs.changes.outputs.mode == 'full' && 150 || 45 }}
+    timeout-minutes: ${{ needs.changes.outputs.mode == 'full' && 150 || 90 }}
     env:
       CARGO_BUILD_JOBS: ${{ github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS || '4' }}
     steps:
@@ -123,12 +123,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: ./.github/actions/rust-build-cache
         with:
-          prefix-key: ci-profile-v2
-          shared-key: linux-native
-          cache-workspace-crates: false
-          save-if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && github.event_name != 'pull_request' }}
+          target: native
+          publish-sources: 'true'
       - run: cargo fmt --all --check
       - name: Read command contract baseline
         if: github.event_name == 'pull_request'
@@ -150,6 +148,24 @@ jobs:
         run: python -B scripts/ci/native.py
         env:
           CI_MODE: ${{ needs.changes.outputs.mode }}
+      - name: Exercise the Rust component through the desktop editor, MCP and CLI
+        if: needs.changes.outputs.mode == 'full'
+        env:
+          PCBCRAFT_RUST_PROOF: ${{ runner.temp }}/rust-proof
+        run: |
+          rustup target add wasm32-unknown-unknown
+          python -B scripts/build-plugin-fixtures.py --rust "$PCBCRAFT_RUST_PROOF"
+          cargo test --locked --profile ci -p pcbcraft-app -p pcbcraft-mcp -p pcbcraft-cli --features plugins --lib plugin_tests
+          cargo test --locked --profile ci -p pcbcraft-cli --features plugins --test plugin_output
+      - name: Verify the Python guest and its native transaction
+        env:
+          PCBCRAFT_PYTHON_PLAIN: ${{ github.workspace }}/plugins/python/target/verified/plain.wasm
+        run: |
+          rustup target add wasm32-unknown-unknown
+          env -u PCBCRAFT_PYTHON_PLAIN cargo test --locked --profile ci -p pcbcraft-engine --features plugins --lib python_component_contract_and_snapshot_answers
+          python -B plugins/python/build.py --verify
+          cargo test --locked --profile ci -p pcbcraft-engine --features plugins --lib plugin_host::runtime_tests::python:: -- --nocapture --test-threads=1
+          cargo test --locked --profile ci -p pcbcraft-mcp --features plugins --lib bundled_python_uses_plugin_inspect_and_run
       - name: Test command-contract workflow baseline
         run: python -B -m unittest discover -s scripts -p 'test_command_contract_workflow.py'
 
@@ -169,15 +185,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: ./.github/actions/rust-build-cache
         with:
-          python-version: '3.12'
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          prefix-key: ci-profile-v2
-          shared-key: windows-native
-          cache-workspace-crates: false
-          save-if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && github.event_name != 'pull_request' }}
+          target: native
       - run: python -m pip install 'jsonschema==4.23.0'
       - name: Windows script regressions
         run: python -B -m unittest discover -s scripts -p 'test_*.py'
@@ -227,12 +237,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: ./.github/actions/rust-build-cache
         with:
-          prefix-key: ci-profile-v2
-          shared-key: macos-native
-          cache-workspace-crates: false
-          save-if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && github.event_name != 'pull_request' }}
+          target: native
       - name: Run macOS workspace tests
         run: cargo test --locked --profile ci --workspace
 
@@ -257,6 +264,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-wasip1
+      # Blacksmith's image Node 22.23.4 can crash in V8 during the WASI board tests.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.24.0'
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           prefix-key: ci-profile-v2
@@ -268,6 +279,7 @@ jobs:
       - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib board:: -- --test-threads=1'
       - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib net_classes:: -- --test-threads=1'
       - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib nets:: -- --test-threads=1'
+      - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib command_search:: -- --test-threads=1'
       - run: cargo test --locked --profile ci -p pcbcraft-units --target wasm32-wasip1 --lib -- --test-threads=1
       - run: cargo test --locked --profile ci -p pcbcraft-geometry --target wasm32-wasip1 --lib -- --test-threads=1
 
@@ -284,6 +296,8 @@ jobs:
       - name: Install cargo-deny
         run: cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
       - run: cargo deny --locked check licenses sources bans
+      - run: cargo deny --locked check licenses sources bans
+        working-directory: plugins/python
 
   checks:
     # Report the selected stage honestly: passing quick feedback is green, not full qualification.

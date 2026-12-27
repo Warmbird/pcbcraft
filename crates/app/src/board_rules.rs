@@ -1,11 +1,11 @@
 //! A disposable rule draft uses the shared settings modal and engine transaction.
+mod parallel_runs;
 use crate::{Dialog, PcbApp, ViewInput};
 use pcbcraft_chrome::{automation, controls, rule_form as form, shell, units};
 use pcbcraft_engine::board::{
-    rules::{HoleSpacing, Values},
+    rules::{Field as RuleField, HoleSpacing, SolderMask, Values, set_rules_params},
     view::BoardTarget,
 };
-use pcbcraft_engine::net_classes::Property;
 use serde_json::json;
 
 /// Captured revision and exact source integers keep stale drafts and rounded units from editing.
@@ -18,13 +18,16 @@ pub(super) struct Edit {
     original_builtin: bool,
     fields: Vec<Field>,
     holes: Vec<HoleField>,
+    /// Optional solder-mask minimums, edited like the drill-spacing ones.
+    mask: Vec<HoleField>,
+    parallel_runs: parallel_runs::ParallelRuns,
     error: Option<String>,
 }
 
 /// One labelled dimension retains its source precision until the user edits its text.
 #[derive(Debug)]
 struct Field {
-    property: Property,
+    field: RuleField,
     label: &'static str,
     original: i64,
     captured: i64,
@@ -32,7 +35,7 @@ struct Field {
     text: String,
 }
 
-/// One optional drill-spacing minimum. Empty text leaves the rule unchecked.
+/// One optional drill-spacing or solder-mask minimum. Empty text leaves the rule unchecked.
 #[derive(Debug)]
 struct HoleField {
     /// Stable schema field name, also the live MCP handle suffix.
@@ -48,7 +51,7 @@ impl HoleField {
     /// Capture one optional value with its exact display text, or empty text when unset.
     fn new(key: &'static str, value: Option<i64>, unit: units::Unit) -> Self {
         let text = value.map_or_else(String::new, |value| units::edit_label(value, unit));
-        Self { key, label: crate::rule_diagram::hole_label(key).0, original: value, captured: value, initial: text.clone(), text }
+        Self { key, label: crate::rule_diagram::optional_label(key).0, original: value, captured: value, initial: text.clone(), text }
     }
 
     /// Parse the edited text: empty means unchecked, untouched text keeps exact nanometres.
@@ -66,17 +69,19 @@ impl HoleField {
 impl Edit {
     /// Capture immutable board values for either a standalone modal or an embedded setup page.
     pub(super) fn capture(source: ViewInput, board: pcbcraft_engine::board::view::BoardView<'_>, unit: units::Unit) -> Self {
-        let values = json!(board.effective_rules().values);
-        let fields = Property::ALL
+        let values = board.effective_rules().values;
+        let fields = RuleField::ALL
             .into_iter()
-            .map(|property| {
-                let original = values[property.as_str()].as_i64().unwrap_or_default();
+            .map(|field| {
+                let original = field.value(&values);
                 let text = units::edit_label(original, unit);
-                Field { property, label: crate::rule_diagram::label(property), original, captured: original, initial: text.clone(), text }
+                Field { field, label: crate::rule_diagram::field_label(field), original, captured: original, initial: text.clone(), text }
             })
             .collect();
         let spacing = board.effective_rules().hole_spacing;
         let holes = pcbcraft_engine::board::rules::HOLE_FIELDS.iter().map(|key| HoleField::new(key, spacing.get(key), unit)).collect();
+        let solder_mask = board.effective_rules().solder_mask;
+        let mask = pcbcraft_engine::board::rules::MASK_FIELDS.iter().map(|key| HoleField::new(key, solder_mask.get(key), unit)).collect();
         Self {
             source,
             board: board.target,
@@ -85,6 +90,8 @@ impl Edit {
             original_builtin: board.authored_rules().is_none(),
             fields,
             holes,
+            mask,
+            parallel_runs: parallel_runs::ParallelRuns::capture(board, unit),
             error: None,
         }
     }
@@ -93,28 +100,46 @@ impl Edit {
         self.source
     }
     /// Advance authority only after the containing host's own validated command; text is retained.
-    pub(super) fn context_after_owned_command(&mut self, source: ViewInput) {
+    /// The net classes that a limit can name are read again, because the command may have changed
+    /// them.
+    pub(super) fn context_after_owned_command(&mut self, source: ViewInput, board: Option<pcbcraft_engine::board::view::BoardView<'_>>) {
         self.source = source;
+        if let Some(board) = board {
+            self.parallel_runs.refresh(board, self.unit);
+        }
     }
     /// Whether this page can publish; the containing host separately validates authority.
     pub(super) fn can_apply(&self) -> bool {
-        self.builtin || (self.values().is_ok() && self.hole_spacing().is_ok())
+        self.builtin
+            || (self.values().is_ok() && self.hole_spacing().is_ok() && self.solder_mask().is_ok() && self.parallel_runs.value(self.unit).is_ok())
     }
-    /// Produce the shared command's `rules` and, unless resetting to built-ins, its
-    /// `hole_spacing`, without publishing or changing history.
+    /// Produce the shared command's `rules`, per-hole-kind drill limits, and, unless resetting to
+    /// built-ins, its `hole_spacing`, `solder_mask` and `parallel_runs`, without publishing or
+    /// changing history.
     pub(super) fn rules(&self) -> Result<serde_json::Value, String> {
-        if self.builtin { Ok(json!({"rules":null})) } else { Ok(json!({"rules":self.values()?,"hole_spacing":self.hole_spacing()?})) }
+        if self.builtin {
+            Ok(json!({"rules":null}))
+        } else {
+            let mut params = set_rules_params(self.board.board, self.source.revision, Some(self.values()?));
+            params["hole_spacing"] = json!(self.hole_spacing()?);
+            params["solder_mask"] = json!(self.solder_mask()?);
+            params["parallel_runs"] = json!(self.parallel_runs.value(self.unit)?);
+            Ok(params)
+        }
     }
     /// Detect edits in this page without losing exact original text at display-unit boundaries.
     pub(super) fn changed(&self) -> bool {
         self.builtin != self.original_builtin
-            || self.values().map_or(true, |values| self.fields.iter().any(|field| field.property.value(&values) != field.captured))
+            || self.values().map_or(true, |values| self.fields.iter().any(|field| field.field.value(&values) != field.captured))
             || self.hole_spacing().map_or(true, |spacing| self.holes.iter().any(|field| spacing.get(field.key) != field.captured))
+            || self.solder_mask().map_or(true, |mask| self.mask.iter().any(|field| mask.get(field.key) != field.captured))
+            || self.parallel_runs.changed(self.unit)
     }
     /// Paint editor content only; the host supplies navigation, scrolling and actions.
     pub(super) fn show(&mut self, ui: &mut egui::Ui, current: bool) {
         let edit = self;
-        let value = edit.values().and_then(|_| edit.hole_spacing());
+        let value =
+            edit.values().and_then(|_| edit.hole_spacing()).and_then(|_| edit.solder_mask()).and_then(|_| edit.parallel_runs.value(edit.unit));
         let handle = format!("board_rules:{}:{}", edit.source.view().0, edit.board.board);
         ui.horizontal(|ui| {
             let builtin = controls::checkbox(ui, &mut edit.builtin, "Use built-in defaults");
@@ -132,15 +157,16 @@ impl Edit {
                         field.initial = units::edit_label(field.captured, edit.unit);
                         field.text = field.initial.clone();
                     }
-                    for field in &mut edit.holes {
+                    for field in edit.holes.iter_mut().chain(&mut edit.mask) {
                         *field = HoleField::new(field.key, field.captured, edit.unit);
                     }
+                    edit.parallel_runs.revert(edit.unit);
                     edit.error = None;
                 }
             }
         });
         for preferred in [false, true] {
-            let mut fields: Vec<_> = edit.fields.iter_mut().filter(|field| field.property.is_preference() == preferred).collect();
+            let mut fields: Vec<_> = edit.fields.iter_mut().filter(|field| field.field.is_preference() == preferred).collect();
             form::rows(
                 ui,
                 if preferred { "board_preferences" } else { "board_limits" },
@@ -151,15 +177,15 @@ impl Edit {
                     form::Cell::Rule => {
                         ui.label(field.label);
                     }
-                    form::Cell::Diagram => crate::rule_diagram::show(ui, field.property),
+                    form::Cell::Diagram => crate::rule_diagram::show_field(ui, field.field),
                     form::Cell::Value => {
                         let value = form::length_field(ui, &mut field.text, !edit.builtin, field.label);
-                        automation::publish(ui, &value, format!("{handle}:{}", field.property.as_str()));
+                        automation::publish(ui, &value, format!("{handle}:{}", field.field.as_str()));
                     }
                     form::Cell::Source => {
                         ui.label(shell::dim(if preferred {
                             "Preference"
-                        } else if field.property.is_maximum() {
+                        } else if field.field.is_maximum() {
                             "Upper limit"
                         } else {
                             "Lower limit"
@@ -168,26 +194,23 @@ impl Edit {
                 },
             );
         }
-        form::rows(
-            ui,
-            "board_holes",
-            "Drill spacing",
-            [if edit.builtin { "Built-in value" } else { "Board value" }, "Constraint"],
-            &mut edit.holes,
-            |ui, field, cell| match cell {
+        let builtin = edit.builtin;
+        for (id, title, fields) in [("board_holes", "Drill spacing", &mut edit.holes), ("board_mask", "Solder mask", &mut edit.mask)] {
+            form::rows(ui, id, title, [if builtin { "Built-in value" } else { "Board value" }, "Constraint"], fields, |ui, field, cell| match cell {
                 form::Cell::Rule => {
                     ui.label(field.label);
                 }
-                form::Cell::Diagram => crate::rule_diagram::show_hole(ui, field.key),
+                form::Cell::Diagram => crate::rule_diagram::show_optional(ui, field.key),
                 form::Cell::Value => {
-                    let value = form::length_field(ui, &mut field.text, !edit.builtin, field.label);
+                    let value = form::length_field(ui, &mut field.text, !builtin, field.label);
                     automation::publish(ui, &value, format!("{handle}:{}", field.key));
                 }
                 form::Cell::Source => {
                     ui.label(shell::dim(if field.text.trim().is_empty() { "Not checked" } else { "Lower limit" }));
                 }
-            },
-        );
+            });
+        }
+        edit.parallel_runs.show(ui, edit.unit, !builtin, &handle);
         if !current {
             ui.label(shell::error("The project changed. Close and reopen Rules to continue."));
         }
@@ -198,15 +221,16 @@ impl Edit {
     /// Stage exact built-in dimensions when resetting intent, so disabled fields display the
     /// values Apply will restore. Cancelling still retains the original authored record.
     fn reset_values(&mut self) {
-        let values = json!(Values::default());
+        let values = Values::default();
         for field in &mut self.fields {
-            field.original = values[field.property.as_str()].as_i64().unwrap_or_default();
+            field.original = field.field.value(&values);
             field.initial = units::edit_label(field.original, self.unit);
             field.text = field.initial.clone();
         }
-        for field in &mut self.holes {
+        for field in self.holes.iter_mut().chain(&mut self.mask) {
             *field = HoleField { captured: field.captured, ..HoleField::new(field.key, None, self.unit) };
         }
+        self.parallel_runs.clear();
         self.error = None;
     }
 
@@ -220,11 +244,21 @@ impl Edit {
         Ok(spacing)
     }
 
+    /// Parse the solder-mask fields; empty ones stay unset.
+    fn solder_mask(&self) -> Result<SolderMask, String> {
+        let mut mask = SolderMask::default();
+        for field in &self.mask {
+            mask.set(field.key, field.parse(self.unit)?);
+        }
+        mask.validate()?;
+        Ok(mask)
+    }
+
     /// Preserve untouched integers while parsing edited fields in the captured display unit.
     fn values(&self) -> Result<Values, String> {
         let mut value = json!({});
-        for Field { property, original, initial, text, .. } in &self.fields {
-            value[property.as_str()] =
+        for Field { field, original, initial, text, .. } in &self.fields {
+            value[field.as_str()] =
                 json!(if initial == text { *original } else { units::parse_length(text, self.unit).map_err(|e| e.to_string())? });
         }
         let values: Values = serde_json::from_value(value).map_err(|e| e.to_string())?;
@@ -256,7 +290,8 @@ impl PcbApp {
     }
 
     /// Submit board-default values for an explicitly addressed source through the shared command.
-    /// `request` holds `rules` and optionally `hole_spacing`, as [`Edit::rules`] produces them.
+    /// `request` holds `rules`, per-hole-kind drill limits, and optionally `hole_spacing`,
+    /// `solder_mask` and `parallel_runs`, as [`Edit::rules`] produces them.
     /// Both containing hosts receive errors without losing their drafts or refreshing stale input.
     pub(super) fn apply_board_rule_values(&mut self, source: ViewInput, board: BoardTarget, request: serde_json::Value) -> Result<(), String> {
         if !self.views.view(source.view()).is_some_and(|view| view.accepts(source, &self.session)) {
@@ -319,7 +354,7 @@ impl PcbApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::click;
+    use crate::tests::{click, click_ribbon};
     use egui_kittest::{
         Harness,
         kittest::{NodeT, Queryable},
@@ -358,7 +393,7 @@ mod tests {
             h.state_mut().preferences.units = units::Unit::Mil;
             let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
             click(&mut h, "Analyze");
-            click(&mut h, "Edit net classes, assignments and board defaults.");
+            click_ribbon(&mut h, "Edit net classes, assignments and board defaults.", "Checks", "Rules");
             click(&mut h, "Board defaults…");
             click(&mut h, "Cancel");
             assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
@@ -371,6 +406,9 @@ mod tests {
             assert!(field.rect().width() <= 140.1 && field.rect().left() >= diagram.rect().right());
             click(&mut h, "Use built-in defaults");
             replace(&mut h, "Copper clearance", "0.35 mm");
+            replace(&mut h, "Maximum plated pad drill", "5 mm");
+            replace(&mut h, "Minimum non-plated drill", "0.5 mm");
+            replace(&mut h, "Minimum non-plated slot width", "0.6 mm");
             replace(&mut h, "Preferred track width", "0.400001 mm");
             let revision = h.state().session.revision();
             click(&mut h, "Apply");
@@ -378,6 +416,9 @@ mod tests {
             assert_eq!(h.state().session.revision(), revision + 1);
             let board = h.state().session.project().unwrap().boards().next().unwrap();
             assert_eq!(board.effective_rules().values.clearance_nm, 350_000);
+            assert_eq!(board.effective_rules().values.max_plated_drill_nm, 5_000_000);
+            assert_eq!(board.effective_rules().values.min_non_plated_drill_nm, 500_000);
+            assert_eq!(board.effective_rules().values.min_non_plated_slot_width_nm, 600_000);
             assert_eq!(h.state().views.active.board.tracks.width_nm, 400_001);
             let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
             h.state_mut().begin_board_rules();
@@ -477,7 +518,7 @@ mod tests {
             assert_eq!(result["project"]["boards"][0]["rules"]["effective"]["values"]["clearance_nm"], 400_000);
         }
         h.run();
-        assert!(h.query_by_label_contains("out of date").is_some());
+        assert!(h.state().views.active.board.drc.report().is_none(), "the rule edit removes the old check");
         h.state_mut().begin_board_rules();
         h.run();
         assert!(matches!(h.state().dialog, Dialog::BoardRules(_)));

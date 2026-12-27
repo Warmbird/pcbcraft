@@ -1,0 +1,22 @@
+{
+  "id": "python",
+  "name": "Python script",
+  "version": "0.1.0",
+  "description": "Run a RustPython script against the open project as one transaction. No standard library or file access.",
+  "capabilities": ["commands@0.2"],
+  "runtime": {
+    "module": "plugin.wasm",
+    "entries": [{
+      "name": "run",
+      "effect": "edit",
+      "input_schema": {
+        "type": "object",
+        "properties": {"script": {"type": "string"}, "args": {}},
+        "required": ["script"],
+        "additionalProperties": false
+      }
+    }],
+    "commands": ["schematic.inspect_sheet", "project.rename", "schematic.place_symbol", "annotate.preview", "annotate.apply"],
+    "limits": {"fuel": 1000000000, "memory_mib": 64, "deadline_ms": 5000, "host_calls": 256}
+  }
+}
