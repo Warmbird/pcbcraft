@@ -40,6 +40,7 @@ mod command;
 mod edge_coupled;
 pub mod external;
 pub mod microstrip;
+mod routed;
 mod stripline;
 
 pub use edge_coupled::EdgeCoupledStripline;
@@ -52,6 +53,12 @@ pub(crate) use command::{
 pub use external::{
     CouplingMode, ExternalImpedanceResult, ExternalProvenance, IMPORT_EXTERNAL_IMPEDANCE, INSPECT_EXTERNAL_IMPEDANCE, REMOVE_EXTERNAL_IMPEDANCE,
     stack_revision,
+};
+pub use routed::{
+    DEFAULT_GROUP_LIMIT, MAX_GROUP_LIMIT, MAX_GROUP_SEGMENT_IDS, MAX_REPLY_BYTES, RoutedImpedanceJob, RoutedImpedanceReport, SOLVE_ROUTED_NET,
+};
+pub(crate) use routed::{
+    coupling_search_schema, group_limit_schema, routed_mode_schema, validate_coupling_search, validate_group_limit, validate_routed_mode,
 };
 
 /// Read-only command evaluating trace impedance inputs and invoking the registered solver.
@@ -777,7 +784,7 @@ pub trait ImpedanceSolver {
 }
 
 /// Select the built-in model without treating the caller's preference as provenance.
-fn command_solver(topology: Topology) -> &'static dyn ImpedanceSolver {
+pub(super) fn command_solver(topology: Topology) -> &'static dyn ImpedanceSolver {
     match topology {
         Topology::SymmetricStripline | Topology::AsymmetricStripline => &Stripline,
         Topology::EdgeCoupledStripline => &EdgeCoupledStripline,
@@ -1224,7 +1231,7 @@ fn resolve_material_dk<'a>(
 }
 
 /// Locate the physical stratum index of a copper layer in the stackup.
-fn copper_stratum_index(setup: &BoardSetup, layer_id: Uuid) -> Option<usize> {
+pub(super) fn copper_stratum_index(setup: &BoardSetup, layer_id: Uuid) -> Option<usize> {
     setup.stackup().strata.iter().position(|stratum| matches!(stratum, Stratum::Copper { layer, .. } if *layer == layer_id))
 }
 

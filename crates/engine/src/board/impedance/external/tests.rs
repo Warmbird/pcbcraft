@@ -1,5 +1,5 @@
 //! Tests for external impedance result import, validation, stackup staleness, band comparison,
-//! native board format 101 persistence, and Undo/Redo.
+//! native board format 102 persistence, and Undo/Redo.
 
 use super::*;
 use crate::{
@@ -526,14 +526,14 @@ fn band_comparison_distinguishes_qualified_unqualified_and_stale_imports() {
     assert!(stale_band["external_impedance"]["results"][0]["band"]["reason"].as_str().unwrap().contains("stale"));
 }
 
-/// Native format 101 opt-in persistence, round-trip of current and stale records, header gates,
-/// coexistence with format 88 solder mask rules, and Undo/Redo symmetry.
+/// Native format 102 opt-in persistence, round-trip of current and stale records, header gates,
+/// coexistence with format 88 solder mask rules and format 101 outline-tied plane zones, and Undo/Redo symmetry.
 #[test]
-fn persists_under_board_format_101_with_undo_redo_and_strict_header_gates() {
+fn persists_under_board_format_102_with_undo_redo_and_strict_header_gates() {
     let mut s = fixture();
     let before = s.snapshot().unwrap();
     let plain = save(&s);
-    assert_ne!(board_format(&plain), "pcbcraft-board/101");
+    assert_ne!(board_format(&plain), "pcbcraft-board/102");
     let layers = copper_layers(&s);
     let rev = current_stack_rev(&s);
 
@@ -554,7 +554,7 @@ fn persists_under_board_format_101_with_undo_redo_and_strict_header_gates() {
     );
     let id = imported["external_impedance_result"]["id"].clone();
     let with_import = save(&s);
-    assert_eq!(board_format(&with_import), "pcbcraft-board/101");
+    assert_eq!(board_format(&with_import), "pcbcraft-board/102");
     let diff = crate::board::diff::compare_all(&before, s.project().unwrap(), before.board_target().unwrap()).unwrap();
     assert_eq!(diff.also_changed, [crate::board::diff::BoardData::ExternalImpedanceResults]);
 
@@ -588,22 +588,22 @@ fn persists_under_board_format_101_with_undo_redo_and_strict_header_gates() {
     assert_eq!(missing_setup["reasons"], json!(["board has no stackup setup"]));
     assert!(!missing_setup["label"].as_str().unwrap().contains("changed"));
 
-    for earlier in ["pcbcraft-board/88", "pcbcraft-board/95", "pcbcraft-board/96", "pcbcraft-board/97", "pcbcraft-board/100"] {
+    for earlier in ["pcbcraft-board/88", "pcbcraft-board/95", "pcbcraft-board/96", "pcbcraft-board/97", "pcbcraft-board/100", "pcbcraft-board/101"] {
         let mut relabeled = with_import.clone();
-        relabeled.insert(path.clone(), text.replacen("pcbcraft-board/101", earlier, 1).into_bytes());
-        assert!(decode_documents(&relabeled).unwrap_err().contains("external_impedance_results require board format pcbcraft-board/101"));
+        relabeled.insert(path.clone(), text.replacen("pcbcraft-board/102", earlier, 1).into_bytes());
+        assert!(decode_documents(&relabeled).unwrap_err().contains("external_impedance_results require board format pcbcraft-board/102"));
     }
 
     let plain_text = String::from_utf8(plain[&path].clone()).unwrap();
     let start = plain_text.find("pcbcraft-board/").unwrap();
     let end = start + plain_text[start..].find('"').unwrap();
-    let mut empty_101 = plain.clone();
-    empty_101.insert(path.clone(), format!("{}pcbcraft-board/101{}", &plain_text[..start], &plain_text[end..]).into_bytes());
-    assert!(decode_documents(&empty_101).unwrap_err().contains("requires a nonempty array"));
+    let mut empty_102 = plain.clone();
+    empty_102.insert(path.clone(), format!("{}pcbcraft-board/102{}", &plain_text[..start], &plain_text[end..]).into_bytes());
+    assert!(decode_documents(&empty_102).unwrap_err().contains("requires a nonempty array"));
 
-    let mut as_102 = with_import.clone();
-    as_102.insert(path.clone(), text.replacen("pcbcraft-board/101", "pcbcraft-board/102", 1).into_bytes());
-    assert!(decode_documents(&as_102).unwrap_err().contains("saved by a newer PCBCraft in format pcbcraft-board/102"));
+    let mut as_103 = with_import.clone();
+    as_103.insert(path.clone(), text.replacen("pcbcraft-board/102", "pcbcraft-board/103", 1).into_bytes());
+    assert!(decode_documents(&as_103).unwrap_err().contains("saved by a newer PCBCraft in format pcbcraft-board/103"));
 
     // Coexists with format 88 solder mask rules, and stale historical records persist cleanly!
     let board_id = s.project().unwrap().board_target().unwrap().board;
@@ -616,7 +616,7 @@ fn persists_under_board_format_101_with_undo_redo_and_strict_header_gates() {
     setup["stackup"]["strata"][1]["thickness_nm"] = json!(240_000);
     apply(&mut s, SET_BOARD_SETUP, json!({"setup": setup}));
     let stale_saved = save(&s);
-    assert_eq!(board_format(&stale_saved), "pcbcraft-board/101");
+    assert_eq!(board_format(&stale_saved), "pcbcraft-board/102");
     let reopened_stale = decode_documents(&stale_saved).unwrap();
     assert_eq!(encode_documents(reopened_stale.clone()).unwrap(), stale_saved);
     let mut stale_session = Session::default();
@@ -639,4 +639,93 @@ fn persists_under_board_format_101_with_undo_redo_and_strict_header_gates() {
     assert_eq!(save(&s), with_import);
     s.apply("edit.redo", &Value::Null).unwrap();
     assert_eq!(save(&s), plain);
+}
+
+/// Format 102 accepts format-101 outline-tied plane zones, still validates stored ties on reopen,
+/// and returns to format 101 verbatim when the last external impedance result is removed.
+#[test]
+fn coexists_with_outline_tied_plane_under_format_102() {
+    use crate::{
+        ADD_DRAWING,
+        board::{
+            plane_zone::{APPLY_PLANE_ZONE, PREVIEW_PLANE_ZONE, PlaneZoneReview},
+            track::tests::{routed_fixture, view},
+            zones::Options,
+        },
+        schematic::Point,
+    };
+
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let rows = s.project().unwrap().inspect_net_registry().unwrap();
+    let net: Uuid = rows["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| serde_json::from_value(row["id"].clone()).ok())
+        .find(|id| view(&s).zone_net_state(*id) == "active")
+        .unwrap();
+    let stock = vec![
+        Point { x_nm: -5_000_000, y_nm: -5_000_000 },
+        Point { x_nm: 25_000_000, y_nm: -5_000_000 },
+        Point { x_nm: 25_000_000, y_nm: 35_000_000 },
+        Point { x_nm: -5_000_000, y_nm: 35_000_000 },
+    ];
+    apply(&mut s, ADD_DRAWING, json!({"layer": outline_layer, "points": stock, "closed": true}));
+    let board = view(&s).target.board;
+    let preview_args = json!({
+        "board": board,
+        "layer": layers[0],
+        "net": net,
+        "options": Options::default(),
+        "pullback_nm": 500_000,
+        "tie_to_outline": true,
+        "expected_revision": s.revision(),
+    });
+    let review: PlaneZoneReview = serde_json::from_value(s.execute(PREVIEW_PLANE_ZONE, &preview_args).unwrap()).unwrap();
+    let mut apply_args = preview_args;
+    apply_args["acceptance"] = json!(review.acceptance);
+    s.execute(APPLY_PLANE_ZONE, &apply_args).unwrap();
+    let tied_only = save(&s);
+    assert_eq!(board_format(&tied_only), "pcbcraft-board/101");
+
+    let rev = current_stack_rev(&s);
+    let imported = apply(
+        &mut s,
+        IMPORT_EXTERNAL_IMPEDANCE,
+        json!({
+            "name": "L1 tied-plane 50 ohm",
+            "layer": layers[0],
+            "mode": "single_ended",
+            "width_nm": 200_000,
+            "reference_layers": [layers[1]],
+            "impedance_milliohm": 50_000,
+            "uncertainty_milliohm": 1_000,
+            "provenance": sample_provenance(),
+            "stack_revision": rev,
+        }),
+    );
+    let id = imported["external_impedance_result"]["id"].clone();
+    let both = save(&s);
+    assert_eq!(board_format(&both), "pcbcraft-board/102");
+    let reopened = decode_documents(&both).unwrap();
+    assert_eq!(encode_documents(reopened).unwrap(), both);
+
+    // Format 101 refuses the imported result, and format 102 still validates stored outline ties.
+    let path = test_board_path(&both);
+    let mut as_101 = both.clone();
+    let text = String::from_utf8(both[&path].clone()).unwrap();
+    as_101.insert(path.clone(), text.replacen("pcbcraft-board/102", "pcbcraft-board/101", 1).into_bytes());
+    assert!(decode_documents(&as_101).unwrap_err().contains("external_impedance_results require board format pcbcraft-board/102"));
+
+    let mut bad_tie = both.clone();
+    let mut record: Value = serde_json::from_slice(&both[&path]).unwrap();
+    record["zones"][0]["points"][0]["x_nm"] = json!(0);
+    bad_tie.insert(path, serde_json::to_vec(&record).unwrap());
+    assert!(decode_documents(&bad_tie).is_err());
+
+    // Removing the imported result reverts verbatim to the format-101 outline-tied board.
+    apply(&mut s, REMOVE_EXTERNAL_IMPEDANCE, json!({"id": id}));
+    assert_eq!(save(&s), tied_only);
 }
