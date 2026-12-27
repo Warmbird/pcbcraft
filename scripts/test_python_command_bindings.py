@@ -49,6 +49,17 @@ class PythonCommandBindingsTests(unittest.TestCase):
         py_again, pyi_again = gen.generate_bindings(self.contracts, self.allowlist)
         self.assertEqual(self.runtime_py, py_again)
         self.assertEqual(self.stub_pyi, pyi_again)
+        # Reordering every JSON object key in the contract produces byte-identical output.
+        def reverse_dicts(obj):
+            if isinstance(obj, dict):
+                return {k: reverse_dicts(v) for k, v in reversed(list(obj.items()))}
+            if isinstance(obj, list):
+                return [reverse_dicts(x) for x in obj]
+            return obj
+
+        py_rev, pyi_rev = gen.generate_bindings(reverse_dicts(self.contracts), list(reversed(self.allowlist)))
+        self.assertEqual(self.runtime_py, py_rev)
+        self.assertEqual(self.stub_pyi, pyi_rev)
         # CLI --check succeeds on the committed files.
         self.assertEqual(gen.main(["--check"]), 0)
 
@@ -144,6 +155,7 @@ class PythonCommandBindingsTests(unittest.TestCase):
                     [
                         "// pub const COMMANDS: &[&str] = &[\"ignored.comment\"];",
                         "/* nested /* comment */ pub const COMMANDS: &[&str] = &[]; */",
+                        "const QUOTE: char = '\"';",
                         "use crate::{ROOT_CMD, sub};",
                         'pub const COMMANDS: &[&str] = &[ROOT_CMD, "lit.cmd", sub::DIRECT, sub::DEEP];',
                     ]

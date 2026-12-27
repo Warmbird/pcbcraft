@@ -85,6 +85,20 @@ def _strip_rust_comments(source: str) -> str:
                 out.append(source[start:end])
                 i = end
                 continue
+        # Char literal (e.g. '"', '\'', '\\', 'x'); avoid confusing lifetimes ('a, 'static).
+        if ch == "'" and i + 2 < n:
+            if source[i + 1] == "\\":
+                j = i + 2
+                while j < n and source[j] != "'" and source[j] != "\n":
+                    j += 1
+                if j < n and source[j] == "'":
+                    out.append(source[i : j + 1])
+                    i = j + 1
+                    continue
+            elif source[i + 1] != "'" and source[i + 1] != "\n" and source[i + 2] == "'":
+                out.append(source[i : i + 3])
+                i += 3
+                continue
         # Normal string literal
         if ch == '"':
             start = i
@@ -527,6 +541,7 @@ class StubTypeBuilder:
         self.needs_any = True
         self.needs_literal = False
         self.needs_not_required = False
+        self.needs_type_alias = False
         self.needs_typed_dict = False
 
     def _alloc_name(self, preferred: str) -> str:
@@ -679,7 +694,8 @@ class StubTypeBuilder:
                 self._ref_names[key] = alias
                 rendered = self.render(target, ref_root, alias)
                 if rendered != alias:
-                    self.definitions.append((alias, f"type {alias} = {rendered}"))
+                    self.needs_type_alias = True
+                    self.definitions.append((alias, f"{alias}: TypeAlias = {rendered}"))
             return self._ref_names[key]
 
         if "const" in schema:
@@ -974,6 +990,8 @@ def generate_bindings(
         typing_imports.append("Literal")
     if builder.needs_not_required:
         typing_imports.append("NotRequired")
+    if builder.needs_type_alias:
+        typing_imports.append("TypeAlias")
     if builder.needs_typed_dict:
         typing_imports.append("TypedDict")
 

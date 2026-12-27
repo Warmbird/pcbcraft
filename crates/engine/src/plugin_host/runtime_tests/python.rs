@@ -220,6 +220,7 @@ fn python_typed_command_bindings_read_edit_one_undo_and_refusals() {
     let input = json!({"script": script});
     let outcome = run_package_on_session(&mut session, &package, &hash, "run", &input, Arc::default(), |_| {}).unwrap();
     assert!(outcome.changed);
+    assert_eq!(outcome.report.usage.unwrap().host_calls, 3);
     assert_eq!(outcome.result["sheet_ok"], json!(true));
     let refusals = outcome.result["refusals"].as_array().unwrap();
     assert_eq!(refusals.len(), 3, "{refusals:?}");
