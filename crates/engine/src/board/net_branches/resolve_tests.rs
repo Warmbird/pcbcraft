@@ -54,28 +54,16 @@ fn four_pad_net_fixture(copper_layers: u64) -> (Session, Uuid, Vec<(PadRef, Valu
                 "mapping": {"1": "1", "2": "2"}
             }),
         );
-        run(
-            &mut s,
-            PLACE_ASSIGNED_FOOTPRINT,
-            json!({"component": part, "x_nm": i * 10_000_000, "y_nm": 5_000_000}),
-        );
+        run(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component": part, "x_nm": i * 10_000_000, "y_nm": 5_000_000}));
     }
     // Wire pin 1 of all 4 resistors into a single 4-pad persistent net.
     for pair in symbols.windows(2) {
-        run(
-            &mut s,
-            CONNECT_PINS,
-            json!({"from": {"symbol": pair[0].0, "terminal": "1"}, "to": {"symbol": pair[1].0, "terminal": "1"}}),
-        );
+        run(&mut s, CONNECT_PINS, json!({"from": {"symbol": pair[0].0, "terminal": "1"}, "to": {"symbol": pair[1].0, "terminal": "1"}}));
     }
     let pin0 = crate::Terminal::parse(&json!({"symbol": symbols[0].0, "terminal": "1"})).unwrap();
     let at0 = s.project().unwrap().terminal_position(pin0).unwrap();
     run(&mut s, crate::net_labels::ADD, json!({"name": "PWR_MAIN", "style": "local", "x_nm": at0.x_nm, "y_nm": at0.y_nm}));
-    run(
-        &mut s,
-        INITIALIZE_BOARD_SETUP,
-        json!({"copper_layers": copper_layers, "resolve_existing_footprints": true}),
-    );
+    run(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers": copper_layers, "resolve_existing_footprints": true}));
     run(&mut s, INITIALIZE_BASELINE, json!({}));
 
     let info = s.execute(INSPECT, &json!({"include_uncovered_pads": true})).unwrap();
@@ -311,9 +299,7 @@ fn conservative_via_counts_use_20um_pessimistic_wall_and_explicit_max() {
     // Effective drill 0.3 mm (300,000 nm), 5 A at 10 K:
     // pessimistic 20 um barrel capacity ~1.601 A -> ceil(5 / 1.601) = 4 vias
     // (optimistic 35 um would be ~2.482 A -> 3 vias).
-    let crate::board::power::voltage_drop::BarrelCapacity::Range { pessimistic_a, optimistic_a } =
-        via_barrel_capacity_bounds_a(300_000, 10.0)
-    else {
+    let crate::board::power::voltage_drop::BarrelCapacity::Range { pessimistic_a, optimistic_a } = via_barrel_capacity_bounds_a(300_000, 10.0) else {
         panic!("expected barrel capacity range");
     };
     let expected_pessimistic = (5.0 / pessimistic_a).ceil() as u32;
@@ -423,10 +409,7 @@ fn override_vs_immutable_floors_conflicts_and_net_scoped_clearance() {
 
     // Check rules.inspect for clearance -> strictly net-scoped (Level::Net, never Branch).
     let clr_inspect = s
-        .execute(
-            design_rules::INSPECT,
-            &json!({"resolve":{"board":board,"net":net,"branch":branch_id,"kind":"clearance_nm","mode":"live"}}),
-        )
+        .execute(design_rules::INSPECT, &json!({"resolve":{"board":board,"net":net,"branch":branch_id,"kind":"clearance_nm","mode":"live"}}))
         .unwrap();
     assert_eq!(clr_inspect["level"], "net");
     assert_eq!(clr_inspect["winner"]["value_nm"], 600_000);
@@ -489,43 +472,53 @@ fn ordering_ties_and_branches_for_pad_pair() {
 
     // All share pads[0]; also pair with pads[1] or pads[2] to test pad-pair intersection.
     // B_wide: pref 2.0 mm, min 1.0 mm, pads [0, 1]
-    let b_wide: Uuid = serde_json::from_value(
-        run(&mut s, CREATE, json!({"name":"Zeta","net":net,"pads":[pads[0].1,pads[1].1],"preferred_width_nm":2_000_000,"min_width_nm":1_000_000}))["id"]
-            .clone(),
-    )
-    .unwrap();
+    let b_wide: Uuid =
+        serde_json::from_value(
+            run(
+                &mut s,
+                CREATE,
+                json!({"name":"Zeta","net":net,"pads":[pads[0].1,pads[1].1],"preferred_width_nm":2_000_000,"min_width_nm":1_000_000}),
+            )["id"]
+                .clone(),
+        )
+        .unwrap();
     // B_high_min: pref 1.0 mm, min 0.9 mm, pads [0, 1]
-    let b_high_min: Uuid = serde_json::from_value(
-        run(&mut s, CREATE, json!({"name":"Beta","net":net,"pads":[pads[0].1,pads[1].1],"preferred_width_nm":1_000_000,"min_width_nm":900_000}))["id"]
-            .clone(),
-    )
-    .unwrap();
+    let b_high_min: Uuid =
+        serde_json::from_value(
+            run(&mut s, CREATE, json!({"name":"Beta","net":net,"pads":[pads[0].1,pads[1].1],"preferred_width_nm":1_000_000,"min_width_nm":900_000}))
+                ["id"]
+                .clone(),
+        )
+        .unwrap();
     // B_alpha: pref 1.0 mm, min 0.5 mm, name "Alpha", pads [0, 2]
-    let b_alpha: Uuid = serde_json::from_value(
-        run(&mut s, CREATE, json!({"name":"Alpha","net":net,"pads":[pads[0].1,pads[2].1],"preferred_width_nm":1_000_000,"min_width_nm":500_000}))["id"]
-            .clone(),
-    )
-    .unwrap();
+    let b_alpha: Uuid =
+        serde_json::from_value(
+            run(&mut s, CREATE, json!({"name":"Alpha","net":net,"pads":[pads[0].1,pads[2].1],"preferred_width_nm":1_000_000,"min_width_nm":500_000}))
+                ["id"]
+                .clone(),
+        )
+        .unwrap();
     // Two ties on pref (1.0 mm), min (0.5 mm), and name ("Gamma") -> ascending UUID breaks tie.
-    let b_tie1: Uuid = serde_json::from_value(
-        run(&mut s, CREATE, json!({"name":"Gamma","net":net,"pads":[pads[0].1,pads[1].1],"preferred_width_nm":1_000_000,"min_width_nm":500_000}))["id"]
-            .clone(),
-    )
-    .unwrap();
-    let b_tie2: Uuid = serde_json::from_value(
-        run(&mut s, CREATE, json!({"name":"Gamma","net":net,"pads":[pads[0].1,pads[1].1],"preferred_width_nm":1_000_000,"min_width_nm":500_000}))["id"]
-            .clone(),
-    )
-    .unwrap();
+    let b_tie1: Uuid =
+        serde_json::from_value(
+            run(&mut s, CREATE, json!({"name":"Gamma","net":net,"pads":[pads[0].1,pads[1].1],"preferred_width_nm":1_000_000,"min_width_nm":500_000}))
+                ["id"]
+                .clone(),
+        )
+        .unwrap();
+    let b_tie2: Uuid =
+        serde_json::from_value(
+            run(&mut s, CREATE, json!({"name":"Gamma","net":net,"pads":[pads[0].1,pads[1].1],"preferred_width_nm":1_000_000,"min_width_nm":500_000}))
+                ["id"]
+                .clone(),
+        )
+        .unwrap();
     let (tie_lo, tie_hi) = if b_tie1 < b_tie2 { (b_tie1, b_tie2) } else { (b_tie2, b_tie1) };
 
     let res = branches_for_pad(view(&s), pads[0].0, Some(layer)).unwrap();
     let ordered: Vec<Uuid> = res.candidates.iter().map(|c| c.branch_id).collect();
     assert_eq!(ordered, vec![b_wide, b_high_min, b_alpha, tie_lo, tie_hi]);
-    assert_eq!(
-        res.selected_source,
-        SelectedSource::Branch { branch_id: b_wide, revision: 1, name: "Zeta".into() }
-    );
+    assert_eq!(res.selected_source, SelectedSource::Branch { branch_id: b_wide, revision: 1, name: "Zeta".into() });
 
     // Intersection for (pads[0], pads[1]) excludes b_alpha (which only covers [0, 2]).
     let pair = branches_for_pad_pair(view(&s), pads[0].0, pads[1].0, Some(layer)).unwrap();
@@ -571,12 +564,20 @@ fn stale_needs_review_excluded_and_inspect_dry_run_preview() {
 
     // Create two branches on pads[0]: StaleBranch (wider, includes pads[3]) and HealthyBranch ([0, 1]).
     let stale_id: Uuid = serde_json::from_value(
-        run(&mut s, CREATE, json!({"name":"StaleWide","net":net,"pads":[pads[0].1,pads[3].1],"preferred_width_nm":2_500_000,"min_width_nm":1_500_000}))["id"]
+        run(
+            &mut s,
+            CREATE,
+            json!({"name":"StaleWide","net":net,"pads":[pads[0].1,pads[3].1],"preferred_width_nm":2_500_000,"min_width_nm":1_500_000}),
+        )["id"]
             .clone(),
     )
     .unwrap();
     let healthy_id: Uuid = serde_json::from_value(
-        run(&mut s, CREATE, json!({"name":"HealthyNarrow","net":net,"pads":[pads[0].1,pads[1].1],"preferred_width_nm":800_000,"min_width_nm":500_000}))["id"]
+        run(
+            &mut s,
+            CREATE,
+            json!({"name":"HealthyNarrow","net":net,"pads":[pads[0].1,pads[1].1],"preferred_width_nm":800_000,"min_width_nm":500_000}),
+        )["id"]
             .clone(),
     )
     .unwrap();
@@ -587,12 +588,7 @@ fn stale_needs_review_excluded_and_inspect_dry_run_preview() {
 
     // net_branches.inspect(resolve: true) reports needs_review + resolution.
     let inspected = s.execute(INSPECT, &json!({"net": net, "resolve": true})).unwrap();
-    let stale_entry = inspected["net_branches"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|b| b["id"] == json!(stale_id))
-        .unwrap();
+    let stale_entry = inspected["net_branches"].as_array().unwrap().iter().find(|b| b["id"] == json!(stale_id)).unwrap();
     assert_eq!(stale_entry["health"], "needs_review");
     assert_eq!(stale_entry["resolution"]["health"], "needs_review");
     assert!(!stale_entry["review_reasons"].as_array().unwrap().is_empty());
@@ -600,10 +596,7 @@ fn stale_needs_review_excluded_and_inspect_dry_run_preview() {
     // Automatic selection at pads[0] excludes StaleWide (even though it's wider) with a warning,
     // and selects HealthyNarrow instead.
     let pad_res = branches_for_pad(view(&s), pads[0].0, Some(layer)).unwrap();
-    assert_eq!(
-        pad_res.selected_source,
-        SelectedSource::Branch { branch_id: healthy_id, revision: 1, name: "HealthyNarrow".into() }
-    );
+    assert_eq!(pad_res.selected_source, SelectedSource::Branch { branch_id: healthy_id, revision: 1, name: "HealthyNarrow".into() });
     assert!(pad_res.warnings.iter().any(|w| w.code == "needs_review" && w.branch_id == Some(stale_id) && !w.reasons.is_empty()));
 
     // rules.inspect with stale branch excludes it and attaches needs_review warning.
@@ -650,10 +643,7 @@ fn contact_aware_copper_half_routed_completed_tap_and_connectivity_recompute() {
     let trunk_track_id = view(&s).tracks().iter().find(|t| t.width_nm == 2_000_000).unwrap().id;
 
     let half_res = branches_for_copper(view(&s), trunk_track_id, Some(layer)).unwrap();
-    assert_eq!(
-        half_res.selected_source,
-        SelectedSource::Branch { branch_id: trunk_id, revision: 1, name: "MainTrunk".into() }
-    );
+    assert_eq!(half_res.selected_source, SelectedSource::Branch { branch_id: trunk_id, revision: 1, name: "MainTrunk".into() });
     assert_eq!(half_res.candidates[0].status, CandidateStatus::UnfinishedCompatible);
 
     // 2. Place a 0.2 mm tap track on the SAME island (touching pad 0 downwards).
@@ -672,10 +662,7 @@ fn contact_aware_copper_half_routed_completed_tap_and_connectivity_recompute() {
     run(&mut s, ADD_VIA, json!({"board": board, "at": mid01, "via_diameter_nm": 800_000, "via_drill_nm": 400_000}));
     let via_id = view(&s).vias()[0].id;
     let via_res = branches_for_copper(view(&s), via_id, None).unwrap();
-    assert_eq!(
-        via_res.selected_source,
-        SelectedSource::Branch { branch_id: trunk_id, revision: 1, name: "MainTrunk".into() }
-    );
+    assert_eq!(via_res.selected_source, SelectedSource::Branch { branch_id: trunk_id, revision: 1, name: "MainTrunk".into() });
     assert_eq!(via_res.candidates[0].status, CandidateStatus::UnfinishedCompatible);
 
     // 3. Complete the trunk (merge islands by routing mid01 -> p1 -> p2 at 2.0 mm).
@@ -684,10 +671,7 @@ fn contact_aware_copper_half_routed_completed_tap_and_connectivity_recompute() {
     let p1_p2_track_id = view(&s).tracks().iter().find(|t| t.end == p2 || t.start == p2).unwrap().id;
 
     let completed_res = branches_for_copper(view(&s), trunk_track_id, Some(layer)).unwrap();
-    assert_eq!(
-        completed_res.selected_source,
-        SelectedSource::Branch { branch_id: trunk_id, revision: 1, name: "MainTrunk".into() }
-    );
+    assert_eq!(completed_res.selected_source, SelectedSource::Branch { branch_id: trunk_id, revision: 1, name: "MainTrunk".into() });
     assert_eq!(completed_res.candidates[0].status, CandidateStatus::CompletedCompatible);
 
     // Querying via pcb.route_rules(copper: ...) gives identical result.
@@ -712,10 +696,7 @@ fn contact_aware_copper_half_routed_completed_tap_and_connectivity_recompute() {
     )
     .unwrap();
     let comp_vs_unfin = branches_for_copper(view(&s), trunk_track_id, Some(layer)).unwrap();
-    assert_eq!(
-        comp_vs_unfin.selected_source,
-        SelectedSource::Branch { branch_id: ext_id, revision: 1, name: "ExtUnfinished".into() }
-    );
+    assert_eq!(comp_vs_unfin.selected_source, SelectedSource::Branch { branch_id: ext_id, revision: 1, name: "ExtUnfinished".into() });
     assert_eq!(comp_vs_unfin.candidates[0].status, CandidateStatus::UnfinishedCompatible);
     assert_eq!(comp_vs_unfin.candidates[1].branch_id, trunk_id);
     assert_eq!(comp_vs_unfin.candidates[1].status, CandidateStatus::CompletedCompatible);
@@ -724,10 +705,7 @@ fn contact_aware_copper_half_routed_completed_tap_and_connectivity_recompute() {
     run(&mut s, DELETE_TRACKS, json!({"board": board, "tracks": [p1_p2_track_id]}));
     let after_split = branches_for_copper(view(&s), trunk_track_id, Some(layer)).unwrap();
     // MainTrunk is unfinished again (pads[2] is off component) and ExtUnfinished has no member on component.
-    assert_eq!(
-        after_split.selected_source,
-        SelectedSource::Branch { branch_id: trunk_id, revision: 1, name: "MainTrunk".into() }
-    );
+    assert_eq!(after_split.selected_source, SelectedSource::Branch { branch_id: trunk_id, revision: 1, name: "MainTrunk".into() });
     assert_eq!(after_split.candidates.len(), 1);
     assert_eq!(after_split.candidates[0].status, CandidateStatus::UnfinishedCompatible);
 

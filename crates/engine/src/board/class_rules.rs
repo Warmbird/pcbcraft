@@ -393,9 +393,7 @@ impl crate::Session {
     pub(crate) fn route_rule_query(&self, params: &serde_json::Value) -> Result<serde_json::Value, CommandError> {
         use super::{
             matching_groups::PadRef,
-            net_branches::resolve::{
-                BranchQueryResult, SelectedSource, branches_for_copper, branches_for_pad, branches_for_point, query_for_branch,
-            },
+            net_branches::resolve::{BranchQueryResult, SelectedSource, branches_for_copper, branches_for_pad, branches_for_point, query_for_branch},
         };
 
         let project = self.open_project()?;

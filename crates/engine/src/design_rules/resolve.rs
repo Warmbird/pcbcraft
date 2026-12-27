@@ -142,32 +142,25 @@ impl Project {
         use crate::board::net_branches::{BranchHealth, resolve::resolve_branch_with_mode};
 
         super::validate_kind(kind).map_err(CommandError::InvalidParams)?;
-        let view = self
-            .boards()
-            .find(|view| view.target.board == board)
-            .ok_or_else(|| CommandError::NotFound(format!("Unknown board {board}.")))?;
+        let view = self.boards().find(|view| view.target.board == board).ok_or_else(|| CommandError::NotFound(format!("Unknown board {board}.")))?;
         if let Some(layer_id) = layer {
-            let is_copper = view
-                .layers()
-                .into_iter()
-                .any(|record| record.purpose == crate::board::setup::LayerPurpose::Copper && record.id == layer_id);
+            let is_copper =
+                view.layers().into_iter().any(|record| record.purpose == crate::board::setup::LayerPurpose::Copper && record.id == layer_id);
             if !is_copper {
                 return Err(CommandError::InvalidParams("Resolve layer must be a copper layer of the addressed board.".into()));
             }
         }
         let rows = &self.board.net_branches;
-        let idx = rows
-            .binary_search_by_key(&branch_id, |row| row.id)
-            .map_err(|_| CommandError::NotFound(format!("Unknown net branch {branch_id}.")))?;
+        let idx =
+            rows.binary_search_by_key(&branch_id, |row| row.id).map_err(|_| CommandError::NotFound(format!("Unknown net branch {branch_id}.")))?;
         let branch = &rows[idx];
-        if let Some(req_net) = net && req_net != branch.net {
+        if let Some(req_net) = net
+            && req_net != branch.net
+        {
             return Err(CommandError::InvalidParams("Requested net does not match the addressed net branch.".into()));
         }
-        let registry_net = self
-            .net_registry
-            .canonical_record(branch.net)
-            .filter(|r| matches!(r.state, crate::nets::State::Active {}))
-            .map(|_| branch.net);
+        let registry_net =
+            self.net_registry.canonical_record(branch.net).filter(|r| matches!(r.state, crate::nets::State::Active {})).map(|_| branch.net);
         let mut base = self.resolve_design_rule(board, registry_net, kind, mode)?;
         let branch_res = resolve_branch_with_mode(view, branch, layer, mode);
 
@@ -185,12 +178,9 @@ impl Project {
             return Ok(base);
         }
 
-        let target_layer = layer.and_then(|id| branch_res.layers.iter().find(|row| row.layer == id)).or_else(|| {
-            branch_res
-                .layers
-                .iter()
-                .max_by_key(|row| (row.min_width_nm, row.preferred_width_nm.unwrap_or(0)))
-        });
+        let target_layer = layer
+            .and_then(|id| branch_res.layers.iter().find(|row| row.layer == id))
+            .or_else(|| branch_res.layers.iter().max_by_key(|row| (row.min_width_nm, row.preferred_width_nm.unwrap_or(0))));
 
         let branch_prov = match kind {
             Property::MinTrackWidthNm => target_layer.map(|row| (row.min_provenance.clone(), Some(row.layer))),
@@ -217,11 +207,7 @@ impl Project {
             base.branch_winner = None;
             base.level = Some(Level::Branch);
             for c in relevant_conflicts {
-                let props: Vec<Property> = c
-                    .properties
-                    .iter()
-                    .filter_map(|name| Property::ALL.into_iter().find(|p| p.as_str() == name))
-                    .collect();
+                let props: Vec<Property> = c.properties.iter().filter_map(|name| Property::ALL.into_iter().find(|p| p.as_str() == name)).collect();
                 base.conflicts.push(Conflict { properties: props, message: c.message.clone() });
             }
             if !branch_res.warnings.is_empty() {
@@ -230,7 +216,9 @@ impl Project {
             return Ok(base);
         }
 
-        if let Some((prov, eff_layer)) = branch_prov && prov.level == Level::Branch {
+        if let Some((prov, eff_layer)) = branch_prov
+            && prov.level == Level::Branch
+        {
             base.level = Some(Level::Branch);
             base.winner = None;
             base.branch_winner = Some(BranchRuleWinner {

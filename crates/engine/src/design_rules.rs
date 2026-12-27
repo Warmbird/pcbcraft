@@ -556,10 +556,8 @@ impl Session {
                 if let Some(layer) = query.layer {
                     let target = project.resolve_board(Some(&query.board.to_string()))?;
                     let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-                    let is_copper = view
-                        .layers()
-                        .into_iter()
-                        .any(|record| record.purpose == crate::board::setup::LayerPurpose::Copper && record.id == layer);
+                    let is_copper =
+                        view.layers().into_iter().any(|record| record.purpose == crate::board::setup::LayerPurpose::Copper && record.id == layer);
                     if !is_copper {
                         return Err(CommandError::InvalidParams("Resolve layer must be a copper layer of the addressed board.".into()));
                     }
