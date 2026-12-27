@@ -687,7 +687,8 @@ async fn check_references(project: &Project, screen: &mut Screen<'_>, report: &m
             if screen.watches_finding(&key, None) {
                 let circuit = waivers::fingerprint(&unresolved_reference_circuit(target.id(), raw, count));
                 if let Some(waiver) = screen.accept_circuit(&key, None, circuit) {
-                    let est = estimate_unresolved_reference_bytes(&key, raw, &text.text, text.at).saturating_add(estimate_waived_wrapper_bytes(waiver));
+                    let est =
+                        estimate_unresolved_reference_bytes(&key, raw, &text.text, text.at).saturating_add(estimate_waived_wrapper_bytes(waiver));
                     if budget.reserve_waived(Some(est), report, None) {
                         screen.push_waived(waiver, waivers::Finding::Parameters(build_finding()));
                     } else {
