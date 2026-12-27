@@ -10470,6 +10470,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.inspect_part_fields();
         }
+        if id == schematic::search::SEARCH {
+            self.validate_project_command(id, params)?;
+            return self.search_schematic(params);
+        }
         if id == JOIN_WIRES {
             return self.join_wires(params);
         }
@@ -11082,9 +11086,6 @@ impl Session {
         }
         if id == schematic::overlaps::CHECK {
             return self.symbol_overlap_report();
-        }
-        if id == schematic::search::SEARCH {
-            return self.search_schematic(params);
         }
         if id == PREVIEW_UPDATE {
             return Ok(json!({"revision":self.revision,"board_update_preview":self.board_update_report()}));

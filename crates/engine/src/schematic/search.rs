@@ -638,6 +638,11 @@ fn compare_decimals(lhs: &str, rhs: &str) -> Option<Ordering> {
     Some(if l_neg { mag.reverse() } else { mag })
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static SEARCH_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Project {
     /// Search every sheet in project order without mutating state, revision or history.
     pub fn search_schematic(&self, revision: u64, request: &Request) -> Result<Report, CommandError> {
@@ -647,6 +652,8 @@ impl Project {
     /// Search every sheet in project order, keeping the serialized `{"result":...}` frame within
     /// `max_reply_bytes` by retaining a deterministic prefix of hits while counting all matches.
     pub(crate) fn search_schematic_within(&self, revision: u64, request: &Request, max_reply_bytes: usize) -> Result<Report, CommandError> {
+        #[cfg(test)]
+        SEARCH_EVALUATIONS.with(|count| count.set(count.get() + 1));
         if request.query.len() > query::MAX_QUERY_BYTES {
             return Err(CommandError::InvalidParams(format!("Search query exceeds {} UTF-8 bytes.", query::MAX_QUERY_BYTES)));
         }
@@ -1743,5 +1750,41 @@ mod tests {
         assert_eq!(hit_labels(&ne_analog), BTreeSet::from([("net_label".into(), "UNCLASSIFIED_LBL".into())]));
         let empty_analog = no_terminals.execute(SEARCH, &json!({"query": r#"net_class = """#, "mode": "query"})).unwrap();
         assert_eq!(hit_labels(&empty_analog), BTreeSet::from([("net_label".into(), "UNCLASSIFIED_LBL".into())]));
+    }
+
+    #[test]
+    fn execute_evaluates_schematic_search_once_and_preserves_apply_and_validation() {
+        let take_evals = || SEARCH_EVALUATIONS.with(|count| count.replace(0));
+        take_evals();
+
+        // No open project fails during validation without scanning.
+        let mut empty = Session::default();
+        let err = empty.execute(SEARCH, &json!({"query": "10k"})).unwrap_err();
+        assert!(matches!(err, CommandError::Unavailable(_)), "expected Unavailable, got {err:?}");
+        assert_eq!(take_evals(), 0);
+
+        // Invalid parameters fail during validation without scanning.
+        let mut session = multi_sheet_fixture();
+        let rev = session.revision();
+        let err = session.execute(SEARCH, &json!({"query": "   "})).unwrap_err();
+        assert!(matches!(err, CommandError::InvalidParams(_)), "expected InvalidParams, got {err:?}");
+        assert_eq!(take_evals(), 0);
+
+        // `Session::execute` short-circuits before `apply_observed` and evaluates the search once.
+        let reply = session.execute(SEARCH, &json!({"query": "10k"})).unwrap();
+        assert_eq!(reply["total_hits"], 12);
+        assert_eq!(session.revision(), rev);
+        assert_eq!(take_evals(), 1);
+
+        // Read-only scope executes the same single-pass path.
+        session.set_scope(crate::SessionScope::ReadOnly);
+        let ro_reply = session.execute(SEARCH, &json!({"query": "10k"})).unwrap();
+        assert_eq!(ro_reply["total_hits"], 12);
+        assert_eq!(session.revision(), rev);
+        assert_eq!(take_evals(), 1);
+
+        // Direct `Session::apply` callers remain supported and evaluate once.
+        assert_eq!(session.apply(SEARCH, &json!({"query": "10k"})).unwrap(), rev);
+        assert_eq!(take_evals(), 1);
     }
 }

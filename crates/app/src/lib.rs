@@ -2475,8 +2475,10 @@ impl PcbApp {
         let Some(view) = self.views.view_mut(view_id) else {
             return;
         };
+        view.inspection.clear();
         view.schematic.selected_leg = None;
         view.schematic.selected_hierarchy = None;
+        view.schematic.selected_bus = None;
         match target {
             Target::Symbol(id) => view.schematic.selection = Selection::one_symbol(id.clone()),
             Target::NetLabel(id) => view.schematic.selection = Selection { net_labels: [id.clone()].into(), ..Selection::default() },

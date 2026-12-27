@@ -1220,3 +1220,125 @@ fn ctrl_f_on_home_with_auxiliary_active_view_never_reports_stale_pane() {
     assert_eq!(h.state().session.inspect(), history);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
 }
+
+/// Jumping from Find or revealing via live MCP clears any previously selected bus item and
+/// inspection-only target so keyboard actions, status bar, and `editor.inspect` reflect only the
+/// searched target.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn search_jump_and_live_reveal_clear_selected_bus_and_inspection() {
+    use pcbcraft_engine::board::correspondence::{Source, TerminalTarget};
+    use pcbcraft_engine::buses::{self, Direction};
+
+    let (mut app, sheets, expected_10k) = twelve_10k_across_three_sheets();
+    app.home = false;
+    let g = pcbcraft_engine::schematic::GRID_NM;
+    let rev = app.session.revision();
+    let entry_params = json!({"sheet":sheets[0].id(),"x_nm":-40 * g,"y_nm":-20 * g,"direction":"up_right","expected_revision":rev});
+    app.session.apply(buses::PLACE_ENTRY, &entry_params).unwrap();
+    let rev = app.session.revision();
+    let note_params = json!({"sheet":sheets[0].id(),"text":"bus clear note","x_nm":5 * g,"y_nm":-20 * g,"expected_revision":rev});
+    app.session.apply(pcbcraft_engine::sheet_text::ADD, &note_params).unwrap();
+    let sheet0 = app.session.project().unwrap().for_sheet(sheets[0]).unwrap();
+    let bus_entry_id = sheet0.bus_entries()[0].id;
+    let bus_item = crate::bus::Item::Entry(bus_entry_id);
+    let target_symbol = &expected_10k[0];
+    let target_terminal = sheet0.symbols().iter().find(|symbol| symbol.id() == target_symbol.id).unwrap().terminals()[0];
+    let pin_source = Source::Terminal(TerminalTarget { sheet: sheets[0], terminal: target_terminal });
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let ctx = h.ctx.clone();
+    let view_id = h.state().views.active.id();
+    h.state_mut().set_selection_filters(view_id, &json!({"pins":true})).unwrap();
+    h.run();
+
+    let live = |app: &mut PcbApp, command: &str, params: Value| {
+        pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app, ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":command,"params":params}}),
+        )
+    };
+
+    let seed_bus_and_inspection = |h: &mut Harness<'_, PcbApp>| {
+        h.state_mut().views.active.schematic.selected_bus = Some(bus_item);
+        h.state_mut().select_inspection(view_id, vec![pin_source], "add").unwrap();
+        h.run();
+        assert_eq!(h.state().views.active.schematic.selected_bus, Some(bus_item));
+        assert_eq!(h.state().views.active.inspection, vec![pin_source]);
+    };
+
+    // 1. Live MCP `view.reveal_schematic_object` clears `selected_bus` and `inspection` without editing.
+    let before = h.state().session.snapshot().unwrap();
+    let before_bytes = encode_documents(before.clone()).unwrap();
+    let revision = h.state().session.revision();
+    let history = h.state().session.inspect();
+    let report = live(h.state_mut(), SEARCH, json!({"query":r#"value = "10k" and sheet = "Main""#,"mode":"query"})).unwrap();
+    let symbol_hit = report["hits"].as_array().unwrap().iter().find(|hit| hit["object_id"] == target_symbol.id).unwrap();
+    let symbol_uuid = symbol_hit["object_uuid"].as_str().unwrap().to_owned();
+
+    seed_bus_and_inspection(&mut h);
+    let reveal_object = json!({"view":view_id.0.to_string(),"uuid":symbol_uuid,"expected_revision":revision.to_string()});
+    live(h.state_mut(), "view.reveal_schematic_object", reveal_object).unwrap();
+    h.run();
+    assert!(h.state().views.active.schematic.selected_bus.is_none());
+    assert!(h.state().views.active.inspection.is_empty());
+    assert_eq!(h.state().views.active.schematic.selection.symbols, BTreeSet::from([target_symbol.id.clone()]));
+    let inspected = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
+    assert!(inspected["views"].as_array().unwrap().iter().find(|v| v["id"] == view_id.0).unwrap()["selected_bus"].is_null());
+
+    // 2. Live MCP `view.reveal_schematic_note` clears `selected_bus` and `inspection` without editing.
+    let note_report = live(h.state_mut(), SEARCH, json!({"query":"bus clear note"})).unwrap();
+    let note_hit = &note_report["hits"][0];
+    let note_id = note_hit["object_id"].as_str().unwrap().to_owned();
+    seed_bus_and_inspection(&mut h);
+    live(
+        h.state_mut(),
+        "view.reveal_schematic_note",
+        json!({
+            "view": view_id.0.to_string(),
+            "project": note_report["project"],
+            "sheet": note_hit["sheet"],
+            "object_id": note_id,
+            "expected_revision": revision.to_string(),
+        }),
+    )
+    .unwrap();
+    h.run();
+    assert!(h.state().views.active.schematic.selected_bus.is_none());
+    assert!(h.state().views.active.inspection.is_empty());
+    assert_eq!(h.state().views.active.schematic.selection.texts, BTreeSet::from([note_id]));
+    let inspected = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
+    assert!(inspected["views"].as_array().unwrap().iter().find(|v| v["id"] == view_id.0).unwrap()["selected_bus"].is_null());
+
+    // 3. GUI Find (`Ctrl+F` -> Enter) clears `selected_bus` and `inspection` without editing,
+    //    and a subsequent `R` acts on the revealed symbol rather than rotating the stale bus entry.
+    seed_bus_and_inspection(&mut h);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::SchematicSearch(_)));
+    h.event(egui::Event::Text(r#"value = "10k" and sheet = "Main""#.into()));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().views.active.schematic.selected_bus.is_none());
+    assert!(h.state().views.active.inspection.is_empty());
+    assert_eq!(h.state().views.active.schematic.selection.symbols, BTreeSet::from([target_symbol.id.clone()]));
+    let inspected = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
+    assert!(inspected["views"].as_array().unwrap().iter().find(|v| v["id"] == view_id.0).unwrap()["selected_bus"].is_null());
+
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), history);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
+
+    let sheet_before = h.state().session.project().unwrap().for_sheet(sheets[0]).unwrap();
+    let turns_before = sheet_before.symbols().iter().find(|symbol| symbol.id() == target_symbol.id).unwrap().turns();
+    h.key_press(Key::R);
+    h.run();
+    let sheet_after = h.state().session.project().unwrap().for_sheet(sheets[0]).unwrap();
+    assert_eq!(sheet_after.bus_entries()[0].direction, Direction::UpRight, "stale bus entry must not be rotated");
+    let turns_after = sheet_after.symbols().iter().find(|symbol| symbol.id() == target_symbol.id).unwrap().turns();
+    assert_ne!(turns_after, turns_before, "revealed symbol must receive the Rotate key");
+}
