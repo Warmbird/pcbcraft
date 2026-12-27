@@ -126,6 +126,11 @@ impl From<super::Pad> for PadRef {
 }
 
 impl PadRef {
+    /// Numeric placement identity of the addressed footprint.
+    pub(crate) fn footprint_id(self) -> u64 {
+        self.footprint
+    }
+
     /// The `footprint-N:pad` geometry name the route-length measurements address pads by.
     pub(crate) fn geometry_name(self) -> String {
         format!("footprint-{}:{}", self.footprint, self.pad.as_str())

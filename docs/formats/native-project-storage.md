@@ -885,9 +885,12 @@ objects), and the [authored sizing and current fields](../pcb/net-branches.md#fi
 The u32 `net_splits_seen` counts registry descendants naming that net at
 confirmation; zero is omitted and defaults to zero. A saved watermark cannot
 exceed the known lineage. Missing or moved pads do not change the stored
-address. Names, assignments and review status shown by inspection are derived,
-not additional saved fields. An imported board-local net uses the stable UUID
-of its board and local row ID, not a new schematic registry record.
+address; each stored pad footprint ID must not exceed the project's numeric ID
+allocation watermark, keeping genuinely deleted pads loadable for review while
+rejecting unallocated future IDs. Names, assignments and review status shown by
+inspection are derived, not additional saved fields. An imported board-local net
+uses the stable UUID of its board and local row ID, not a new schematic registry
+record.
 
 ### Jumper waivers
 
