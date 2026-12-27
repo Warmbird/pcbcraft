@@ -953,7 +953,7 @@ fn stackup_layer_removal_names_placed_vias_and_intermediate_changes_revalidate()
             .iter()
             .filter(|f| {
                 let k = f["kind"].as_str().unwrap_or("");
-                matches!(k, "short" | "clearance" | "hole_to_copper" | "hole_clearance")
+                matches!(k, "short" | "clearance" | "hole_to_copper" | "hole_to_hole")
                     && f["items"].as_array().is_some_and(|items| items.iter().any(|it| it == &json!(blind_via)))
             })
             .cloned()
@@ -1227,13 +1227,15 @@ fn done_test_blind_1_2_via_from_named_type_isolates_l3_l4_across_islands_ratsnes
     );
 
     // 4. DRC: zero shorts and zero clearance/hole violations between blind 1:2 via and L3/L4 copper!
-    let drc = s.execute(CHECK_DESIGN, &json!({})).unwrap();
+    let drc = s.execute(CHECK_DESIGN, &json!({"hole_to_copper_nm": 100_000, "hole_to_hole_nm": 100_000})).unwrap();
+    assert_eq!(drc["design_check"]["counts"]["short"].as_u64().unwrap_or(0), 0, "{drc}");
     let violations = drc["design_check"]["violations"].as_array().unwrap();
+    assert_eq!(violations.len() as u64, drc["design_check"]["total"].as_u64().unwrap());
     let bad_drc: Vec<_> = violations
         .iter()
         .filter(|f| {
             let k = f["kind"].as_str().unwrap_or("");
-            matches!(k, "short" | "clearance" | "hole_to_copper" | "hole_clearance")
+            matches!(k, "short" | "clearance" | "hole_to_copper" | "hole_to_hole")
                 && f["items"].as_array().is_some_and(|items| items.iter().any(|it| it == &json!(blind_via_id)))
         })
         .collect();
