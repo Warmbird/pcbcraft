@@ -2279,8 +2279,10 @@ fn net_branch_inspection_checks_the_complete_live_reply_limit() {
     apply(&mut session, net_branches::CREATE, json!({"net":target["net"],"pads":[source,load.clone()],"name":"Trunk","current_a":"3"}));
     apply(&mut session, DELETE_FOOTPRINTS, json!({"footprints":[load["footprint"]]}));
     let snapshot = session.snapshot().unwrap();
-    let revision = session.revision();
-    let mut editor = OpenEditor { session, blocked: false };
+    let mut live_session = Session::default();
+    live_session.open_snapshot(snapshot.clone());
+    let revision = live_session.revision();
+    let mut editor = OpenEditor { session: live_session, blocked: false };
     let mut headless = Headless::with_project(snapshot.clone());
 
     for params in [json!({}), json!({"include_uncovered_pads":true})] {
