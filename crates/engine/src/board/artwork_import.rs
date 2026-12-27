@@ -989,9 +989,23 @@ fn too_large(needs: &str) -> CommandError {
 
 /// The drawings an import adds, and what it reports.
 struct Plan {
-    next: Project,
+    // A readable process-layer DXF can have only dropped entities. There is no edit to publish.
+    next: Option<Project>,
     created: Vec<Uuid>,
     report: Value,
+}
+
+/// Keep source and placement diagnostics even when no entity makes it onto the board.
+fn source_report(options: &Options, parsed: &Parsed, notes: &BTreeMap<String, usize>) -> Value {
+    json!({
+        "format": options.format.key(), "layer": options.layer, "board_outline": false,
+        "entities": parsed.entities, "source_layers": parsed.layers,
+        "units": parsed.units, "units_source": parsed.units_source, "mm_per_unit": parsed.mm_per_unit,
+        "scale": options.scale, "mirror": options.mirror, "anchor": options.anchor.key(), "origin": options.origin,
+        "tolerance_nm": options.tolerance_nm, "bounds": null,
+        "skipped": parsed.unsupported.iter().map(|finding| json!({"what": finding.what, "where": finding.location})).collect::<Vec<_>>(),
+        "notes": notes.iter().map(|(what, count)| json!({"what": what, "count": count})).collect::<Vec<_>>(),
+    })
 }
 
 /// Build the drawings for `options` and the board's complete candidate drawing record.
@@ -1076,7 +1090,12 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
         }
     }
     let mut notes = std::mem::take(&mut parsed.notes);
-    let Placed { rings, damaged_hatches } = place(&parsed.shapes, options, &mut notes)?;
+    let process_report = (copper || mask) && !parsed.entities.is_empty();
+    let Placed { rings, damaged_hatches } = if process_report && parsed.shapes.is_empty() {
+        Placed { rings: Vec::new(), damaged_hatches: Vec::new() }
+    } else {
+        place(&parsed.shapes, options, &mut notes)?
+    };
     if !damaged_hatches.is_empty() {
         let mut collapsed_skipped = Vec::with_capacity(damaged_hatches.len());
         for (entity, finding) in damaged_hatches {
@@ -1116,6 +1135,25 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
         } else if let Some(error) = error.filter(|_| row["status"] == "approximated") {
             row["max_error_nm"] = json!((error * options.scale * 1e6).ceil() as i64 + 2);
         }
+    }
+    if copper {
+        copper::validate_net(project, options.net)?;
+    }
+    if process_report && !rings.iter().any(|ring| copper || ring.closed) {
+        let mut report = source_report(options, &parsed, &notes);
+        if copper {
+            report["net"] = json!(options.net);
+            report["tracks"] = json!([]);
+            report["zones"] = json!([]);
+            report["conflicts"] = json!([]);
+        } else {
+            report["fill"] = json!(Fill::Solid.key());
+            report["drawings"] = json!([]);
+            report["stroked_points"] = json!(0);
+            report["filled_points"] = json!(0);
+            report["replaced"] = json!(0);
+        }
+        return Ok(Plan { next: None, created: Vec::new(), report });
     }
     if copper {
         return copper::plan(project, view, options, &parsed, &rings, &notes);
@@ -1318,34 +1356,19 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
         return Err(too_large(&format!("{count} drawings with {stroked} stroked and {filled} filled points")));
     }
     data.validate(project).map_err(|error| invalid(format!("The imported drawings aren't valid board drawings: {error}")))?;
-    let report = json!({
-        "format": options.format.key(),
-        "layer": options.layer,
-        "board_outline": outline,
-        "fill": if mask { Fill::Solid.key() } else { options.fill.key() },
-        "entities": parsed.entities,
-        "units": parsed.units,
-        "mm_per_unit": parsed.mm_per_unit,
-        "units_source": parsed.units_source,
-        "scale": options.scale,
-        "mirror": options.mirror,
-        "anchor": options.anchor.key(),
-        "origin": options.origin,
-        "tolerance_nm": options.tolerance_nm,
-        "bounds": {"min": min, "max": max},
-        "drawings": preview,
-        "stroked_points": stroked,
-        "filled_points": filled,
-        "replaced": replaced,
-        "skipped": parsed.unsupported.iter().map(|finding| json!({"what": finding.what, "where": finding.location})).collect::<Vec<_>>(),
-        "notes": notes.iter().map(|(what, count)| json!({"what": what, "count": count})).collect::<Vec<_>>(),
-        "source_layers": parsed.layers,
-    });
+    let mut report = source_report(options, &parsed, &notes);
+    report["board_outline"] = json!(outline);
+    report["fill"] = json!(if mask { Fill::Solid.key() } else { options.fill.key() });
+    report["bounds"] = json!({"min": min, "max": max});
+    report["drawings"] = Value::Array(preview);
+    report["stroked_points"] = json!(stroked);
+    report["filled_points"] = json!(filled);
+    report["replaced"] = json!(replaced);
     let mut next = project.clone();
     let board = std::sync::Arc::make_mut(&mut next.board);
     board.outline = None;
     board.drawings = Some(data);
-    Ok(Plan { next, created, report })
+    Ok(Plan { next: Some(next), created, report })
 }
 
 impl Session {
@@ -1364,7 +1387,9 @@ impl Session {
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         let Plan { next, created, mut report } = plan(project, view, text, &options)?;
-        if !options.dry_run {
+        if !options.dry_run
+            && let Some(next) = next
+        {
             self.change(next)?;
             if !created.is_empty() {
                 report["drawing_ids"] = json!(created);

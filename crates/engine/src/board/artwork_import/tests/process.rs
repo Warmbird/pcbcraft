@@ -371,6 +371,92 @@ fn translated_spline_span_gap_uses_the_board_tolerance() {
 }
 
 #[test]
+fn off_center_short_marks_the_contact_not_either_track_midpoint() {
+    let mut s = crate::board::track::tests::routed_fixture();
+    drc::tests::outline(&mut s);
+    let top = copper_layers(&s)[0];
+    let lines = view(&s).ratsnest().unwrap().lines;
+    let second = lines.iter().find(|line| line.net != lines[0].net).unwrap();
+    let [a, b] = [&lines[0], second].map(|line| {
+        let pad = format!("{}:{}", line.from.footprint, line.from.pad.number.as_str());
+        let target = view(&s).net_class_target_for_copper(&pad).unwrap().unwrap();
+        let (next, net) = s.project().unwrap().with_promoted_net(&target).unwrap();
+        s.change(next).unwrap();
+        net
+    });
+    assert_ne!(a, b);
+    let mm = |x: i64, y: i64| pt(x * 1_000_000, y * 1_000_000);
+    let horizontal = dxf_text(&[&[(0, "LINE"), (10, "0"), (20, "0"), (11, "20"), (21, "0")]], Some("4"));
+    let vertical = dxf_text(&[&[(0, "LINE"), (10, "0"), (20, "0"), (11, "0"), (21, "-20")]], Some("4"));
+    let line = |net, y| json!({"format":"dxf","layer":top,"net":net,"text":horizontal,"stroke_nm":250_000,"origin":mm(2,y)});
+    import(&mut s, line(a, 5)).unwrap();
+    let mut params = json!({"format":"dxf","layer":top,"net":b,"text":vertical,"stroke_nm":250_000,"origin":mm(4,3)});
+    let check = |s: &mut Session, mut params: Value, expected: &[Point]| {
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let revision = s.revision();
+        params["dry_run"] = json!(true);
+        let preview = import(s, params.clone()).unwrap();
+        let issue = &preview["artwork_import"]["conflicts"][0];
+        assert_eq!(issue["kind"], "short", "{preview}");
+        let at: Point = serde_json::from_value(issue["at"].clone()).unwrap();
+        assert!(expected.contains(&at), "{issue}");
+        params["dry_run"] = json!(false);
+        let refusal = message(import(s, params).unwrap_err());
+        assert!(refusal.contains(&issue["at"].to_string()), "{refusal}");
+        assert_eq!(s.revision(), revision);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    };
+    check(&mut s, params.clone(), &[mm(4, 5)]);
+    // A second crossing with the import's own net is not the short. Without an
+    // assignment the imported segment bridges the two existing nets instead.
+    import(&mut s, line(b, 15)).unwrap();
+    check(&mut s, params.clone(), &[mm(4, 5)]);
+    params.as_object_mut().unwrap().remove("net");
+    check(&mut s, params, &[mm(4, 5), mm(4, 15)]);
+}
+
+#[test]
+fn all_dropped_process_imports_report_reasons_without_an_edit() {
+    let mut s = session();
+    let top = copper_layers(&s)[0];
+    let mask = layer(&s, LayerPurpose::Mask);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let open = dxf_text(&[&[(0, "LINE"), (10, "0"), (20, "0"), (11, "1"), (21, "0")]], Some("4"));
+    let tiny = dxf_text(&[&[(0, "LINE"), (10, "0"), (20, "0"), (11, "0.0000001"), (21, "0")]], Some("4"));
+    let text = dxf_text(&[&[(0, "TEXT"), (1, "caption")]], Some("4"));
+    for (dest, source, kind, reason) in
+        [(mask, &open, "LINE", "mask opening"), (top, &tiny, "LINE", "collapsed"), (top, &text, "TEXT", "explode"), (mask, &text, "TEXT", "explode")]
+    {
+        for dry_run in [true, false] {
+            let params = json!({"format":"dxf","layer":dest,"text":source,"skip_unsupported":kind == "TEXT","dry_run":dry_run});
+            let reply = import(&mut s, params).unwrap();
+            let report = &reply["artwork_import"];
+            let rows = report["entities"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["kind"], kind);
+            assert_eq!(rows[0]["status"], "dropped");
+            assert!(rows[0]["reason"].as_str().unwrap().contains(reason), "{report}");
+            assert_eq!(report["dry_run"], dry_run);
+            assert_eq!(report.get("bounds"), Some(&Value::Null));
+            if dest == top {
+                for field in ["tracks", "zones", "conflicts"] {
+                    assert_eq!(report[field], json!([]));
+                }
+            } else {
+                assert_eq!(report["drawings"], json!([]));
+                assert_eq!(report["filled_points"], 0);
+            }
+            if kind == "TEXT" {
+                assert_eq!(report["skipped"][0]["what"], rows[0]["reason"]);
+            }
+            assert_eq!(s.revision(), revision);
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+        }
+    }
+}
+
+#[test]
 fn short_clearance_and_clipped_pour_preview_but_do_not_publish() {
     let (mut s, top, net) = assigned_board();
     let before = encode_documents(s.snapshot().unwrap()).unwrap();

@@ -1,13 +1,24 @@
 //! Build and check all imported copper together, before publishing a single history entry.
 use super::*;
 use crate::board::{
-    drc::Kind,
+    clearance::BoardGeometry,
+    drc::{Kind, Violation},
     fill,
+    geometry::Contour as CopperContour,
     local_nets::{LocalNets, Row},
     track, zones,
 };
 use pcbcraft_geometry::planar::{Edge, Operation, Regions};
 use std::sync::Arc;
+
+pub(super) fn validate_net(project: &Project, net: Option<Uuid>) -> Result<(), CommandError> {
+    if let Some(net) = net
+        && (project.zone_net_state(net) != "active" || !project.accepted_net_memberships().ids.contains_key(&net))
+    {
+        return Err(invalid("Choose an active persistent board net from inspection."));
+    }
+    Ok(())
+}
 
 pub(super) fn plan(
     project: &Project,
@@ -17,11 +28,6 @@ pub(super) fn plan(
     rings: &[Ring],
     notes: &BTreeMap<String, usize>,
 ) -> Result<Plan, CommandError> {
-    if let Some(net) = options.net
-        && (project.zone_net_state(net) != "active" || !project.accepted_net_memberships().ids.contains_key(&net))
-    {
-        return Err(invalid("Choose an active persistent board net from inspection."));
-    }
     let points: Vec<_> = rings.iter().flat_map(|ring| ring.points.iter().copied()).collect();
     if points.is_empty() {
         return Err(invalid("No copper geometry remains at board resolution."));
@@ -88,7 +94,7 @@ pub(super) fn plan(
     let mut baseline = project.clone();
     baseline.board_fill = Arc::default();
     let before = baseline.board_view(view.target).ok_or_else(|| invalid("Board unavailable"))?;
-    let conflicts = conflicts(before, candidate, &zone_ids, points[0])?;
+    let conflicts = conflicts(before, candidate, &track_ids, options.net, &zone_ids, points[0])?;
     // Keep the session's explicit Pour/Unfill authority; the scratch cache was only for safety checks.
     next.board_fill = project.board_fill.clone();
     if !options.dry_run
@@ -96,32 +102,37 @@ pub(super) fn plan(
     {
         return Err(invalid(format!("Copper import refused: {} at {}. Use dry_run to inspect the preview.", issue["message"], issue["at"])));
     }
-    let mut report = json!({
-        "format":"dxf", "layer":options.layer,"board_outline":false,"net":options.net,
-        "units":parsed.units,"units_source":parsed.units_source,"mm_per_unit":parsed.mm_per_unit,
-        "scale":options.scale,"mirror":options.mirror,"anchor":options.anchor.key(),"origin":options.origin,
-        "bounds":{"min":min,"max":max},"tolerance_nm":options.tolerance_nm,"entities":parsed.entities,
-        "tracks":tracks,"zones":pours,"conflicts":conflicts,"source_layers":parsed.layers,
-        "skipped":parsed.unsupported.iter().map(|f|json!({"what":f.what,"where":f.location})).collect::<Vec<_>>(),
-        "notes":notes.iter().map(|(what,count)|json!({"what":what,"count":count})).collect::<Vec<_>>()
-    });
+    let mut report = source_report(options, parsed, notes);
+    report["net"] = json!(options.net);
+    report["bounds"] = json!({"min": min, "max": max});
+    report["tracks"] = Value::Array(tracks);
+    report["zones"] = Value::Array(pours);
+    report["conflicts"] = Value::Array(conflicts);
     if !options.dry_run {
         report["track_ids"] = json!(track_ids);
         report["zone_ids"] = json!(zone_ids);
     }
-    Ok(Plan { next, created: Vec::new(), report })
+    Ok(Plan { next: Some(next), created: Vec::new(), report })
 }
 
 /// Compare with the original to tolerate unrelated existing findings. A truncated DRC
 /// cannot establish safety. Also reject a pour that the fill engine would silently clip
 /// around foreign copper, a keepout or a board edge instead of reproducing the logo.
-fn conflicts(before: BoardView<'_>, after: BoardView<'_>, zones: &[Uuid], at: Point) -> Result<Vec<Value>, CommandError> {
+fn conflicts(
+    before: BoardView<'_>,
+    after: BoardView<'_>,
+    tracks: &[Uuid],
+    net: Option<Uuid>,
+    zones: &[Uuid],
+    at: Point,
+) -> Result<Vec<Value>, CommandError> {
     let mut conflicts = Vec::new();
     let old = before.check_design(before.effective_rules().values);
     let new = after.check_design(after.effective_rules().values);
     if new.total > new.violations.len() {
         conflicts.push(json!({"at":at,"message":"Too many DRC findings to verify imported copper"}));
     }
+    let mut findings = Vec::new();
     for issue in new.violations {
         let incomplete = matches!(
             issue.kind,
@@ -134,9 +145,13 @@ fn conflicts(before: BoardView<'_>, after: BoardView<'_>, zones: &[Uuid], at: Po
         if incomplete
             || (!matches!(issue.kind, Kind::Unconnected | Kind::UnconnectedUnavailable | Kind::NoOutline) && !old.violations.contains(&issue))
         {
-            conflicts.push(json!(issue));
+            findings.push(issue);
         }
     }
+    if !tracks.is_empty() && findings.iter().any(|issue| issue.kind == Kind::Short) {
+        locate_shorts(before, after, tracks, net, &mut findings)?;
+    }
+    conflicts.extend(findings.into_iter().map(|issue| json!(issue)));
     if !zones.is_empty() && conflicts.is_empty() {
         let fill = after.filled_zones().unwrap_or_else(|| fill::compute(after)).map_err(invalid)?;
         for zone in after.zones().iter().filter(|zone| zones.contains(&zone.id)) {
@@ -152,6 +167,54 @@ fn conflicts(before: BoardView<'_>, after: BoardView<'_>, zones: &[Uuid], at: Po
         }
     }
     Ok(conflicts)
+}
+
+/// DRC reports one representative item per shorted island, not necessarily the contact.
+/// Query the original copper: after the join, both sides already carry the conflicting nets.
+/// Follow DXF segment order rather than the fresh UUID order used to store the tracks.
+fn locate_shorts(
+    before: BoardView<'_>,
+    after: BoardView<'_>,
+    tracks: &[Uuid],
+    net: Option<Uuid>,
+    findings: &mut [Violation],
+) -> Result<(), CommandError> {
+    let geometry = BoardGeometry::try_with_arcs(before).map_err(invalid)?;
+    let assigned = net.and_then(|id| before.project().accepted_net_memberships().ids.get(&id).copied());
+    let order: BTreeMap<_, _> = tracks.iter().enumerate().map(|(i, id)| (id.to_string(), i)).collect();
+    for issue in findings.iter_mut().filter(|issue| issue.kind == Kind::Short) {
+        let mut segments: Vec<_> = issue.items.iter().filter_map(|id| order.get(id).copied()).collect();
+        segments.sort_unstable();
+        let mut connected = assigned;
+        let mut contact = None;
+        'island: for index in segments {
+            let Ok(i) = after.tracks().binary_search_by_key(&tracks[index], |track| track.id) else { continue };
+            let track = &after.tracks()[i];
+            let path = CopperContour::capsule(track.start, track.end, track.width_nm as f64 / 2.);
+            for candidate in geometry.candidates_near(path.bounds(), 1., &[track.layer]) {
+                let other = &geometry.items[candidate];
+                if other.mechanical || issue.items.binary_search(&other.name).is_err() || !path.touches(&other.contour) {
+                    continue;
+                }
+                let Some(point) = other.contour.track_contact_point(&path) else { continue };
+                contact.get_or_insert(point);
+                // An unassigned import takes its first contacted net. Report the contact
+                // with a different net, not an earlier same-net junction or floating stub.
+                for &membership in &other.intended_nets {
+                    if *connected.get_or_insert(membership) != membership {
+                        contact = Some(point);
+                        break 'island;
+                    }
+                }
+            }
+        }
+        if let Some(point) = contact {
+            issue.at = point;
+        }
+    }
+    // Pick the same refusal even if fresh IDs changed DRC's order of shorted islands.
+    findings.sort_by_key(|issue| if issue.kind == Kind::Short { (0, issue.at.x_nm, issue.at.y_nm) } else { (1, 0, 0) });
+    Ok(())
 }
 
 /// Pick a real point on a clipped island (preferring an interior point, falling back to an exact

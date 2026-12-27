@@ -972,7 +972,11 @@ preview returns `tracks` (chains), `zones` (including holes) and `conflicts`
 with locations. Resolve any conflicts before applying. Success adds `track_ids`
 and `zone_ids` instead of drawing IDs. Each DXF `entities` entry has `kind`,
 `where`, and `status`: `exact`, `approximated` with a conservative maximum
-chord error `max_error_nm`, or `dropped` with `reason`.
+chord error `max_error_nm`, or `dropped` with `reason`. If all entities are
+dropped on copper or mask, both preview and apply return the reasons, empty
+geometry and `bounds: null`, with no new IDs, revision or undo step. A short's
+location marks a contact with the imported tracks rather than the center of
+an arbitrary item on the shorted island.
 
 The reply's `artwork_import` reports the placement (`units`, `mm_per_unit`,
 `units_source`, `scale`, `anchor`, `origin`, `mirror`, `bounds`), the

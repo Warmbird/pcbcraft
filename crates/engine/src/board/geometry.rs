@@ -833,6 +833,39 @@ impl Contour {
         Point { x_nm: ((ax + bx) / 2. + dx * shift).round() as i64, y_nm: ((ay + by) / 2. + dy * shift).round() as i64 }
     }
 
+    /// Locate a known contact of a straight track with this conductor, in board nanometres.
+    /// Split the nearest-core interval in proportion to the two radii: even when one conductor
+    /// contains the other this stays in both, and crossing centerlines give their intersection.
+    pub(super) fn track_contact_point(&self, track: &Self) -> Option<Point> {
+        let [start, end] = track.track_centerline()?;
+        if let Some(material) = self.resolved_regions() {
+            use pcbcraft_geometry::planar::SegmentBoundaryDistance;
+            let a = [start.x_nm, start.y_nm];
+            if material.contains(a).ok()? == Some(true) {
+                return Some(start);
+            }
+            let limit = material.boundary_edge_count().ok()?;
+            let SegmentBoundaryDistance::Measured(hit) = material.boundary_distance_to_segment_nm(a, [end.x_nm, end.y_nm], limit).ok()? else {
+                return None;
+            };
+            let [x, y] = hit.boundary_point_nm;
+            return Some(Point { x_nm: x.round() as i64, y_nm: y.round() as i64 });
+        }
+        let ((ax, ay), (bx, by)) = if let Some(arc) = self.arc_geometry() {
+            let (x, y) = arc.center();
+            track.nearest_core_arc_pair(ArcEdge {
+                center: Point { x_nm: x as i64, y_nm: y as i64 },
+                start: arc.start_point(),
+                end: arc.end_point(),
+                direction: arc.direction(),
+            })
+        } else {
+            track.nearest_core_pair(self)
+        };
+        let t = track.radius / (track.radius + self.radius);
+        Some(Point { x_nm: (ax + (bx - ax) * t).round() as i64, y_nm: (ay + (by - ay) * t).round() as i64 })
+    }
+
     /// The point halfway between the closest boundary points of two separated contours, rounded
     /// to whole nanometres. Unlike [`Self::gap_midpoint`], circular sweeps and resolved
     /// material use their measured boundaries instead of an anchor, so the point lies in the
@@ -1079,6 +1112,29 @@ mod nearest_pair_tests {
         let ring = Contour::from_regions(Arc::new(Regions::circular_ring([0, 0], 2_000_000.0, 500_000.0).unwrap()), at(0, 0));
         assert!((ring.gap(&arc) - 375_000.0).abs() < 1e-6);
         assert!(!ring.touches(&arc));
+    }
+
+    #[test]
+    fn track_contacts_use_the_arc_sweep_resolved_boundary_and_unequal_radii() {
+        let track = Contour::capsule(at(0, 1_800_000), at(8_000_000, 1_800_000), 125_000.);
+        let arc = Contour::circular(&ArcTrack {
+            id: uuid::Uuid::from_u128(1),
+            layer: uuid::Uuid::from_u128(2),
+            center: at(0, 0),
+            start: at(3_000_000, 0),
+            end: at(0, 3_000_000),
+            width_nm: 250_000,
+            direction: Direction::Clockwise,
+        })
+        .unwrap();
+        assert_eq!(arc.track_contact_point(&track), Some(at(2_400_000, 1_800_000)));
+        let ring = Contour::from_regions(Arc::new(Regions::circular_ring([0, 0], 3_000_000., 500_000.).unwrap()), at(0, 0));
+        let through_hole = Contour::capsule(at(0, 0), at(8_000_000, 0), 125_000.);
+        let witness = ring.track_contact_point(&through_hole).unwrap();
+        assert!(matches!(witness.x_nm, 2_500_000 | 3_500_000));
+        assert_eq!(witness.y_nm, 0);
+        let via = Contour::capsule(at(250_000, 50_000), at(250_000, 50_000), 500_000.);
+        assert_eq!(via.track_contact_point(&through_hole), Some(at(250_000, 10_000)));
     }
 
     /// The far track endpoint does not affect the local frame; both half-nanometre radii fit.

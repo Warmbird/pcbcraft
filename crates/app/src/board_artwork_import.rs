@@ -319,9 +319,9 @@ impl Edit {
     }
 
     /// Whether Import may commit: a file is loaded, no other file is being read, and the preview
-    /// for the current inputs succeeded.
+    /// for the current inputs has something to place.
     fn can_import(&self) -> bool {
-        self.file.is_some() && self.loading.is_none() && self.preview.is_ok()
+        self.file.is_some() && self.loading.is_none() && self.preview.as_ref().is_ok_and(|preview| !preview.drawings.is_empty())
     }
 }
 
@@ -395,12 +395,17 @@ fn preview_from(reply: &Value, revision: u64) -> Preview {
         .flatten()
         .map(|item| format!("{} at {}", item["what"].as_str().unwrap_or(""), item["where"].as_str().unwrap_or("")))
         .collect();
-    let notes = report["notes"]
+    let mut notes: Vec<_> = report["notes"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|item| format!("{} ({})", item["what"].as_str().unwrap_or(""), item["count"].as_u64().unwrap_or(0)))
         .collect();
+    if report["drawings"].as_array().is_some_and(Vec::is_empty)
+        && let Some(reason) = report["entities"][0]["reason"].as_str()
+    {
+        notes.push(format!("Nothing to import. First omission: {reason}."));
+    }
     Preview { revision, drawings, min: point(&report["bounds"]["min"]), max: point(&report["bounds"]["max"]), units, skipped, notes }
 }
 
@@ -894,6 +899,19 @@ mod tests {
         assert_eq!(area, 2 * 3 * i128::from(mm) * i128::from(mm), "the triangles cover the L shape exactly");
         assert!(preview.drawings[1].triangles.is_empty(), "strokes aren't filled");
         assert!(preview.drawings[2].triangles.is_empty(), "a degenerate fill falls back to its outline");
+    }
+
+    #[test]
+    fn an_empty_mask_preview_explains_the_omission_and_disables_import() {
+        let reply = json!({"artwork_import": {
+            "drawings": [], "bounds": null, "entities": [{"status":"dropped", "reason":"open contour"}]
+        }});
+        let mut edit = test_edit(Uuid::from_u128(12));
+        edit.file = Some(Loaded { name: "open.dxf".into(), text: String::new(), generation: 1 });
+        let preview = preview_from(&reply, 7);
+        assert!(preview.notes[0].contains("open contour"));
+        edit.preview = Ok(preview);
+        assert!(!edit.can_import());
     }
 
     fn test_edit(layer: Uuid) -> Edit {
