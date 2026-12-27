@@ -321,13 +321,10 @@ async fn check_references(project: &Project, screen: &mut Screen<'_>, report: &m
         for (text_index, text) in frame.texts.iter().enumerate() {
             for span in &text.unknown {
                 let Some(raw) = text.text.get(span.clone()) else { continue };
-                entries
-                    .entry(raw)
-                    .and_modify(|(_, count)| *count += 1)
-                    .or_insert_with(|| {
-                        seen_order.push(raw);
-                        (text_index, 1)
-                    });
+                entries.entry(raw).and_modify(|(_, count)| *count += 1).or_insert_with(|| {
+                    seen_order.push(raw);
+                    (text_index, 1)
+                });
             }
         }
         for raw in seen_order {

@@ -2729,10 +2729,8 @@ fn erc_dialog_navigates_unresolved_title_block_reference() {
     h.state_mut().run("project.new", &json!({}));
     let sheet = h.state().session.project().unwrap().sheet_target();
     let revision = h.state().session.revision();
-    h.state_mut().run(
-        parameters::SET,
-        &json!({"scope":"sheet","sheet":sheet.id(),"name":"Revision","value":"@project.REV","expected_revision":revision}),
-    );
+    h.state_mut()
+        .run(parameters::SET, &json!({"scope":"sheet","sheet":sheet.id(),"name":"Revision","value":"@project.REV","expected_revision":revision}));
     let frame = h.state().session.project().unwrap().frame().unwrap();
     let point = frame.texts.iter().find(|text| text.text == "@project.REV").unwrap().at;
     let revision = h.state().session.revision();
@@ -2760,10 +2758,7 @@ fn erc_dialog_navigates_and_waives_parameter_findings() {
     h.state_mut().run("project.new", &json!({}));
     let sheet = h.state().session.project().unwrap().sheet_target();
     let rev = h.state().session.revision();
-    h.state_mut().run(
-        parameters::SET,
-        &json!({"scope":"sheet","sheet":sheet.id(),"name":"Revision","value":"@project.REV","expected_revision":rev}),
-    );
+    h.state_mut().run(parameters::SET, &json!({"scope":"sheet","sheet":sheet.id(),"name":"Revision","value":"@project.REV","expected_revision":rev}));
 
     // First verify waiving & restoring an unresolved title-block reference in the ERC dialog.
     let ctx = h.ctx.clone();
@@ -2796,17 +2791,14 @@ fn erc_dialog_navigates_and_waives_parameter_findings() {
         h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":y_nm,"expected_revision":rev}));
     }
     let symbols: Vec<String> = h.state().session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
-    for (symbol, (reference, value, id)) in symbols.iter().zip([
-        ("R1", "tight", "2b6f0c1e-4a57-4d3e-9a51-0c8e2f7d1a01"),
-        ("R2", "1 %", "2b6f0c1e-4a57-4d3e-9a51-0c8e2f7d1a02"),
-    ]) {
+    for (symbol, (reference, value, id)) in
+        symbols.iter().zip([("R1", "tight", "2b6f0c1e-4a57-4d3e-9a51-0c8e2f7d1a01"), ("R2", "1 %", "2b6f0c1e-4a57-4d3e-9a51-0c8e2f7d1a02")])
+    {
         let mut metadata = Metadata::default();
         metadata.fields.insert(id.into(), Field { name: "Tolerance".into(), value: value.into() });
         let rev = h.state().session.revision();
-        h.state_mut().run(
-            SET_SYMBOL_FIELDS,
-            &json!({"symbol":symbol,"reference":reference,"value":"10k","metadata":metadata,"expected_revision":rev}),
-        );
+        h.state_mut()
+            .run(SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":reference,"value":"10k","metadata":metadata,"expected_revision":rev}));
     }
     // Wire the two resistors together so no unconnected-pin rows precede the parameter finding.
     let pairs: Vec<_> = {
