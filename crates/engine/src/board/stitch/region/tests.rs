@@ -1,6 +1,6 @@
 use super::*;
 use crate::board::{
-    drc::Kind,
+    drc::{Kind, Rules},
     fill::Island,
     setup::LayerPurpose,
     track::tests::{copper_layers, routed_fixture, view},
