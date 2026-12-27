@@ -735,9 +735,12 @@ fn live_mcp_large_search_replies_stay_within_frame_limit() {
         let mut frame = serde_json::to_vec(&json!({"result": reply})).unwrap();
         assert!(frame.len() <= pcbcraft_mcp::live::MAX_REPLY_BYTES, "frame {} exceeds MAX_REPLY_BYTES", frame.len());
         frame.push(b'\n');
-        let parsed = craft_control::read_frame(&mut std::io::Cursor::new(frame), pcbcraft_mcp::live::MAX_REPLY_BYTES)
-            .expect("wire reader accepts frame")
-            .expect("frame present");
+        let Some(craft_control::Frame::Message(bytes)) =
+            craft_control::read_frame(&mut std::io::Cursor::new(frame), pcbcraft_mcp::live::MAX_REPLY_BYTES).expect("wire reader accepts frame")
+        else {
+            panic!("expected non-oversized wire frame");
+        };
+        let parsed: Value = serde_json::from_slice(&bytes).expect("valid JSON wire frame");
         assert_eq!(parsed["result"]["total_hits"], reply["total_hits"]);
         assert_eq!(parsed["result"]["truncated"], reply["truncated"]);
     };
