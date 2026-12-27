@@ -739,7 +739,12 @@ fn two_net_fixture(
     s.apply("project.new", &json!({"create_board": true})).unwrap();
     let total = 4 + extra_unrelated;
     for i in 0..total {
-        let (x, y) = if i < 4 { (i as i64 * 10_000_000, 0) } else { (200_000_000 + (i as i64) * 5_000_000, 200_000_000) };
+        let (x, y) = if i < 4 {
+            (i as i64 * 10_000_000, 0)
+        } else {
+            let k = (i - 4) as i64;
+            (50_000_000 + (k % 10) * 15_000_000, 50_000_000 + (k / 10) * 15_000_000)
+        };
         run(&mut s, PLACE_RESISTOR, json!({"x_nm": x, "y_nm": y}));
     }
     let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|sym| (sym.id(), sym.component)).collect();
@@ -757,7 +762,12 @@ fn two_net_fixture(
                 "mapping": {"1": "1", "2": "2"}
             }),
         );
-        let (x, y) = if i < 4 { (i as i64 * 10_000_000, 5_000_000) } else { (500_000_000 + (i as i64) * 5_000_000, 500_000_000) };
+        let (x, y) = if i < 4 {
+            (i as i64 * 10_000_000, 5_000_000)
+        } else {
+            let k = (i - 4) as i64;
+            (500_000_000 + (k % 10) * 5_000_000, 500_000_000 + (k / 10) * 5_000_000)
+        };
         run(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component": part, "x_nm": x, "y_nm": y}));
     }
     for pair in symbols[..4].windows(2) {
@@ -898,14 +908,15 @@ fn f1_locality_reuses_snapshot_index_and_bounds_copper_query_work() {
     let track_big = view(&big).tracks()[0].id;
 
     for i in 0..100i64 {
-        let x = 500_000_000 + i * 5_000_000;
+        let x = 500_000_000 + (i % 10) * 5_000_000;
+        let y = 600_000_000 + (i / 10) * 5_000_000;
         run(
             &mut big,
             ADD_TRACKS,
             json!({
                 "board": board_big,
                 "layer": layer_big,
-                "points": [Point { x_nm: x, y_nm: 600_000_000 }, Point { x_nm: x + 2_000_000, y_nm: 600_000_000 }],
+                "points": [Point { x_nm: x, y_nm: y }, Point { x_nm: x + 2_000_000, y_nm: y }],
                 "width_nm": 250_000
             }),
         );
@@ -942,7 +953,7 @@ fn f1_locality_reuses_snapshot_index_and_bounds_copper_query_work() {
     run(
         &mut big,
         ADD_TRACKS,
-        json!({"board": board_big, "layer": layer_big, "points": [Point { x_nm: 900_000_000, y_nm: 900_000_000 }, Point { x_nm: 902_000_000, y_nm: 900_000_000 }], "width_nm": 250_000}),
+        json!({"board": board_big, "layer": layer_big, "points": [Point { x_nm: 700_000_000, y_nm: 700_000_000 }, Point { x_nm: 702_000_000, y_nm: 700_000_000 }], "width_nm": 250_000}),
     );
     reset();
     branches_for_copper(view(&big), track_big, Some(layer_big)).unwrap();
@@ -954,9 +965,13 @@ fn f1_locality_reuses_snapshot_index_and_bounds_copper_query_work() {
 
 #[test]
 fn f2_intrinsic_local_copper_and_unmapped_pad_conflict_detection() {
-    use crate::board::local_nets::{LocalNets, Row as LocalRow};
+    use crate::board::{
+        local_nets::{LocalNets, Row as LocalRow},
+        track::Track,
+    };
 
-    let (mut s, net, pads, _, derived_pads) = two_net_fixture(2, false, 0);
+    let (mut s, net, pads, net_b, pads_b) = two_net_fixture(2, true, 0);
+    let net_b = net_b.expect("second net");
     let board = view(&s).target.board;
     let layer = copper_layer_ids(&s)[0];
 
@@ -994,21 +1009,33 @@ fn f2_intrinsic_local_copper_and_unmapped_pad_conflict_detection() {
     assert!(conflict.candidates.is_empty());
     assert!(conflict.warnings.iter().any(|w| w.code == "conflicting_nets"), "{:?}", conflict.warnings);
 
-    // 2. Track touching ONLY an assigned derived pad lacking a persistent mapping fails closed
-    //    with `unresolved_net`.
-    let pad2_center = derived_pads[0].2;
+    // 2. Track touching ONLY an assigned pad whose board membership has no persistent mapping
+    //    (e.g. unpromoted/retired registry entry) fails closed with `unresolved_net`.
+    let pad2_center = pads_b[0].2;
     let pad2_stub = Point { x_nm: pad2_center.x_nm, y_nm: pad2_center.y_nm + 2_000_000 };
-    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": layer, "points": [pad2_center, pad2_stub], "width_nm": 800_000}));
+    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": layer, "points": [pad2_center, pad2_stub], "width_nm": 200_000}));
     let pad2_track = view(&s).tracks().iter().find(|t| t.start == pad2_center || t.end == pad2_center).unwrap().id;
-    let unresolved = branches_for_copper(view(&s), pad2_track, Some(layer)).unwrap();
+
+    let mut unmapped_proj = (*s.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut unmapped_proj.net_registry).records).retain(|r| r.id != net_b);
+    let mut unmapped_session = Session::default();
+    unmapped_session.open_snapshot(Arc::new(unmapped_proj.clone()));
+
+    let unresolved = branches_for_copper(view(&unmapped_session), pad2_track, Some(layer)).unwrap();
     assert_eq!(unresolved.selected_source, SelectedSource::NetDefault);
     assert_eq!(unresolved.net, None);
     assert!(unresolved.warnings.iter().any(|w| w.code == "unresolved_net"), "{:?}", unresolved.warnings);
 
-    // 3. Shorting the derived unmapped pad onto branch pad 2 (PWR_MAIN) compares distinct
+    // 3. Shorting that assigned unmapped pad onto branch pad 2 (PWR_MAIN) compares distinct
     //    memberships BEFORE persistent mapping and refuses to select PowerBranch.
-    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": layer, "points": [pads[2].2, pad2_center], "width_nm": 800_000}));
-    let short_conflict = branches_for_copper(view(&s), pad2_track, Some(layer)).unwrap();
+    let short_id = Uuid::from_u128(0x5407_0001);
+    let board_mut = Arc::make_mut(&mut unmapped_proj.board);
+    board_mut.tracks.push(Track { id: short_id, locked: false, layer, start: pads[2].2, end: pad2_center, width_nm: 200_000 });
+    board_mut.tracks.sort_by_key(|t| t.id);
+    let mut shorted_session = Session::default();
+    shorted_session.open_snapshot(Arc::new(unmapped_proj));
+
+    let short_conflict = branches_for_copper(view(&shorted_session), pad2_track, Some(layer)).unwrap();
     assert_eq!(short_conflict.selected_source, SelectedSource::NetDefault);
     assert_eq!(short_conflict.net, None);
     assert!(short_conflict.candidates.is_empty());
@@ -1180,7 +1207,7 @@ fn f4_rules_inspect_matches_effective_branch_resolution_at_every_level() {
         )
         .unwrap();
     assert_eq!(board_inspect["level"], "board");
-    assert!(board_inspect.get("winner").is_none());
+    assert!(board_inspect["winner"].is_null());
     assert_eq!(board_inspect["contributors"][0]["source"], "board_rule");
     assert_eq!(board_inspect["contributors"][0]["id"], json!(authored_id));
     assert_eq!(board_inspect["contributors"][0]["value_nm"], 700_000);
@@ -1440,10 +1467,22 @@ fn f8_point_query_reports_multi_layer_and_shorted_island_conflicts() {
     let only_bottom = s.execute(ROUTE_RULES, &json!({"board": board, "at": cross, "layer": bottom})).unwrap();
     assert_eq!(only_bottom["route_rules"]["selected_source"]["branch_id"], json!(branch_b));
 
-    // Short NET_A pad directly to NET_B pad on top: querying at pads_a[0].2 must NOT bypass
-    // the island conflict check by hitting the pad first.
-    run(&mut s, ADD_TRACKS, json!({"board": board, "layer": top, "points": [pads_a[0].2, pads_b[0].2], "width_nm": 800_000}));
-    let shorted_pad = s.execute(ROUTE_RULES, &json!({"board": board, "at": pads_a[0].2, "layer": top})).unwrap();
+    // Short NET_A pad directly to NET_B pad on top in the board snapshot: querying at
+    // pads_a[0].2 must NOT bypass the island conflict check by hitting the pad first.
+    let mut shorted_proj = (*s.snapshot().unwrap()).clone();
+    let board_mut = Arc::make_mut(&mut shorted_proj.board);
+    board_mut.tracks.push(crate::board::track::Track {
+        id: Uuid::from_u128(0x5407_0002),
+        locked: false,
+        layer: top,
+        start: pads_a[0].2,
+        end: pads_b[0].2,
+        width_nm: 250_000,
+    });
+    board_mut.tracks.sort_by_key(|t| t.id);
+    let mut shorted_session = Session::default();
+    shorted_session.open_snapshot(Arc::new(shorted_proj));
+    let shorted_pad = shorted_session.execute(ROUTE_RULES, &json!({"board": board, "at": pads_a[0].2, "layer": top})).unwrap();
     assert_eq!(shorted_pad["route_rules"]["selected_source"]["kind"], "net_default");
     assert!(shorted_pad["route_rules"].get("net").is_none());
     assert!(shorted_pad["route_rules"]["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "conflicting_nets"));
@@ -1532,7 +1571,7 @@ fn f10_copper_selector_refuses_boards_with_teardrops() {
     assert_eq!(s.execute(ROUTE_RULES, &json!({"board": board, "at": via_at, "layer": layer})), Err(expected));
 
     // Removing the teardrop restores copper queries cleanly (with or without branches).
-    run(&mut s, EDIT_TEARDROPS, json!({"board": board, "edits": {"add": [], "remove": [record]}}));
+    run(&mut s, EDIT_TEARDROPS, json!({"board": board, "edits": {"add": [], "remove": [record.id]}}));
     run(&mut s, CREATE, json!({"name": "PostTeardrop", "net": net, "pads": [pads[0].1, pads[1].1], "min_width_nm": 200_000}));
     let ok = s.execute(ROUTE_RULES, &json!({"board": board, "copper": track_id, "layer": layer})).unwrap();
     assert_eq!(ok["route_rules"]["selected_source"]["kind"], "branch");
