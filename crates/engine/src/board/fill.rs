@@ -374,7 +374,7 @@ async fn prepare_obstacles_incremental(view: BoardView<'_>, canceled: &AtomicBoo
             super::work::yield_unit().await;
             check_cancel(Some(canceled))?;
             for arc in chunk {
-                match super::arc::ArcGeometry::from_track(arc) {
+                match super::arc::geometry::ArcGeometry::from_track(arc) {
                     Ok(geom) => arcs.push(geom),
                     Err(message) => return Ok(Err(message)),
                 }
@@ -1508,7 +1508,7 @@ pub(in crate::board) async fn diagnostics_for_fill_incremental(
                     return Ok(unavailable(view, "Retained island has no bounds.".into()));
                 };
                 let required = |foreign| super::rule_area::resolve(areas, rules.clearance_nm, (bounds, &[zone.layer]), (foreign, &[zone.layer]));
-                let clearance_message = |text: &str, rule: super::rule_area::Explanation<'_>| {
+                let clearance_message = |text: &str, rule: &super::rule_area::Explanation<'_>| {
                     let message = layer_message(view, authored, zone.layer, text.into());
                     super::drc::with_rule_area(message, rule.area.map(|area| area.name.as_str()), rule.clearance_nm)
                 };
@@ -1527,7 +1527,7 @@ pub(in crate::board) async fn diagnostics_for_fill_incremental(
                                 Ok(true) => problems.push(Problem {
                                     kind: ProblemKind::Clearance,
                                     zone: zone.id,
-                                    message: clearance_message("Filled copper violates another zone's clearance.", rule),
+                                    message: clearance_message("Filled copper violates another zone's clearance.", &rule),
                                     at: authored.points[0],
                                     items: vec![other.id.to_string()],
                                     measure: None,
@@ -1550,7 +1550,7 @@ pub(in crate::board) async fn diagnostics_for_fill_incremental(
                             Ok(true) => problems.push(Problem {
                                 kind: ProblemKind::Clearance,
                                 zone: zone.id,
-                                message: clearance_message("Filled copper violates another net's clearance.", rule),
+                                message: clearance_message("Filled copper violates another net's clearance.", &rule),
                                 at: other.object.at,
                                 items: vec![other.object.name.clone()],
                                 measure: None,
@@ -1822,7 +1822,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                 }
                 let bounds = island.region.bounds_nm().ok_or("Retained island has no bounds.")?;
                 let required = |foreign| super::rule_area::resolve(areas, rules.clearance_nm, (bounds, &[zone.layer]), (foreign, &[zone.layer]));
-                let clearance_message = |text: &str, rule: super::rule_area::Explanation<'_>| {
+                let clearance_message = |text: &str, rule: &super::rule_area::Explanation<'_>| {
                     let message = layer_message(view, authored, zone.layer, text.into());
                     super::drc::with_rule_area(message, rule.area.map(|area| area.name.as_str()), rule.clearance_nm)
                 };
@@ -1841,7 +1841,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                             problems.push(Problem {
                                 kind: ProblemKind::Clearance,
                                 zone: zone.id,
-                                message: clearance_message("Filled copper violates another zone's clearance.", rule),
+                                message: clearance_message("Filled copper violates another zone's clearance.", &rule),
                                 at: authored.points[0],
                                 items: vec![other.id.to_string()],
                                 measure: None,
@@ -1888,7 +1888,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                         problems.push(Problem {
                             kind: ProblemKind::Clearance,
                             zone: zone.id,
-                            message: clearance_message("Filled copper violates another net's clearance.", rule),
+                            message: clearance_message("Filled copper violates another net's clearance.", &rule),
                             at: other.object.at,
                             items: vec![other.object.name.clone()],
                             measure: None,

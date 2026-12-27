@@ -548,8 +548,9 @@ fn board_rule_area_filled_copper_reports_rule_areas_without_measure_or_waiver() 
     // Native check_design + DesignCheckJob (step(1) and step(1024)) + schema validation.
     let native = report(&mut session, json!({}));
     assert_eq!(native.rule_areas.len(), 1);
+    let revision = session.revision();
     let check_findings = |checked: &Report, label: &str| {
-        let envelope = json!({"revision": session.revision(), "design_check": checked});
+        let envelope = json!({"revision": revision, "design_check": checked});
         draft2020_12::validate(schema(), &envelope).unwrap_or_else(|err| panic!("{label}: schema error: {err}"));
         for text in ["another zone's clearance", "another net's clearance"] {
             let finding = checked

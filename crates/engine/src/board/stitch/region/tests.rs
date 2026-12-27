@@ -1385,7 +1385,7 @@ fn cached_fill_with_rule_areas_steps_incrementally_without_whole_board_contacts(
     // Now populate the live board's cached fill under the rule area and run cached-fill stitching
     // with browser isolation and step(1) under the synchronous-geometry guard.
     assert!(view(&s).fill_for_check().is_ok());
-    assert!(view(&s).filled_zones().is_some_and(Result::is_ok));
+    assert!(matches!(view(&s).filled_zones(), Some(Ok(_))));
     let params = json!({
         "zones": zones,
         "board": board_id,
