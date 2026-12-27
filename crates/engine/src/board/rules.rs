@@ -707,12 +707,27 @@ pub struct Effective {
     /// One explicit source for each typed property, keyed by its stable schema field name. An
     /// unset hole-spacing or solder-mask rule has no source.
     pub sources: BTreeMap<String, Source>,
+    /// Copper spacing floor from an attached fabrication profile, even when at or below the board
+    /// default, so relaxing board rule areas cannot undercut the fabricator's minimum.
+    #[serde(skip)]
+    profile_clearance_nm: Option<i64>,
 }
 
 impl Effective {
-    /// An explicit diagnostic minimum applies even when it equals the board default.
+    /// Record a fabrication profile's copper spacing minimum for diagnostic area filtering.
+    pub(super) fn set_profile_clearance(&mut self, minimum_nm: i64) {
+        self.profile_clearance_nm = Some(self.profile_clearance_nm.map_or(minimum_nm, |current| current.max(minimum_nm)));
+    }
+
+    /// An explicit diagnostic minimum (request override or fabrication profile floor) applies
+    /// even when it equals or sits below the board default.
     pub(super) fn requested_clearance(&self) -> Option<i64> {
-        matches!(self.sources.get("clearance_nm"), Some(Source::Request)).then_some(self.values.clearance_nm)
+        let explicit = matches!(self.sources.get("clearance_nm"), Some(Source::Request | Source::FabricationProfile { .. }))
+            .then_some(self.values.clearance_nm);
+        match (explicit, self.profile_clearance_nm) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     }
 }
 
@@ -733,7 +748,7 @@ impl<'a> BoardView<'a> {
             LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).chain(set_holes).chain(set_mask).map(|name| ((*name).into(), source.clone())).collect();
         let parallel_runs = self.authored_rules().map_or_else(Vec::new, |s| s.parallel_runs.clone());
         let rule_areas = self.authored_rules().map_or_else(Vec::new, |s| s.rule_areas.clone());
-        Effective { values, hole_spacing, solder_mask, parallel_runs, rule_areas, sources }
+        Effective { values, hole_spacing, solder_mask, parallel_runs, rule_areas, sources, profile_clearance_nm: None }
     }
 
     /// Diagnostic overrides replace built-ins on legacy boards; authored hard limits may only

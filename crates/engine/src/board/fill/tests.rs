@@ -1542,6 +1542,36 @@ fn browser_zone_diagnostics_respect_requested_clearance_inside_a_relaxing_rule_a
 }
 
 #[test]
+fn browser_zone_diagnostics_respect_fabrication_profile_inside_a_relaxing_rule_area() {
+    let mut s = fixture(Connection::Solid, 0);
+    let board = view(&s).target.board;
+    let zone = &view(&s).zones()[0];
+    let zone_id = json!(zone.id);
+    let p = |x: i64, y: i64| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
+    let area = json!({"id":Uuid::from_u128(44),"name":"BGA","layers":[zone.layers[0]],"containment":"entire",
+        "outline":{"min":p(-6,-6),"max":p(26,36)},"clearance_nm":100_000});
+    let rules = super::super::rules::Values::default();
+    s.apply(crate::SET_RULES, &json!({"board":board,"rules":rules,"rule_areas":[area],"expected_revision":s.revision()})).unwrap();
+
+    let profile = json!({"format":crate::board::fabrication_profile::CURRENT_FORMAT,"id":Uuid::from_u128(45),"revision":1,"name":"Fab",
+        "constraints":{"copper":{"min_copper_spacing_nm":500_000}}});
+    let params = json!({"board":board,"fabrication_profile":profile});
+    let mut job = s.design_check_job(&params).unwrap();
+    let request = job.browser_zone_request().unwrap().unwrap();
+    job.accept_browser_zones(&super::worker::execute(&request)).unwrap();
+    while !job.step(7) {}
+    let native = s.check_design(&params).unwrap();
+    assert!(
+        native["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["kind"] == "clearance" && finding["items"].as_array().unwrap().contains(&zone_id))
+    );
+    assert_eq!(json!(job.take_report().unwrap()), native);
+}
+
+#[test]
 fn board_rule_area_checks_and_repours_foreign_islands_and_tracks() {
     let mut s = fixture(Connection::Solid, 0);
     let (front, back) = (copper_layers(&s)[0], copper_layers(&s)[1]);

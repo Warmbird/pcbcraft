@@ -581,7 +581,7 @@ fn first_conflict(copper: &[Vec<PadContour>], between: impl Fn(usize, usize) -> 
                     }
                     let clearance_nm = scope.map_or(base, |(query, layer)| query.scoped_spacing(base, (left, &[layer]), (right, &[layer])));
                     let gap_nm = left.gap(right);
-                    if gap_nm + 1e-3 < clearance_nm as f64 {
+                    if gap_nm <= 0. || gap_nm + 1e-3 < clearance_nm as f64 {
                         return Some(Refusal::Close { members: [first, second], gap_nm, at: left.gap_midpoint(right), clearance_nm });
                     }
                 }

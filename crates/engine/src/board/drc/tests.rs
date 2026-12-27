@@ -486,6 +486,45 @@ fn fabrication_profile_revalidates_combined_hard_limits_for_authored_boards() {
     assert!(s.design_check_job(&ok_params).is_ok());
 }
 
+#[test]
+fn fabrication_profile_copper_spacing_overrides_relaxing_rule_area() {
+    let mut s = routed_fixture();
+    let board = view(&s).target.board;
+    let front = copper_layers(&s)[0];
+    let p = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    // Two parallel tracks on different nets with a 150 um edge-to-edge gap (centerline 350 um, width 200 um).
+    route(&mut s, front, &[p(10_000_000, 10_000_000), p(15_000_000, 10_000_000)]).unwrap();
+    route(&mut s, front, &[p(10_000_000, 10_350_000), p(15_000_000, 10_350_000)]).unwrap();
+    let area = json!({"id":Uuid::from_u128(91),"name":"Relaxed","layers":[front],"containment":"entire",
+        "outline":{"min":p(9_000_000,9_000_000),"max":p(16_000_000,11_000_000)},"clearance_nm":100_000});
+    let authored = Rules { clearance_nm: 300_000, ..Rules::default() };
+    s.apply(crate::SET_RULES, &json!({"board":board,"rules":authored,"rule_areas":[area],"expected_revision":s.revision()})).unwrap();
+    // Without a fabrication profile, the relaxing rule area permits the 150 um gap.
+    let baseline = s.check_design(&json!({"board":board})).unwrap();
+    assert_eq!(baseline["counts"]["clearance"], 0, "{baseline}");
+
+    let profile_id = Uuid::from_u128(92);
+    for (min_spacing, expect_profile_source) in [(200_000, false), (500_000, true)] {
+        let profile = json!({"format":crate::board::fabrication_profile::CURRENT_FORMAT,"id":profile_id,"revision":1,"name":"Fab",
+            "constraints":{"copper":{"min_copper_spacing_nm":min_spacing}}});
+        let params = json!({"board":board,"fabrication_profile":profile});
+        let report = s.check_design(&params).unwrap();
+        super::finding_tests::validate_report(&report);
+        assert!(report["counts"]["clearance"].as_u64().unwrap() > 0, "min_spacing={min_spacing}: {report}");
+        if expect_profile_source {
+            assert_eq!(
+                report["sources"]["clearance_nm"],
+                json!({"kind":"fabrication_profile","profile":profile_id,"revision":1,"entry":"copper.min_copper_spacing_nm"})
+            );
+        } else {
+            assert_eq!(report["rules"]["clearance_nm"], 300_000);
+        }
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(7) {}
+        assert_eq!(json!(job.take_report().unwrap()), report);
+    }
+}
+
 /// Add a closed square Board Outline drawing with its lower corner at (`x`, `y`) mm and return
 /// the new UUID, even when an existing drawing has the same points.
 pub(crate) fn outline_square(s: &mut Session, x_mm: i64, y_mm: i64, side_mm: i64) -> Uuid {

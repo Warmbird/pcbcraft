@@ -2866,6 +2866,9 @@ pub mod capability;
 /// Apply only the profile entries that correspond to hard design-rule minimums.
 fn tighten_minimums(effective: &mut super::rules::Effective, profile: &super::fabrication_profile::FabricationProfile) {
     use capability::{Limit, Wanted};
+    if let Some(Wanted::Length(limit)) = Limit::CopperSpacing.of(profile) {
+        effective.set_profile_clearance(limit);
+    }
     let rules = &mut effective.values;
     for (field, minimum, entry) in [
         ("clearance_nm", &mut rules.clearance_nm, Limit::CopperSpacing),
