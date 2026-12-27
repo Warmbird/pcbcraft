@@ -538,8 +538,9 @@ async fn run_batched(project: &Project, revision: u64, graph: Option<&Connectivi
         rules.push(RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result });
     }
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
+    let waived_truncated = screen.waived_truncated();
     let (waived, stale_waivers) = screen.finish();
-    let mut report = Report { project: project.id(), revision, rules, total_findings, waived, waived_truncated: false, stale_waivers };
+    let mut report = Report { project: project.id(), revision, rules, total_findings, waived, waived_truncated, stale_waivers };
     budget::fit(&mut report, budget::MAX_FRAME_BYTES);
     report
 }

@@ -5,7 +5,7 @@ use crate::{
     instances::{ChannelNaming, Instances},
     schematic::{Connectivity, SymbolPlacement},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -150,6 +150,44 @@ impl<'a> Scope<'a> {
             for at in symbols {
                 batch.item().await;
                 by_part.entry(at.part).or_default().push(at);
+            }
+        }
+        by_part
+    }
+
+    /// Collect the earliest placed drawing for each kept part ordinal (sheet order, then symbol
+    /// ordinal) in a single batched pass with O(1) per-part tracking.
+    pub async fn first_placements(&self, project: &'a Project, keep: impl Fn(u64) -> bool, batch: &mut Batch) -> HashMap<u64, Placed<'a>> {
+        fn keep_earliest<'a>(by_part: &mut HashMap<u64, Placed<'a>>, placed: Placed<'a>) {
+            match by_part.entry(placed.part) {
+                Entry::Vacant(slot) => {
+                    slot.insert(placed);
+                }
+                Entry::Occupied(mut slot) => {
+                    if slot.get().sheet == placed.sheet && placed.symbol.ordinal < slot.get().symbol.ordinal {
+                        slot.insert(placed);
+                    }
+                }
+            }
+        }
+
+        let mut by_part = HashMap::<u64, Placed<'a>>::new();
+        for sheet in project.sheets.iter() {
+            batch.item().await;
+            let target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
+            for symbol in sheet.symbols.iter() {
+                batch.item().await;
+                if let Some(bindings) = self.by_definition.get(&symbol.component) {
+                    for &(part, circuit) in bindings {
+                        batch.item().await;
+                        if keep(part) {
+                            let occurrence = Some(self.occurrences[&(circuit, sheet.sheet_id)]);
+                            keep_earliest(&mut by_part, Placed { symbol, sheet: target, occurrence, part });
+                        }
+                    }
+                } else if keep(symbol.component) {
+                    keep_earliest(&mut by_part, Placed { symbol, sheet: target, occurrence: None, part: symbol.component });
+                }
             }
         }
         by_part

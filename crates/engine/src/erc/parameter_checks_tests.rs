@@ -332,21 +332,204 @@ fn channel_parameter_type_mismatch_expands_occurrences_and_scopes_waivers() {
     assert!(native_finding.appearances.iter().all(|at| at.occurrence.is_none()));
 }
 
-/// Batched ERC computation yields cooperatively while evaluating parameter checks.
+/// Build `parts` resistors on the root sheet, each with `field_count` fields where the first part
+/// holds a quantity (`1 %`) and the rest hold `text_value(field_index, part_index)`. Optionally
+/// adds one clean all-quantity field `Clean`.
+fn scaled_resistors(parts: usize, field_count: usize, include_clean: bool, text_value: impl Fn(usize, usize) -> String) -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    for i in 0..parts {
+        apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":(i as i64) * 10_000_000,"y_nm":0}));
+    }
+    let symbols: Vec<String> = s.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    for (part_index, symbol) in symbols.iter().enumerate() {
+        let mut metadata = Metadata::default();
+        for field_index in 0..field_count {
+            let id = Uuid::from_u128(0x0001_0000 + (part_index as u128) * 1024 + field_index as u128).to_string();
+            let value = if part_index == 0 { "1 %".to_owned() } else { text_value(field_index, part_index) };
+            metadata.fields.insert(id, Field { name: format!("F{field_index:02}"), value });
+        }
+        if include_clean {
+            let id = Uuid::from_u128(0x0002_0000 + part_index as u128).to_string();
+            metadata.fields.insert(id, Field { name: "Clean".into(), value: "10 %".into() });
+        }
+        apply(
+            &mut s,
+            SET_SYMBOL_FIELDS,
+            json!({"symbol":symbol,"reference":format!("R{}", part_index + 1),"value":"10k","metadata":metadata}),
+        );
+    }
+    s
+}
+
+/// Polling `parameter_checks::check` directly with a fresh `Batch` (bypassing registry pauses)
+/// yields cooperatively inside every grouped, waived, placement, and reference phase and matches
+/// synchronous output byte-for-byte.
 #[test]
 fn parameter_checks_batched_compute_yields_cooperatively() {
-    let mut s = resistors("tight", "1 %");
-    let input = s.prepare_erc(&json!({})).unwrap();
-    let mut future = std::pin::pin!(input.compute());
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut yields = 0usize;
-    let prepared = loop {
-        match future.as_mut().poll(&mut cx) {
-            Poll::Pending => yields += 1,
-            Poll::Ready(prepared) => break prepared,
+    let mut s = scaled_resistors(16, 5, true, |field_index, part_index| format!("text-{field_index}-{part_index}"));
+    let sheet = s.project().unwrap().sheet_target();
+    let unresolved: String = (0..65).map(|i| format!("@project.U{i:02}")).collect::<Vec<_>>().join(" ");
+    apply(&mut s, crate::parameters::SET, json!({"scope":"sheet","sheet":sheet.id(),"name":"Revision","value":unresolved}));
+    let records = s.project().unwrap().repeat_sheet(sheet, 5).unwrap();
+    s.set_erc_instances(Some(records)).unwrap();
+    s.execute(erc::RUN, &json!({})).unwrap();
+    let initial = s.erc_report().unwrap().0.parameters().unwrap().clone();
+    let key_f1 = initial.findings.iter().find(|f| f.field.as_deref() == Some("F01")).unwrap().key.clone();
+    let key_f3 = initial.findings.iter().find(|f| f.field.as_deref() == Some("F03")).unwrap().key.clone();
+    apply(&mut s, waivers::WAIVE, json!({"finding":{"key":key_f1},"reason":"Waived grouped field F01"}));
+    apply(&mut s, waivers::WAIVE, json!({"finding":{"key":key_f3},"reason":"Waived grouped field F03"}));
+
+    let project = s.project().unwrap();
+    let records = s.erc_channels().unwrap().as_ref();
+    let revision = s.revision();
+    let scope = erc::finish(Scope::new(project, Some(records), &mut Batch::default()));
+
+    let mut batched_screen = Screen::new(project.erc_waivers());
+    let mut batch = Batch::default();
+    let mut phase_yields = [0usize; Phase::COUNT];
+    let batched_report = {
+        let mut future = std::pin::pin!(check(project, revision, &scope, &mut batched_screen, &mut batch));
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Pending => {
+                    let phase = CURRENT_PHASE.with(|slot| slot.get());
+                    phase_yields[phase as usize] += 1;
+                }
+                Poll::Ready(report) => break report,
+            }
         }
     };
-    assert!(yields > 0, "expected cooperative yields during ERC compute");
-    assert!(prepared.publish(&mut s));
-    assert_eq!(s.erc_report().unwrap().0.parameters().unwrap().total_findings, 1);
+    let (batched_waived, batched_stale) = batched_screen.finish();
+
+    assert!(phase_yields[Phase::ScanFields as usize] > 0, "expected ScanFields yields: {phase_yields:?}");
+    assert!(phase_yields[Phase::TypeFingerprint as usize] > 0, "expected TypeFingerprint yields: {phase_yields:?}");
+    assert!(phase_yields[Phase::TypeEstimate as usize] > 0, "expected TypeEstimate yields: {phase_yields:?}");
+    assert!(phase_yields[Phase::TypeBuild as usize] > 0, "expected TypeBuild yields: {phase_yields:?}");
+    assert!(phase_yields[Phase::Placements as usize] > 0, "expected Placements yields: {phase_yields:?}");
+    assert!(phase_yields[Phase::FillAppearances as usize] > 0, "expected FillAppearances yields: {phase_yields:?}");
+    assert!(phase_yields[Phase::References as usize] > 0, "expected References yields: {phase_yields:?}");
+
+    let mut sync_screen = Screen::new(project.erc_waivers());
+    let sync_report = erc::finish(check(project, revision, &scope, &mut sync_screen, &mut Batch::default()));
+    let (sync_waived, sync_stale) = sync_screen.finish();
+
+    assert_eq!(batched_report, sync_report);
+    assert_eq!(batched_report.total_findings, 3 + 65);
+    assert_eq!(batched_waived.len(), 2);
+    assert!(batched_stale.is_empty());
+    assert_eq!(batched_stale, sync_stale);
+    assert_eq!(serde_json::to_value(&batched_waived).unwrap(), serde_json::to_value(&sync_waived).unwrap());
+
+    // Active and waived grouped findings share identical 80-occurrence order and addresses.
+    let active_group = batched_report.findings.iter().find(|f| f.rule == PARAMETER_TYPE_MISMATCH).unwrap();
+    assert_eq!((active_group.values.len(), active_group.appearances.len()), (80, 80));
+    assert!(active_group.appearances.iter().all(|at| at.occurrence.is_some()));
+    for waived in &batched_waived {
+        let waivers::Finding::Parameters(ref finding) = waived.finding else {
+            panic!("expected Parameters waived finding");
+        };
+        assert_eq!((finding.values.len(), finding.appearances.len()), (80, 80));
+        assert_eq!(finding.appearances, active_group.appearances);
+    }
+}
+
+/// Pre-clone detail budgeting retains only a fitting prefix of whole findings with exact totals
+/// without materializing doomed long-value detail, while preserving overflow waiver matching and
+/// waived-row priority.
+#[test]
+fn parameter_detail_budget_avoids_materializing_doomed_findings_and_prioritizes_waivers() {
+    let long_tail = "a".repeat(500);
+    let mut s = scaled_resistors(8, 8, false, |field_index, part_index| format!("val\"\\{field_index}-{part_index}-{long_tail}"));
+    let sheet = s.project().unwrap().sheet_target();
+    let records = s.project().unwrap().repeat_sheet(sheet, 4).unwrap();
+    s.set_erc_instances(Some(records)).unwrap();
+
+    let project = s.project().unwrap();
+    let records = s.erc_channels().unwrap().as_ref();
+    let revision = s.revision();
+    let scope = erc::finish(Scope::new(project, Some(records), &mut Batch::default()));
+
+    // Unbounded baseline: 8 findings, 32 occurrences each, and verify our estimate is conservative.
+    let mut full_screen = Screen::new(project.erc_waivers());
+    let full = erc::finish(check_with_budget(project, revision, &scope, &mut full_screen, &mut Batch::default(), DEFAULT_DETAIL_BUDGET));
+    assert_eq!((full.total_findings, full.findings.len(), full.truncated), (8, 8, false));
+    let actual_finding_bytes = serde_json::to_vec(&full.findings[0]).unwrap().len();
+    // Measure the exact pre-clone budget consumed by one active finding using binary probe or
+    // conservative estimate: use 2.5x actual bytes for active test after checking estimate >= actual.
+    let mut one_screen = Screen::new(project.erc_waivers());
+    BUILT_TYPE_FINDINGS.with(|count| count.set(0));
+    let two_budget = actual_finding_bytes * 2 + 12_000;
+    let capped = erc::finish(check_with_budget(project, revision, &scope, &mut one_screen, &mut Batch::default(), two_budget));
+    let built_active = BUILT_TYPE_FINDINGS.with(|count| count.get());
+    assert_eq!(capped.total_findings, 8);
+    assert!(capped.truncated);
+    assert!(capped.findings.len() >= 1 && capped.findings.len() < 8, "expected strict prefix, got {}", capped.findings.len());
+    assert_eq!(capped.findings, full.findings[..capped.findings.len()]);
+    assert_eq!(built_active, capped.findings.len(), "doomed overflow findings must not be built");
+    let serialized_capped = serde_json::to_vec(&capped.findings).unwrap().len();
+    assert!(serialized_capped <= two_budget, "conservative estimate must never exceed budget: {serialized_capped} > {two_budget}");
+
+    // Waive the first finding (F00) and the last overflow finding (F07).
+    let key_first = full.findings[0].key.clone();
+    let key_last = full.findings[7].key.clone();
+    apply(&mut s, waivers::WAIVE, json!({"finding":{"key":key_first},"reason":"Keep first waived finding"}));
+    apply(&mut s, waivers::WAIVE, json!({"finding":{"key":key_last},"reason":"Keep overflow waived finding"}));
+
+    let project = s.project().unwrap();
+    let records = s.erc_channels().unwrap().as_ref();
+    let revision = s.revision();
+    let scope = erc::finish(Scope::new(project, Some(records), &mut Batch::default()));
+
+    // Verify full waived baseline to calibrate a budget that holds both waived rows (evicting active).
+    let mut waived_full_screen = Screen::new(project.erc_waivers());
+    let waived_full =
+        erc::finish(check_with_budget(project, revision, &scope, &mut waived_full_screen, &mut Batch::default(), DEFAULT_DETAIL_BUDGET));
+    let (waived_full_rows, waived_full_stale) = waived_full_screen.finish();
+    assert_eq!((waived_full.total_findings, waived_full_rows.len(), waived_full_stale.len()), (6, 2, 0));
+    let actual_waived_bytes = serde_json::to_vec(&waived_full_rows[0]).unwrap().len();
+
+    // Pick a tight budget where F00 (waived) + F01 (active) initially fit, F02..F06 overflow
+    // without being built, and F07 (waived overflow) evicts F01 so both waived rows survive.
+    let mut prio_budget = actual_waived_bytes * 2;
+    while {
+        let mut probe_screen = Screen::new(project.erc_waivers());
+        let probe = erc::finish(check_with_budget(project, revision, &scope, &mut probe_screen, &mut Batch::default(), prio_budget));
+        probe_screen.waived_truncated() || !probe.findings.is_empty()
+    } {
+        prio_budget += 1_024;
+        assert!(prio_budget < actual_waived_bytes * 4, "failed to bracket 2-waived budget");
+    }
+    BUILT_TYPE_FINDINGS.with(|count| count.set(0));
+    let mut prio_screen = Screen::new(project.erc_waivers());
+    let prio = erc::finish(check_with_budget(project, revision, &scope, &mut prio_screen, &mut Batch::default(), prio_budget));
+    let built_prio = BUILT_TYPE_FINDINGS.with(|count| count.get());
+    let prio_waived_truncated = prio_screen.waived_truncated();
+    let (prio_waived, prio_stale) = prio_screen.finish();
+
+    assert_eq!(prio.total_findings, 6);
+    assert!(prio.truncated);
+    assert!(prio.findings.is_empty(), "waived F07 must evict active findings to preserve waived priority");
+    assert!(!prio_waived_truncated);
+    assert_eq!(prio_waived.len(), 2);
+    assert!(prio_stale.is_empty());
+    assert_eq!(serde_json::to_value(&prio_waived).unwrap(), serde_json::to_value(&waived_full_rows).unwrap());
+    assert!(built_prio <= 3, "only F00, at most one evicted active row, and F07 should be built; got {built_prio}");
+    assert!(serde_json::to_vec(&prio_waived).unwrap().len() <= prio_budget);
+
+    // When even waived rows cannot fit in the budget, zero doomed detail is built, waivers still
+    // match (no stale waivers, exact active totals), and waived_truncated is flagged.
+    BUILT_TYPE_FINDINGS.with(|count| count.set(0));
+    let mut tiny_screen = Screen::new(project.erc_waivers());
+    let tiny = erc::finish(check_with_budget(project, revision, &scope, &mut tiny_screen, &mut Batch::default(), 1_024));
+    let built_tiny = BUILT_TYPE_FINDINGS.with(|count| count.get());
+    let tiny_waived_truncated = tiny_screen.waived_truncated();
+    let (tiny_waived, tiny_stale) = tiny_screen.finish();
+
+    assert_eq!((tiny.total_findings, tiny.findings.len(), tiny.truncated), (6, 0, true));
+    assert!(tiny_waived_truncated);
+    assert!(tiny_waived.is_empty());
+    assert!(tiny_stale.is_empty());
+    assert_eq!(built_tiny, 0, "tiny budget must build zero doomed findings");
 }

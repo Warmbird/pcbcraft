@@ -122,6 +122,8 @@ pub(crate) struct Screen<'a> {
     /// Waivers without their finding so far, and whether it was seen with another circuit.
     open: Vec<(&'a Waiver, bool)>,
     waived: Vec<Waived>,
+    /// Whether a rule skipped materializing one or more covered findings to stay within budget.
+    waived_truncated: bool,
     /// Record the circuit of this finding.
     probe: Option<&'a FindingId>,
     circuit: Option<String>,
@@ -138,6 +140,57 @@ impl<'a> Screen<'a> {
         self.probe.is_some() || !self.open.is_empty()
     }
 
+    /// Whether any open waiver or active probe names this specific finding identity.
+    pub(crate) fn watches_finding(&self, key: &str, sheet: Option<Uuid>) -> bool {
+        self.probe.is_some_and(|id| id.names(key, sheet)) || self.open.iter().any(|(waiver, _)| waiver.finding.names(key, sheet))
+    }
+
+    /// Apply a precomputed circuit fingerprint for a watched finding. Returns the matching waiver
+    /// when covered; the caller must either call [`Self::push_waived`] or
+    /// [`Self::mark_waived_truncated`].
+    pub(crate) fn accept_circuit(&mut self, key: &str, sheet: Option<Uuid>, circuit: String) -> Option<&'a Waiver> {
+        let probed = self.probe.is_some_and(|id| id.names(key, sheet));
+        let named = self.open.iter().position(|(waiver, _)| waiver.finding.names(key, sheet));
+        let mut matched = None;
+        if let Some(index) = named {
+            if self.open[index].0.circuit == circuit {
+                let (waiver, _) = self.open.remove(index);
+                matched = Some(waiver);
+            } else {
+                self.open[index].1 = true;
+            }
+        }
+        if probed {
+            self.circuit = Some(circuit);
+        }
+        matched
+    }
+
+    /// Record a covered finding returned by [`Self::accept_circuit`], returning its index.
+    pub(crate) fn push_waived(&mut self, waiver: &'a Waiver, finding: Finding) -> usize {
+        let index = self.waived.len();
+        self.waived.push(Waived { id: waiver.finding.clone(), reason: waiver.reason.clone(), finding });
+        index
+    }
+
+    /// Borrow a previously pushed waived parameter finding so resolved appearances can be filled.
+    pub(crate) fn waived_parameter_mut(&mut self, index: usize) -> Option<&mut super::parameter_checks::Finding> {
+        match self.waived.get_mut(index) {
+            Some(Waived { finding: Finding::Parameters(finding), .. }) => Some(finding),
+            _ => None,
+        }
+    }
+
+    /// Record that one or more covered findings were omitted to stay within the reply budget.
+    pub(crate) fn mark_waived_truncated(&mut self) {
+        self.waived_truncated = true;
+    }
+
+    /// Whether any covered finding was omitted to stay within the reply budget.
+    pub(crate) fn waived_truncated(&self) -> bool {
+        self.waived_truncated
+    }
+
     /// Whether a waiver covers this finding, so it must not be counted. `circuit` describes what
     /// the finding depends on. It and `finding` are only worked out for a finding that a waiver
     /// names.
@@ -148,26 +201,16 @@ impl<'a> Screen<'a> {
         circuit: impl FnOnce() -> Vec<String>,
         finding: impl FnOnce() -> Finding,
     ) -> bool {
-        let probed = self.probe.is_some_and(|id| id.names(key, sheet));
-        let named = self.open.iter().position(|(waiver, _)| waiver.finding.names(key, sheet));
-        if !probed && named.is_none() {
+        if !self.watches_finding(key, sheet) {
             return false;
         }
         let circuit = fingerprint(&circuit());
-        let mut covered = false;
-        if let Some(index) = named {
-            if self.open[index].0.circuit == circuit {
-                let (waiver, _) = self.open.remove(index);
-                self.waived.push(Waived { id: waiver.finding.clone(), reason: waiver.reason.clone(), finding: finding() });
-                covered = true;
-            } else {
-                self.open[index].1 = true;
-            }
+        if let Some(waiver) = self.accept_circuit(key, sheet, circuit) {
+            self.push_waived(waiver, finding());
+            true
+        } else {
+            false
         }
-        if probed {
-            self.circuit = Some(circuit);
-        }
-        covered
     }
 
     /// The covered findings in rule order, and the waivers left without one.
@@ -180,6 +223,29 @@ impl<'a> Screen<'a> {
     }
 }
 
+/// Incremental circuit fingerprint hasher matching [`fingerprint`] byte-for-byte without
+/// materializing intermediate owned strings.
+pub(crate) struct CircuitHasher(Sha256);
+
+impl CircuitHasher {
+    pub(crate) fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    /// Hash one length-prefixed circuit component.
+    pub(crate) fn push(&mut self, part: &str) {
+        self.0.update((part.len() as u64).to_le_bytes());
+        self.0.update(part.as_bytes());
+    }
+
+    /// Finalize into the fixed-width hexadecimal fingerprint.
+    pub(crate) fn finish(self) -> String {
+        let mut text = format!("{:x}", self.0.finalize());
+        text.truncate(FINGERPRINT_LEN);
+        text
+    }
+}
+
 /// Join two lists of a circuit description, the first preceded by its length, so that moving an
 /// item from one list to the other gives another circuit even when the joined lists are the same.
 pub(crate) fn counted(first: &[String], second: Vec<String>) -> Vec<String> {
@@ -189,14 +255,11 @@ pub(crate) fn counted(first: &[String], second: Vec<String>) -> Vec<String> {
 /// Condense the parts of a circuit description. Each part counts with its length, so moving text
 /// from one part to the next gives another fingerprint.
 pub(crate) fn fingerprint(circuit: &[String]) -> String {
-    let mut hash = Sha256::new();
+    let mut hash = CircuitHasher::new();
     for part in circuit {
-        hash.update((part.len() as u64).to_le_bytes());
-        hash.update(part.as_bytes());
+        hash.push(part);
     }
-    let mut text = format!("{:x}", hash.finalize());
-    text.truncate(FINGERPRINT_LEN);
-    text
+    hash.finish()
 }
 
 /// Every placed pin on one net, as `component-N/PIN` in a fixed order. Part references are left
