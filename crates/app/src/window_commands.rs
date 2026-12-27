@@ -2948,7 +2948,7 @@ mod live {
                 navigation::locate_destination(project, object)
                     .ok_or_else(|| CommandError::NotFound("No live schematic object has this UUID.".into()))?
             };
-            self.open_search_destination(ctx, view, &dest, note)?;
+            self.open_search_destination(ctx, view, &dest, note, true)?;
             self.sync_library_focus();
             self.repaint_editors(ctx);
             Ok(())

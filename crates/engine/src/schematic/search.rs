@@ -623,18 +623,20 @@ impl Project {
     /// Search every sheet in project order, keeping the serialized `{"result":...}` frame within
     /// `max_reply_bytes` by retaining a deterministic prefix of hits while counting all matches.
     pub(crate) fn search_schematic_within(&self, revision: u64, request: &Request, max_reply_bytes: usize) -> Result<Report, CommandError> {
+        if request.query.len() > query::MAX_QUERY_BYTES {
+            return Err(CommandError::InvalidParams(format!("Search query exceeds {} UTF-8 bytes.", query::MAX_QUERY_BYTES)));
+        }
         let trimmed = request.query.trim();
         if trimmed.is_empty() {
             return Err(CommandError::InvalidParams("Search query must not be empty.".into()));
         }
-        if request.query.len() > query::MAX_QUERY_BYTES {
-            return Err(CommandError::InvalidParams(format!("Search query exceeds {} UTF-8 bytes.", query::MAX_QUERY_BYTES)));
-        }
         let limit = request.limit.clamp(1, MAX_RESULTS);
+        // Parse the original query without trimming so syntax diagnostics report original UTF-8
+        // byte offsets (docs/design/object-queries.md); plain-text fallback still uses `trimmed`.
         let parsed = match request.mode {
             Mode::Text => None,
-            Mode::Query => Some(query::parse(trimmed).map_err(|err| CommandError::InvalidParams(format!("Invalid query ({err})")))?),
-            Mode::Auto => query::parse(trimmed).ok(),
+            Mode::Query => Some(query::parse(&request.query).map_err(|err| CommandError::InvalidParams(format!("Invalid query ({err})")))?),
+            Mode::Auto => query::parse(&request.query).ok(),
         };
         let parsed_mode = if parsed.is_some() { ParsedMode::Query } else { ParsedMode::Text };
         let needle_lower = trimmed.to_lowercase();
@@ -1369,5 +1371,61 @@ mod tests {
             assert_eq!(hit.matches[0].value, "matched");
         }
         assert!(REPLY_ENVELOPE_BYTES + serde_json::to_vec(&boolean_report).unwrap().len() <= MAX_REPLY_BYTES);
+    }
+
+    /// Strict query diagnostics preserve original UTF-8 byte offsets across leading multibyte
+    /// whitespace and trailing spaces, while plain-text fallback still trims surrounding space.
+    #[test]
+    fn strict_query_diagnostics_preserve_original_utf8_byte_offsets() {
+        let session = multi_sheet_fixture();
+
+        // Missing quoted text after two leading spaces and one trailing space reports EOF byte 10.
+        let trailing = "  value = ";
+        assert_eq!(trailing.len(), 10);
+        let expected_eof = query::parse(trailing).unwrap_err();
+        assert_eq!(expected_eof.offset, 10);
+        let err = session.execute(SEARCH, &json!({"query": trailing, "mode": "query"})).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::InvalidParams);
+        assert!(err.to_string().contains(&expected_eof.to_string()), "{err}");
+        assert!(err.to_string().contains("byte 10:"), "{err}");
+
+        // Leading multibyte whitespace (U+3000 = 3 UTF-8 bytes) before an unknown selector or
+        // unexpected token reports the original UTF-8 byte offset, not 0.
+        let multibyte_field = "\u{3000}bogus = \"10k\"";
+        let expected_field = query::parse(multibyte_field).unwrap_err();
+        assert_eq!(expected_field.offset, 3);
+        let err = session.execute(SEARCH, &json!({"query": multibyte_field, "mode": "query"})).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::InvalidParams);
+        assert!(err.to_string().contains(&expected_field.to_string()), "{err}");
+        assert!(err.to_string().contains("byte 3:"), "{err}");
+
+        let multibyte_token = "\u{3000}  )";
+        let expected_token = query::parse(multibyte_token).unwrap_err();
+        assert_eq!(expected_token.offset, 5);
+        let err = session.execute(SEARCH, &json!({"query": multibyte_token, "mode": "query"})).unwrap_err();
+        assert!(err.to_string().contains(&expected_token.to_string()), "{err}");
+        assert!(err.to_string().contains("byte 5:"), "{err}");
+
+        // Valid queries with surrounding multibyte whitespace still parse in strict and Auto modes.
+        let padded_query = "\u{3000}value = \"10k\"  ";
+        for mode in ["query", "auto"] {
+            let reply = session.execute(SEARCH, &json!({"query": padded_query, "mode": mode})).unwrap();
+            assert_eq!(reply["parsed_mode"], "query");
+            assert_eq!(reply["total_hits"], 12);
+        }
+
+        // Plain-text normalization remains separate: surrounding whitespace still matches `10k`.
+        for mode in ["auto", "text"] {
+            let reply = session.execute(SEARCH, &json!({"query": "  10k  ", "mode": mode})).unwrap();
+            assert_eq!(reply["parsed_mode"], "text");
+            assert_eq!(reply["total_hits"], 12);
+        }
+
+        // Blank queries remain rejected, and oversized whitespace hits the byte limit first.
+        let blank_err = session.execute(SEARCH, &json!({"query": " \t\u{3000} ", "mode": "query"})).unwrap_err();
+        assert_eq!(blank_err.code(), crate::error_codes::ErrorCode::InvalidParams);
+        let oversized_err = session.execute(SEARCH, &json!({"query": " ".repeat(query::MAX_QUERY_BYTES + 1), "mode": "query"})).unwrap_err();
+        assert_eq!(oversized_err.code(), crate::error_codes::ErrorCode::InvalidParams);
+        assert!(oversized_err.to_string().contains(&query::MAX_QUERY_BYTES.to_string()), "{oversized_err}");
     }
 }

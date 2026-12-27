@@ -849,3 +849,299 @@ fn live_mcp_large_search_replies_stay_within_frame_limit() {
     assert_eq!(returned_ids, expected_prefix, "byte-budgeted hits must preserve deterministic prefix order");
     assert_fits_live_frame(&field_reply);
 }
+
+/// Opening Find via Ctrl+F from Home with a project leaves Home intact on cancellation or
+/// refusal, and leaves Home to paint the selected target sheet on a successful GUI jump.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ctrl_f_from_home_leaves_home_only_on_successful_navigation() {
+    let (app, sheets, expected_10k) = twelve_10k_across_three_sheets();
+    let before = app.session.snapshot().unwrap();
+    let before_bytes = encode_documents(before.clone()).unwrap();
+    let revision = app.session.revision();
+    let history = app.session.inspect();
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let ctx = h.ctx.clone();
+    let live = |app: &mut PcbApp, method: &str, params: Value| {
+        pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &json!({"method":method,"params":params}))
+    };
+    h.state_mut().show_home();
+    h.run();
+    assert!(h.state().home, "expected Home to be shown");
+    assert!(h.query_by_label("New Project").is_some(), "Home page should be painted");
+    assert!(h.query_by_label("Schematic canvas").is_none(), "Schematic canvas should be hidden behind Home");
+
+    // Opening Find on Home and cancelling keeps Home visible.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::SchematicSearch(_)), "Ctrl+F opens Find from Home");
+    assert!(h.state().home, "opening Find must not leave Home yet");
+    h.get_by_label("Close").click();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().home, "closing Find without navigating must keep Home");
+
+    // Zero-hit and malformed strict query refusals keep Find open and Home visible.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run();
+    h.event(egui::Event::Text("no_such_object_xyz".into()));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::SchematicSearch(_)));
+    assert!(h.state().home, "zero-hit Enter refusal must keep Home");
+
+    if let Dialog::SchematicSearch(search) = &mut h.state_mut().dialog {
+        search.mode = Mode::Query;
+        search.query = "  value = ".into();
+    }
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::SchematicSearch(_)));
+    assert!(h.state().home, "malformed strict query refusal must keep Home");
+    h.get_by_label("Close").click();
+    h.run();
+    assert!(h.state().home, "cancelling after refusal must keep Home");
+
+    // Successful GUI jump via Ctrl+F -> query -> Enter leaves Home and paints the target sheet.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run();
+    h.event(egui::Event::Text(r#"value = "10k" and sheet = "Signals""#.into()));
+    h.run();
+    let first_signals = match &h.state().dialog {
+        Dialog::SchematicSearch(search) => {
+            let report = search.report().expect("Signals 10k hits populated");
+            assert_eq!(report.hits.len(), 4);
+            report.hits[0].clone()
+        }
+        other => panic!("expected SchematicSearch, got {other:?}"),
+    };
+    assert_eq!(first_signals.object_id, expected_10k[8].id);
+    h.key_press(Key::Enter);
+    h.run();
+
+    assert!(matches!(h.state().dialog, Dialog::None), "Enter on a valid hit closes Find");
+    assert!(!h.state().home, "successful GUI jump from Home must leave Home");
+    assert!(h.query_by_label("New Project").is_none(), "Home page must be gone after leaving Home");
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(sheets[2])));
+    assert_eq!(h.state().views.active.schematic.selection.symbols, BTreeSet::from([first_signals.object_id.clone()]));
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    assert!(canvas.width() > 100. && canvas.height() > 100., "target sheet canvas must be painted: {canvas:?}");
+
+    let inspection = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
+    let active_view_id = h.state().views.active.id().0;
+    let entry = inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == active_view_id).unwrap();
+    assert_eq!(entry["sheet_id"], sheets[2].id().to_string());
+    let center = &entry["center"];
+    assert!(center["x_nm"].as_i64().unwrap().abs_diff(expected_10k[8].x_nm) <= 15_000_000, "{center}");
+    assert!(center["y_nm"].as_i64().unwrap().abs_diff(expected_10k[8].y_nm) <= 15_000_000, "{center}");
+
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), history);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
+}
+
+/// Opening Find from an already detached pane keeps native focus on the modal host during arrow,
+/// Previous/Next and row previews (while repainting the detached pane), transfers native focus to
+/// the detached window only on final activation, and leaves the main peer pane untouched.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn detached_find_previews_keep_modal_focus_until_activation() {
+    use std::{cell::RefCell, rc::Rc};
+
+    #[derive(Default)]
+    struct DetachedPeer {
+        focused: bool,
+        events: Vec<egui::Event>,
+        output: egui::FullOutput,
+        frames: usize,
+    }
+
+    let (mut app, sheets, _) = twelve_10k_across_three_sheets();
+    app.home = false;
+    app.browser.open = false;
+    let before = app.session.snapshot().unwrap();
+    let before_bytes = encode_documents(before.clone()).unwrap();
+    let revision = app.session.revision();
+    let history = app.session.inspect();
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let peer = Rc::new(RefCell::new(DetachedPeer::default()));
+    let peer_cb = Rc::clone(&peer);
+    egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+        let mut input = egui::RawInput {
+            viewport_id: viewport.ids.this,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 760.0))),
+            time: Some(ctx.input(|i| i.time)),
+            ..Default::default()
+        };
+        {
+            let mut state = peer_cb.borrow_mut();
+            input.focused = state.focused;
+            input.events = std::mem::take(&mut state.events);
+            input.viewports.insert(
+                viewport.ids.this,
+                egui::ViewportInfo { parent: Some(egui::ViewportId::ROOT), focused: Some(state.focused), ..Default::default() },
+            );
+        }
+        let mut output = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
+        output.textures_delta.clear();
+        let mut state = peer_cb.borrow_mut();
+        state.output = output;
+        state.frames += 1;
+    });
+    h.ctx.set_embed_viewports(false);
+    h.run();
+
+    let ctx = h.ctx.clone();
+    let main_peer = h.state().views.active.id();
+    h.state_mut().split_editors(&ctx, true);
+    h.run();
+    let detached_source = crate::ViewId(1);
+    assert_ne!(main_peer, detached_source);
+    let detached_host = h.state_mut().views.detach_view(detached_source).unwrap();
+    let detached_viewport = crate::editor_windows::viewport(detached_host);
+    h.run();
+
+    let main_peer_camera = h.state().views.view(main_peer).unwrap().camera.saved_state();
+    assert_eq!(h.state().views.view(main_peer).unwrap().target(), Some(DocumentTarget::Sheet(sheets[0])));
+    assert!(h.state().views.view(main_peer).unwrap().schematic.selection.is_empty());
+
+    // Open Find via Ctrl+F in the focused detached window; opening requests focus for the modal's main host.
+    h.input_mut().focused = false;
+    peer.borrow_mut().focused = true;
+    h.run();
+    let mut modal_got_focus = false;
+    for pressed in [true, false] {
+        peer.borrow_mut().events.push(egui::Event::Key {
+            key: Key::F,
+            physical_key: Some(Key::F),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        });
+        h.step();
+        let root_cmd = |output: &egui::FullOutput| {
+            output.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|vp| vp.commands.contains(&egui::ViewportCommand::Focus))
+        };
+        modal_got_focus |= root_cmd(h.output()) || root_cmd(&peer.borrow().output);
+    }
+    assert!(matches!(h.state().dialog, Dialog::SchematicSearch(_)), "Ctrl+F in detached pane opens Find");
+    assert!(modal_got_focus, "opening Find from a detached pane should request focus on its main modal host");
+
+    // Native focus moves to main where Find is drawn; type '10k' to populate all 12 hits.
+    h.input_mut().focused = true;
+    peer.borrow_mut().focused = false;
+    h.run();
+    h.event(egui::Event::Text("10k".into()));
+    h.run();
+    let hits = match &h.state().dialog {
+        Dialog::SchematicSearch(search) => search.report().expect("12 hits populated").hits.clone(),
+        other => panic!("expected SchematicSearch, got {other:?}"),
+    };
+    assert_eq!(hits.len(), 12);
+
+    let step_tracking_focus = |h: &mut Harness<'_, PcbApp>, key: Key, modifiers: Modifiers| -> bool {
+        let mut detached_focused = false;
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
+            h.step();
+            detached_focused |= h
+                .output()
+                .viewport_output
+                .get(&detached_viewport)
+                .is_some_and(|vp| vp.commands.contains(&egui::ViewportCommand::Focus));
+        }
+        for _ in 0..4 {
+            h.step();
+            detached_focused |= h
+                .output()
+                .viewport_output
+                .get(&detached_viewport)
+                .is_some_and(|vp| vp.commands.contains(&egui::ViewportCommand::Focus));
+        }
+        detached_focused
+    };
+
+    let assert_main_peer_untouched = |app: &PcbApp| {
+        let view = app.views.view(main_peer).unwrap();
+        assert_eq!(view.target(), Some(DocumentTarget::Sheet(sheets[0])));
+        assert_eq!(view.camera.saved_state(), main_peer_camera);
+        assert!(view.schematic.selection.is_empty());
+    };
+
+    // First arrow preview (hit 11 on Signals): repaints detached pane without stealing focus from modal.
+    let frames_before = peer.borrow().frames;
+    assert!(!step_tracking_focus(&mut h, Key::ArrowUp, Modifiers::NONE), "first arrow preview must not send Focus to detached window");
+    assert!(peer.borrow().frames > frames_before, "detached pane must repaint during preview");
+    let Dialog::SchematicSearch(search) = &h.state().dialog else { panic!("Find closed early on first arrow") };
+    assert_eq!(search.selected, 11);
+    let detached_focused = h.state().views.hosts[&detached_host].focused;
+    assert_eq!(h.state().views.view(detached_focused).unwrap().target(), Some(DocumentTarget::Sheet(sheets[2])));
+    assert_eq!(h.state().views.view(detached_focused).unwrap().schematic.selection.symbols, BTreeSet::from([hits[11].object_id.clone()]));
+    assert_main_peer_untouched(h.state());
+
+    // Second successive arrow preview (hit 10 on Signals) works immediately without refocusing main.
+    let frames_before = peer.borrow().frames;
+    assert!(!step_tracking_focus(&mut h, Key::ArrowUp, Modifiers::NONE), "second arrow preview must not send Focus to detached window");
+    assert!(peer.borrow().frames > frames_before, "detached pane must repaint on second preview");
+    let Dialog::SchematicSearch(search) = &h.state().dialog else { panic!("Find closed early on second arrow") };
+    assert_eq!(search.selected, 10);
+    let detached_focused = h.state().views.hosts[&detached_host].focused;
+    assert_eq!(h.state().views.view(detached_focused).unwrap().target(), Some(DocumentTarget::Sheet(sheets[2])));
+    assert_eq!(h.state().views.view(detached_focused).unwrap().schematic.selection.symbols, BTreeSet::from([hits[10].object_id.clone()]));
+    assert_main_peer_untouched(h.state());
+
+    // Previous button and row click previews also keep native focus with the modal window.
+    let click_tracking_focus = |h: &mut Harness<'_, PcbApp>, label: &str| -> bool {
+        let mut detached_focused = false;
+        h.get_by_label(label).click();
+        for _ in 0..4 {
+            h.step();
+            detached_focused |= h
+                .output()
+                .viewport_output
+                .get(&detached_viewport)
+                .is_some_and(|vp| vp.commands.contains(&egui::ViewportCommand::Focus));
+        }
+        detached_focused
+    };
+    assert!(!click_tracking_focus(&mut h, "Previous"), "Previous preview must not send Focus to detached window");
+    let Dialog::SchematicSearch(search) = &h.state().dialog else { panic!("Find closed early on Previous") };
+    assert_eq!(search.selected, 9);
+    let detached_focused = h.state().views.hosts[&detached_host].focused;
+    assert_eq!(h.state().views.view(detached_focused).unwrap().schematic.selection.symbols, BTreeSet::from([hits[9].object_id.clone()]));
+    assert_main_peer_untouched(h.state());
+
+    let row4 = format!("{}:{}", hits[4].sheet, hits[4].object_id);
+    assert!(!click_tracking_focus(&mut h, &row4), "row click preview must not send Focus to detached window");
+    let Dialog::SchematicSearch(search) = &h.state().dialog else { panic!("Find closed early on row click") };
+    assert_eq!(search.selected, 4);
+    let detached_focused = h.state().views.hosts[&detached_host].focused;
+    assert_eq!(h.state().views.view(detached_focused).unwrap().target(), Some(DocumentTarget::Sheet(sheets[1])));
+    assert_eq!(h.state().views.view(detached_focused).unwrap().schematic.selection.symbols, BTreeSet::from([hits[4].object_id.clone()]));
+    assert_main_peer_untouched(h.state());
+
+    // Refocus query with Ctrl+F, step with ArrowDown to hit 5, then press Enter to activate & focus detached.
+    assert!(!step_tracking_focus(&mut h, Key::F, Modifiers::COMMAND));
+    assert!(!step_tracking_focus(&mut h, Key::ArrowDown, Modifiers::NONE), "ArrowDown preview must not send Focus to detached window");
+    let Dialog::SchematicSearch(search) = &h.state().dialog else { panic!("Find closed early on ArrowDown") };
+    assert_eq!(search.selected, 5);
+
+    assert!(step_tracking_focus(&mut h, Key::Enter, Modifiers::NONE), "Enter activation must transfer native Focus to the detached window");
+    assert!(matches!(h.state().dialog, Dialog::None), "Enter activation must dismiss Find");
+    let detached_focused = h.state().views.hosts[&detached_host].focused;
+    assert_eq!(h.state().views.view(detached_focused).unwrap().target(), Some(DocumentTarget::Sheet(sheets[1])));
+    assert_eq!(h.state().views.view(detached_focused).unwrap().schematic.selection.symbols, BTreeSet::from([hits[5].object_id.clone()]));
+    assert_main_peer_untouched(h.state());
+
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), history);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
+}

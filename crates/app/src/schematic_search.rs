@@ -145,10 +145,21 @@ impl PcbApp {
     /// Jump to one search hit by switching to its sheet (syncing Browser & breadcrumb), selecting
     /// it, and framing it through upstream's framing path.
     pub(super) fn jump_to_search_hit(&mut self, ctx: &egui::Context, source: ViewId, hit: &Hit) -> Result<(), String> {
+        self.navigate_to_search_hit(ctx, source, hit, true)
+    }
+
+    /// Navigate to one search hit from the Find dialog. Previews repaint the destination host
+    /// without stealing native keyboard focus from the modal; final activation transfers focus.
+    /// Successful GUI navigation on the main host leaves Home so the selected sheet is visible.
+    fn navigate_to_search_hit(&mut self, ctx: &egui::Context, source: ViewId, hit: &Hit, focus: bool) -> Result<(), String> {
         let project = self.session.snapshot().ok_or_else(|| "No project is open.".to_owned())?;
         let dest = navigation::locate_object(&project, hit.sheet_target(&project), &hit.target)
             .ok_or_else(|| "This search hit no longer exists in the schematic.".to_owned())?;
-        self.open_search_destination(ctx, source, &dest, true)
+        let host = self.open_search_destination(ctx, source, &dest, true, focus)?;
+        if host == Some(self.views.main) {
+            self.home = false;
+        }
+        Ok(())
     }
 
     pub(super) fn open_search_destination(
@@ -157,7 +168,8 @@ impl PcbApp {
         source: ViewId,
         dest: &navigation::Destination,
         frame: bool,
-    ) -> Result<(), String> {
+        focus: bool,
+    ) -> Result<Option<crate::editor_layout::HostId>, String> {
         let target = crate::editor_view::DocumentTarget::Sheet(dest.sheet);
         let opened = self.views.open_document(source, target, &self.session).ok_or("The originating pane is no longer available.")?;
         self.views.bind(opened);
@@ -167,10 +179,15 @@ impl PcbApp {
             self.frame_browser_pick(ctx);
         }
         self.views.bind_main();
-        if let Some(host) = self.views.owner(opened) {
-            ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
+        let host = self.views.owner(opened);
+        if let Some(host) = host {
+            let viewport = crate::editor_windows::viewport(host);
+            ctx.request_repaint_of(viewport);
+            if focus {
+                ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Focus);
+            }
         }
-        Ok(())
+        Ok(host)
     }
 
     /// Draw the cross-sheet schematic search dialog and handle live query updates and jump-to-hit.
@@ -348,7 +365,7 @@ impl PcbApp {
         if let Some(index) = jump_index
             && let Some(hit) = search.report().and_then(|report| report.hits.get(index)).cloned()
         {
-            match self.jump_to_search_hit(ctx, search.source, &hit) {
+            match self.navigate_to_search_hit(ctx, search.source, &hit, close_after_jump) {
                 Ok(()) => {
                     search.notice = None;
                     if close_after_jump {
