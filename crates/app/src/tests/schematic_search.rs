@@ -1051,19 +1051,13 @@ fn detached_find_previews_keep_modal_focus_until_activation() {
         for pressed in [true, false] {
             h.input_mut().events.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
             h.step();
-            detached_focused |= h
-                .output()
-                .viewport_output
-                .get(&detached_viewport)
-                .is_some_and(|vp| vp.commands.contains(&egui::ViewportCommand::Focus));
+            detached_focused |=
+                h.output().viewport_output.get(&detached_viewport).is_some_and(|vp| vp.commands.contains(&egui::ViewportCommand::Focus));
         }
         for _ in 0..4 {
             h.step();
-            detached_focused |= h
-                .output()
-                .viewport_output
-                .get(&detached_viewport)
-                .is_some_and(|vp| vp.commands.contains(&egui::ViewportCommand::Focus));
+            detached_focused |=
+                h.output().viewport_output.get(&detached_viewport).is_some_and(|vp| vp.commands.contains(&egui::ViewportCommand::Focus));
         }
         detached_focused
     };
@@ -1103,11 +1097,8 @@ fn detached_find_previews_keep_modal_focus_until_activation() {
         h.get_by_label(label).click();
         for _ in 0..4 {
             h.step();
-            detached_focused |= h
-                .output()
-                .viewport_output
-                .get(&detached_viewport)
-                .is_some_and(|vp| vp.commands.contains(&egui::ViewportCommand::Focus));
+            detached_focused |=
+                h.output().viewport_output.get(&detached_viewport).is_some_and(|vp| vp.commands.contains(&egui::ViewportCommand::Focus));
         }
         detached_focused
     };
