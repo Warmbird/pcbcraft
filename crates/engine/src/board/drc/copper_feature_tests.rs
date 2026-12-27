@@ -352,6 +352,24 @@ fn short_stepped_neck_coalesces_to_narrowest_throat() {
     .into_iter()
     .map(|[dx, dy]| [origin[0] + dx, origin[1] + dy])
     .collect();
+    let off_probe_triangular_local: [[i64; 2]; 11] = [
+        [-MM, -50_000],
+        [2_202_000, -50_000],
+        [2_202_000, 450_000],
+        [202_000, 450_000],
+        [202_000, 50_000],
+        [201_000, 50_000],
+        [101_000, 170_000],
+        [1_000, 50_000],
+        [0, 50_000],
+        [0, 450_000],
+        [-MM, 450_000],
+    ];
+    let off_probe_triangular: Vec<[i64; 2]> = off_probe_triangular_local.iter().map(|&[dx, dy]| [origin[0] + dx, origin[1] + dy]).collect();
+    let off_probe_triangular_mirror_x: Vec<[i64; 2]> =
+        off_probe_triangular_local.iter().rev().map(|&[dx, dy]| [origin[0] + (202_000 - dx), origin[1] + dy]).collect();
+    let off_probe_triangular_mirror_y: Vec<[i64; 2]> =
+        off_probe_triangular_local.iter().rev().map(|&[dx, dy]| [origin[0] + dx, origin[1] - dy]).collect();
     let distinct_neck_cases = [
         (
             "symmetric_legal_middle",
@@ -376,29 +394,41 @@ fn short_stepped_neck_coalesces_to_narrowest_throat() {
             [(6_005_000, 5_250_000, 100_000), (6_219_000, 5_250_500, 101_000)],
         ),
         ("flush_bottom_triangular_middle", triangular_middle, [(6_005_000, 5_250_000, 100_000), (6_219_000, 5_250_500, 101_000)]),
+        ("off_probe_triangular_middle", off_probe_triangular, [(6_000_500, 5_250_000, 100_000), (6_201_500, 5_250_000, 100_000)]),
+        ("off_probe_triangular_middle_mirror_x", off_probe_triangular_mirror_x, [(6_000_500, 5_250_000, 100_000), (6_201_500, 5_250_000, 100_000)]),
+        ("off_probe_triangular_middle_mirror_y", off_probe_triangular_mirror_y, [(6_000_500, 5_250_000, 100_000), (6_201_500, 5_250_000, 100_000)]),
     ];
 
     for (label, outline, expected) in distinct_neck_cases {
         let (mut s, target) = board_with_net();
         let top = copper_layers(&s)[0];
         let zone_id = add_zone(&mut s, top, &target, &outline, &[], solid());
-        let params = json!({"min_connection_width_nm":150_000});
-        let report = check(&s, params.clone());
-        let found = findings(&report, "connection_width");
-        assert_eq!(found.len(), 2, "case={label}: {report:#}");
-        for (ex, ey, ew) in expected {
-            assert!(
-                found.iter().any(|v| {
-                    v["items"] == json!([zone_id])
-                        && v["at"] == json!({"x_nm":ex,"y_nm":ey})
-                        && v["measure"] == json!({"value":ew,"limit":150_000,"layer":top})
-                }),
-                "case={label}: missing ({ex},{ey}) width={ew} in {found:?}"
-            );
+        for (limit, expect_findings) in [(150_000_i64, true), (100_000, false)] {
+            let params = json!({"min_connection_width_nm":limit});
+            let report = check(&s, params.clone());
+            let found = findings(&report, "connection_width");
+            if expect_findings {
+                assert_eq!(found.len(), 2, "case={label}, limit={limit}: {report:#}");
+                for (ex, ey, ew) in expected {
+                    assert!(
+                        found.iter().any(|v| {
+                            v["items"] == json!([zone_id])
+                                && v["at"] == json!({"x_nm":ex,"y_nm":ey})
+                                && v["measure"] == json!({"value":ew,"limit":limit,"layer":top})
+                        }),
+                        "case={label}, limit={limit}: missing ({ex},{ey}) width={ew} in {found:?}"
+                    );
+                }
+            } else {
+                assert!(found.is_empty(), "case={label}, limit={limit}: {report:#}");
+            }
+            let mut job = s.design_check_job(&params).unwrap();
+            while !job.step(1) {}
+            assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report, "case={label}, limit={limit}");
         }
-        let mut job = s.design_check_job(&params).unwrap();
-        while !job.step(1) {}
-        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report, "case={label}");
+        let both = check(&s, json!({"min_connection_width_nm":150_000,"min_copper_sliver_nm":150_000}));
+        assert_eq!(findings(&both, "connection_width").len(), 2, "case={label}: {both:#}");
+        assert!(findings(&both, "copper_sliver").is_empty(), "case={label}: {both:#}");
     }
 }
 
