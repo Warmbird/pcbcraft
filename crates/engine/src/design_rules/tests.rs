@@ -491,13 +491,13 @@ fn routing_layers_schematic_only_logical_intent_survives_save_board_update_mappi
     // Overlength raw input (64 characters plus whitespace) must fail before mutating a mapped policy.
     let padded = format!("{} ", "x".repeat(64));
     let before_invalid = (s.revision(), s.undo.len(), s.redo.len());
-    let before_snapshot = s.snapshot();
+    let before_snapshot = s.snapshot().unwrap();
     assert!(matches!(
         edit(&mut s, layers::SET, json!({"project":project,"kind":"net_class","owner":class_id,"logical_layers":[padded]})),
         Err(CommandError::InvalidParams(_))
     ));
     assert_eq!((s.revision(), s.undo.len(), s.redo.len()), before_invalid);
-    assert_eq!(s.snapshot(), before_snapshot);
+    assert!(Arc::ptr_eq(&before_snapshot, &s.snapshot().unwrap()));
     assert_eq!(s.execute(layers::INSPECT, &board_query).unwrap(), mapped);
 
     // Undo reverts mapping back to explicitly unmapped logical intent.
