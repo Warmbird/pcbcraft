@@ -370,14 +370,9 @@ fn batched_run_honors_cancellation_behind_a_full_queue_and_fails_closed_on_overf
     let cancel = r#"{"jsonrpc":"2.0","method":"notifications\/cancelled","params":{"requestId":17}}"#;
     let mixed = format!(r#"[{cancel},{{"jsonrpc":"2.0","id":19,"method":"ping"}}]"#);
     let overload_ping = r#"{"jsonrpc":"2.0","id":20,"method":"ping"}"#;
-    for (timed, notification) in [
-        (false, cancel),
-        (true, cancel),
-        (false, mixed.as_str()),
-        (true, mixed.as_str()),
-        (false, overload_ping),
-        (true, overload_ping),
-    ] {
+    for (timed, notification) in
+        [(false, cancel), (true, cancel), (false, mixed.as_str()), (true, mixed.as_str()), (false, overload_ping), (true, overload_ping)]
+    {
         let overload = notification == overload_ping;
         let is_batch = notification.starts_with('[');
         let temp = TempDir::new("batch");
@@ -427,11 +422,9 @@ fn batched_run_honors_cancellation_behind_a_full_queue_and_fails_closed_on_overf
 #[test]
 fn plugin_run_backpressure_drains_over_64_pipelined_pings_and_accepts_later_run() {
     let edit_dir = fixture_dir("two-edits");
-    let edit_approval =
-        approval_hash(&std::fs::read(edit_dir.join("manifest.json")).unwrap(), &std::fs::read(edit_dir.join("plugin.wasm")).unwrap());
+    let edit_approval = approval_hash(&std::fs::read(edit_dir.join("manifest.json")).unwrap(), &std::fs::read(edit_dir.join("plugin.wasm")).unwrap());
     let read_dir = fixture_dir("read-sheet");
-    let read_approval =
-        approval_hash(&std::fs::read(read_dir.join("manifest.json")).unwrap(), &std::fs::read(read_dir.join("plugin.wasm")).unwrap());
+    let read_approval = approval_hash(&std::fs::read(read_dir.join("manifest.json")).unwrap(), &std::fs::read(read_dir.join("plugin.wasm")).unwrap());
     let first_run = format!(
         "{}\n",
         json!({

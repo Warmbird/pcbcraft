@@ -438,11 +438,8 @@ fn backpressure_preserves_ordered_replies_across_over_64_pipelined_pings_and_lat
         init.apply("project.new", &json!({"name": "Initial"})).unwrap();
         let project = init.snapshot().unwrap();
         let (start_tx, start_rx) = mpsc::channel();
-        let mut s = Server::new(Box::new(HeldBatchBackend {
-            inner: crate::Headless::with_project(project),
-            hold_first: true,
-            started: Some(start_tx),
-        }));
+        let mut s =
+            Server::new(Box::new(HeldBatchBackend { inner: crate::Headless::with_project(project), hold_first: true, started: Some(start_tx) }));
         if timed {
             s = s.with_timing(crate::timing::TimingSink::memory().0);
         }
