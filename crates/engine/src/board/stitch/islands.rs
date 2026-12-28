@@ -867,8 +867,16 @@ pub(super) async fn prepare(
             continue;
         };
 
+        struct RankedCandidate {
+            tight: u8,
+            kind: u8,
+            extra_patches: Reverse<usize>,
+            dist_sq: i128,
+            at: Point,
+        }
+
         // Gather all reachable destinations on OTHER copper layers that overlap this patch.
-        let mut raw_candidates: Vec<(u8, u8, Reverse<usize>, i128, i64, i64, Point)> = Vec::new();
+        let mut raw_candidates: Vec<RankedCandidate> = Vec::new();
         let mut any_dest_on_other_layer = false;
         let mut any_overlap_generated = false;
         let mut search_truncated = false;
@@ -934,12 +942,9 @@ pub(super) async fn prepare(
                 // Check footprint via keepouts on the full through-via span.
                 let via_contour = Contour::capsule(at, at, diameter_nm as f64 / 2.0);
                 let mut hits_keepout = false;
-                for hit in keepouts.matches(&via_contour, &copper_stack, Restriction::Vias, &zone_intrinsic_vec, None) {
+                if let Some(hit) = keepouts.matches(&via_contour, &copper_stack, Restriction::Vias, &zone_intrinsic_vec, None).next() {
                     match hit {
-                        Ok(_) => {
-                            hits_keepout = true;
-                            break;
-                        }
+                        Ok(_) => hits_keepout = true,
                         Err(msg) => return Err(CommandError::Unavailable(format!("cannot verify stitching vias: {msg}"))),
                     }
                 }
@@ -970,7 +975,13 @@ pub(super) async fn prepare(
                 }
                 let dx = (at.x_nm - cx) as i128;
                 let dy = (at.y_nm - cy) as i128;
-                raw_candidates.push((u8::from(tight), dst.kind_priority(), Reverse(extra_patches), dx * dx + dy * dy, at.y_nm, at.x_nm, at));
+                raw_candidates.push(RankedCandidate {
+                    tight: u8::from(tight),
+                    kind: dst.kind_priority(),
+                    extra_patches: Reverse(extra_patches),
+                    dist_sq: dx * dx + dy * dy,
+                    at,
+                });
             }
         }
 
@@ -990,14 +1001,14 @@ pub(super) async fn prepare(
             continue;
         }
 
-        raw_candidates.sort_unstable_by_key(|c| (c.0, c.1, c.2, c.3, c.4, c.5));
+        raw_candidates.sort_unstable_by_key(|c| (c.tight, c.kind, c.extra_patches, c.dist_sq, c.at.y_nm, c.at.x_nm));
 
-        let mut patch_drc_trials = 0usize;
         let mut last_trial_reason: Option<String> = None;
         let mut hit_trial_budget = false;
         let mut placed_for_patch = false;
 
-        for (_, _, _, _, _, _, at) in raw_candidates {
+        for (patch_drc_trials, cand) in raw_candidates.into_iter().enumerate() {
+            let at = cand.at;
             check_cancel(&canceled)?;
             if patch_drc_trials >= MAX_DRC_TRIALS_PER_PATCH || total_drc_trials >= MAX_TOTAL_DRC_TRIALS {
                 hit_trial_budget = true;
@@ -1006,7 +1017,6 @@ pub(super) async fn prepare(
             if project.board.vias.len() + accepted_vias.len() + 1 > track::MAX_VIAS {
                 return Err(CommandError::CapExceeded(format!("a board can hold at most {} vias", track::MAX_VIAS)));
             }
-            patch_drc_trials += 1;
             total_drc_trials += 1;
 
             let trial_id = crate::fresh_id()?;

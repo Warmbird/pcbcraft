@@ -292,7 +292,7 @@ impl BaselineSummary {
 type BrowserFillResult = Result<(Option<Arc<Fill>>, Vec<Problem>), String>;
 
 /// One pending fill+diagnostics exchange for an isolated browser worker.
-struct PendingBrowserFill {
+pub(super) struct PendingBrowserFill {
     snapshot: Arc<Project>,
     target: BoardTarget,
     rules: Rules,
