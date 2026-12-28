@@ -1976,7 +1976,7 @@ mod live {
         WindowCommand {
             id: "view.set_length_guide",
             title: "Placement Length Guide",
-            summary: "Show or hide the placement length-limit guide, set its routing distance metric (manhattan or octilinear), or both in one PCB view, as View > Display does. Project data and undo are unchanged.",
+            summary: "Configure the placement length guide. Set visibility, distance metric (manhattan or octilinear), or both in one PCB view, as View > Display does. Project data and undo are unchanged.",
             params: &[
                 VIEW,
                 Param { name: "visible", summary: "Show the placement length guide overlay", required: false, kind: Kind::Bool },
