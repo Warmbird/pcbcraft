@@ -1153,7 +1153,7 @@ fn new_footprints_save_as_format_22() {
 
 /// Load an authored fixture and place its mapped component. Route tests optionally connect
 /// terminal 1 to a real schematic net before accepting the board's source.
-fn place_mounting_fixture(item: &crate::authoring::Item, connected: bool) -> Session {
+pub(in crate::board) fn place_mounting_fixture(item: &crate::authoring::Item, connected: bool) -> Session {
     let definition = item.footprint().unwrap();
     let mut s = session();
     let manifest =

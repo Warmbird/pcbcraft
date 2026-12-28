@@ -387,6 +387,68 @@ fn board_with_two_nets() -> (Session, Uuid, Uuid, Uuid) {
     (s, top, a, b)
 }
 
+/// Preview and refusal plan independently, with different fresh track IDs.
+fn clearance_locations(s: &mut Session, text: String) -> Vec<Point> {
+    let top = copper_layers(s)[0];
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut params = json!({"format":"dxf","layer":top,"text":text,"stroke_nm":250_000,"dry_run":true});
+    let preview = import(s, params.clone()).unwrap();
+    let conflicts = preview["artwork_import"]["conflicts"].as_array().unwrap();
+    assert!(!conflicts.is_empty() && conflicts.iter().all(|issue| issue["kind"] == "clearance"), "{preview}");
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    params["dry_run"] = json!(false);
+    let refusal = message(import(s, params).unwrap_err());
+    assert!(refusal.contains(&conflicts[0]["at"].to_string()), "{refusal}");
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    conflicts.iter().map(|issue| serde_json::from_value(issue["at"].clone()).unwrap()).collect()
+}
+
+#[test]
+fn clearance_marks_contact_inside_both_the_track_and_the_non_plated_hole() {
+    use crate::{
+        authoring::{Action, Item, Kind, Primitive},
+        board::definition::{CircularNpth, tests::place_mounting_fixture},
+    };
+    let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    let center = pt(10 * MM, 10 * MM);
+    let hole = CircularNpth { center, diameter_nm: 2 * MM, machining: Vec::new(), finished_hole: None };
+    editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
+    let mut s = place_mounting_fixture(editor.snapshot().as_ref(), false);
+    drc::tests::outline(&mut s);
+    let text = dxf_text(&[&[(0, "LINE"), (10, "5"), (20, "-10.1"), (11, "15"), (21, "-10.1")]], Some("4"));
+    let locations = clearance_locations(&mut s, text);
+    assert_eq!(locations.len(), 1);
+    let at = locations[0];
+    assert!((5 * MM..=15 * MM).contains(&at.x_nm) && (at.y_nm - 10_100_000).abs() <= 125_000, "{at:?}");
+    assert!((at.x_nm - center.x_nm).pow(2) + (at.y_nm - center.y_nm).pow(2) <= MM * MM, "{at:?}");
+}
+
+#[test]
+fn clearance_orders_parallel_and_end_gaps_independently_of_track_ids() {
+    let forward = &[(0, "LINE"), (10, "2"), (20, "-5"), (11, "22"), (21, "-5")];
+    let reverse = &[(0, "LINE"), (10, "22"), (20, "-5.35"), (11, "2"), (21, "-5.35")];
+    let left = &[(0, "LINE"), (10, "12"), (20, "-15"), (11, "13"), (21, "-15")];
+    let right = &[(0, "LINE"), (10, "13.35"), (20, "-15"), (11, "14.35"), (21, "-15")];
+    // Import all four at once, then pin the reverse track below and above any fresh
+    // v4 UUID so both DRC name orders are exercised without relying on randomness.
+    for fixed in [None, Some(Uuid::from_u128(1)), Some(Uuid::from_u128(u128::MAX))] {
+        let mut s = session();
+        drc::tests::outline(&mut s);
+        let text = if let Some(id) = fixed {
+            let top = copper_layers(&s)[0];
+            let text = dxf_text(&[reverse], Some("4"));
+            import(&mut s, json!({"format":"dxf","layer":top,"text":text,"stroke_nm":250_000})).unwrap();
+            let mut next = s.project().unwrap().clone();
+            std::sync::Arc::make_mut(&mut next.board).tracks[0].id = id;
+            s.change(next).unwrap();
+            dxf_text(&[forward, left, right], Some("4"))
+        } else {
+            dxf_text(&[forward, reverse, left, right], Some("4"))
+        };
+        assert_eq!(clearance_locations(&mut s, text), [pt(2 * MM, 5_175_000), pt(13_175_000, 15 * MM)]);
+    }
+}
+
 #[test]
 fn clearance_marks_the_gap_at_an_arc_endpoint() {
     use crate::board::{

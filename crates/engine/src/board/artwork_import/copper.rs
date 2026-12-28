@@ -206,12 +206,14 @@ fn locate_clearances(after: BoardView<'_>, findings: &mut [Violation]) -> Result
                 }
             }
         }
-        let Some((_, _, a, b)) = best else { continue };
-        if let Some(point) = a.nearest_boundary_midpoint(b) {
-            issue.at = point;
-        } else if a.touches(b)
-            && let Some(point) = a.track_contact_point(b).or_else(|| b.track_contact_point(a))
-        {
+        let Some((_, gap, a, b)) = best else { continue };
+        // Equal-distance projections prefer the first contour. Order straight tracks by
+        // their endpoints, not the fresh UUIDs that DRC uses to sort the two names.
+        let key = |c: &CopperContour| c.track_centerline().map(|line| line.map(|p| (p.x_nm, p.y_nm)));
+        let (a, b) = if key(a) <= key(b) { (a, b) } else { (b, a) };
+        // A boundary midpoint can fall outside the narrower object on deep overlap.
+        let witness = if gap <= 0. { a.track_contact_point(b).or_else(|| b.track_contact_point(a)) } else { a.nearest_boundary_midpoint(b) };
+        if let Some(point) = witness {
             issue.at = point;
         }
     }
