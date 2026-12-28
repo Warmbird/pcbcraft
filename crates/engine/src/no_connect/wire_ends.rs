@@ -125,12 +125,41 @@ impl Project {
             .map(|(&id, &at)| (WireTarget { junction: format!("junction-{id}") }, at))
     }
 
-    /// Authored markers on this sheet, including conflicts after an end acquires another edge.
+    /// Only exact contacts count here, not a name elsewhere on the same net.
+    fn wire_named_contacts(&self, sheet: &crate::sheets::SchematicSheet) -> BTreeSet<(i64, i64)> {
+        sheet
+            .net_labels
+            .iter()
+            .filter(|label| label.style.contact())
+            .map(|label| label.at)
+            .chain(sheet.symbols.iter().filter_map(|symbol| self.power_terminal_marker(symbol).map(|(_, _, at)| at)))
+            .chain(sheet.labels.iter().map(|label| label.at))
+            .chain(sheet.subsheets.iter().flat_map(|block| self.sheet_pins(block).map(|pin| pin.at)))
+            .chain(sheet.bus_entries.iter().map(|entry| entry.wire_end()))
+            .map(|at| (at.x_nm, at.y_nm))
+            .collect()
+    }
+
+    /// Whether a marked end is connected anyway, the condition ERC reports as
+    /// `no_connect_not_dangling` and the canvas paints as a conflict: another wire shares the
+    /// end, or a label, power port, sheet pin or bus entry wire end sits exactly on it.
+    /// `degree` and `named` come from [`Self::wire_end_degrees`] and
+    /// [`Self::wire_named_contacts`] for the same sheet.
+    fn marked_wire_end_conflicts(degree: &BTreeMap<u64, usize>, named: &BTreeSet<(i64, i64)>, id: u64, at: Point) -> bool {
+        degree.get(&id) != Some(&1) || named.contains(&(at.x_nm, at.y_nm))
+    }
+
+    /// Authored markers on this sheet with the same conflict decision ERC reports, so a mark that
+    /// gained another wire or an exact named contact is flagged. Waivers do not affect it.
     pub fn wire_end_marks(&self) -> impl Iterator<Item = (WireTarget, Point, bool)> + '_ {
-        let degree = if self.no_connect_ends.is_empty() { BTreeMap::new() } else { self.wire_end_degrees() };
+        let (degree, named) = if self.no_connect_ends.is_empty() {
+            (BTreeMap::new(), BTreeSet::new())
+        } else {
+            (self.wire_end_degrees(), self.wire_named_contacts(self))
+        };
         self.no_connect_ends.iter().filter_map(move |&id| {
             let at = *self.junctions.get(&id)?;
-            Some((WireTarget { junction: format!("junction-{id}") }, at, degree.get(&id) != Some(&1) || self.on_bus_entry(at)))
+            Some((WireTarget { junction: format!("junction-{id}") }, at, Self::marked_wire_end_conflicts(&degree, &named, id, at)))
         })
     }
 
@@ -207,24 +236,16 @@ impl Project {
                 }
             }
         }
-        let named: BTreeSet<(i64, i64)> = sheet
-            .net_labels
-            .iter()
-            .filter(|label| label.style.contact())
-            .map(|label| label.at)
-            .chain(sheet.symbols.iter().filter_map(|symbol| self.power_terminal_marker(symbol).map(|(_, _, at)| at)))
-            .chain(sheet.labels.iter().map(|label| label.at))
-            .chain(sheet.subsheets.iter().flat_map(|block| self.sheet_pins(block).map(|pin| pin.at)))
-            .map(|at| (at.x_nm, at.y_nm))
-            .collect();
-        let entries = sheet.bus_entries.iter().map(|entry| entry.wire_end()).map(|at| (at.x_nm, at.y_nm)).collect();
+        let named = self.wire_named_contacts(sheet);
         for (&id, &at) in sheet.junctions.iter() {
-            check_wire_junction(self, sheet, sheet_target, &degree, &owners, &named, &entries, id, at, report, screen);
+            check_wire_junction(self, sheet, sheet_target, &degree, &owners, &named, id, at, report, screen);
         }
     }
 
     /// Report each unmarked free end separately. Marking an end suppresses only that warning;
-    /// actual pin connectivity and other ERC/DRC rules remain authoritative.
+    /// actual pin connectivity and other ERC/DRC rules remain authoritative. A marked end that
+    /// another wire, an exact named contact or a bus entry connects is a `no_connect_not_dangling`
+    /// conflict.
     /// Findings `screen` covers are left out.
     pub(super) fn check_wire_no_connects(&self, report: &mut Report, screen: &mut Screen) {
         for sheet_index in 0..self.sheets.len() {
@@ -244,22 +265,20 @@ fn check_wire_junction(
     degree: &BTreeMap<u64, usize>,
     owners: &BTreeMap<u64, String>,
     named: &BTreeSet<(i64, i64)>,
-    entries: &BTreeSet<(i64, i64)>,
     id: u64,
     at: Point,
     report: &mut Report,
     screen: &mut Screen,
 ) {
     let marked = sheet.no_connect_ends.contains(&id);
-    let free = degree.get(&id) == Some(&1) && !entries.contains(&(at.x_nm, at.y_nm));
-    let dangling = free && !named.contains(&(at.x_nm, at.y_nm));
-    if !marked && !dangling {
+    let connected = Project::marked_wire_end_conflicts(degree, named, id, at);
+    if !marked && connected {
         return;
     }
     let Some(wire) = owners.get(&id) else { return };
     let target = WireTarget { junction: format!("junction-{id}") };
     let appearance = WireAppearance { sheet: sheet_target, wire: wire.clone(), at };
-    let rule = if marked { (!free).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
+    let rule = if marked { connected.then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
     if marked {
         report.total_markers += 1;
         if report.markers.len() + report.wire_markers.len() < MAX_FINDINGS {
@@ -301,7 +320,6 @@ pub(super) struct WireEndsJob {
     degree: BTreeMap<u64, usize>,
     owners: BTreeMap<u64, String>,
     named: BTreeSet<(i64, i64)>,
-    entries: BTreeSet<(i64, i64)>,
     entry_index: usize,
 }
 
@@ -395,7 +413,7 @@ impl WireEndsJob {
                 5 => {
                     if let Some(entry) = sheet.bus_entries.get(self.entry_index) {
                         let at = entry.wire_end();
-                        self.entries.insert((at.x_nm, at.y_nm));
+                        self.named.insert((at.x_nm, at.y_nm));
                         self.entry_index += 1;
                         *completed += 1;
                         remaining -= 1;
@@ -413,19 +431,7 @@ impl WireEndsJob {
                     for (&id, &at) in range.take(remaining) {
                         self.last_junction = Some(id);
                         processed += 1;
-                        check_wire_junction(
-                            project,
-                            sheet,
-                            sheet_target,
-                            &self.degree,
-                            &self.owners,
-                            &self.named,
-                            &self.entries,
-                            id,
-                            at,
-                            report,
-                            screen,
-                        );
+                        check_wire_junction(project, sheet, sheet_target, &self.degree, &self.owners, &self.named, id, at, report, screen);
                     }
                     *completed += processed;
                     remaining -= processed;
@@ -445,7 +451,6 @@ impl WireEndsJob {
                         self.degree.clear();
                         self.owners.clear();
                         self.named.clear();
-                        self.entries.clear();
                         self.entry_index = 0;
                         if remaining > 0 {
                             remaining -= 1;
