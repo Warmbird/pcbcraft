@@ -1247,7 +1247,7 @@ fn footprint_revision_batch_prefixes_uuid_lookup_failures() {
     let first = target["part_instance"].as_str().unwrap().to_owned();
     let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &json!({"board":target["board"],"part_instance":first})).unwrap();
     let valid_row = json!({"part_instance":first,"acceptance":report["acceptance"],"mapping":{"1":"1","2":"2"}});
-    let symbol_uuid = session.inspect()["project"]["sheets"][0]["symbols"][0]["uuid"].as_str().unwrap().to_owned();
+    let symbol_uuid = session.inspect()["project"]["schematic"]["symbols"][0]["uuid"].as_str().unwrap().to_owned();
     let unknown_uuid = "11111111-1111-4111-8111-111111111111".to_owned();
 
     let log = Arc::new(CommittedLog::default());

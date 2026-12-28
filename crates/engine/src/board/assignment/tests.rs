@@ -710,7 +710,7 @@ fn placement_commands_report_original_uuid_requests() {
     for mode in [Mode::Execute, Mode::ExecuteWithoutInspection, Mode::Apply] {
         // 1. pcb.place_footprint with a symbol UUID
         let mut s = fixture();
-        let symbol_uuid = s.inspect()["project"]["sheets"][0]["symbols"][0]["uuid"].clone();
+        let symbol_uuid = s.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
         let log = Arc::new(CommittedLog::default());
         s.observe_edits(Some(log.clone()));
         let req =
