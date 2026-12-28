@@ -172,7 +172,7 @@ fn repairable_patch_beside_connected_dry_run_apply_repeat_undo_redo_reopen() {
     let encoded = encode_documents(s.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&encoded).unwrap();
     let mut s2 = Session::default();
-    s2.open_snapshot(Arc::new(reopened));
+    s2.open_snapshot(reopened);
     assert!(view(&s2).vias().iter().any(|v| v.id == via_id && v.stitch_group == Some(group_id)));
 }
 
