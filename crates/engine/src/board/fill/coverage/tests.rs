@@ -52,6 +52,7 @@ fn fill(zones: Vec<ZoneFill>, vias: &[Uuid]) -> Fill {
         copper: Default::default(),
         members: (0..vias.len()).map(|index| vec![index]).collect(),
         island_components: Vec::new(),
+        connectivity: Vec::new(),
         area_obstacles: None,
     };
     fill.copper.vias.extend(vias.iter().copied().zip(0..));
