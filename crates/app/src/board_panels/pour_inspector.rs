@@ -8,18 +8,27 @@ pub(crate) mod islands;
 
 pub(crate) use islands::{FillAuthority, IncompleteZone, IslandCounts, IslandReviewEntry, IslandTarget};
 
-use crate::{board_appearance, board_net_choice::net_choices, editor_view::ViewId};
+use crate::{
+    board_appearance,
+    board_drc::jobs::{Queue, Request},
+    board_net_choice::net_choices,
+    editor_view::ViewId,
+};
 use egui::{Color32, Event, Id, Key, Pos2, Rect, Ui, pos2};
 use pcbcraft_chrome::{automation, controls, pour_inspector as chrome, shell, units, workspace};
 use pcbcraft_engine::{
+    CommandError, STITCH_POUR_ISLANDS, Session,
     board::{
         drawing::Drawing,
         fill::{Fill, ZoneFill, ZoneMetrics, pour_center, summarize_fill},
         setup::LayerPurpose,
+        track::preparation::{CopperEditJob, PreparedCopperEdit},
         view::{BoardTarget, BoardView},
+        work,
     },
     schematic::Point,
 };
+use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
@@ -245,6 +254,32 @@ impl std::fmt::Debug for Cache {
     }
 }
 
+/// In-flight one-click island stitch job bound to one board, revision, and fill authority.
+struct ActiveStitch {
+    generation: u64,
+    source: work::Source,
+    authority: Option<FillAuthority>,
+}
+
+impl std::fmt::Debug for ActiveStitch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveStitch").field("generation", &self.generation).finish_non_exhaustive()
+    }
+}
+
+/// Concise user feedback from the most recent one-click island stitch attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StitchFeedback {
+    pub(crate) message: String,
+    pub(crate) is_error: bool,
+}
+
+/// One-click island stitching action requested from the Pour Inspector card.
+pub(crate) enum StitchAction {
+    Start(PourKey),
+    Cancel,
+}
+
 /// View-scoped Pour Inspector panel state (purely local; never persisted or recorded in undo).
 #[derive(Debug)]
 pub(crate) struct State {
@@ -273,6 +308,10 @@ pub(crate) struct State {
     next_button_id: Option<Id>,
     pub(crate) rows: Vec<PourRow>,
     cache: Option<Cache>,
+    stitch_queue: Queue<CopperEditJob>,
+    stitch_generation: u64,
+    stitch_active: Option<ActiveStitch>,
+    pub(crate) stitch_feedback: Option<StitchFeedback>,
 }
 
 impl Default for State {
@@ -296,6 +335,10 @@ impl Default for State {
             next_button_id: None,
             rows: Vec::new(),
             cache: None,
+            stitch_queue: Queue::default(),
+            stitch_generation: 0,
+            stitch_active: None,
+            stitch_feedback: None,
         }
     }
 }
@@ -305,18 +348,111 @@ enum CardAction {
     None,
     CenterPour(PourKey),
     FocusIsland(IslandTarget),
+    StitchSelectedPour(PourKey),
+    CancelStitch,
 }
 
 impl State {
-    /// Toggle panel visibility. Closing clears the temporary canvas highlight and island focus.
+    /// Toggle panel visibility. Closing clears the temporary canvas highlight, island focus,
+    /// and any in-flight one-click stitch job.
     pub(crate) fn set_open(&mut self, open: bool) {
         self.open = open;
         if !open {
             self.highlighted = None;
             self.clear_island_focus();
+            self.cancel_stitch();
+            self.stitch_feedback = None;
             self.rect = Rect::NOTHING;
             self.overview_rect = Rect::NOTHING;
         }
+    }
+
+    /// True while a one-click island stitch job is running or queued.
+    pub(crate) fn stitch_busy(&self) -> bool {
+        self.stitch_active.is_some() || self.stitch_queue.busy()
+    }
+
+    /// Submit a prepared one-click island stitch job bound to the current fill authority.
+    pub(crate) fn start_stitch(&mut self, job: CopperEditJob, authority: Option<FillAuthority>) {
+        self.stitch_generation = self.stitch_generation.wrapping_add(1);
+        let generation = self.stitch_generation;
+        let source = job.source().clone();
+        self.stitch_feedback = None;
+        self.stitch_active = Some(ActiveStitch { generation, source, authority });
+        self.stitch_queue.submit(Request { id: generation, job });
+    }
+
+    /// Cancel any in-flight one-click island stitch job without blocking.
+    pub(crate) fn cancel_stitch(&mut self) {
+        if self.stitch_active.take().is_some() || self.stitch_queue.busy() {
+            self.stitch_queue.cancel();
+        }
+    }
+
+    /// Record concise feedback from a completed or refused stitch attempt.
+    pub(crate) fn set_stitch_feedback(&mut self, message: String, is_error: bool) {
+        self.stitch_feedback = Some(StitchFeedback { message, is_error });
+    }
+
+    /// Poll the in-flight one-click island stitch job, canceling immediately if the board,
+    /// revision, or fill authority changed so stale work never commits.
+    pub(crate) fn poll_stitch(
+        &mut self,
+        session: &Session,
+        target: Option<BoardTarget>,
+    ) -> Option<Result<Option<Result<PreparedCopperEdit, CommandError>>, String>> {
+        if let Some(active) = &self.stitch_active {
+            let live_authority = target
+                .and_then(|t| session.project()?.board_view(t))
+                .and_then(|v| v.completed_zone_fill_identity())
+                .map(|(identity, _)| FillAuthority {
+                    opening: session.history_root_revision(),
+                    revision: session.revision(),
+                    identity,
+                });
+            let current = active.source.is_current(session)
+                && Some(active.source.target()) == target
+                && active.authority.as_ref().is_none_or(|a| live_authority.as_ref() == Some(a));
+            if !current {
+                self.cancel_stitch();
+                self.set_stitch_feedback("Island stitching canceled because the board or fill changed.".into(), false);
+                return None;
+            }
+        }
+        let completion = self.stitch_queue.poll()?;
+        let active = self.stitch_active.take()?;
+        if completion.id != active.generation || !completion.source.is_current(session) {
+            return None;
+        }
+        Some(completion.report)
+    }
+
+    /// Format a concise user-facing summary from a `pcb.stitch_pour_islands` report object.
+    pub(crate) fn format_stitch_report(report: &Value) -> (String, usize) {
+        let stitch = &report["stitch_islands"];
+        let placed = stitch["placed"].as_u64().unwrap_or(0) as usize;
+        let repaired = stitch["repaired"].as_array().map_or(0, Vec::len);
+        let already = stitch["already_connected"].as_array().map_or(0, Vec::len);
+        let remaining = stitch["still_disconnected"].as_array().map_or(&[][..], Vec::as_slice);
+        let msg = if placed > 0 {
+            let via_noun = if placed == 1 { "via" } else { "vias" };
+            let patch_noun = if repaired == 1 { "patch" } else { "patches" };
+            if remaining.is_empty() {
+                format!("Placed {placed} stitching {via_noun} ({repaired} {patch_noun} repaired).")
+            } else {
+                let first_reason = remaining[0]["reason"].as_str().unwrap_or("blocked");
+                format!("Placed {placed} stitching {via_noun} ({repaired} repaired, {} still disconnected: {first_reason}).", remaining.len())
+            }
+        } else if !remaining.is_empty() {
+            let first_reason = remaining[0]["reason"].as_str().unwrap_or("no_legal_site");
+            let patch_noun = if remaining.len() == 1 { "patch" } else { "patches" };
+            format!("No vias placed: {} {patch_noun} still disconnected ({first_reason}).", remaining.len())
+        } else if already > 0 {
+            "No vias needed: all retained patches of this pour are already connected.".to_owned()
+        } else {
+            "No disconnected patches found on this pour.".to_owned()
+        };
+        (msg, placed)
     }
 
     /// Clear focused-island review state without touching whole-pour selection.
@@ -706,26 +842,28 @@ impl State {
         hidden_layers: &BTreeSet<String>,
         tool_busy: bool,
         enabled: bool,
-    ) -> (Rect, Option<Point>, Option<IslandTarget>) {
+    ) -> (Rect, Option<Point>, Option<IslandTarget>, Option<StitchAction>) {
         if !self.open {
             self.rect = Rect::NOTHING;
             self.overview_rect = Rect::NOTHING;
-            return (Rect::NOTHING, None, None);
+            return (Rect::NOTHING, None, None, None);
         }
         let fill_state = self.refresh(view, opening, revision, appearance);
         self.sync_hidden_layer_hint(hidden_layers);
         let (rect, action) = self.show_card(ui, panel, canvas, dock, view_id, &fill_state, viewport, mirrored, unit, tool_busy, enabled);
         match action {
-            CardAction::None => (rect, None, None),
+            CardAction::None => (rect, None, None, None),
             CardAction::CenterPour(key) => {
                 let center = view.zones().iter().find(|zone| zone.id == key.zone).and_then(|zone| {
                     let fill = self.cache.as_ref()?.fill.as_ref();
                     let filled = fill.and_then(|fill| fill.zones.iter().find(|z| z.id == key.zone && z.layer == key.layer));
                     pour_center(zone, filled)
                 });
-                (rect, center, None)
+                (rect, center, None, None)
             }
-            CardAction::FocusIsland(target) => (rect, None, Some(target)),
+            CardAction::FocusIsland(target) => (rect, None, Some(target), None),
+            CardAction::StitchSelectedPour(key) => (rect, None, None, Some(StitchAction::Start(key))),
+            CardAction::CancelStitch => (rect, None, None, Some(StitchAction::Cancel)),
         }
     }
 
@@ -798,6 +936,8 @@ impl State {
         let mut clicked_row: Option<PourKey> = None;
         let mut clicked_island: Option<IslandTarget> = None;
         let mut step_island_btn: Option<bool> = None;
+        let mut stitch_clicked = false;
+        let mut cancel_stitch_clicked = false;
         let mut close_clicked = false;
         let mut overview_rect = Rect::NOTHING;
         let mut center_request = None;
@@ -1123,7 +1263,7 @@ impl State {
                                         if self.deferred_frame_hint {
                                             ui.label(shell::dim("Widen the window or collapse panels to frame this copper island clearly."));
                                         }
-                                        ui.label(shell::dim("Read-only review — place a stitching via manually if needed."));
+                                        ui.label(shell::dim("Select a pour and use Stitch disconnected islands, or place a via manually."));
                                     }
                                 }
                             }
@@ -1138,11 +1278,40 @@ impl State {
                             }
                         }
 
+                        if self.stitch_busy() {
+                            ui.add_space(2.0);
+                            let stage = self
+                                .stitch_queue
+                                .progress()
+                                .map(|p| p.stage)
+                                .unwrap_or("Stitching disconnected islands");
+                            ui.label(shell::dim(format!("{stage}…")));
+                        } else if let Some(feedback) = &self.stitch_feedback {
+                            ui.add_space(2.0);
+                            if feedback.is_error {
+                                ui.label(shell::error(&feedback.message));
+                            } else {
+                                ui.label(shell::dim(&feedback.message));
+                            }
+                        }
+
                         ui.add_space(4.0);
                         ui.label(shell::dim("Use Up/Down arrows to step through pours on the canvas."));
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
+                        let stitch_busy = self.stitch_busy();
+                        if stitch_busy {
+                            if controls::named_button(ui, true, "Cancel stitch", format!("{scope}:stitch_islands:cancel")).clicked() {
+                                cancel_stitch_clicked = true;
+                            }
+                        } else {
+                            let can_stitch = enabled && *fill_state == FillState::Ready && self.highlighted.is_some() && !tool_busy;
+                            let btn = controls::named_button(ui, can_stitch, "Stitch disconnected islands", format!("{scope}:stitch_islands"));
+                            if btn.clicked() {
+                                stitch_clicked = true;
+                            }
+                        }
                         if controls::named_button(ui, true, "Close", format!("{scope}:close")).clicked() {
                             close_clicked = true;
                         }
@@ -1164,7 +1333,11 @@ impl State {
         self.rect = rect;
         self.overview_rect = if self.collapsed { Rect::NOTHING } else { overview_rect };
         if enabled {
-            if let Some(forward) = step_island_btn {
+            if cancel_stitch_clicked {
+                return (rect, CardAction::CancelStitch);
+            } else if stitch_clicked && let Some(key) = self.highlighted {
+                return (rect, CardAction::StitchSelectedPour(key));
+            } else if let Some(forward) = step_island_btn {
                 if let Some(target) = self.step_island(forward) {
                     return (rect, CardAction::FocusIsland(target));
                 }
@@ -1322,7 +1495,7 @@ impl crate::PcbApp {
         let unit = self.preferences.units;
         let tool_busy = crate::board_clipboard::busy(&self.views.active.board);
         let hidden_layers = self.views.active.board.hidden_layers.clone();
-        let (rect, center, focus_island) = {
+        let (rect, center, focus_island, stitch_action) = {
             let view = &mut self.views.active;
             let panel = &mut view.panels[crate::workspace_panels::POURS];
             // The overview grows with the panel, so it takes its share of the column rather than
@@ -1346,7 +1519,19 @@ impl crate::PcbApp {
                 enabled,
             )
         };
-        if let Some(target) = focus_island {
+        if let Some(action) = stitch_action {
+            match action {
+                StitchAction::Start(key) => {
+                    self.start_stitch_selected_pour(key);
+                    ui.ctx().request_repaint();
+                }
+                StitchAction::Cancel => {
+                    self.views.active.board.pour_inspector.cancel_stitch();
+                    self.views.active.board.pour_inspector.set_stitch_feedback("Island stitching canceled.".into(), false);
+                    ui.ctx().request_repaint();
+                }
+            }
+        } else if let Some(target) = focus_island {
             if self.focus_pour_island(target, false) {
                 ui.ctx().request_repaint();
             }
@@ -1355,6 +1540,32 @@ impl crate::PcbApp {
             ui.ctx().request_repaint();
         }
         rect
+    }
+
+    /// Launch a bounded, cancellable one-click `pcb.stitch_pour_islands` job for the selected pour.
+    pub(crate) fn start_stitch_selected_pour(&mut self, key: PourKey) {
+        let Some(board_target) = self.views.active.board.target else {
+            return;
+        };
+        let revision = self.session.revision();
+        let authority = self.views.active.board.pour_inspector.current_authority().cloned();
+        let params = json!({
+            "board": board_target.board,
+            "zone": key.zone,
+            "layer": key.layer,
+            "expected_revision": revision,
+        });
+        match self.session.prepare_copper_edit(STITCH_POUR_ISLANDS, &params) {
+            Ok(job) => {
+                self.message = None;
+                self.views.active.board.pour_inspector.start_stitch(job, authority);
+            }
+            Err(error) => {
+                let msg = error.to_string();
+                self.views.active.board.pour_inspector.set_stitch_feedback(msg.clone(), true);
+                self.message = Some(msg);
+            }
+        }
     }
 }
 

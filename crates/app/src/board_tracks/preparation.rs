@@ -764,6 +764,48 @@ impl PcbApp {
             {
                 ctx.request_repaint();
             }
+            if blocked || !view.board.pour_inspector.open {
+                view.board.pour_inspector.cancel_stitch();
+            } else if let Some(report) = view.board.pour_inspector.poll_stitch(&self.session, target) {
+                match report {
+                    Ok(Some(Ok(prepared))) => match self.session.commit_copper_edit_with_report(prepared) {
+                        Ok((_, Some(value))) => {
+                            let (msg, placed) = crate::board_panels::pour_inspector::State::format_stitch_report(&value);
+                            view.board.pour_inspector.set_stitch_feedback(msg.clone(), false);
+                            self.message = Some(msg);
+                            if placed > 0 {
+                                changed = true;
+                            }
+                        }
+                        Ok((_, None)) => {
+                            let msg = "Island stitching finished.".to_owned();
+                            view.board.pour_inspector.set_stitch_feedback(msg.clone(), false);
+                            self.message = Some(msg);
+                        }
+                        Err(error) => {
+                            let msg = error.to_string();
+                            view.board.pour_inspector.set_stitch_feedback(msg.clone(), true);
+                            self.message = Some(msg);
+                        }
+                    },
+                    Ok(Some(Err(error))) => {
+                        let msg = error.to_string();
+                        view.board.pour_inspector.set_stitch_feedback(msg.clone(), true);
+                        self.message = Some(msg);
+                    }
+                    Ok(None) => {
+                        view.board.pour_inspector.set_stitch_feedback("Island stitching canceled.".into(), false);
+                    }
+                    Err(message) => {
+                        view.board.pour_inspector.set_stitch_feedback(message.clone(), true);
+                        self.message = Some(message);
+                    }
+                }
+                ctx.request_repaint();
+            }
+            if view.board.pour_inspector.stitch_busy() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            }
         }
         if let Some((source, params, choices, canvas)) = zone_menu {
             // The menu belongs to the window that shows the clicked view.

@@ -61,6 +61,7 @@ type Terminal = (String, String);
 struct ComponentInfo {
     intrinsic: Option<usize>,
     net: Option<Uuid>,
+    nets: BTreeSet<Uuid>,
     unknown: bool,
     pads: BTreeSet<Terminal>,
     via: bool,
@@ -75,6 +76,7 @@ impl ComponentInfo {
     fn observe_net(&mut self, net: Uuid) {
         self.unknown |= self.net.is_some_and(|previous| previous != net);
         self.net = Some(net);
+        self.nets.insert(net);
     }
 }
 
@@ -174,7 +176,7 @@ fn net_is_shorted(
     if report.violations.iter().any(|v| v.kind == Kind::Short && v.nets.iter().any(|n| net_indices.contains(&n.net))) {
         return true;
     }
-    groups.values().any(|group| group.net == Some(zone_net) && group.unknown)
+    groups.values().any(|group| group.nets.contains(&zone_net) && group.unknown)
 }
 
 /// Status string used in structured reports, matching canvas review terminology.
@@ -1112,16 +1114,18 @@ pub(super) async fn prepare(
 
             // Verified! Accept this via and mark every target patch now proven connected to
             // the original reference terminals (avoiding redundant vias for shared components
-            // or multi-layer patches).
+            // or multi-layer patches, including earlier patches in the same component that
+            // lacked direct overlap themselves).
             let mut repaired_now = 0usize;
             for other in &mut patches {
-                if other.repaired_by.is_some() || other.failure_reason.is_some() {
+                if other.repaired_by.is_some() {
                     continue;
                 }
                 if let Some(ow) = other.witness
                     && witness_reaches_original_reference(&cand_fill, &cand_groups, zone_id, net, other.layer, ow, &orig_ref_terminals)?
                 {
                     other.repaired_by = Some(at);
+                    other.failure_reason = None;
                     repaired_now += 1;
                 }
             }
