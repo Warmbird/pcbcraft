@@ -918,6 +918,12 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
                 candidates.push(throat);
             }
         }
+        for &arc in &arcs {
+            yield_unit().await;
+            if let Some(throat) = corner_arc_throat(ctx, &mut shoulders, corner, arc, markers).await {
+                candidates.push(throat);
+            }
+        }
     }
     for i in 0..arcs.len() {
         yield_unit().await;
@@ -1143,6 +1149,47 @@ async fn arc_line_throat(
         return None;
     }
     validate_curved_throat(ctx, shoulders, q, p_arc, markers).await
+}
+
+async fn corner_arc_throat(
+    ctx: &StraightNeckContext<'_>,
+    shoulders: &mut ShoulderSearch<'_>,
+    corner: &Corner,
+    arc: ArcEdge,
+    markers: &[[f64; 2]],
+) -> Option<DirectThroat> {
+    // Only a concave arc facing a reflex corner across copper forms a local minimum.
+    if arc.sweep >= 0.0 {
+        return None;
+    }
+    let radial = sub(corner.at, arc.center);
+    let r_len = hypot(radial);
+    if r_len <= arc.radius + WIDTH_TOL_NM {
+        return None;
+    }
+    let width = r_len - arc.radius;
+    if width <= WIDTH_TOL_NM || width + WIDTH_TOL_NM >= ctx.limit as f64 {
+        return None;
+    }
+    let dir = [radial[0] / r_len, radial[1] / r_len];
+    if !arc_accepts(dir, arc.start_angle, arc.sweep) {
+        return None;
+    }
+    let in_len = hypot(corner.incoming);
+    let out_len = hypot(corner.outgoing);
+    if in_len <= 1e-9 || out_len <= 1e-9 {
+        return None;
+    }
+    // `toward` points from `corner.at` to `p_arc` (`-dir`). Both incident branches must
+    // stay outside the `r_len`-radius circle around `arc.center` (allowing a tangent branch
+    // that widens on the concave-arc side).
+    let toward = [-dir[0], -dir[1]];
+    const EPS: f64 = 1e-9;
+    if dot(corner.incoming, toward) < -EPS * in_len || dot(corner.outgoing, toward) > EPS * out_len {
+        return None;
+    }
+    let p_arc = [arc.center[0] + dir[0] * arc.radius, arc.center[1] + dir[1] * arc.radius];
+    validate_curved_throat(ctx, shoulders, corner.at, p_arc, markers).await
 }
 
 async fn corner_edge_throat(
