@@ -28,7 +28,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use web_time::Instant;
 
-use crate::{CommandError, PLACE_SYMBOL, Project, Session, annotation, command, is_read_command, schematic::sheet_inspect::INSPECT_SHEET};
+use crate::{
+    CommandError, PLACE_SYMBOL, Project, SET_PROPERTY, Session, annotation, command, is_read_command, schematic::sheet_inspect::INSPECT_SHEET,
+};
 
 /// Command id for inspecting a WebAssembly plugin package without instantiating it.
 pub const INSPECT_COMMAND: &str = "plugin.inspect";
@@ -43,7 +45,7 @@ pub const NO_EXECUTION_HOST: &str = "no execution host: WebAssembly plugin execu
 /// In particular, an editable session could replace the entire project or load a library.
 /// `plugin.inspect` and `plugin.run` deliberately stay out of this allowlist so a guest
 /// can never invoke them recursively.
-pub const COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW, annotation::APPLY];
+pub const COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW, annotation::APPLY, SET_PROPERTY];
 
 /// Domain separator for [`approval_hash`].
 const APPROVAL_HASH_DOMAIN: &[u8] = b"pcbcraft-plugin-approval-v1\0";
