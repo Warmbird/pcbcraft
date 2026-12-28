@@ -427,8 +427,10 @@ affected peer that is unplaced or lacks a mapped pad is reported in
 estimate uses fixed pad and routed copper contacts, ignoring zone fills even
 when a pour is ready: the old pour may not match the proposed connections.
 Zones on exchanged nets and routed copper on internally jumpered pads still
-require explicit opt-in, and swaps that would split an internal jumper across
-different nets are refused.
+require explicit opt-in. Each affected internal jumper must retain exactly one
+accepted net, even with opt-in. Pad labels include inherited jumper connections:
+a pad can remain connected even when its own terminal loses its wire. The
+preview also lists other pads whose connections change through the jumper.
 
 A gate swap exchanges
 the two placed unit identities at their existing locations and keeps shared

@@ -17,7 +17,7 @@ use uuid::Uuid;
 use super::super::{
     relations::RelationStage,
     update::{self, Baseline, NetState},
-    view::BoardTarget,
+    view::{BoardTarget, BoardView},
     work::{Progress, Source, yield_unit},
 };
 use crate::{CommandError, Project, Session, persistence::DocumentsEncoder, schematic::WireEndpoint};
@@ -261,14 +261,15 @@ impl TerminalSwapJob {
         let SwapPreconditions { id, component, part, accepted, package, kind, from, to, allow_routed, swap } =
             check_swap_preconditions(snapshot, board, &params)?;
         let board_view = snapshot.board_view(board).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        let placed = snapshot.board.footprint_for_part_instance(component);
+        let placed = board_view.placement(id).ok_or_else(|| CommandError::NotFound("unknown placed footprint".into()))?;
         let direct_pads: BTreeSet<&str> = swap
             .exchange
             .keys()
             .filter_map(|&terminal| package.mapping.get(terminal).and_then(|pads| pads.pads().first()).map(String::as_str))
             .collect();
-        let touched_jumpers: Vec<BTreeSet<&str>> = placed
-            .and_then(|fp| snapshot.board.definition_for(fp))
+        let touched_jumpers: Vec<BTreeSet<&str>> = snapshot
+            .board
+            .definition_for(placed)
             .map(|def| {
                 super::super::pad_groups::jumper_components(&def.jumper_groups)
                     .into_iter()
@@ -357,44 +358,30 @@ impl TerminalSwapJob {
                 "the schematic would not match the requested board swap; check its wire and label attachments".into(),
             ));
         }
-        let mut aux_pad_rows = Vec::new();
-        if !touched_jumpers.is_empty()
-            && let Some(placed) = placed
-        {
+        // Export needs exactly one accepted net per connected jumper component. A routed
+        // opt-in cannot authorize either a split or the loss of the last assigned terminal.
+        if !touched_jumpers.is_empty() {
             let pad_terminals = placed.terminals_by_pad();
-            let before_index = accepted.terminal_net_index();
             let after_index = after.terminal_net_index();
             for jumper_pads in &touched_jumpers {
-                let mut before_nets = BTreeSet::new();
-                let mut after_nets = BTreeSet::new();
-                for &pad in jumper_pads {
-                    if let Some(&term) = pad_terminals.get(pad) {
-                        if let Some(&net) = before_index.get(&(component, term)) {
-                            before_nets.insert(net);
-                        }
-                        if let Some(&net) = after_index.get(&(component, term)) {
-                            after_nets.insert(net);
-                        }
-                    }
-                }
-                if after_nets.len() > 1 {
+                let mut nets = jumper_pads.iter().filter_map(|&pad| after_index.get(&(component, *pad_terminals.get(pad)?)));
+                let Some(first) = nets.next() else {
+                    return Err(CommandError::Unavailable("swap would leave an internal jumper without an accepted net".into()));
+                };
+                if nets.any(|net| net != first) {
                     return Err(CommandError::Unavailable("swap would split an internal jumper across different nets".into()));
-                }
-                let before_net = (before_nets.len() == 1).then(|| before_nets.iter().next().and_then(|&n| accepted.net_name(n))).flatten();
-                let after_net = (after_nets.len() == 1).then(|| after_nets.iter().next().and_then(|&n| after.net_name(n))).flatten();
-                if before_net != after_net {
-                    for &pad in jumper_pads {
-                        if !direct_pads.contains(pad) {
-                            aux_pad_rows.push(json!({"terminal":Value::Null,"pad":pad,"from_terminal":Value::Null,
-                                "before_net":before_net,"after_net":after_net,
-                                "before_no_connect":false,"after_no_connect":false}));
-                        }
-                    }
                 }
             }
         }
-        let old_names = net_labels(accepted, &swap);
-        let new_names = net_labels(&after, &swap);
+        let before_nets = affected_net_indices(accepted, &swap);
+        let before_ratsnest = board_view.build_ratsnest::<true>(&copper, Some(&before_nets)).await.map_err(CommandError::Unavailable)?;
+        yield_unit().await;
+        after.source = update::capture_source_batched(Arc::new(next.clone())).await?;
+        Arc::make_mut(&mut next.board).baseline = Some(Arc::new(after));
+        let after_nets = next.board.baseline.as_deref().map(|baseline| affected_net_indices(baseline, &swap)).unwrap_or_default();
+        let after_view = next.board_view(board).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let old_names = pad_labels(board_view, id)?;
+        let new_names = pad_labels(after_view, id)?;
         let mut rows = swap
             .exchange
             .iter()
@@ -403,18 +390,19 @@ impl TerminalSwapJob {
                 let before_no_connect = part.no_connects.contains_key(a);
                 let after_no_connect = next.components.get(&component).is_some_and(|after_part| after_part.no_connects.contains_key(a));
                 json!({"terminal":a,"pad":pad,"from_terminal":b,
-                "before_net":old_names.get(a),"after_net":new_names.get(a),
+                "before_net":pad.and_then(|p| old_names.get(p)),"after_net":pad.and_then(|p| new_names.get(p)),
                 "before_no_connect":before_no_connect,"after_no_connect":after_no_connect})
             })
             .collect::<Vec<_>>();
-        rows.extend(aux_pad_rows);
-        let before_nets = affected_net_indices(accepted, &swap);
-        let before_ratsnest = board_view.build_ratsnest::<true>(&copper, Some(&before_nets)).await.map_err(CommandError::Unavailable)?;
-        yield_unit().await;
-        after.source = update::capture_source_batched(Arc::new(next.clone())).await?;
-        Arc::make_mut(&mut next.board).baseline = Some(Arc::new(after));
-        let after_nets = next.board.baseline.as_deref().map(|baseline| affected_net_indices(baseline, &swap)).unwrap_or_default();
-        let after_view = next.board_view(board).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        for &pad in checked_pads.difference(&direct_pads) {
+            let before_net = old_names.get(pad);
+            let after_net = new_names.get(pad);
+            if before_net != after_net {
+                rows.push(json!({"terminal":Value::Null,"pad":pad,"from_terminal":Value::Null,
+                    "before_net":before_net,"after_net":after_net,
+                    "before_no_connect":false,"after_no_connect":false}));
+            }
+        }
         let after_ratsnest = after_view.build_ratsnest::<true>(&copper, Some(&after_nets)).await.map_err(CommandError::Unavailable)?;
         let mut missing_map = BTreeMap::new();
         for missing in before_ratsnest.missing.iter().chain(&after_ratsnest.missing) {
@@ -680,22 +668,11 @@ fn affected_net_indices(baseline: &Baseline, swap: &SchematicSwap<'_>) -> Vec<us
         .collect()
 }
 
-/// Index the addressed pads in one scan; absent groups are unconnected.
-fn net_labels<'a>(baseline: &'a Baseline, swap: &SchematicSwap<'_>) -> BTreeMap<&'a str, String> {
-    let mut labels = BTreeMap::new();
-    for (index, net) in baseline.nets.iter().enumerate() {
-        let mut terminals = net
-            .terminals
-            .iter()
-            .filter(|terminal| terminal.component == swap.component && swap.exchange.contains_key(terminal.terminal.as_str()))
-            .peekable();
-        if terminals.peek().is_some()
-            && let Some(label) = baseline.net_name(index)
-        {
-            labels.extend(terminals.map(|terminal| (terminal.terminal.as_str(), label.clone())));
-        }
-    }
-    labels
+/// Use the installed pad projection, not just logical terminal membership: even a directly
+/// mapped pad can inherit its net through a different member of an internal jumper.
+fn pad_labels(view: BoardView<'_>, id: &str) -> Result<BTreeMap<String, String>, CommandError> {
+    let footprint = view.footprint(id).ok_or_else(|| CommandError::NotFound("unknown placed footprint".into()))?;
+    Ok(footprint.pads.into_iter().filter_map(|pad| Some((pad.number, pad.net?))).collect())
 }
 
 /// Parse only an opaque capability, not a project or board identity.

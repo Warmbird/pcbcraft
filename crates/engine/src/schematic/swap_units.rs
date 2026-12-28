@@ -129,6 +129,11 @@ impl Project {
             .definition
             .gate_swap_pair(&a.1.unit, &b.1.unit)
             .map_err(|_| invalid(format!("The symbol of {} does not declare units {} and {} equivalent.", part.reference(), a.1.unit, b.1.unit)))?;
+        // Rebinding a schematic unit does not translate board-authored pin slot overrides.
+        // Carrying the old unit's keys onto the new drawing would invalidate the sheet.
+        if !a.1.pin_slots().is_empty() || !b.1.pin_slots().is_empty() {
+            return Err(invalid("Reverse the pin swaps on these units before swapping them from the schematic.".into()));
+        }
         if !same_drawing(a.1, b.1, rows) {
             return Err(invalid(format!(
                 "Units {} and {} of {} are drawn differently, so their wires could not stay in place.",

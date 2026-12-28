@@ -27,6 +27,7 @@ new pad nets in **Update PCB**.
 The form names the reason and leaves the project unchanged:
 
 - The component's designator is locked.
+- A unit has [pin swaps from the board](../pcb/single-board-update.md#review-a-pin-or-gate-swap-from-the-board). Reverse those swaps first.
 - A pin that would change has a no-connect mark or a selected alternate function.
 - The two units are drawn differently, so the wires could not stay on their pins.
 - A board relation refers to a pin that would change. Delete the relation, swap, and add it again.
