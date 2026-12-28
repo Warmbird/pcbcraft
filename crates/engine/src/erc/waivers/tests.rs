@@ -204,6 +204,24 @@ fn waivers_reach_findings_beyond_the_list() {
     assert_eq!((after.total_findings, after.waived.len()), (389, 1));
     assert!(matches!(&after.waived[0].finding, Finding::Pin(finding) if finding.appearances.len() == 1));
     assert_job_parity(&session);
+
+    // Pin findings fill the shared detail list before the wire scan. The deferred rule must
+    // still screen the invisible end and retain its waiver after the open-pin waiver.
+    let symbol = &session.project().unwrap().symbols()[65];
+    let from = symbol.terminals()[0].inspect();
+    let y = symbol.pins()[0].y_nm;
+    apply(&mut session, DRAW_WIRE, json!({"from":from,"to":{"x_nm":-25_400_000,"y_nm":y},"bends":[]})).unwrap();
+    let (target, _) = session.project().unwrap().wire_end_targets().next().unwrap();
+    let wire = format!("dangling_wire/{}", target.junction);
+    let truncated = report(&session);
+    let check = truncated.no_connect().unwrap();
+    assert!(check.truncated && check.wire_findings.is_empty());
+    waive(&mut session, &wire, "Test point").unwrap();
+    let deferred = report(&session);
+    assert_eq!(deferred.total_findings + 1, truncated.total_findings);
+    let order: Vec<_> = deferred.waived.iter().map(|row| row.id.key.as_str()).collect();
+    assert_eq!(order, [key.as_str(), wire.as_str()]);
+    assert_job_parity(&session);
 }
 
 /// A pin conflict can be waived until another pin joins its net. The driver rule reports the same
