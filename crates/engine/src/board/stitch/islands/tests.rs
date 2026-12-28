@@ -241,10 +241,13 @@ fn two_patches_sharing_component_use_single_via() {
     route_barrier(&mut s, board, front, r3_pad1, 10);
     s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [mm(10, 19), mm(16, 19), mm(16, 1)], "expected_revision": s.revision()})).unwrap();
 
-    // Connect middle and right patches together via a detached via+track bridge on back (still split from R1:1).
-    s.apply(ADD_VIA, &json!({"board": board, "at": mm(13, 12), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+    // Connect middle and right patches together to R2:1 (Net A) via a back-layer bridge so they
+    // form one shared Split component (disconnected from R1:1's reference component).
+    let r2_pad1 = view(&s).footprints().nth(1).unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 250_000, "points": [r2_pad1, mm(19, 12)], "expected_revision": s.revision()})).unwrap();
     s.apply(ADD_VIA, &json!({"board": board, "at": mm(19, 12), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
-    s.apply(ADD_TRACKS, &json!({"board": board, "layer": back, "width_nm": 250_000, "points": [mm(13, 12), mm(19, 12)], "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": back, "width_nm": 250_000, "points": [mm(19, 12), mm(13, 12)], "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_VIA, &json!({"board": board, "at": mm(13, 12), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
 
     let opts = Options { min_island_area_nm2: 0, ..Options::default() };
     s.apply(ADD_ZONE, &json!({"board": board, "layer": front, "target": net_a, "points": rect(1, 2, 22, 14), "options": opts, "expected_revision": s.revision()})).unwrap();
