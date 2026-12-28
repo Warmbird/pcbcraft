@@ -11680,7 +11680,7 @@ impl Session {
         }
         if places_footprints(id) {
             let before = self.newest_footprint();
-            self.apply(id, params)?;
+            self.apply_observed(id, params, request_params)?;
             let mut result = inspect(self);
             result["courtyard_overlaps"] = self.placement_overlaps(before);
             return Ok(result);
@@ -12369,6 +12369,9 @@ impl Session {
 
     /// Resolve public UUID arguments to the private counter addresses used by handlers.
     fn resolve_object_uuids<'a>(&self, id: &str, params: &'a Value) -> Result<std::borrow::Cow<'a, Value>, CommandError> {
+        if id == APPLY_FOOTPRINT_REVISIONS {
+            return self.resolve_footprint_revision_batch_uuids(params);
+        }
         let Some(command) = command(id) else { return Ok(std::borrow::Cow::Borrowed(params)) };
         identity::resolve_uuid_params(
             self.project.as_deref(),

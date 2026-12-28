@@ -180,6 +180,41 @@ impl Session {
         self.prepare_footprint_revisions(APPLY_FOOTPRINT_REVISION, params)
     }
 
+    /// Resolve `updates[].part_instance` UUIDs row by row so lookup failures keep the
+    /// `Update N (part-instance): ` prefix and the single-command error code across `execute`,
+    /// `apply`, and `prepare_footprint_revisions`.
+    pub(crate) fn resolve_footprint_revision_batch_uuids<'a>(&self, params: &'a Value) -> Result<std::borrow::Cow<'a, Value>, CommandError> {
+        let Some(updates) = params.get("updates").and_then(Value::as_array) else {
+            return Ok(std::borrow::Cow::Borrowed(params));
+        };
+        #[cfg(test)]
+        let handles = self.address_mode == crate::identity::AddressMode::HandleOrUuid;
+        #[cfg(not(test))]
+        let handles = true;
+        let mut rewritten_updates: Option<Vec<Value>> = None;
+        for (index, item) in updates.iter().enumerate() {
+            let Some(text) = item.get("part_instance").and_then(Value::as_str) else { continue };
+            if handles && crate::identity::parse_uuid(text).is_none() {
+                continue;
+            }
+            let prefix = update_prefix(index, text);
+            let id = crate::identity::parse_uuid(text)
+                .ok_or_else(|| in_update(CommandError::InvalidParams("expected a permanent schematic UUID".into()), &prefix))?;
+            let project = self.project.as_deref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+            let key = project.resolve_typed_uuid(id, &[crate::identity::Kind::PartInstance]).map_err(|error| in_update(error, &prefix))?;
+            let list = rewritten_updates.get_or_insert_with(|| updates.clone());
+            if let Some(object) = list[index].as_object_mut() {
+                object.insert("part_instance".into(), Value::String(crate::identity::handle(key)));
+            }
+        }
+        let Some(updates) = rewritten_updates else {
+            return Ok(std::borrow::Cow::Borrowed(params));
+        };
+        let mut resolved = params.clone();
+        resolved["updates"] = Value::Array(updates);
+        Ok(std::borrow::Cow::Owned(resolved))
+    }
+
     /// [`Self::prepare_footprint_revision`] for `command`, [`APPLY_FOOTPRINT_REVISION`] or
     /// [`APPLY_FOOTPRINT_REVISIONS`]; any other command is refused as unknown.
     pub fn prepare_footprint_revisions(&self, command: &str, params: &Value) -> Result<FootprintRevisionJob, CommandError> {

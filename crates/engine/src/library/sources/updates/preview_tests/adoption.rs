@@ -1236,3 +1236,39 @@ fn footprint_revision_batch_names_the_updates_an_affected_short_comes_from() {
         }
     }
 }
+
+/// Batch UUID lookup failures in row 2 (unknown UUID or wrong-kind symbol UUID) keep the
+/// `Update 2 (<supplied>): ` prefix and the single-command error code across `execute`, `apply`
+/// and `prepare_footprint_revisions`, leaving revision, history and observers unchanged.
+#[test]
+fn footprint_revision_batch_prefixes_uuid_lookup_failures() {
+    use crate::{APPLY_FOOTPRINT_REVISIONS, board::power::tests::command::drop_command::CommittedLog};
+    let (mut session, _, target) = package_fixture(|pad| pad.center.x_nm += 200_000, false, false);
+    let first = target["part_instance"].as_str().unwrap().to_owned();
+    let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &json!({"board":target["board"],"part_instance":first})).unwrap();
+    let valid_row = json!({"part_instance":first,"acceptance":report["acceptance"],"mapping":{"1":"1","2":"2"}});
+    let symbol_uuid = session.inspect()["project"]["sheets"][0]["symbols"][0]["uuid"].as_str().unwrap().to_owned();
+    let unknown_uuid = "11111111-1111-4111-8111-111111111111".to_owned();
+
+    let log = Arc::new(CommittedLog::default());
+    session.observe_edits(Some(log.clone()));
+    let before = session.snapshot().unwrap();
+    let before_history = history(&session);
+
+    for (bad_uuid, expected_code) in [(&unknown_uuid, ErrorCode::NotFound), (&symbol_uuid, ErrorCode::InvalidParams)] {
+        let mut bad_row = valid_row.clone();
+        bad_row["part_instance"] = json!(bad_uuid);
+        let params = json!({"board":target["board"],"expected_revision":session.revision(),"updates":[valid_row, bad_row]});
+        let prefix = format!("Update 2 ({bad_uuid}): ");
+
+        let executed = session.execute(APPLY_FOOTPRINT_REVISIONS, &params).unwrap_err();
+        let applied = session.apply(APPLY_FOOTPRINT_REVISIONS, &params).unwrap_err();
+        let prepared = session.prepare_footprint_revisions(APPLY_FOOTPRINT_REVISIONS, &params).err().expect("batch prepare must fail");
+        for error in [executed, applied, prepared] {
+            assert_eq!(error.code(), expected_code, "{error}");
+            assert!(error.to_string().starts_with(&prefix), "expected prefix `{prefix}`, got: {error}");
+        }
+        assert_history_unchanged(&session, &before, before_history);
+        assert!(log.0.lock().unwrap().is_empty());
+    }
+}
