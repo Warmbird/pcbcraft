@@ -3462,7 +3462,7 @@ mod checker_tests {
         assert_eq!(reply.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);
         assert!(app.session.erc_report().is_none());
         // A minimized editor must still deliver the completed report without painting.
-        for _ in 0..12 {
+        for _ in 0..erc::rules().len() + 4 {
             app.native_project_tick(&ctx, Duration::ZERO);
         }
         let result = reply.try_recv().unwrap();
