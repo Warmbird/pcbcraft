@@ -573,7 +573,7 @@ The report also includes the participating pins or interfaces. Parent sheet-pin
 mismatch, boundary direction and power-driver checks are not part of this report.
 ERC also reports board-eligible parts with no assigned footprint or one that cannot be found in pinned copies, built-in footprints or active libraries. **Show** selects and centers the part on its sheet. Library changes also make the report stale; choose **Run again** to refresh it.
 
-No-connect and footprint checks run in batches. You can cancel between batches, including just before the remaining rules run together without interruption. Bus entries can require rebuilding connectivity for the whole project, so the browser may pause or a desktop worker may take time to stop. Canceled results are discarded.
+The footprint check and normally the no-connect check run in batches. You can cancel between batches, including just before the remaining rules run together without interruption. If the project has wire-end or pin-marker waivers, the no-connect check runs in that final step because checking those waivers can require scanning every pin. Bus entries can also require rebuilding connectivity for the whole project. The browser may pause or a desktop worker may take time to stop during that step. Canceled results are discarded.
 
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
