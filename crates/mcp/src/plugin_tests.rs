@@ -77,18 +77,7 @@ fn headless_mcp_discovers_inspects_runs_and_records_plugin_timing_phases() {
     let sink = TimingSink::to_file(&log_path).unwrap();
     let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit))).with_timing(sink);
 
-    // Discovery exposes both plugin.inspect and plugin.run with full titles and compact summaries.
-    let described = parse_text_result(&tool_call(&mut server, 1, "describe_command", json!({"command": "plugin.inspect"})));
-    assert_eq!(described["id"], "plugin.inspect");
-    assert!(described["title"].as_str().is_some_and(|title| !title.is_empty()));
-    let described_run = parse_text_result(&tool_call(&mut server, 2, "describe_command", json!({"command": "plugin.run"})));
-    assert_eq!(described_run["id"], "plugin.run");
-    assert!(described_run["title"].as_str().is_some_and(|title| !title.is_empty()));
-    let compact = parse_text_result(&tool_call(&mut server, 100, "list_commands", json!({"detail": false, "filter": "plugin."})));
-    for id in ["plugin.inspect", "plugin.run"] {
-        let entry = compact.as_array().unwrap().iter().find(|entry| entry["id"] == id).expect("plugin command in compact list");
-        assert!(entry["summary"].as_str().is_some_and(|summary| !summary.is_empty()), "{id} missing compact summary: {entry}");
-    }
+    crate::tests::assert_plugin_discovery(&mut server);
 
     // 1. Read fixture: returns result + run_usage, adds no history.
     let read_path = fixture_dir("read-sheet");

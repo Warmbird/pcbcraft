@@ -2189,6 +2189,22 @@ fn bad_arguments_are_a_protocol_error() {
     assert_eq!(reply["error"]["code"], -32602);
 }
 
+/// Exercise the same discovery requests on a descriptor-only catalog and the native plugin host.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn assert_plugin_discovery(server: &mut Server) {
+    let reply = rpc(server, "tools/call", json!({"name": "list_commands", "arguments": {"detail": false, "filter": "plugin."}}));
+    assert!(reply.get("error").is_none(), "list_commands rejected by JSON-RPC: {reply}");
+    let compact = body(&reply["result"]);
+    for id in ["plugin.inspect", "plugin.run"] {
+        let entry = compact.as_array().unwrap().iter().find(|entry| entry["id"] == id).expect("plugin command in compact list");
+        assert!(entry["summary"].as_str().is_some_and(|summary| !summary.is_empty()), "{id} missing compact summary: {entry}");
+        assert!(entry.get("title").is_none() && entry.get("params").is_none(), "expected compact entry: {entry}");
+        let described = body(&call(server, "describe_command", json!({"command": id})));
+        assert_eq!(described["id"], id);
+        assert!(described["title"].as_str().is_some_and(|title| !title.is_empty()), "{id} missing title: {described}");
+    }
+}
+
 #[test]
 fn list_commands_filters() {
     let result = call(&mut server(), "list_commands", json!({"filter": "EDIT.UNDO"}));
