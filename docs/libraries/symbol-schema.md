@@ -191,6 +191,7 @@ confirm package mappings. Pinned copies and clipboards carry the declarations;
 editing or forking an existing grouped symbol preserves them using
 `pcbcraft-library-item/20`. There is no group editor. See [reviewing a board swap](../pcb/single-board-update.md#review-a-pin-or-gate-swap-from-the-board)
 for the additional checks before applying an exchange.
+[Swap units](../schematic/swap-units.md) uses the gate groups to exchange two placed units on the schematic.
 
 ## Explicit category defaults
 
