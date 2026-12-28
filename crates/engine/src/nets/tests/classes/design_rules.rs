@@ -797,7 +797,7 @@ fn three_amp_class_target_resolves_the_worked_example_widths() {
     let pref_ok = s.execute(INSPECT, &pref_query).unwrap();
     assert_eq!(pref_ok["conflicts"], json!([]));
     assert_eq!(pref_ok["winner"]["name"], "Preferred");
-    assert_eq!(pref_ok["value_nm"], 1_200_000);
+    assert_eq!(pref_ok["winner"]["value_nm"], 1_200_000);
     assert!(pref_ok["derived"].is_null());
     let miss_ok = s.execute(INSPECT, &pref_miss).unwrap();
     assert!(miss_ok["winner"].is_null());
