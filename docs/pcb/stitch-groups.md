@@ -33,3 +33,12 @@ via carries if you want `pcb.remove_stitch_group` to remove only that batch, or 
 Both placed and skipped sites are reported row by row (increasing Y, then X).
 With `dry_run: true`, each proposed via has only its position (`at`). Applying the same
 request at the same revision returns those positions with the new via IDs (`id`).
+
+`pcb.stitch_pour_islands` performs targeted one-click repair of disconnected retained islands
+of a single selected pour (`zone`, optional `layer`) without drawing a region or entering a
+pitch. It searches deterministically from each floating or split patch to physically reachable
+same-net copper on another copper layer that reaches the net's baseline reference terminals,
+verifies post-fill connectivity and baseline-versus-candidate DRC, and commits only the
+verified subset atomically in one fresh stitch group and one undo step. Healthy patches are
+not stitched, orphan-to-orphan connections are not treated as repairs, and unrepairable
+patches are reported in `still_disconnected` with reasons.

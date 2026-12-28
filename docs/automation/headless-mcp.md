@@ -363,6 +363,18 @@ net-class conflicts or unsupported net classes), the request is refused as
 `unavailable` and nothing changes. When copper pours are removed, stitching returns `unavailable` until pours
 are refilled.
 
+`pcb.stitch_pour_islands` takes `board`, `expected_revision`, and `zone` (plus optional
+`layer`, `group`, `via_diameter_nm`, `via_drill_nm`, and `dry_run`). Starting from the exact
+current retained fill and the same per-net reference and island classification as the canvas,
+it searches deterministically for legal through-via sites from each floating or split patch
+of the selected pour to physically reachable same-net copper on another copper layer that
+reaches the net's baseline reference terminals. Candidate sites are verified by refilling and
+running baseline-versus-candidate design checks; regressions, incomplete verification, and
+reused `group` UUIDs are refused. The result's `stitch_islands` object reports `placed`,
+`group`, `vias`, `repaired`, `already_connected`, `skipped`, and `still_disconnected` (with
+reasons). Preview (`dry_run: true`) agrees with apply on unchanged input; no-ops, stale
+revisions, failed checks, and cancellations leave the board and revision unchanged.
+
 `pcb.add_tracks` also accepts optional `remove_loops`, `remove_vias` and `dry_run` booleans.
 When `remove_loops` is true, routing a new path that closes a cycle with existing
 copper on the same island removes the redundant old span (and redundant

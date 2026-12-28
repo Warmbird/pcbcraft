@@ -2288,3 +2288,63 @@ fn floating_split_warning_legend_stays_clear_of_focused_small_patch_normal_and_m
     native_cam.set_uncovered(narrow_canvas, narrow_clear);
     assert!(native_cam.frame_bounds(egui::Rect::from_center_size(egui::pos2(0.0, 0.0), egui::vec2(16.0, 16.0))));
 }
+
+/// 18. One-click "Stitch disconnected islands" in Pour Inspector runs cleanly on a selected pour
+///     and leaves an already-connected pour unchanged without adding duplicate vias.
+#[test]
+fn one_click_stitch_disconnected_islands_in_pour_inspector() {
+    let mut h = crate::tests::board_fill::board();
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run();
+
+    let (front, board_id, top_zone) = {
+        let p = h.state().session.project().unwrap();
+        let b = p.board_target().unwrap();
+        let v = p.board_view(b).unwrap();
+        let front = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+        let back = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Back)).unwrap().id;
+        let z = v.zones()[0].clone();
+        let net = z.net;
+        let rev = h.state().session.revision();
+        h.state_mut()
+            .session
+            .apply(
+                ADD_ZONE,
+                &json!({"board": b.board, "layer": back, "net": net, "points": rect_mm(1, 1, 29, 19), "options": Options { min_island_area_nm2: 0, ..Options::default() }, "expected_revision": rev}),
+            )
+            .unwrap();
+        (front, b.board, z.id)
+    };
+    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": board_id})).unwrap();
+    h.run();
+
+    h.state_mut().views.active.board.pour_inspector.set_open(true);
+    h.state_mut().views.active.board.pour_inspector.islands_expanded = true;
+    h.state_mut().views.active.board.pour_inspector.highlighted = Some(crate::board_panels::pour_inspector::PourKey { zone: top_zone, layer: front });
+    h.run();
+
+    let rev_before = h.state().session.revision();
+    let vias_before = h.state().session.project().unwrap().boards().next().unwrap().vias().len();
+    h.get_by_label("Stitch disconnected islands").click();
+    for _ in 0..40 {
+        h.run();
+        if !h.state().views.active.board.pour_inspector.stitch_busy() {
+            break;
+        }
+    }
+    assert!(!h.state().views.active.board.pour_inspector.stitch_busy());
+    assert_eq!(h.state().session.revision(), rev_before, "already-connected pour must be a clean no-op");
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().vias().len(), vias_before);
+    assert!(
+        h.state()
+            .views
+            .active
+            .board
+            .pour_inspector
+            .stitch_feedback
+            .as_ref()
+            .is_some_and(|f| !f.is_error && f.message.contains("already connected")),
+        "expected already-connected feedback, got {:?}",
+        h.state().views.active.board.pour_inspector.stitch_feedback
+    );
+}

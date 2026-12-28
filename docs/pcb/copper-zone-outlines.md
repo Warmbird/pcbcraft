@@ -583,6 +583,18 @@ direct contact counts or mesh proximity.
   counts, pass status, filters, cursors, waivers, ordinary finding shortcuts and ratsnest
   unchanged.
 
+- **One-click island stitching**: Select a pour in the Pour Inspector and click
+  **Stitch disconnected islands** to place targeted through-vias from each floating or split
+  retained patch of that pour to physically reachable same-net copper on another copper layer
+  (another layer of the same multi-layer zone, another same-net zone, or reachable same-net
+  tracks, arcs, pads, or vias in the net's reference component). This is targeted repair using
+  valid board/net-class via defaults — not a full-area grid or perimeter fence, and it leaves
+  existing region stitching (`pcb.stitch_zones`) intact. Each candidate via is verified by
+  refilling and running a baseline-versus-candidate design check; regressions and incomplete
+  verification are rejected, and any unrepairable patch stays visible with its reason. Verified
+  vias commit atomically in one fresh stitch group and one undo step, then refresh the canvas
+  and island review. Click **Cancel stitch** while running to abort without modifying the board.
+
 ![Pour island review in wide and narrow layouts](island-review-layouts.svg)
 
 ### Fill geometry

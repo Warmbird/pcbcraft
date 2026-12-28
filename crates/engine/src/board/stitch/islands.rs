@@ -1231,3 +1231,6 @@ pub(super) async fn prepare(
     // relation and document-size checks before `CopperEditJob` drops the preview candidate.
     Ok(((!accepted_vias.is_empty()).then_some(accepted_project), json!({"stitch_islands": report})))
 }
+
+#[cfg(test)]
+mod tests;

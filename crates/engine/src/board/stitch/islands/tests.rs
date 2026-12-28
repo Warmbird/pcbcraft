@@ -1,0 +1,383 @@
+use super::*;
+use crate::board::{
+    fill::{REFILL_ZONES, UNFILL_ZONES, compute, worker},
+    setup::LayerPurpose,
+    track::{
+        ADD_TRACKS, ADD_VIA,
+        tests::{copper_layers, view},
+    },
+    zones::{ADD_ZONE, Options},
+};
+use crate::persistence::{decode_documents, encode_documents};
+
+fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<Point> {
+    [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+        .map(|[x, y]| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 })
+        .to_vec()
+}
+
+fn mm(x: i64, y: i64) -> Point {
+    Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 }
+}
+
+/// Build a clean 2-layer board with a 30x20 mm outline and two 0402 resistors on Net A (R1:1 - R2:1)
+/// and two on Net B (R3:1 - R4:1). R1 is at (3, 10) mm, R2 at (26, 10) mm, R3 at (3, 17) mm, R4 at (26, 17) mm.
+/// Returns `(session, front_layer, back_layer, net_a_target, net_b_target)`.
+fn two_layer_board() -> (Session, Uuid, Uuid, Value, Value) {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": s.revision()})).unwrap();
+    for (x, y) in [(3, 10), (26, 10), (3, 17), (26, 17)] {
+        s.apply("schematic.place_symbol", &json!({"definition": "resistor", "x_nm": x * 1_000_000, "y_nm": y * 1_000_000, "expected_revision": s.revision()})).unwrap();
+        let sym = s.project().unwrap().symbols().last().unwrap().id();
+        s.apply(
+            crate::PLACE_FOOTPRINT,
+            &json!({"symbol": sym, "definition": "resistor-0402", "mapping": {"1": "1", "2": "2"}, "x_nm": x * 1_000_000, "y_nm": y * 1_000_000, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+    }
+    let syms: Vec<_> = s.project().unwrap().symbols().iter().map(|sym| sym.id()).collect();
+    s.apply("schematic.connect_pins", &json!({"from": {"symbol": syms[0], "terminal": "1"}, "to": {"symbol": syms[1], "terminal": "1"}, "expected_revision": s.revision()})).unwrap();
+    s.apply("schematic.connect_pins", &json!({"from": {"symbol": syms[2], "terminal": "1"}, "to": {"symbol": syms[3], "terminal": "1"}, "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision": s.revision()})).unwrap();
+
+    let layers = view(&s).layers();
+    let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let copper = copper_layers(&s);
+    assert_eq!(copper.len(), 2);
+    s.apply(crate::ADD_DRAWING, &json!({"layer": outline, "points": rect(0, 0, 30, 20), "closed": true, "expected_revision": s.revision()})).unwrap();
+
+    let fps: Vec<_> = view(&s).footprints().map(|f| f.id.clone()).collect();
+    let net_a = view(&s).net_class_target_for_copper(&format!("{}:1", fps[0])).unwrap().unwrap();
+    let net_b = view(&s).net_class_target_for_copper(&format!("{}:1", fps[2])).unwrap().unwrap();
+    (s, copper[0], copper[1], json!(net_a), json!(net_b))
+}
+
+/// Place a foreign-net barrier track across a top-layer zone to split it into two islands
+/// (left connected to R1:1, right floating) while a bottom-layer zone spans both sides and
+/// connects to the same net via a via near R1:1.
+fn repairable_plus_connected_fixture() -> (Session, Uuid, Uuid, Uuid) {
+    let (mut s, front, back, net_a, _net_b) = two_layer_board();
+    let board = view(&s).target.board;
+    let r1_pad1 = view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 250_000, "points": [r1_pad1, mm(5, 10)], "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_VIA, &json!({"board": board, "at": mm(5, 10), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+
+    let r3_pad1 = view(&s).footprints().nth(2).unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
+    s.apply(
+        ADD_TRACKS,
+        &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [r3_pad1, mm(12, 17), mm(12, 1)], "expected_revision": s.revision()}),
+    )
+    .unwrap();
+
+    let opts = Options { min_island_area_nm2: 0, ..Options::default() };
+    s.apply(
+        ADD_ZONE,
+        &json!({"board": board, "layer": front, "target": net_a, "points": rect(1, 2, 22, 14), "options": opts, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let top_zone = view(&s).zones()[0].id;
+    let net = view(&s).zones()[0].net;
+
+    s.apply(
+        ADD_ZONE,
+        &json!({"board": board, "layer": back, "net": net, "points": rect(1, 2, 22, 14), "options": opts, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
+    (s, top_zone, front, back)
+}
+
+fn stitch_islands(s: &mut Session, zone: Uuid, extra: Value) -> Result<Value, CommandError> {
+    let mut params = json!({
+        "board": view(s).target.board,
+        "zone": zone,
+        "expected_revision": s.revision(),
+    });
+    if let Some(obj) = extra.as_object() {
+        for (k, v) in obj {
+            params[k] = v.clone();
+        }
+    }
+    s.execute(STITCH_POUR_ISLANDS, &params)
+}
+
+fn drc_total(s: &Session) -> u64 {
+    s.check_design(&json!({"board": view(s).target.board})).unwrap()["total"].as_u64().unwrap()
+}
+
+/// 1. Repairable patch beside an already-connected patch: dry-run parity, atomic single-undo
+///    commit with a fresh stitch group, post-fill connectivity proof, zero new DRC findings,
+///    repeat no-op without duplicates, undo, redo, and save/reopen parity.
+#[test]
+fn repairable_patch_beside_connected_dry_run_apply_repeat_undo_redo_reopen() {
+    let (mut s, top_zone, front, _back) = repairable_plus_connected_fixture();
+    let board = view(&s).target.board;
+    let baseline_drc = drc_total(&s);
+
+    let fill_before = compute(view(&s)).unwrap();
+    let (tz_idx, tz_fill) = fill_before.zones.iter().enumerate().find(|(_, z)| z.id == top_zone && z.layer == front).unwrap();
+    assert_eq!(tz_fill.islands.len(), 2, "expected 1 connected + 1 floating island on top zone");
+    let statuses_before: Vec<_> = (0..tz_fill.islands.len()).map(|i| fill_before.island_connectivity(tz_idx, i).unwrap().status).collect();
+    assert!(statuses_before.contains(&IslandStatus::Connected));
+    assert!(statuses_before.contains(&IslandStatus::Floating));
+
+    let rev0 = s.revision();
+    let snap0 = s.snapshot().unwrap();
+    let undo0 = s.undo.len();
+    let dry = stitch_islands(&mut s, top_zone, json!({"layer": front, "dry_run": true})).unwrap();
+    assert_eq!(s.revision(), rev0);
+    assert!(Arc::ptr_eq(&snap0, &s.snapshot().unwrap()));
+    assert_eq!(s.undo.len(), undo0);
+    assert_eq!(dry["stitch_islands"]["dry_run"], true);
+    assert_eq!(dry["stitch_islands"]["placed"], 1);
+    assert_eq!(dry["stitch_islands"]["repaired"].as_array().unwrap().len(), 1);
+    assert_eq!(dry["stitch_islands"]["already_connected"].as_array().unwrap().len(), 1);
+    assert_eq!(dry["stitch_islands"]["still_disconnected"].as_array().unwrap().len(), 0);
+    assert!(dry["stitch_islands"]["group"].is_null());
+    let dry_at = dry["stitch_islands"]["vias"][0]["at"].clone();
+    assert!(dry["stitch_islands"]["vias"][0].get("id").is_none());
+
+    let applied = stitch_islands(&mut s, top_zone, json!({"layer": front, "dry_run": false})).unwrap();
+    assert_eq!(s.revision(), rev0 + 1);
+    assert_eq!(s.undo.len(), undo0 + 1);
+    assert_eq!(applied["stitch_islands"]["placed"], 1);
+    assert_eq!(applied["stitch_islands"]["vias"][0]["at"], dry_at);
+    let via_id: Uuid = serde_json::from_value(applied["stitch_islands"]["vias"][0]["id"].clone()).unwrap();
+    let group_id: Uuid = serde_json::from_value(applied["stitch_islands"]["group"].clone()).unwrap();
+    let via = view(&s).vias().iter().find(|v| v.id == via_id).expect("placed via exists");
+    assert_eq!(via.stitch_group, Some(group_id));
+
+    s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
+    let fill_after = compute(view(&s)).unwrap();
+    let (tz_idx2, tz_fill2) = fill_after.zones.iter().enumerate().find(|(_, z)| z.id == top_zone && z.layer == front).unwrap();
+    for i in 0..tz_fill2.islands.len() {
+        assert_eq!(fill_after.island_connectivity(tz_idx2, i).unwrap().status, IslandStatus::Connected);
+    }
+    assert!(drc_total(&s) <= baseline_drc, "stitching must not introduce new DRC findings");
+
+    let rev1 = s.revision();
+    let via_count1 = view(&s).vias().len();
+    let repeat = stitch_islands(&mut s, top_zone, json!({"layer": front})).unwrap();
+    assert_eq!(repeat["stitch_islands"]["placed"], 0);
+    assert_eq!(repeat["stitch_islands"]["still_disconnected"].as_array().unwrap().len(), 0);
+    assert_eq!(s.revision(), rev1);
+    assert_eq!(view(&s).vias().len(), via_count1);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(view(&s).vias().iter().all(|v| v.id != via_id));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(view(&s).vias().iter().any(|v| v.id == via_id && v.stitch_group == Some(group_id)));
+
+    let encoded = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&encoded).unwrap();
+    let mut s2 = Session::default();
+    s2.open_snapshot(Arc::new(reopened));
+    assert!(view(&s2).vias().iter().any(|v| v.id == via_id && v.stitch_group == Some(group_id)));
+}
+
+/// 2. Same-zone multi-layer overlap and non-zone same-net copper (track) overlap.
+#[test]
+fn same_zone_multilayer_and_non_zone_track_overlap() {
+    let (mut s, front, back, net_a, _net_b) = two_layer_board();
+    let board = view(&s).target.board;
+    let r1_pad1 = view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 250_000, "points": [r1_pad1, mm(5, 10)], "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_VIA, &json!({"board": board, "at": mm(5, 10), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+    let r3_pad1 = view(&s).footprints().nth(2).unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [r3_pad1, mm(12, 17), mm(12, 1)], "expected_revision": s.revision()})).unwrap();
+    let opts = Options { min_island_area_nm2: 0, ..Options::default() };
+    s.apply(
+        ADD_ZONE,
+        &json!({"board": board, "layers": [front, back], "target": net_a, "points": rect(1, 2, 22, 14), "options": opts, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let multi_zone = view(&s).zones()[0].id;
+    s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
+
+    let res = stitch_islands(&mut s, multi_zone, json!({})).unwrap();
+    assert_eq!(res["stitch_islands"]["placed"], 1);
+    assert_eq!(res["stitch_islands"]["still_disconnected"].as_array().unwrap().len(), 0);
+
+    let (mut s2, front2, back2, net_a2, _) = two_layer_board();
+    let board2 = view(&s2).target.board;
+    let r1_p1 = view(&s2).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
+    s2.apply(ADD_TRACKS, &json!({"board": board2, "layer": front2, "width_nm": 250_000, "points": [r1_p1, mm(5, 10)], "expected_revision": s2.revision()})).unwrap();
+    s2.apply(ADD_VIA, &json!({"board": board2, "at": mm(5, 10), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s2.revision()})).unwrap();
+    s2.apply(ADD_TRACKS, &json!({"board": board2, "layer": back2, "width_nm": 1_000_000, "points": [mm(5, 10), mm(5, 8), mm(20, 8)], "expected_revision": s2.revision()})).unwrap();
+    let r3_p1 = view(&s2).footprints().nth(2).unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
+    s2.apply(ADD_TRACKS, &json!({"board": board2, "layer": front2, "width_nm": 500_000, "points": [r3_p1, mm(12, 17), mm(12, 1)], "expected_revision": s2.revision()})).unwrap();
+    s2.apply(
+        ADD_ZONE,
+        &json!({"board": board2, "layer": front2, "target": net_a2, "points": rect(1, 2, 22, 14), "options": opts, "expected_revision": s2.revision()}),
+    )
+    .unwrap();
+    let z2 = view(&s2).zones()[0].id;
+    s2.execute(REFILL_ZONES, &json!({"board": board2})).unwrap();
+
+    let res2 = stitch_islands(&mut s2, z2, json!({"layer": front2})).unwrap();
+    assert_eq!(res2["stitch_islands"]["placed"], 1);
+    assert_eq!(res2["stitch_islands"]["still_disconnected"].as_array().unwrap().len(), 0);
+}
+
+/// 3. Two disconnected patches sharing one component are repaired by a single via (no redundant vias).
+#[test]
+fn two_patches_sharing_component_use_single_via() {
+    let (mut s, front, back, net_a, _) = two_layer_board();
+    let board = view(&s).target.board;
+    let r1_pad1 = view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 250_000, "points": [r1_pad1, mm(5, 10)], "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_VIA, &json!({"board": board, "at": mm(5, 10), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+
+    let r3_pad1 = view(&s).footprints().nth(2).unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [r3_pad1, mm(10, 17), mm(10, 1)], "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [mm(10, 17), mm(16, 17), mm(16, 1)], "expected_revision": s.revision()})).unwrap();
+
+    // Connect middle and right patches together via a detached via+track bridge on back (still split from R1:1).
+    s.apply(ADD_VIA, &json!({"board": board, "at": mm(13, 12), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_VIA, &json!({"board": board, "at": mm(19, 12), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": back, "width_nm": 250_000, "points": [mm(13, 12), mm(19, 12)], "expected_revision": s.revision()})).unwrap();
+
+    let opts = Options { min_island_area_nm2: 0, ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"board": board, "layer": front, "target": net_a, "points": rect(1, 2, 22, 14), "options": opts, "expected_revision": s.revision()})).unwrap();
+    let top_zone = view(&s).zones()[0].id;
+    let net = view(&s).zones()[0].net;
+    // Bottom connected zone covers only y=2..9 so it overlaps both middle and right patches without touching the bridge at y=12.
+    s.apply(ADD_ZONE, &json!({"board": board, "layer": back, "net": net, "points": rect(1, 2, 22, 9), "options": opts, "expected_revision": s.revision()})).unwrap();
+    s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
+
+    let res = stitch_islands(&mut s, top_zone, json!({"layer": front})).unwrap();
+    assert_eq!(res["stitch_islands"]["placed"], 1, "one via must repair both patches sharing a component: {res:#}");
+    assert_eq!(res["stitch_islands"]["repaired"].as_array().unwrap().len(), 2);
+    assert_eq!(res["stitch_islands"]["vias"][0]["repaired_patches"], 2);
+    assert_eq!(res["stitch_islands"]["still_disconnected"].as_array().unwrap().len(), 0);
+}
+
+/// 4. Connecting only to another orphan/isolated destination on another layer is NOT a repair.
+#[test]
+fn isolated_destination_is_not_repaired() {
+    let (mut s, front, back, net_a, _) = two_layer_board();
+    let board = view(&s).target.board;
+    let r3_pad1 = view(&s).footprints().nth(2).unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [r3_pad1, mm(12, 17), mm(12, 1)], "expected_revision": s.revision()})).unwrap();
+
+    let opts = Options { min_island_area_nm2: 0, ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"board": board, "layer": front, "target": net_a, "points": rect(1, 2, 22, 14), "options": opts, "expected_revision": s.revision()})).unwrap();
+    let top_zone = view(&s).zones()[0].id;
+    let net = view(&s).zones()[0].net;
+    // Bottom zone ONLY under the right floating island [14, 2]..[22, 14] — itself an orphan with no connection to R1:1.
+    s.apply(ADD_ZONE, &json!({"board": board, "layer": back, "net": net, "points": rect(14, 2, 22, 14), "options": opts, "expected_revision": s.revision()})).unwrap();
+    s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
+
+    let rev = s.revision();
+    let res = stitch_islands(&mut s, top_zone, json!({"layer": front})).unwrap();
+    assert_eq!(res["stitch_islands"]["placed"], 0);
+    assert_eq!(s.revision(), rev, "no-op must not change revision");
+    let remaining = res["stitch_islands"]["still_disconnected"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining[0]["reason"].as_str().is_some_and(|r| !r.is_empty()));
+}
+
+/// 5. Blocked first choice (foreign obstacle + void) finds an alternative site, while
+///    a second patch with no reachable overlap stays visible (partial success).
+#[test]
+fn blocked_first_choice_void_foreign_obstacle_and_partial_success() {
+    let (mut s, front, back, net_a, _) = two_layer_board();
+    let board = view(&s).target.board;
+    let r1_pad1 = view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 250_000, "points": [r1_pad1, mm(5, 10)], "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_VIA, &json!({"board": board, "at": mm(5, 10), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+
+    let r3_pad1 = view(&s).footprints().nth(2).unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [r3_pad1, mm(10, 17), mm(10, 1)], "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [mm(10, 17), mm(18, 17), mm(18, 1)], "expected_revision": s.revision()})).unwrap();
+
+    // Foreign-net obstacle on BACK layer right through the center of the middle patch (x=14, y=2..14).
+    s.apply(ADD_VIA, &json!({"board": board, "at": mm(14, 17), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 250_000, "points": [mm(10, 17), mm(14, 17)], "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": back, "width_nm": 1_000_000, "points": [mm(14, 17), mm(14, 2)], "expected_revision": s.revision()})).unwrap();
+
+    let opts = Options { min_island_area_nm2: 0, ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"board": board, "layer": front, "target": net_a, "points": rect(1, 2, 24, 14), "options": opts, "expected_revision": s.revision()})).unwrap();
+    let top_zone = view(&s).zones()[0].id;
+    let net = view(&s).zones()[0].net;
+
+    // Bottom connected zone covers [1, 2]..[17, 14] with a void cutout under x=12..13, y=6..10,
+    // and does NOT extend under the right patch [19, 2]..[24, 14] -> partial success.
+    s.apply(
+        ADD_ZONE,
+        &json!({
+            "board": board,
+            "layer": back,
+            "net": net,
+            "points": rect(1, 2, 17, 14),
+            "holes": [rect(12, 6, 13, 10)],
+            "options": opts,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
+
+    let baseline_drc = drc_total(&s);
+    let res = stitch_islands(&mut s, top_zone, json!({"layer": front})).unwrap();
+    assert_eq!(res["stitch_islands"]["placed"], 1, "middle patch must find alternative site around obstacle+void: {res:#}");
+    assert_eq!(res["stitch_islands"]["repaired"].as_array().unwrap().len(), 1);
+    let remaining = res["stitch_islands"]["still_disconnected"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1, "right patch with no bottom overlap must remain visible in still_disconnected");
+    assert!(drc_total(&s) <= baseline_drc);
+}
+
+/// 6. Stale revision, canceled cooperative job, browser-worker parity, unfilled refusal, and reused group refusal.
+#[test]
+fn stale_canceled_browser_parity_unfilled_and_group_checks() {
+    let (mut s, top_zone, front, _back) = repairable_plus_connected_fixture();
+    let board = view(&s).target.board;
+    let rev = s.revision();
+    let snap = s.snapshot().unwrap();
+
+    let err = s
+        .execute(STITCH_POUR_ISLANDS, &json!({"board": board, "zone": top_zone, "layer": front, "expected_revision": rev.saturating_sub(1)}))
+        .unwrap_err();
+    assert!(matches!(err, CommandError::StaleRevision { .. }), "expected StaleRevision, got {err:?}");
+    assert!(Arc::ptr_eq(&snap, &s.snapshot().unwrap()));
+
+    let params = json!({"board": board, "zone": top_zone, "layer": front, "expected_revision": rev});
+    let mut job = s.prepare_copper_edit(STITCH_POUR_ISLANDS, &params).unwrap();
+    job.cancellation().store(true, std::sync::atomic::Ordering::Release);
+    while !job.step(16) {}
+    assert!(job.take_result().is_err());
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&snap, &s.snapshot().unwrap()));
+
+    // Browser-worker fill parity: drive with_browser_fill(true) through fill::worker::execute
+    // and assert identical via coordinates and structured report to native dry run.
+    let native_dry = stitch_islands(&mut s, top_zone, json!({"layer": front, "dry_run": true})).unwrap();
+    let browser_params = json!({"board": board, "zone": top_zone, "layer": front, "expected_revision": rev, "dry_run": true});
+    let mut bjob = s.prepare_copper_edit(STITCH_POUR_ISLANDS, &browser_params).unwrap().with_browser_fill(true);
+    for _ in 0..10_000 {
+        if bjob.step(16) {
+            break;
+        }
+        if let Some(req) = bjob.next_browser_fill_request() {
+            let resp = worker::execute(&req);
+            bjob.accept_browser_fill(&resp).unwrap();
+        }
+    }
+    let prepared = bjob.take_result().unwrap().unwrap();
+    let (_, browser_report) = s.commit_copper_edit_with_report(prepared).unwrap();
+    let browser_report = browser_report.unwrap();
+    assert_eq!(browser_report["stitch_islands"]["vias"], native_dry["stitch_islands"]["vias"]);
+    assert_eq!(browser_report["stitch_islands"]["placed"], native_dry["stitch_islands"]["placed"]);
+    assert_eq!(s.revision(), rev);
+
+    s.execute(UNFILL_ZONES, &json!({"board": board})).unwrap();
+    let unfilled_err = stitch_islands(&mut s, top_zone, json!({"layer": front})).unwrap_err();
+    assert!(matches!(unfilled_err, CommandError::Unavailable(_)), "expected Unavailable on unfilled board, got {unfilled_err:?}");
+    s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
+
+    let first = stitch_islands(&mut s, top_zone, json!({"layer": front})).unwrap();
+    let used_group = first["stitch_islands"]["group"].clone();
+    let reuse_err = stitch_islands(&mut s, top_zone, json!({"layer": front, "group": used_group})).unwrap_err();
+    assert!(matches!(reuse_err, CommandError::InvalidParams(_)), "expected InvalidParams on reused group, got {reuse_err:?}");
+}
