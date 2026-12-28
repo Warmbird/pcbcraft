@@ -1257,6 +1257,75 @@ fn f4_rules_inspect_matches_effective_branch_resolution_at_every_level() {
     assert_eq!(board_inspect["contributors"][0]["value_nm"], 700_000);
 }
 
+fn net_rule(net: Uuid, kind: &str, value_nm: i64, priority: u32) -> Value {
+    json!({"name":kind,"kind":kind,"value_nm":value_nm,"scope":{"nets":[net]},"priority":priority,"enabled":{"live":true,"full":true}})
+}
+
+#[test]
+fn equal_hard_bounds_rank_priority_then_uuid_and_keep_peers() {
+    let (mut s, net, pads) = four_pad_net_fixture(2);
+    let board = view(&s).target.board;
+    let layer = copper_layer_ids(&s)[0];
+    let branch = run(&mut s, CREATE, json!({"name":"Feed","net":net,"pads":[pads[0].1,pads[1].1],"preferred_width_nm":800_000}));
+    for (kind, value) in [("min_track_width_nm", 600_000), ("max_via_diameter_nm", 900_000)] {
+        for _ in 0..2 {
+            run(&mut s, design_rules::CREATE, json!({"definition":net_rule(net,kind,value,1)}));
+        }
+        let ids: Vec<_> = s.project().unwrap().design_rules().iter().filter(|r| r.kind.as_str() == kind).map(|r| r.id).collect();
+        let query = json!({"resolve":{"board":board,"branch":branch["id"],"layer":layer,"kind":kind,"mode":"live"}});
+        for (i, priority, expected) in [(0, 1, vec![ids[0], ids[1]]), (0, 2, vec![ids[0]]), (1, 3, vec![ids[1]]), (0, 3, vec![ids[0], ids[1]])] {
+            if priority != 1 {
+                run(&mut s, design_rules::UPDATE, json!({"rule":ids[i],"definition":net_rule(net,kind,value,priority)}));
+            }
+            let result = s.execute(design_rules::INSPECT, &query).unwrap();
+            assert_eq!(result["winner"]["id"], json!(expected[0]));
+            assert_eq!(result["winner"]["priority"], priority);
+            let actual: Vec<_> = result["contributors"].as_array().unwrap().iter().map(|c| c["id"].clone()).collect();
+            assert_eq!(json!(actual), json!(expected));
+        }
+    }
+}
+
+#[test]
+fn rejected_net_preferences_report_both_sides_without_invalidating_limits() {
+    let (mut s, net, pads) = four_pad_net_fixture(2);
+    let board = view(&s).target.board;
+    let layer = copper_layer_ids(&s)[0];
+    let branch = run(&mut s, CREATE, json!({"name":"Count","net":net,"pads":[pads[0].1,pads[1].1],"min_via_count":2}));
+    let width = [("min_track_width_nm", 600_000), ("preferred_track_width_nm", 400_000)];
+    let ring = [("min_annular_ring_nm", 120_000), ("preferred_via_diameter_nm", 600_000), ("preferred_via_drill_nm", 450_000)];
+    for &(kind, value) in width.iter().chain(&ring) {
+        run(&mut s, design_rules::CREATE, json!({"definition":net_rule(net,kind,value,1)}));
+    }
+    let verify = |s: &mut Session, operands: &[(&str, i64)]| {
+        let expected: Vec<_> = operands
+            .iter()
+            .map(|&(kind, value)| {
+                let rule = s.project().unwrap().design_rules().iter().find(|r| r.kind.as_str() == kind).unwrap();
+                json!({"id":rule.id,"revision":rule.revision,"kind":kind,"level":"net","source":"design_rule","value_nm":value})
+            })
+            .collect();
+        for &(kind, value) in operands {
+            let reply = s
+                .execute(design_rules::INSPECT, &json!({"resolve":{"board":board,"branch":branch["id"],"kind":kind,"mode":"live","layer":layer}}))
+                .unwrap();
+            assert_eq!(reply["level"], "net");
+            assert!(reply.get("branch_winner").is_none());
+            assert_eq!(reply["conflicts"].as_array().unwrap().len(), 1);
+            assert_eq!(reply["contributors"], json!(expected));
+            if kind.starts_with("preferred_") {
+                assert!(reply["winner"].is_null());
+            } else {
+                assert_eq!(reply["winner"]["value_nm"], value);
+            }
+        }
+    };
+    verify(&mut s, &width);
+    verify(&mut s, &ring);
+    run(&mut s, design_rules::CREATE, json!({"definition":net_rule(net,"max_via_drill_nm",400_000,1)}));
+    verify(&mut s, &[("max_via_drill_nm", 400_000), ring[2]]);
+}
+
 #[test]
 fn f5_board_provenance_uses_authored_settings_id_not_board_uuid() {
     let (mut s, net, pads) = four_pad_net_fixture(2);
@@ -1840,6 +1909,80 @@ fn separate_same_net_point_hits_require_layer_until_joined() {
 }
 
 #[test]
+fn omitted_land_barrel_connects_a_stub_and_completed_route() {
+    use crate::board::{
+        padstack::{LayerFeature, SET_PAD_PROPERTIES, tests::route_edit_fixture},
+        track::tests::{copper_layers, route},
+    };
+    let mut s = route_edit_fixture();
+    let fp = view(&s).footprints().next().unwrap();
+    let (from, to) = (fp.pads[0].center, fp.pads[1].center);
+    let id = fp.id.clone();
+    let mut properties = view(&s).pad_properties(&id, "1").unwrap().effective.clone();
+    properties.adopt_legacy_stack();
+    properties.pad_stack.as_mut().unwrap().copper[0].feature = LayerFeature::Omitted;
+    run(&mut s, SET_PAD_PROPERTIES, json!({"footprint":id,"pad":"1","properties":properties}));
+    let symbol = s.project().unwrap().symbols[0].id();
+    let pin = json!({"symbol":symbol,"terminal":"1"});
+    run(&mut s, CONNECT_PINS, json!({"from":pin,"to":{"symbol":symbol,"terminal":"2"}}));
+    let at = s.project().unwrap().terminal_position(crate::Terminal::parse(&pin).unwrap()).unwrap();
+    run(&mut s, crate::net_labels::ADD, json!({"name":"BARREL","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    run(&mut s, INITIALIZE_BASELINE, json!({}));
+    let back = copper_layers(&s)[1];
+    assert!(view(&s).footprint(&id).unwrap().pads[0].copper_land_on(back).is_none());
+    let info = s.execute(INSPECT, &json!({"include_uncovered_pads":true})).unwrap();
+    let net = &info["uncovered_pads"][0]["actual_net"];
+    let branch =
+        run(&mut s, CREATE, json!({"name":"Barrel","net":net,"pads":[{"footprint":id,"pad":"1"},{"footprint":id,"pad":"2"}],"min_via_count":2}));
+    let tip = Point { x_nm: from.x_nm, y_nm: from.y_nm + 3_000_000 };
+    route(&mut s, back, &[from, tip]).unwrap();
+    let stub = view(&s).tracks()[0].id;
+    for status in [CandidateStatus::UnfinishedCompatible, CandidateStatus::CompletedCompatible] {
+        if status == CandidateStatus::CompletedCompatible {
+            route(&mut s, back, &[from, to]).unwrap();
+        }
+        for query in [branches_for_copper(view(&s), stub, Some(back)).unwrap(), branches_for_point(view(&s), tip, Some(back)).unwrap()] {
+            assert_eq!(json!(query.selected.unwrap().branch_id), branch["id"]);
+            assert_eq!(query.candidates[0].status, status);
+        }
+        assert_eq!(json!(branches_for_point(view(&s), from, Some(back)).unwrap().selected.unwrap().branch_id), branch["id"]);
+    }
+}
+
+#[test]
+fn verified_direct_pad_tie_stops_traversal_but_a_routed_bridge_shorts() {
+    use crate::board::{pad_groups::Group, track::Track};
+    let (mut s, net, pads, _, _) = two_net_fixture(2, true, 0);
+    let layer = copper_layer_ids(&s)[0];
+    let branch = run(&mut s, CREATE, json!({"name":"Feed","net":net,"pads":[pads[0].1,pads[2].1],"min_via_count":2}));
+    let mut project = (*s.snapshot().unwrap()).clone();
+    let board = Arc::make_mut(&mut project.board);
+    let key = board.footprints()[2].key().unwrap();
+    let def = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    let half = def.pads[0].width_nm / 2;
+    def.pads[0].center = Point { x_nm: -half, y_nm: 0 };
+    def.pads[1].center = Point { x_nm: half, y_nm: 0 };
+    def.net_ties = vec![Group { id: "tie".into(), pads: vec!["1".into(), "2".into()] }];
+    let target = project.board_target().unwrap();
+    let fp = project.board_view(target).unwrap().footprint(pads[2].1["footprint"].as_str().unwrap()).unwrap();
+    let (a, b) = (fp.pads[0].center, fp.pads[1].center);
+    let tip = Point { x_nm: a.x_nm - 2_000_000, ..a };
+    let id = Uuid::from_u128(1);
+    Arc::make_mut(&mut project.board).tracks.push(Track { id, locked: false, layer, start: tip, end: a, width_nm: 200_000 });
+    let v = project.board_view(target).unwrap();
+    for result in [branches_for_copper(v, id, Some(layer)).unwrap(), branches_for_point(v, tip, Some(layer)).unwrap()] {
+        assert_eq!(result.net, Some(net));
+        assert_eq!(json!(result.selected.unwrap().branch_id), branch["id"]);
+    }
+    Arc::make_mut(&mut project.board).tracks.push(Track { id: Uuid::from_u128(2), locked: false, layer, start: a, end: b, width_nm: 200_000 });
+    let v = project.board_view(target).unwrap();
+    for result in [branches_for_copper(v, id, Some(layer)).unwrap(), branches_for_point(v, tip, Some(layer)).unwrap()] {
+        assert_eq!(result.selected_source, SelectedSource::NetDefault);
+        assert_eq!(result.warnings[0].code, "conflicting_nets");
+    }
+}
+
+#[test]
 fn changed_pad_and_pair_report_the_original_branch() {
     let (mut s, net, pads, other, _) = two_net_fixture(2, true, 0);
     let changed = pads[2].0;
@@ -1851,9 +1994,16 @@ fn changed_pad_and_pair_report_the_original_branch() {
         let v = project.board_view(project.board_target().unwrap()).unwrap();
         let single = branches_for_pad(v, changed, None).unwrap();
         assert_eq!(single.net, expected);
+        let point = branches_for_point(v, pads[2].2, None).unwrap();
+        assert_eq!(point.net, expected);
+        let mut session = Session::default();
+        session.open_snapshot(Arc::new(project.clone()));
+        let reply = session.execute(ROUTE_RULES, &json!({"board": v.target.board, "at":pads[2].2})).unwrap();
+        assert_eq!(reply["route_rules"]["warnings"], json!(point.warnings));
         for result in
-            [single, branches_for_pad_pair(v, changed, pads[0].0, None).unwrap(), branches_for_pad_pair(v, pads[0].0, changed, None).unwrap()]
+            [single, point, branches_for_pad_pair(v, changed, pads[0].0, None).unwrap(), branches_for_pad_pair(v, pads[0].0, changed, None).unwrap()]
         {
+            assert_eq!(result.warnings.len(), 1);
             assert_eq!(result.selected_source, SelectedSource::NetDefault);
             assert!(result.candidates.is_empty());
             let warning = &result.warnings[0];

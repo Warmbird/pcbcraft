@@ -249,31 +249,33 @@ impl Project {
             .and_then(|id| branch_res.layers.iter().find(|row| row.layer == id))
             .or_else(|| branch_res.layers.iter().max_by_key(|row| (row.min_width_nm, row.preferred_width_nm.unwrap_or(0))));
 
-        let effective_prov = match kind {
+        let effective = |property| match property {
             // Clearances remain strictly net-scoped (never Level::Branch), still using the
             // same strictest-bound effective resolution across Project/Board/Class/Net.
-            Property::ClearanceNm => Some((branch_res.clearance_provenance.clone(), None)),
+            Property::ClearanceNm => Some((&branch_res.clearance_provenance, None)),
             Property::MinTrackWidthNm => target_layer
-                .map(|row| (row.min_provenance.clone(), Some(row.layer)))
-                .or_else(|| branch_res.default_width.as_ref().map(|w| (w.min_provenance.clone(), None))),
+                .map(|row| (&row.min_provenance, Some(row.layer)))
+                .or_else(|| branch_res.default_width.as_ref().map(|w| (&w.min_provenance, None))),
             Property::PreferredTrackWidthNm => target_layer
-                .and_then(|row| row.preferred_provenance.clone().map(|p| (p, Some(row.layer))))
-                .or_else(|| branch_res.default_width.as_ref().and_then(|w| w.preferred_provenance.clone().map(|p| (p, None)))),
-            Property::MinViaDiameterNm => Some((branch_res.via.min_diameter_provenance.clone(), None)),
-            Property::MaxViaDiameterNm => Some((branch_res.via.max_diameter_provenance.clone(), None)),
-            Property::MinViaDrillNm => Some((branch_res.via.min_drill_provenance.clone(), None)),
-            Property::MaxViaDrillNm => Some((branch_res.via.max_drill_provenance.clone(), None)),
-            Property::MinAnnularRingNm => Some((branch_res.via.min_annular_ring_provenance.clone(), None)),
-            Property::PreferredViaDiameterNm => branch_res.via.preferred_diameter_provenance.clone().map(|p| (p, None)),
-            Property::PreferredViaDrillNm => branch_res.via.preferred_drill_provenance.clone().map(|p| (p, None)),
-            // Dimensions outside Net Branch resolution (e.g. edge clearance, plated drill/slot)
-            // fall back to the non-branch design rule lookup.
-            _ => {
-                let mut base = self.resolve_design_rule(board, registry_net, kind, mode)?;
-                base.warnings = warnings;
-                return Ok(base);
-            }
+                .and_then(|row| row.preferred_provenance.as_ref().map(|p| (p, Some(row.layer))))
+                .or_else(|| branch_res.default_width.as_ref().and_then(|w| w.preferred_provenance.as_ref().map(|p| (p, None)))),
+            Property::MinViaDiameterNm => Some((&branch_res.via.min_diameter_provenance, None)),
+            Property::MaxViaDiameterNm => Some((&branch_res.via.max_diameter_provenance, None)),
+            Property::MinViaDrillNm => Some((&branch_res.via.min_drill_provenance, None)),
+            Property::MaxViaDrillNm => Some((&branch_res.via.max_drill_provenance, None)),
+            Property::MinAnnularRingNm => Some((&branch_res.via.min_annular_ring_provenance, None)),
+            Property::PreferredViaDiameterNm => branch_res.via.preferred_diameter_provenance.as_ref().map(|p| (p, None)),
+            Property::PreferredViaDrillNm => branch_res.via.preferred_drill_provenance.as_ref().map(|p| (p, None)),
+            _ => None,
         };
+        let effective_prov = effective(kind);
+        // An absent preference may be a rejected input. Other absent dimensions
+        // (edge clearance, plated drill/slot) are outside branch sizing.
+        if effective_prov.is_none() && !kind.is_preference() {
+            let mut base = self.resolve_design_rule(board, registry_net, kind, mode)?;
+            base.warnings = warnings;
+            return Ok(base);
+        }
 
         let kind_name = kind.as_str();
         let relevant_conflicts: Vec<_> = branch_res
@@ -314,41 +316,39 @@ impl Project {
             None
         };
 
-        if invalidates_winner {
-            let tied = branch_res.preference_conflicts.get(&kind);
-            let level = tied
-                .and_then(|sources| sources.first())
-                .map(|p| p.level)
-                .or_else(|| effective_prov.as_ref().map(|(p, _)| p.level))
-                .or(Some(Level::Branch));
-            let contributors = tied
-                .into_iter()
-                .flatten()
-                .cloned()
-                .chain(effective_prov.into_iter().map(|(prov, _)| prov))
-                .map(|prov| Contributor {
-                    id: prov.rule_id.unwrap_or(Uuid::nil()),
-                    revision: prov.revision.unwrap_or(0),
-                    kind,
-                    value_nm: prov.value_nm,
-                    level: Some(prov.level),
-                    source: Some(prov.source),
-                })
-                .collect();
-            return Ok(Resolution { level, winner: None, branch_winner: None, contributors, conflicts, warnings, value_nm: None, derived });
+        // A bad preference has no winner, but it and the limits that rejected
+        // it remain inputs. Report the same operands from either side of a conflict.
+        let mut properties = BTreeSet::from([kind]);
+        for conflict in &conflicts {
+            properties.extend(conflict.properties.iter().copied());
         }
-
-        let Some((prov, eff_layer)) = effective_prov else {
-            return Ok(Resolution {
-                level: None,
-                winner: None,
-                branch_winner: None,
-                contributors: Vec::new(),
-                conflicts,
-                warnings,
-                value_nm: None,
-                derived,
-            });
+        let mut contributors = Vec::new();
+        let mut level = None;
+        for property in properties {
+            let Some(inputs) = branch_res
+                .preference_conflicts
+                .get(&property)
+                .map(Vec::as_slice)
+                .or_else(|| effective(property).map(|(p, _)| std::slice::from_ref(p)))
+            else {
+                continue;
+            };
+            // A branch or a layer-specific derivation can supersede a tied inherited group.
+            let sources = branch_res.peers.get(&property).filter(|peers| peers.first() == inputs.first()).map_or(inputs, Vec::as_slice);
+            if property == kind {
+                level = sources.first().map(|p| p.level);
+            }
+            contributors.extend(sources.iter().map(|prov| Contributor {
+                id: prov.rule_id.unwrap_or(Uuid::nil()),
+                revision: prov.revision.unwrap_or(0),
+                kind: property,
+                value_nm: prov.value_nm,
+                level: Some(prov.level),
+                source: Some(prov.source.clone()),
+            }));
+        }
+        let Some((prov, eff_layer)) = effective_prov.filter(|_| !invalidates_winner) else {
+            return Ok(Resolution { level, winner: None, branch_winner: None, contributors, conflicts, warnings, value_nm: None, derived });
         };
 
         let (winner, branch_winner) = if prov.level == Level::Branch {
@@ -372,14 +372,6 @@ impl Project {
         };
 
         let value_nm = Some(prov.value_nm);
-        let contributors = vec![Contributor {
-            id: prov.rule_id.unwrap_or(Uuid::nil()),
-            revision: prov.revision.unwrap_or(0),
-            kind,
-            value_nm: prov.value_nm,
-            level: Some(prov.level),
-            source: Some(prov.source),
-        }];
 
         Ok(Resolution { level: Some(prov.level), winner, branch_winner, contributors, conflicts, warnings, value_nm, derived })
     }
