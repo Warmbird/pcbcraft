@@ -78,6 +78,52 @@ fn layer_specificity_precedes_priority_inside_each_level_but_never_beats_the_nex
 }
 
 #[test]
+fn combined_scope_intersects_live_classes_and_net_sets_without_relaxing_a_minimum() {
+    let (mut s, pins) = circuit(6, true);
+    for [left, right] in pins.as_chunks::<2>().0 {
+        connect(&mut s, left, right);
+    }
+    let power = class(&mut s, "Power", json!({}));
+    let signal = class(&mut s, "Signal", json!({}));
+    let other = class(&mut s, "Other", json!({}));
+    let a = assign(&mut s, &pins[0], &[power]);
+    let b = assign(&mut s, &pins[2], &[signal]);
+    let c = assign(&mut s, &pins[4], &[power]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let layer = project.board_setup().unwrap().copper_stack().next().unwrap().layer;
+    let scope = json!({
+        "boards":[board],"nets":[a,b],"net_classes":[signal,power],"layer":layer,"object_kinds":["track","arc"],
+        "regions":[{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":100,"y_nm":100}}]
+    });
+    let minimum = "min_track_width_nm";
+    let preferred = "preferred_track_width_nm";
+    for (kind, value_nm, selector) in [(minimum, 300_000, scope), (preferred, 200_000, json!({}))] {
+        let definition = json!({"name":kind,"kind":kind,"scope":selector,"value_nm":value_nm,"priority":0,"enabled":{"live":true,"full":true}});
+        apply(&mut s, CREATE, json!({"definition":definition}));
+    }
+    let query = |net: Uuid, kind: &str| json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"arc","at":{"x_nm":50,"y_nm":100},"kind":kind,"mode":"live"}});
+    for net in [a, b] {
+        let bound = s.execute(INSPECT, &query(net, minimum)).unwrap();
+        assert_eq!(bound["level"], "net");
+        assert_eq!(bound["value_nm"], 300_000);
+        let conflict = s.execute(INSPECT, &query(net, preferred)).unwrap();
+        assert!(conflict["winner"].is_null());
+        assert_eq!(conflict["conflicts"][0]["properties"], json!([preferred, minimum]));
+    }
+    // Class alone cannot admit c; net identity alone cannot keep a after rebinding.
+    assert_eq!(assign(&mut s, &pins[0], &[other]), a);
+    for net in [a, c] {
+        assert!(s.execute(INSPECT, &query(net, minimum)).unwrap()["winner"].is_null());
+        let allowed = s.execute(INSPECT, &query(net, preferred)).unwrap();
+        assert_eq!(allowed["winner"]["value_nm"], 200_000);
+        assert_eq!(allowed["conflicts"], json!([]));
+    }
+    round_trip(&s);
+}
+
+#[test]
 fn track_width_explains_each_fallback_when_the_winning_rule_is_removed() {
     let (mut s, pins) = circuit(2, true);
     connect(&mut s, &pins[0], &pins[1]);
@@ -195,6 +241,144 @@ fn rule_set_round_trip_keeps_net_scope_and_refuses_an_unresolved_destination() {
     assert!(error.to_string().contains(&net.to_string()), "{error}");
     assert_eq!(destination.revision(), revision);
     assert!(Arc::ptr_eq(&before, &destination.snapshot().unwrap()));
+}
+
+/// A net-scoped import never guesses a cross-project match by net name and refuses both missing
+/// and inactive destination nets with no acceptance and no project change. Explicitly correcting
+/// the net reference yields a fresh preview and acceptance, applies atomically to the intended net
+/// only while leaving unrelated rules intact, and reverses completely in one Undo step.
+#[test]
+fn net_scoped_rule_set_refuses_missing_or_inactive_net_then_applies_after_correction_as_one_undo_step() {
+    use crate::CommandError;
+    use crate::rule_set::{EXPORT, IMPORT, PREVIEW};
+
+    let mut source = Session::default();
+    apply(&mut source, "project.new", json!({"create_board":true}));
+    apply(&mut source, crate::net_labels::ADD, json!({"name":"CLK","style":"local","x_nm":0,"y_nm":0}));
+    let source_label = source.project().unwrap().net_labels()[0].object_id();
+    let source_net = id_for(&source, &json!({"net_label":source_label}));
+    let source_board = source.project().unwrap().board_target().unwrap().board;
+    class(&mut source, "HighSpeed", json!({"clearance_nm":350_000}));
+    set_board_clearance(&mut source, source_board, 180_000);
+    let clock_rule = json!({
+        "name":"Clock gap","kind":"clearance_nm","value_nm":300_000,
+        "scope":{"boards":[source_board],"nets":[source_net]},
+        "priority":5,"enabled":{"live":true,"full":true}
+    });
+    apply(&mut source, CREATE, json!({"definition":clock_rule}));
+    let document = source.execute(EXPORT, &json!({"name":"Clock rules"})).unwrap()["rule_set"].clone();
+    assert_eq!(document["format"], crate::rule_set::NET_FORMAT);
+    let source_acceptance = source.execute(PREVIEW, &json!({"document":document})).unwrap()["acceptance"].clone();
+    assert!(source_acceptance.is_string());
+
+    let mut destination = Session::default();
+    apply(&mut destination, "project.new", json!({"create_board":true}));
+    for (index, name) in ["CLK", "DATA", "RETIRED_CLK"].iter().enumerate() {
+        apply(&mut destination, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":index as i64*25_400_000,"y_nm":0}));
+    }
+    let labels = destination.project().unwrap().net_labels().to_vec();
+    let target_net = id_for(&destination, &json!({"net_label":labels[0].object_id()}));
+    let other_net = id_for(&destination, &json!({"net_label":labels[1].object_id()}));
+    let retired_net = id_for(&destination, &json!({"net_label":labels[2].object_id()}));
+    assert_ne!(source_net, target_net);
+    apply(&mut destination, crate::net_labels::DELETE, json!({"id":labels[2].object_id()}));
+    let retired_state = &destination.project().unwrap().net_registry.record(retired_net).unwrap().state;
+    assert!(matches!(retired_state, State::Retired { reason: Retirement::Removed, .. }));
+    let dest_board = destination.project().unwrap().board_target().unwrap().board;
+    set_board_clearance(&mut destination, dest_board, 250_000);
+    let unrelated_def = json!({
+        "name":"Existing width","kind":"min_track_width_nm","value_nm":400_000,
+        "scope":{},"priority":2,"enabled":{"live":true,"full":true}
+    });
+    apply(&mut destination, CREATE, json!({"definition":unrelated_def}));
+    let unrelated_before = destination.project().unwrap().design_rules()[0].clone();
+
+    let before = destination.snapshot().unwrap();
+    let before_revision = destination.revision();
+
+    // Neither a missing cross-project net (even with the same label "CLK") nor an inactive
+    // retired net in the destination project may be accepted or change the project.
+    let mut inactive_document = document.clone();
+    inactive_document["scoped_rules"][0]["scope"]["nets"] = json!([retired_net]);
+    for (candidate, expected_net) in [(&document, source_net), (&inactive_document, retired_net)] {
+        let preview = destination.execute(PREVIEW, &json!({"document":candidate})).unwrap();
+        assert!(preview["acceptance"].is_null(), "{preview}");
+        assert_eq!(preview["unresolved"].as_array().unwrap().len(), 1, "{preview}");
+        let entry = &preview["unresolved"][0];
+        assert_eq!(entry["section"], "scoped_rules");
+        assert_eq!(entry["name"], "Clock gap");
+        assert_eq!(entry["field"], "scope.nets");
+        assert_eq!(entry["reference"], json!(expected_net));
+        let message = entry["message"].as_str().unwrap();
+        assert!(message.contains(&expected_net.to_string()) && message.contains("missing or inactive"), "{message}");
+        let params = json!({"document":candidate,"expected_revision":before_revision,"acceptance":source_acceptance});
+        let error = destination.apply(IMPORT, &params).unwrap_err();
+        assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
+        assert!(error.to_string().contains(&expected_net.to_string()), "{error}");
+        assert_eq!(destination.revision(), before_revision);
+        assert!(Arc::ptr_eq(&before, &destination.snapshot().unwrap()));
+    }
+
+    // Explicitly correct the reference to the active destination net, preview fresh, reject a
+    // stale acceptance, apply atomically, verify exact targeting and unrelated rules, repeat
+    // import idempotently, then reverse the entire import in one Undo step.
+    let mut corrected = document.clone();
+    corrected["scoped_rules"][0]["scope"]["nets"] = json!([target_net]);
+    let stale_params = json!({"document":corrected,"expected_revision":before_revision,"acceptance":source_acceptance});
+    assert!(matches!(destination.apply(IMPORT, &stale_params), Err(CommandError::InvalidParams(_))));
+    assert_eq!(destination.revision(), before_revision);
+    assert!(Arc::ptr_eq(&before, &destination.snapshot().unwrap()));
+
+    let fresh = destination.execute(PREVIEW, &json!({"document":corrected})).unwrap();
+    assert_eq!((&fresh["unresolved"], &fresh["errors"]), (&json!([]), &json!([])));
+    assert!(fresh["acceptance"].is_string());
+    assert_eq!(destination.revision(), before_revision);
+    assert!(Arc::ptr_eq(&before, &destination.snapshot().unwrap()));
+
+    apply(&mut destination, IMPORT, json!({"document":corrected,"acceptance":fresh["acceptance"]}));
+    assert_eq!(destination.revision(), before_revision + 1);
+
+    // Intended net only gets "Clock gap"; other active net does not; unrelated rule stays intact.
+    let clearance_query = |net: Uuid| json!({"resolve":{"board":dest_board,"net":net,"kind":"clearance_nm","mode":"live"}});
+    let target_hit = destination.execute(INSPECT, &clearance_query(target_net)).unwrap();
+    assert_eq!(target_hit["level"], "net");
+    assert_eq!(target_hit["winner"]["name"], "Clock gap");
+    assert_eq!(target_hit["winner"]["value_nm"], 300_000);
+    assert!(destination.execute(INSPECT, &clearance_query(other_net)).unwrap()["winner"].is_null());
+
+    assert!(destination.project().unwrap().design_rules().contains(&unrelated_before));
+    for net in [target_net, other_net] {
+        let width_query = json!({"resolve":{"board":dest_board,"net":net,"kind":"min_track_width_nm","mode":"live"}});
+        let width_hit = destination.execute(INSPECT, &width_query).unwrap();
+        assert_eq!(width_hit["winner"]["id"], json!(unrelated_before.id));
+        assert_eq!(width_hit["winner"]["value_nm"], 400_000);
+    }
+    assert!(destination.project().unwrap().net_classes().definitions.iter().any(|c| c.name == "HighSpeed"));
+    // Board's stricter saved clearance (250_000) was kept over the file's looser 180_000.
+    assert_eq!(destination.project().unwrap().board.rules.as_ref().unwrap().values.clearance_nm, 250_000);
+
+    // Repeating the corrected import reports only the kept stricter board clearance and adds no Undo step.
+    let applied = destination.snapshot().unwrap();
+    let applied_revision = destination.revision();
+    let repeat = destination.execute(PREVIEW, &json!({"document":corrected})).unwrap();
+    let repeat_rows = repeat["rows"].as_array().unwrap();
+    assert_eq!(repeat_rows.len(), 1, "{repeat}");
+    assert_eq!((&repeat_rows[0]["change"], &repeat_rows[0]["field"]), (&json!("kept"), &json!("clearance_nm")));
+    apply(&mut destination, IMPORT, json!({"document":corrected,"acceptance":repeat["acceptance"]}));
+    assert_eq!(destination.revision(), applied_revision);
+    assert!(Arc::ptr_eq(&applied, &destination.snapshot().unwrap()));
+
+    // One Undo step restores the exact pre-import state.
+    apply(&mut destination, "edit.undo", json!({}));
+    crate::assert_same_content(&before, &destination.snapshot().unwrap());
+    assert!(destination.execute(INSPECT, &clearance_query(target_net)).unwrap()["winner"].is_null());
+    assert!(destination.project().unwrap().net_classes().definitions.is_empty());
+    assert_eq!(destination.project().unwrap().design_rules(), &[unrelated_before]);
+}
+
+fn set_board_clearance(session: &mut Session, board: Uuid, clearance_nm: i64) {
+    let values = crate::board::rules::Values { clearance_nm, ..crate::board::rules::Values::default() };
+    apply(session, crate::board::rules::SET_RULES, json!({"board":board,"rules":values}));
 }
 
 #[test]
@@ -462,4 +646,268 @@ fn sets_and_cells_select_the_set_vocabulary_above_net_scopes() {
     apply(&mut s, "edit.undo", json!({}));
     apply(&mut s, "edit.undo", json!({}));
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), earlier);
+}
+
+#[test]
+fn current_width_uses_one_owner_and_prefers_finished_copper() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let power = class(&mut s, "Power", json!({}));
+    let other = class(&mut s, "Other", json!({}));
+    let net = assign(&mut s, &pins[0], &[power, other]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let id = project.id();
+    let target = json!({"kind":"net","address":{"project":id,"scope":project.net_scope(),"net":net}});
+    let mut setup = serde_json::to_value(project.board_setup().unwrap()).unwrap();
+    let layer = setup["stackup"]["strata"][0]["layer"].clone();
+    let query = json!({"resolve":{"board":board,"net":net,"layer":layer,"kind":"min_track_width_nm","mode":"full"}});
+    let set =
+        |s: &mut Session, target: Value, intent: Value| apply(s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":intent}));
+    let class_target = |class: Uuid| json!({"kind":"net_class","project":id,"class":class});
+    let inputs = json!({"maximum_continuous_current":{"value":"1","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    set(&mut s, class_target(power), inputs.clone());
+    let mut no_layer = query.clone();
+    no_layer["resolve"].as_object_mut().unwrap().remove("layer");
+    assert_eq!(s.execute(INSPECT, &no_layer).unwrap()["derived"]["status"], "layer_required");
+    let unknown = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(unknown["derived"]["status"], "unknown_thickness");
+    assert!(unknown["value_nm"].is_null());
+    setup["stackup"]["layer_groups"] = json!([]);
+    setup["stackup"]["strata"][0]["base_copper"] = json!({"thickness_nm":20_000});
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+    let base = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(base["derived"]["thickness_source"], "stated_base");
+    assert_eq!(base["derived"]["method"], "IPC-2221A Figure 6-4");
+    assert_eq!(base["derived"]["status"], "unverified");
+    assert_eq!(base["derived"]["copper_class"], "outer");
+    assert_eq!(base["derived"]["thickness_nm"], 20_000);
+    assert_eq!(base["derived"]["source"]["net_classes"], json!([power]));
+    setup["stackup"]["strata"][0]["thickness_nm"] = json!(40_000);
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+    let finished = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(finished["derived"]["thickness_source"], "finished");
+    assert_eq!(finished["derived"]["rise_k"], "10");
+    assert!(finished["value_nm"].as_i64().unwrap() < base["value_nm"].as_i64().unwrap());
+    let partial = json!({"maximum_continuous_current":{"value":"2","unit":"A"}});
+    set(&mut s, class_target(other), partial.clone());
+    assert_eq!(s.execute(INSPECT, &query).unwrap()["derived"]["status"], "conflicting_classes");
+    set(&mut s, target.clone(), partial);
+    assert_eq!(s.execute(INSPECT, &query).unwrap()["derived"]["status"], "incomplete_intent");
+    set(&mut s, target, inputs);
+    apply(
+        &mut s,
+        CREATE,
+        json!({"definition":{"name":"Floor","kind":"min_track_width_nm","value_nm":900000,"scope":{},"priority":0,"enabled":{"live":true,"full":true}}}),
+    );
+    let resolved = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(resolved["derived"]["source"]["net"], json!(net));
+    assert_eq!(resolved["value_nm"], 900_000);
+    assert_eq!(resolved["derived"]["value_nm"], finished["value_nm"]);
+}
+
+/// The worked example: 3 A at a 10 K rise on outer copper resolves to about 1.367 mm over
+/// 35 µm of stated base foil and about 1.040 mm over a fictional 46 µm minimum finished thickness,
+/// and the report names the method, constants, copper basis and both intent inputs.
+#[test]
+fn three_amp_class_target_resolves_the_worked_example_widths() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let power = class(&mut s, "Power", json!({}));
+    let net = assign(&mut s, &pins[0], &[power]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let target = json!({"kind":"net_class","project":project.id(),"class":power});
+    let mut setup = serde_json::to_value(project.board_setup().unwrap()).unwrap();
+    let layer = setup["stackup"]["strata"][0]["layer"].clone();
+    let query = json!({"resolve":{"board":board,"net":net,"layer":layer,"kind":"min_track_width_nm","mode":"full"}});
+    let intent = json!({"maximum_continuous_current":{"value":"3","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":intent}));
+    let within_one_percent = |value: &Value, expected: f64| (value.as_i64().unwrap() as f64 - expected).abs() <= expected * 0.01;
+
+    setup["stackup"]["layer_groups"] = json!([]);
+    setup["stackup"]["strata"][0]["base_copper"] = json!({"thickness_nm":35_000});
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+    let stated = s.execute(INSPECT, &query).unwrap();
+    assert!(stated["winner"].is_null());
+    assert!(within_one_percent(&stated["value_nm"], 1_367_000.), "{stated}");
+    assert_eq!(stated["value_nm"], stated["derived"]["value_nm"]);
+    let derived = &stated["derived"];
+    assert_eq!(derived["method"], "IPC-2221A Figure 6-4");
+    assert_eq!(derived["status"], "unverified");
+    assert_eq!(derived["constants"], json!({"outer_k":0.048,"inner_k":0.024,"rise_exponent":0.44,"area_exponent":0.725}));
+    assert_eq!(derived["current_a"], "3");
+    assert_eq!(derived["rise_k"], "10");
+    assert_eq!(derived["layer"], query["resolve"]["layer"]);
+    assert_eq!(derived["copper_class"], "outer");
+    assert_eq!(derived["thickness_nm"], 35_000);
+    assert_eq!(derived["thickness_source"], "stated_base");
+    assert!(derived["thickness_basis"].is_null());
+    assert_eq!(derived["source"]["net_classes"], json!([power]));
+
+    // A layer-specific floor can conflict with a preference even without an authored minimum,
+    // both when inspecting the minimum and when inspecting the preference directly.
+    apply(
+        &mut s,
+        CREATE,
+        json!({"definition":{
+            "name":"Preferred",
+            "kind":"preferred_track_width_nm",
+            "value_nm":1200000,
+            "scope":{
+                "boards":[board],
+                "net_classes":[power],
+                "layer":layer,
+                "object_kinds":["track"],
+                "regions":[{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":5000000,"y_nm":5000000}}]
+            },
+            "priority":0,
+            "enabled":{"live":true,"full":true}
+        }}),
+    );
+    let min_query = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"track","at":{"x_nm":1000000,"y_nm":1000000},"kind":"min_track_width_nm","mode":"full"}});
+    let pref_query = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"track","at":{"x_nm":1000000,"y_nm":1000000},"kind":"preferred_track_width_nm","mode":"full"}});
+    let pref_miss = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"via","at":{"x_nm":1000000,"y_nm":1000000},"kind":"preferred_track_width_nm","mode":"full"}});
+    let conflict = s.execute(INSPECT, &min_query).unwrap();
+    assert_eq!(conflict["value_nm"], stated["value_nm"]);
+    assert_eq!(conflict["conflicts"][0]["properties"], json!(["preferred_track_width_nm", "min_track_width_nm"]));
+    assert_eq!(conflict["contributors"][0]["value_nm"], 1_200_000);
+    let pref_conflict = s.execute(INSPECT, &pref_query).unwrap();
+    assert!(pref_conflict["winner"].is_null());
+    assert!(pref_conflict["value_nm"].is_null());
+    assert!(pref_conflict["derived"].is_null());
+    assert_eq!(pref_conflict["conflicts"][0]["properties"], json!(["preferred_track_width_nm", "min_track_width_nm"]));
+    let miss = s.execute(INSPECT, &pref_miss).unwrap();
+    assert!(miss["winner"].is_null());
+    assert!(miss["value_nm"].is_null());
+    assert!(miss["derived"].is_null());
+    assert_eq!(miss["conflicts"], json!([]));
+
+    setup["stackup"]["strata"][0]["thickness_nm"] = json!(46_000);
+    setup["stackup"]["strata"][0]["thickness_basis"] = json!("minimum");
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+    let finished = s.execute(INSPECT, &min_query).unwrap();
+    assert_eq!(finished["conflicts"], json!([]));
+    assert_eq!(finished["value_nm"], 1_040_134, "{finished}");
+    assert_eq!(finished["derived"]["thickness_nm"], 46_000);
+    assert_eq!(finished["derived"]["thickness_source"], "finished");
+    assert_eq!(finished["derived"]["thickness_basis"], "minimum");
+    let pref_ok = s.execute(INSPECT, &pref_query).unwrap();
+    assert_eq!(pref_ok["conflicts"], json!([]));
+    assert_eq!(pref_ok["winner"]["name"], "Preferred");
+    assert_eq!(pref_ok["winner"]["value_nm"], 1_200_000);
+    assert!(pref_ok["derived"].is_null());
+    let miss_ok = s.execute(INSPECT, &pref_miss).unwrap();
+    assert!(miss_ok["winner"].is_null());
+    assert!(miss_ok["value_nm"].is_null());
+    assert_eq!(miss_ok["conflicts"], json!([]));
+}
+
+/// A minimum-width rule borrowing its value from a named rule set participates in the resolved
+/// `value_nm` both with and without current-based width sizing.
+#[test]
+fn named_set_min_track_width_combines_with_current_based_floor() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let power = class(&mut s, "Power", json!({}));
+    let net = assign(&mut s, &pins[0], &[power]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let mut setup = serde_json::to_value(project.board_setup().unwrap()).unwrap();
+    let layer = setup["stackup"]["strata"][0]["layer"].clone();
+    setup["stackup"]["layer_groups"] = json!([]);
+    setup["stackup"]["strata"][0]["thickness_nm"] = json!(46_000);
+    setup["stackup"]["strata"][0]["thickness_basis"] = json!("minimum");
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+
+    let query = json!({"resolve":{"board":board,"net":net,"layer":layer,"kind":"min_track_width_nm","mode":"full"}});
+    apply(&mut s, CREATE, json!({"definition":{"name":"PowerWidth","values":{"min_track_width_nm":300_000}}}));
+    let set = s.project().unwrap().rule_sets()[0].id;
+    let enabled = json!({"live":true,"full":true});
+    let rule = json!({"name":"BorrowedMin","kind":"min_track_width_nm","scope":{"nets":[net]},"rule_set":set,"priority":0,"enabled":enabled});
+    apply(&mut s, CREATE, json!({"definition":rule}));
+
+    // Without a sizing target, `value_nm` uses the effective width borrowed from the named set.
+    let without_sizing = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(without_sizing["winner"]["value_nm"], 300_000);
+    assert_eq!(without_sizing["rule_set"]["id"], json!(set));
+    assert_eq!(without_sizing["value_nm"], 300_000);
+    assert!(without_sizing["derived"].is_null());
+
+    // With a 3 A / 10 K sizing target (floor 1_040_134 nm), the larger calculated floor wins `value_nm`.
+    let target = json!({"kind":"net_class","project":s.project().unwrap().id(),"class":power});
+    let intent = json!({"maximum_continuous_current":{"value":"3","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":intent}));
+    let floor_wins = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(floor_wins["winner"]["value_nm"], 300_000);
+    assert_eq!(floor_wins["rule_set"]["id"], json!(set));
+    assert_eq!(floor_wins["value_nm"], 1_040_134);
+    assert_eq!(floor_wins["derived"]["value_nm"], 1_040_134);
+
+    // Raising the named set above the calculated floor updates `value_nm` in one undo step.
+    apply(&mut s, UPDATE, json!({"rule":set,"definition":{"name":"PowerWidth","values":{"min_track_width_nm":1_500_000}}}));
+    let set_wins = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(set_wins["winner"]["value_nm"], 1_500_000);
+    assert_eq!(set_wins["rule_set"]["id"], json!(set));
+    assert_eq!(set_wins["value_nm"], 1_500_000);
+    assert_eq!(set_wins["derived"]["value_nm"], 1_040_134);
+}
+
+/// Layer and layer-group minimum-width rules rank exact > group > unrestricted while still
+/// combining with the current-based width floor on copper layers.
+#[test]
+fn layer_scoped_min_track_width_combines_with_current_based_floor() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let power = class(&mut s, "Power", json!({}));
+    let net = assign(&mut s, &pins[0], &[power]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let board_setup = project.board_setup().unwrap();
+    let copper: Vec<_> = board_setup.copper_stack().map(|c| c.layer).collect();
+    let non_copper = board_setup.layers().iter().find(|layer| board_setup.copper(layer.id).is_none()).unwrap().id;
+    let mut setup = serde_json::to_value(board_setup).unwrap();
+    setup["stackup"]["layer_groups"] = json!([]);
+    for stratum in setup["stackup"]["strata"].as_array_mut().unwrap() {
+        if stratum.get("layer").is_some_and(|layer| copper.iter().any(|id| json!(id) == *layer)) {
+            stratum["thickness_nm"] = json!(46_000);
+            stratum["thickness_basis"] = json!("minimum");
+        }
+    }
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+
+    let target = json!({"kind":"net_class","project":s.project().unwrap().id(),"class":power});
+    let intent = json!({"maximum_continuous_current":{"value":"3","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":intent}));
+    let enabled = json!({"live":true,"full":true});
+    for (name, scope, value_nm, priority) in [
+        ("Base", json!({"nets":[net]}), 200_000, 10),
+        ("Outer", json!({"nets":[net],"layer_group":"outer"}), 1_200_000, 1),
+        ("Top", json!({"nets":[net],"layer":copper[0]}), 1_500_000, 0),
+    ] {
+        let def = json!({"name":name,"kind":"min_track_width_nm","scope":scope,"value_nm":value_nm,"priority":priority,"enabled":enabled});
+        apply(&mut s, CREATE, json!({"definition":def}));
+    }
+
+    let query = |layer: Uuid| json!({"resolve":{"board":board,"net":net,"layer":layer,"kind":"min_track_width_nm","mode":"full"}});
+    let top = s.execute(INSPECT, &query(copper[0])).unwrap();
+    assert_eq!(top["winner"]["value_nm"], 1_500_000);
+    assert_eq!(top["value_nm"], 1_500_000);
+    assert_eq!(top["derived"]["value_nm"], 1_040_134);
+    let bottom = s.execute(INSPECT, &query(copper[3])).unwrap();
+    assert_eq!(bottom["winner"]["value_nm"], 1_200_000);
+    assert_eq!(bottom["value_nm"], 1_200_000);
+    assert_eq!(bottom["derived"]["value_nm"], 1_040_134);
+    let inner = s.execute(INSPECT, &query(copper[1])).unwrap();
+    assert_eq!(inner["winner"]["value_nm"], 200_000);
+    assert_eq!(inner["value_nm"], inner["derived"]["value_nm"]);
+    assert!(inner["value_nm"].as_i64().unwrap() > 1_040_134);
+    let mask = s.execute(INSPECT, &query(non_copper)).unwrap();
+    assert_eq!(mask["winner"]["value_nm"], 200_000);
+    assert_eq!(mask["derived"]["status"], "unknown_thickness");
+    assert!(mask["value_nm"].is_null());
 }
