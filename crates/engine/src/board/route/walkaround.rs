@@ -227,6 +227,11 @@ impl<'a> Walker<'a> {
         Ok(self.check_with_baseline(a, b, Some(&baseline)).await?.legal)
     }
 
+    /// Recheck a source-owned leg after partitioning can have changed its rule-area membership.
+    pub(super) async fn partition_leg(&mut self, leg: &Contour, original: Option<&Contour>) -> Result<bool, Stop> {
+        Ok(self.check_with_baseline(leg.core[0], leg.core[1], original).await?.legal)
+    }
+
     /// Probes charged so far; never more than the budget.
     pub(super) fn probes(&self) -> usize {
         self.probes
@@ -716,8 +721,11 @@ impl<'a> Walker<'a> {
             // contacted nets for short/class checks; that union cannot assign this route a
             // foreign net merely by crossing it, including during previous-path confirmation.
             let same_net = self.displacement_contacts.is_none() && self.route_nets.len() == 1 && object.intended_nets == self.route_nets;
-            let clearance_violation =
-                if object.mechanical { decision.clearance_violation } else { !same_net && decision.gap_nm < decision.clearance_nm as f64 };
+            let clearance_violation = if object.mechanical {
+                decision.clearance_violation
+            } else {
+                !same_net && (decision.gap_nm < decision.clearance_nm as f64 || decision.touches && self.displacement_contacts.is_some())
+            };
             if !clearance_violation && !decision.conflicting_nets {
                 continue;
             }
@@ -732,7 +740,7 @@ impl<'a> Walker<'a> {
                 && self.own_islands.contains(&object.island)
                 && !decision.touches
                 && original.is_some_and(|original| {
-                    let spacing = self.query.original_spacing(nets, original, &self.layers, object);
+                    let spacing = self.query.original_spacing(nets, original, &self.layers, decision.second);
                     super::shove::retains_gap(original, &contour, &object.contour, spacing)
                 })
             {

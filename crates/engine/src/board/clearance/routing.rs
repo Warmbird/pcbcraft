@@ -154,9 +154,10 @@ impl<'a> RouteObstacles<'a> {
     }
 
     /// A displaced leg can retain only a gap that was already tight at its original location.
-    pub(in crate::board) fn original_spacing(&self, nets: &[usize], original: &Contour, layers: &[Uuid], obstacle: &Object) -> i64 {
+    pub(in crate::board) fn original_spacing(&self, nets: &[usize], original: &Contour, layers: &[Uuid], index: usize) -> i64 {
+        let obstacle = &self[index];
         let base = self.obstacle_clearance(nets, obstacle);
-        self.base.spacing_to_object(base, original, layers, obstacle)
+        self.base.geometry.resolve_area(original, layers, obstacle, base, Some(index)).clearance_nm
     }
 
     /// Append only hits from the packed fragment blocks and their unfinished tail.

@@ -117,13 +117,27 @@ fn displaced_runs_of_one_net_stay_apart() {
     }
 }
 
+/// Run a small captured planning step to completion, without allowing an unbounded wait.
+fn run_step<T>(job: impl Future<Output = T>) -> T {
+    use std::task::{Context, Poll, Waker};
+    let mut job = std::pin::pin!(job);
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..DEFAULT_BUDGET {
+        if let Poll::Ready(result) = job.as_mut().poll(&mut cx) {
+            return result;
+        }
+    }
+    panic!("planning step did not complete");
+}
+
 /// Hold the two candidate displacements fixed so another search strategy cannot mask a
 /// disagreement between the local-contact check and compound placement.
 #[test]
 fn board_rule_area_scopes_earlier_displaced_legs_like_placement() {
-    use std::task::{Context, Poll, Waker};
     // A top edge at 1 mm leaves the upper run outside, even on the selected layer.
     for (gap, spacing, layer, top, legal) in [
+        (0, 0, 0, 17, false),
+        (1, 0, 0, 17, true),
         (150_000, 100_000, 0, 17, true),
         (150_000, 100_000, 1, 17, false),
         (150_000, 100_000, 0, 10, false),
@@ -146,11 +160,30 @@ fn board_rule_area_scopes_earlier_displaced_legs_like_placement() {
         ];
         let request = Request { head: p(15, -20), target: p(85, -20), ..request(&s) };
         let query = query(&s);
-        let mut work = std::pin::pin!(async {
+        let preview = run_step(async {
             let chains = chains::capture(&query).await.unwrap();
             let pickup = pickup(&query, &request).unwrap();
             let progress = Arc::new(AtomicUsize::new(0));
             let search = Search::prepare(&query, &chains, &request, DEFAULT_BUDGET, progress, pickup, &BTreeSet::new()).await.unwrap();
+            if layer == 0 && top == 17 {
+                // The lower track's protected cap and its displaced horizontal fragment have
+                // the same name. Only the latter is inside the channel.
+                let source = query.objects().iter().position(|o| o.name == lower.to_string()).unwrap();
+                let mut overlay = RouteFragments::default();
+                let moved = Contour::capsule(parts[0].points[1], parts[0].points[2], 100_000.);
+                overlay.push(&query, moved, vec![request.layer], Some(source)).unwrap();
+                let obstacles = RouteObstacles::new(&search.geometry, &overlay);
+                let index = search.geometry.objects().len();
+                assert_eq!(obstacles[index].name, obstacles[source].name);
+                let probe = Contour::capsule(parts[1].points[1], parts[1].points[2], 100_000.);
+                let mut batch = crate::board::clearance::RouteBatch::default();
+                let hits = obstacles.probe_membership_batched(&probe, &[request.layer], &[], None, &mut batch).await.unwrap();
+                let hit = hits.decisions.iter().find(|hit| hit.second == index).unwrap();
+                assert_eq!(hit.clearance_nm, spacing);
+                assert_eq!(obstacles.original_spacing(&[], &probe, &[request.layer], index), spacing);
+                assert_eq!(obstacles.original_spacing(&[], &probe, &[request.layer], source), rules.clearance_nm);
+                assert_eq!(!hit.touches && !hit.clearance_violation, legal);
+            }
             let mut replaced = BTreeSet::new();
             let mut placed = Vec::new();
             for part in &parts {
@@ -168,18 +201,98 @@ fn board_rule_area_scopes_earlier_displaced_legs_like_placement() {
             }
             true
         });
-        let mut cx = Context::from_waker(Waker::noop());
-        let preview = (0..DEFAULT_BUDGET).find_map(|_| match work.as_mut().poll(&mut cx) {
-            Poll::Pending => None,
-            Poll::Ready(ok) => Some(ok),
-        });
-        assert_eq!(preview, Some(legal), "gap={gap} spacing={spacing} layer={layer} top={top}");
+        assert_eq!(preview, legal, "gap={gap} spacing={spacing} layer={layer} top={top}");
         let candidate = json!({"board":view(&s).target.board,"layer":request.layer,"width_nm":request.width_nm,"points":[request.head,request.target],
             "replacements":parts,"via_moves":[],"merge_same_net":false});
         let result = place(&mut s, &candidate);
         assert_eq!(result.is_ok(), legal, "gap={gap} spacing={spacing} layer={layer} top={top}: {result:?}");
         if let Err(error) = result {
             assert!(matches!(error, CommandError::InvalidParams(ref message) if message.contains("clearance")), "{error:?}");
+        }
+    }
+}
+
+/// A zero minimum does not invalidate a retained source junction. The wider stationary
+/// track makes this two distinct runs rather than a single degree-two bend.
+#[test]
+fn board_rule_area_keeps_local_zero_spacing_contact() {
+    let mut s = board();
+    let track = add(&mut s, vec![p(0, 0), p(100, 0)], 200_000)[0];
+    add(&mut s, vec![p(0, 0), p(-20, 0)], 300_000);
+    let request = Request { head: p(15, -20), target: p(85, -20), ..request(&s) };
+    let area = json!({"id":Uuid::from_u128(42),"name":"Joint","layers":[request.layer],"containment":"entire",
+        "outline":{"min":p(-25,-10),"max":p(105,17)},"clearance_nm":0});
+    let params =
+        json!({"board":view(&s).target.board,"rules":view(&s).effective_rules().values,"rule_areas":[area],"expected_revision":s.revision()});
+    s.apply(crate::SET_RULES, &params).unwrap();
+    let parts = [Replacement { track, points: vec![p(0, 0), p(8, 8), p(92, 8), p(100, 0)] }];
+    let query = query(&s);
+    run_step(async {
+        let chains = chains::capture(&query).await.unwrap();
+        let pickup = pickup(&query, &request).unwrap();
+        let progress = Arc::new(AtomicUsize::new(0));
+        let search = Search::prepare(&query, &chains, &request, DEFAULT_BUDGET, progress, pickup, &BTreeSet::new()).await.unwrap();
+        let source = query.objects().iter().position(|o| o.name == track.to_string()).unwrap();
+        let chain = &chains.units[&source];
+        assert!(search.keeps_local_contacts(chain, &parts, &BTreeSet::from([source]), &[], &mut None).await.unwrap());
+    });
+    let candidate = json!({"board":view(&s).target.board,"layer":request.layer,"width_nm":request.width_nm,"points":[request.head,request.target],
+        "replacements":parts,"via_moves":[],"merge_same_net":false});
+    place(&mut s, &candidate).unwrap();
+}
+
+/// The unsplit middle leg is centered at 5 mm, outside the area. Retaining four source IDs
+/// bisects it there, putting the left half and the obstacle inside the 0.5 mm minimum.
+#[test]
+fn board_rule_area_rechecks_split_chain_against_locked_and_incoming_copper() {
+    for incoming in [false, true] {
+        for layer in [0, 1] {
+            let mut s = board();
+            let ids = add(&mut s, vec![p(0, 0), p(20, -20), p(50, -20), p(70, 0), p(100, 0)], 200_000);
+            let (a, b) = (p(20, 15), p(40, 15));
+            let (head, target) = if incoming {
+                (a, b)
+            } else {
+                let locked = add(&mut s, vec![a, b], 200_000)[0];
+                let params = json!({"board":view(&s).target.board,"tracks":[locked],"locked":true,"expected_revision":s.revision()});
+                s.apply(SET_COPPER_LOCKED, &params).unwrap();
+                (p(20, -40), p(40, -40))
+            };
+            spacing_area(&mut s, layer, p(20, 9), p(40, 16));
+            let request = Request { head, target, width_nm: 200_000, ..request(&s) };
+            let query = query(&s);
+            let (parts, accepted) = run_step(async {
+                let chains = chains::capture(&query).await.unwrap();
+                let member = *chains.tracks.iter().find(|(_, t)| t.id == ids[0]).unwrap().0;
+                let owner = chains.owner[member];
+                let chain = &chains.units[&owner];
+                assert_eq!(chain.members.len(), 4);
+                let mut path = [p(0, 0), p(10, 10), p(90, 10), p(100, 0)];
+                if chain.anchors[0].point != path[0] {
+                    path.reverse();
+                }
+                let parts = split_chain(&chains, owner, &path).unwrap();
+                assert!(chains.legal_replacements(&query, chain, &parts, false).await.unwrap());
+                let legs = final_legs(&chains, chain, &parts);
+                assert_eq!(legs.len(), 4);
+                let pickup = pickup(&query, &request).unwrap();
+                let progress = Arc::new(AtomicUsize::new(0));
+                let search = Search::prepare(&query, &chains, &request, DEFAULT_BUDGET, progress, pickup, &BTreeSet::new()).await.unwrap();
+                let mut overlay = RouteFragments::default();
+                overlay.push(&query, Contour::capsule(head, target, 100_000.), vec![request.layer], None).unwrap();
+                overlay.finish_gesture();
+                let obstacles = RouteObstacles::new(&search.geometry, &overlay);
+                let accepted = search.certify_partition(&request, obstacles, &legs, false, &mut None).await.unwrap();
+                (parts, accepted)
+            });
+            assert_eq!(accepted, layer == 1, "incoming={incoming} layer={layer}");
+            let candidate = json!({"board":view(&s).target.board,"layer":request.layer,"width_nm":request.width_nm,"points":[head,target],
+                "replacements":parts,"via_moves":[],"merge_same_net":false});
+            let result = place(&mut s, &candidate);
+            assert_eq!(result.is_ok(), accepted, "incoming={incoming} layer={layer}: {result:?}");
+            if let Err(error) = result {
+                assert!(matches!(error, CommandError::InvalidParams(ref message) if message.contains("clearance")), "{error:?}");
+            }
         }
     }
 }

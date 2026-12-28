@@ -6,7 +6,7 @@ use crate::board::{
     geometry::Contour,
     track::{
         MAX_TRACKS,
-        chains::{self, Anchor, Chains},
+        chains::{self, Chains},
         replacements::{Replacement, keeps_local_contact},
     },
 };
@@ -221,7 +221,8 @@ struct Propagation<'a> {
     pushes: &'a mut BTreeMap<usize, Push>,
     incoming: Option<Push>,
     contact_exemptions: Option<&'a BTreeSet<String>>,
-    original_anchors: Option<&'a [Anchor]>,
+    /// Local slides may retain a tight gap to this leg's actual source member.
+    original: Option<&'a Contour>,
     drag_directions: Option<&'a [(Point, Point)]>,
     blocker: &'a mut Option<String>,
     stats: &'a mut ShoveStats,
@@ -280,16 +281,16 @@ impl Propagation<'_> {
                 } else {
                     contour.clearance_gap(&object.contour, contour.gap(&object.contour), clearance as f64)
                 };
-                if gap >= clearance as f64 && !conflicting {
+                let new_contact = self.contact_exemptions.is_some() && hit.touches;
+                if gap >= clearance as f64 && !conflicting && !new_contact {
                     continue;
                 }
                 if !object.mechanical
                     && !hit.touches
                     && islands.contains(&object.island)
-                    && self.original_anchors.is_some_and(|original| {
-                        let old = Contour::capsule(original[piece].point, original[piece + 1].point, contour.radius);
-                        let spacing = query.spacing_to_object(base, &old, layers, object);
-                        retains_gap(&old, contour, &object.contour, spacing)
+                    && self.original.is_some_and(|old| {
+                        let spacing = query.spacing_to_object(base, old, layers, object);
+                        retains_gap(old, contour, &object.contour, spacing)
                     })
                 {
                     continue;
@@ -306,7 +307,7 @@ impl Propagation<'_> {
                     self.pushes.entry(owner).or_insert(Push { from, toward, piece: order, hit: hit.second, collision, lateral: None });
                     self.stats.queued_tracks += self.chains.units[&owner].members.len();
                 }
-                if (self.drag_directions.is_some() || self.original_anchors.is_some())
+                if (self.drag_directions.is_some() || self.original.is_some())
                     && let Some(push) = self.pushes.get_mut(&owner)
                     && push.lateral.is_none()
                     && let Some(offsets) = local::parallel_offsets(contour, &object.contour, clearance, from, toward)
@@ -377,7 +378,9 @@ const PLACED_BATCH: usize = 64;
 /// Whether two contour bounds are separated along one axis by at least `clearance`. The
 /// contours are then at least that far apart, so the exact gap need not be computed.
 fn apart(a: &[f64; 4], b: &[f64; 4], clearance: f64) -> bool {
-    b[0] - a[2] >= clearance || a[0] - b[2] >= clearance || b[1] - a[3] >= clearance || a[1] - b[3] >= clearance
+    // A shared edge can be an electrical contact even with a zero spacing rule.
+    let separated = |gap: f64| gap > 0. && gap >= clearance;
+    separated(b[0] - a[2]) || separated(a[0] - b[2]) || separated(b[1] - a[3]) || separated(a[1] - b[3])
 }
 
 /// Every leg of one displaced run as it will be placed, with its source member: a replaced
@@ -615,16 +618,16 @@ impl<'a> Search<'a> {
             for (source, _) in &chain.members {
                 items[*source] = query.objects()[first_source].clone();
                 items[*source].contour = cap(first_source, first.point);
-            }
-            if !query.geometry().areas.is_empty() {
-                for &(source, _) in &chain.members {
-                    let track = &query.objects()[source];
-                    anchor_bounds.insert(track.name.clone(), track.contour.bounds());
+                if !query.geometry().areas.is_empty() {
+                    anchor_bounds.insert(*source, query.objects()[first_source].contour.bounds());
                 }
             }
             for point in protected.iter().skip(1) {
                 let source = chain.members[(point.order as usize).min(chain.members.len() - 1)].0;
                 let mut anchor = query.objects()[source].clone();
+                if !query.geometry().areas.is_empty() {
+                    anchor_bounds.insert(items.len(), anchor.contour.bounds());
+                }
                 anchor.contour = Contour::capsule(point.point, point.point, anchor.contour.radius);
                 items.push(anchor);
             }
@@ -924,6 +927,43 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// A split can move a leg's center or bring its full bounds into an area. Recheck the
+    /// final copper against the fixed projection, incoming gesture and earlier displacements
+    /// before adding this run to the overlay. Movable originals are handled by propagation.
+    async fn certify_partition(
+        &self,
+        request: &Request,
+        obstacles: RouteObstacles<'_>,
+        legs: &[PlacedLeg],
+        local: bool,
+        blocker: &mut Option<String>,
+    ) -> Result<bool, CommandError> {
+        if self.query.geometry().areas.is_empty() {
+            return Ok(true);
+        }
+        let Some(&(first, _, _)) = legs.first() else { return Ok(false) };
+        let track = &self.chains.tracks[&first];
+        let chain = &self.chains.units[&self.chains.owner[first]];
+        // A chain joins only tracks with the same layer, width and intended nets.
+        let probe = Request { layer: track.layer, width_nm: track.width_nm, ..request.clone() };
+        let mut walker = super::walkaround::Walker::new(obstacles, &probe, self.budget, self.progress.clone())?;
+        let object = &self.query.objects()[first];
+        walker.inherit(object, (!request.merge_same_net).then(|| chain.contacts.clone()));
+        for (member, _, shape) in legs {
+            let original = local.then_some(&self.query.objects()[*member].contour);
+            match walker.partition_leg(shape, original).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    *blocker = walker.first_met(|i| self.stationary(i)).or_else(|| Some(object.name.clone()));
+                    return Ok(false);
+                }
+                Err(super::walkaround::Stop::Exhausted) => return Ok(false),
+                Err(super::walkaround::Stop::Failed(error)) => return Err(error),
+            }
+        }
+        Ok(true)
+    }
+
     /// Hold each displaced leg of one run to placement's local-contact rule before the run
     /// joins the plan. With same-net merging off, a run's contact list exempts copper by name
     /// along its whole new path, while placement accepts that copper within clearance only
@@ -955,7 +995,7 @@ impl<'a> Search<'a> {
                 for hit in result.decisions {
                     let other = &query.objects()[hit.second];
                     // Bridges, mechanical copper and copper off the contact list keep their own checks.
-                    if hit.gap_nm < hit.clearance_nm as f64
+                    if (hit.touches || hit.gap_nm < hit.clearance_nm as f64)
                         && !other.mechanical
                         && !query.is_tie_bridge(hit.second)
                         && chain.contacts.contains(&other.name)
@@ -977,10 +1017,11 @@ impl<'a> Search<'a> {
                     let base = query.membership_clearance(nets, &other.intended_nets);
                     let layers = &[track.layer];
                     let clearance = query.scoped_spacing(base, (&contour, layers), (shape, layers)) as f64;
-                    if !apart(&reach, bounds, clearance)
-                        && contour.gap(shape) < clearance
-                        && !keeps_local_contact(chains, query.objects(), member, *moved, &contour, shape, clearance)
-                    {
+                    if apart(&reach, bounds, clearance) {
+                        continue;
+                    }
+                    let gap = contour.gap(shape);
+                    if (gap <= 0. || gap < clearance) && !keeps_local_contact(chains, query.objects(), member, *moved, &contour, shape, clearance) {
                         *blocker = Some(other.name.clone());
                         return Ok(false);
                     }
@@ -1029,7 +1070,7 @@ impl<'a> Search<'a> {
                 pushes: &mut pushes,
                 incoming: None,
                 contact_exemptions: None,
-                original_anchors: None,
+                original: None,
                 drag_directions: self.drag_directions.as_deref(),
                 blocker: &mut plan.blocker,
                 stats: &mut stats,
@@ -1199,33 +1240,49 @@ impl<'a> Search<'a> {
                 plan.blocker = Some(object.name.clone());
                 break;
             }
+            let legs = final_legs(chains, chain, &parts);
+            let local = matches!(strategy, Cascade::Local);
+            if !self.certify_partition(request, obstacles, &legs, local, &mut plan.blocker).await? {
+                legal = false;
+                break;
+            }
             // A drag commits under its own joint rules; a new route commits under this one.
-            if !request.merge_same_net && self.drag_directions.is_none() {
-                if !self.keeps_local_contacts(chain, &parts, &replaced, &placed, &mut plan.blocker).await? {
-                    legal = false;
+            let check_contacts = !request.merge_same_net && self.drag_directions.is_none();
+            if check_contacts && !self.keeps_local_contacts(chain, &parts, &replaced, &placed, &mut plan.blocker).await? {
+                legal = false;
+                break;
+            }
+            let islands = BTreeSet::from([object.island]);
+            for (member, _, shape) in &legs {
+                let original = &query.objects()[*member];
+                let piece = [(shape.clone(), original.layers.clone())];
+                // Only the source query retains each member's identity; the search projection
+                // has replaced those slots with copies of the run's first protected cap.
+                add_path(&mut overlay, query, &piece, Some(*member), &mut stats).await?;
+                legal = Propagation {
+                    chains,
+                    movable,
+                    replaced: &replaced,
+                    queue: &mut queue,
+                    pushes: &mut pushes,
+                    incoming: Some(incoming),
+                    contact_exemptions: contacts.as_ref(),
+                    original: local.then_some(&original.contour),
+                    drag_directions: None,
+                    blocker: &mut plan.blocker,
+                    stats: &mut stats,
+                    progress,
+                    budget,
+                }
+                .enqueue(query, &piece, &original.intended_nets, &islands)
+                .await?;
+                if !legal {
                     break;
                 }
-                placed.extend(final_legs(chains, chain, &parts));
             }
-            let pieces: Vec<_> = path.windows(2).map(|p| (Contour::capsule(p[0], p[1], track.width_nm as f64 / 2.), vec![track.layer])).collect();
-            add_path(&mut overlay, &self.geometry, &pieces, Some(source), &mut stats).await?;
-            legal = Propagation {
-                chains,
-                movable,
-                replaced: &replaced,
-                queue: &mut queue,
-                pushes: &mut pushes,
-                incoming: Some(incoming),
-                contact_exemptions: contacts.as_ref(),
-                original_anchors: matches!(strategy, Cascade::Local).then_some(chain.anchors.as_slice()),
-                drag_directions: None,
-                blocker: &mut plan.blocker,
-                stats: &mut stats,
-                progress,
-                budget,
+            if check_contacts {
+                placed.extend(legs);
             }
-            .enqueue(query, &pieces, &object.intended_nets, &[object.island].into_iter().collect())
-            .await?;
             replacements.extend(parts);
             stats.displaced_tracks = replacements.len();
         }

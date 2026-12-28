@@ -424,7 +424,10 @@ impl Validation {
                         self.final_origins[i]
                             .is_some_and(|original| Uuid::parse_str(&source.objects()[original].name).is_ok_and(|id| self.joints.contains(&id)))
                     });
-                let needs_clearance = decision.gap_nm < decision.clearance_nm as f64 || joint_contact;
+                // Zero spacing still cannot create a connection between previously separate runs.
+                let displaced_contact =
+                    decision.touches && !self.merge_same_net && (self.final_displaced[index] || self.final_displaced[decision.second]);
+                let needs_clearance = decision.gap_nm < decision.clearance_nm as f64 || joint_contact || displaced_contact;
                 // Resolve run membership only when two separate strokes on the
                 // original island are actually within clearance of each other.
                 if self.track_drag
