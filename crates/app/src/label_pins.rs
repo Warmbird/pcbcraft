@@ -269,7 +269,7 @@ impl PcbApp {
         // A field changed in this same frame is not in the plan yet: show the new plan first.
         let planned = edit.preview.as_ref().map(|(request, _)| request.clone()).filter(|planned| edit.request().is_ok_and(|now| now == *planned));
         if let Some(params) = planned.filter(|_| submit && ready) {
-            match self.session.apply(LABEL_PINS, &params) {
+            match self.apply_editor_command(LABEL_PINS, &params) {
                 Ok(_) => {
                     self.views.sync(&self.session);
                     self.message = None;

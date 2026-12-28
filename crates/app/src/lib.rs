@@ -741,6 +741,9 @@ pub struct PcbApp {
     /// Startup open failures printed to the launching terminal, kept for tests.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     startup_reports: Vec<String>,
+    /// Executed editor commands recorded with their serialized parameters, for tests.
+    #[cfg(test)]
+    executed_editor_commands: Option<Arc<std::sync::Mutex<Vec<(String, Value)>>>>,
     /// Why the last command failed, until the next one runs.
     message: Option<String>,
     /// The revision an edit left a named net without any label or power symbol, and the
@@ -1250,6 +1253,16 @@ impl PcbApp {
     fn apply_editor_command(&mut self, id: &str, params: &Value) -> Result<u64, pcbcraft_engine::CommandError> {
         let params = self.session.project().map_or(std::borrow::Cow::Borrowed(params), |project| project.editor_command_params(id, params));
         self.session.apply(id, params.as_ref())
+    }
+
+    /// Execute an editor-constructed command with permanent UUID addresses, never live-control input.
+    fn execute_editor_command(&mut self, id: &str, params: &Value) -> Result<Value, pcbcraft_engine::CommandError> {
+        let params = self.session.project().map_or(std::borrow::Cow::Borrowed(params), |project| project.editor_command_params(id, params));
+        #[cfg(test)]
+        if let Some(log) = &self.executed_editor_commands {
+            log.lock().unwrap().push((id.to_owned(), params.as_ref().clone()));
+        }
+        self.session.execute(id, params.as_ref())
     }
 
     /// Add the values the window's own controls give a project command in an object of

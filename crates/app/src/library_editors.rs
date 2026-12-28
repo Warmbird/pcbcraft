@@ -1177,7 +1177,8 @@ impl PcbApp {
         let params = json!({"instances": target.instances, "item": item, "expected_revision": revision});
         #[cfg(not(target_arch = "wasm32"))]
         let started = std::time::Instant::now();
-        let applied = self.session.execute(pcbcraft_engine::library::sources::APPLY_LOCAL_SYMBOL, &params).map_err(|error| error.to_string())?;
+        let applied =
+            self.execute_editor_command(pcbcraft_engine::library::sources::APPLY_LOCAL_SYMBOL, &params).map_err(|error| error.to_string())?;
         #[cfg(not(target_arch = "wasm32"))]
         if self.session.revision() != revision {
             self.autosave.command_took(started.elapsed());
@@ -1292,6 +1293,7 @@ impl PcbApp {
         let (host, return_view) = self
             .local_footprint_return_destination(id, target.return_view)
             .ok_or("No open editor pane is available to return to the board layout.")?;
+        let draft_revision = doc.session.revision();
         let item = serde_json::to_value(doc.session.snapshot().as_ref()).map_err(|error| error.to_string())?;
         let revision = self.session.revision();
         let params = json!({
@@ -1299,7 +1301,8 @@ impl PcbApp {
             "item": item,
             "expected_revision": revision,
         });
-        let preview = self.session.execute(pcbcraft_engine::library::sources::PREVIEW_LOCAL_FOOTPRINT, &params).map_err(|error| error.to_string())?;
+        let preview =
+            self.execute_editor_command(pcbcraft_engine::library::sources::PREVIEW_LOCAL_FOOTPRINT, &params).map_err(|error| error.to_string())?;
         let mut rows = Vec::new();
         for pad in preview["delta"]["pads"].as_array().into_iter().flatten() {
             for end in pad["loose_ends"].as_array().into_iter().flatten() {
@@ -1322,14 +1325,14 @@ impl PcbApp {
             if expected_revision.is_some() {
                 return Err("Review loose ends in the Footprint Editor using Apply to part instance before committing this edit.".into());
             }
-            self.dialog =
-                Dialog::LocalFootprint(LooseEndReview { document: id, draft_revision: doc.session.revision(), project_revision: revision, rows });
+            self.dialog = Dialog::LocalFootprint(LooseEndReview { document: id, draft_revision, project_revision: revision, rows });
             self.repaint_editors(ctx);
             return Ok(());
         }
         #[cfg(not(target_arch = "wasm32"))]
         let started = std::time::Instant::now();
-        let applied = self.session.execute(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT, &params).map_err(|error| error.to_string())?;
+        let applied =
+            self.execute_editor_command(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT, &params).map_err(|error| error.to_string())?;
         #[cfg(not(target_arch = "wasm32"))]
         if self.session.revision() != revision {
             self.autosave.command_took(started.elapsed());

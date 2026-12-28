@@ -227,7 +227,7 @@ impl PcbApp {
         });
         if submit && current && edit.can_clean_up() {
             let params = json!({"items":edit.items,"sheet":edit.sheet.id(),"expected_revision":edit.source.revision});
-            match self.session.apply(CLEAN_UP, &params) {
+            match self.apply_editor_command(CLEAN_UP, &params) {
                 Ok(_) => {
                     self.views.sync(&self.session);
                     // A clicked wire is selected through a leg of the old revision, which the

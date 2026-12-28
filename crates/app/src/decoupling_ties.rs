@@ -360,7 +360,7 @@ impl PcbApp {
         let mut params = request.clone();
         params["dry_run"] = json!(true);
         params["expected_revision"] = json!(edit.revision);
-        edit.preview = self.session.execute(EDIT, &params).map_err(|error| error.to_string()).map(|reply| {
+        edit.preview = self.execute_editor_command(EDIT, &params).map_err(|error| error.to_string()).map(|reply| {
             let rows = reply["decoupling"]["ties"].as_array().map_or(&[][..], Vec::as_slice);
             edit.capacitors.iter().map(|capacitor| describe(capacitor, rows, edit.unit)).collect()
         });

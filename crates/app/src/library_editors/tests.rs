@@ -5089,3 +5089,94 @@ fn browse_prefers_the_source_holding_the_published_revision() {
     assert_eq!(state.source_id(), Some("b-new"), "the source holding revision 2, although the publish source comes first");
     assert_eq!(state.selected_key().map(|key| key.revision), Some(2));
 }
+
+/// Applying forked local symbol and footprint drafts sends and records permanent part-instance UUIDs.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn local_symbol_and_footprint_apply_record_permanent_component_uuids() {
+    use pcbcraft_engine::identity::Kind as ObjectKind;
+    use pcbcraft_engine::library::sources::{APPLY_LOCAL_FOOTPRINT, APPLY_LOCAL_SYMBOL, PREVIEW_LOCAL_FOOTPRINT};
+
+    // Local symbol apply records permanent UUIDs in `instances`.
+    let (mut app, ctx, symbols) = two_shared_symbols(false);
+    let part0_uuid = crate::tests::handle_uuid(app.session.project().unwrap(), ObjectKind::PartInstance, &symbols[0].1);
+    app.select(pcbcraft_engine::selection::Selection::one_symbol(symbols[0].0.clone()));
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"symbol","view":view.0})).unwrap();
+    let doc_id = app.library_editors.active.unwrap();
+    rename_draft_pin(&mut app, &ctx, doc_id);
+    let committed = crate::tests::CommittedCommands::attach(&mut app);
+    let executed = crate::tests::record_executed_editor_commands(&mut app);
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(&ctx, "app.library_apply_local_symbol", &json!({"document":doc_id,"expected_revision":doc_rev})).unwrap();
+    let (_, exec_params) = executed.lock().unwrap().iter().find(|(id, _)| id == APPLY_LOCAL_SYMBOL).unwrap().clone();
+    assert_eq!(exec_params["instances"], json!([part0_uuid]));
+    let entries = committed.entries();
+    let (_, commit_params) = entries.iter().find(|(id, _)| id == APPLY_LOCAL_SYMBOL).unwrap();
+    assert_eq!(commit_params["instances"], json!([part0_uuid]));
+
+    // Local footprint preview and apply send and record the permanent UUID in `part_instance`.
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run("project.new", &json!({"name":"Local footprint UUID test","create_board":true}));
+    app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let component = app.session.project().unwrap().components().last().unwrap().id();
+    let part_uuid = crate::tests::handle_uuid(app.session.project().unwrap(), ObjectKind::PartInstance, &component);
+    app.run(
+        pcbcraft_engine::ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": "basic-components",
+            "definition": "resistor-0603",
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": app.session.revision(),
+        }),
+    );
+    app.run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":view.0,"workspace":"board"})).unwrap();
+    let view = app.views.active.id();
+    let footprint_id = {
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        project.board_view(target).unwrap().footprints().next().unwrap().id
+    };
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":view.0,"footprints":[footprint_id]})).unwrap();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":view.0})).unwrap();
+    let doc_id = app.library_editors.active.unwrap();
+    let (pad_obj, mut pad) = app.library_editors.documents[&doc_id]
+        .session
+        .snapshot()
+        .objects
+        .iter()
+        .find_map(|(&id, primitive)| match primitive {
+            pcbcraft_engine::authoring::Primitive::Pad { pad } if pad.number == "1" => Some((id, pad.clone())),
+            _ => None,
+        })
+        .unwrap();
+    pad.width_nm += 350_000;
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(
+        &ctx,
+        "app.library_edit",
+        &json!({
+            "document": doc_id,
+            "expected_revision": doc_rev,
+            "action": Action::Replace { object: pad_obj, primitive: pcbcraft_engine::authoring::Primitive::Pad { pad } },
+        }),
+    )
+    .unwrap();
+    let committed = crate::tests::CommittedCommands::attach(&mut app);
+    let executed = crate::tests::record_executed_editor_commands(&mut app);
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":doc_id,"expected_revision":doc_rev})).unwrap();
+    let executed = executed.lock().unwrap().clone();
+    let (_, preview_params) = executed.iter().find(|(id, _)| id == PREVIEW_LOCAL_FOOTPRINT).unwrap();
+    assert_eq!(preview_params["part_instance"], json!(part_uuid));
+    let (_, apply_exec_params) = executed.iter().find(|(id, _)| id == APPLY_LOCAL_FOOTPRINT).unwrap();
+    assert_eq!(apply_exec_params["part_instance"], json!(part_uuid));
+    let entries = committed.entries();
+    let (_, apply_commit_params) = entries.iter().find(|(id, _)| id == APPLY_LOCAL_FOOTPRINT).unwrap();
+    assert_eq!(apply_commit_params["part_instance"], json!(part_uuid));
+}

@@ -171,6 +171,42 @@ pub(crate) fn assert_same_content_without_object_uuids(expected: &Arc<pcbcraft_e
     assert_eq!(actual, expected);
 }
 
+/// Records committed project edits observed on a session, with their command ID and parameters.
+#[derive(Debug, Default)]
+pub(crate) struct CommittedCommands(std::sync::Mutex<Vec<(String, Value)>>);
+
+impl CommittedCommands {
+    pub(crate) fn attach(app: &mut PcbApp) -> Arc<Self> {
+        let log = Arc::new(Self::default());
+        app.session.observe_edits(Some(log.clone()));
+        log
+    }
+
+    pub(crate) fn entries(&self) -> Vec<(String, Value)> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl pcbcraft_engine::edits::EditObserver for CommittedCommands {
+    fn opened(&self, _project: Arc<pcbcraft_engine::Project>) {}
+    fn committed(&self, edit: pcbcraft_engine::edits::CommittedEdit) {
+        self.0.lock().unwrap().push((edit.command, edit.params));
+    }
+}
+
+/// Record editor-constructed commands sent through [`PcbApp::execute_editor_command`].
+pub(crate) fn record_executed_editor_commands(app: &mut PcbApp) -> Arc<std::sync::Mutex<Vec<(String, Value)>>> {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    app.executed_editor_commands = Some(log.clone());
+    log
+}
+
+/// Look up the permanent UUID string for a schematic display handle in `project`.
+pub(crate) fn handle_uuid(project: &pcbcraft_engine::Project, kind: pcbcraft_engine::identity::Kind, handle: &str) -> String {
+    let counter = kind.parse_handle(handle).unwrap_or_else(|| panic!("invalid handle {handle:?} for {kind:?}"));
+    project.object_uuid(kind, counter).unwrap_or_else(|| panic!("missing UUID for {handle:?}")).to_string()
+}
+
 /// Reveal the focused pane's actions before inspecting or clicking a header button.
 pub(super) fn hover_focused_header(h: &mut Harness<'_, PcbApp>) {
     let app = h.state();

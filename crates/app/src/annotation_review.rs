@@ -298,7 +298,7 @@ impl PcbApp {
                 return;
             }
         };
-        let result = self.session.execute(annotation::PREVIEW, &params);
+        let result = self.execute_editor_command(annotation::PREVIEW, &params);
         edit.error = match (result, self.session.project()) {
             (Ok(reply), Some(project)) => {
                 edit.review = review(project, &reply, edit.renumber, edit.reset_duplicates);

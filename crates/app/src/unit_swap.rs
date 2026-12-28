@@ -85,9 +85,7 @@ impl PcbApp {
     pub(super) fn unit_swap_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
         let current = self.views.view(edit.source.view()).is_some_and(|view| view.control_input(&self.session) == Some(edit.source));
         if current && edit.preview.as_ref().is_none_or(|(with, _)| *with != edit.with) {
-            let request = edit.request(true);
-            let params = self.session.project().map_or(std::borrow::Cow::Borrowed(&request), |p| p.editor_command_params(SWAP_UNITS, &request));
-            let answer = self.session.execute(SWAP_UNITS, params.as_ref()).map(|reply| reply["unit_swap"].clone());
+            let answer = self.execute_editor_command(SWAP_UNITS, &edit.request(true)).map(|reply| reply["unit_swap"].clone());
             edit.preview = Some((edit.with.clone(), answer.map_err(|error| error.to_string())));
         }
         let ready = current && matches!(&edit.preview, Some((_, Ok(_))));
