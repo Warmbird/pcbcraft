@@ -32,15 +32,20 @@ project and work offline. The renderer never opens the source locator.
 
 ### World-pose inspection and alignment helpers
 
-Selecting a placed footprint shows its 3D model binding, provenance, binding
-alignment, `source_frame`, and composed world pose read-only in **Properties**
-and in MCP footprint inspection (`model` field), covering native package
-bindings, catalog-resolved linked footprint defaults, and visible imported STEP
-bodies (`bodies`, with per-body pose and scale). Properties shows the composed
-origin and axes in the current display unit. MCP footprint inspection carries
-the exact pose in `model.world_pose`: `translation_nm`, `axes` and `matrix_mm`.
-Both use the same shared pose composition as the 3D view without reading STEP
-geometry bytes during ordinary inspection.
+Select one placed footprint to see its model binding and, when available,
+source frame, alignment and world pose in **Properties**. The origin uses the
+current display unit; the X and Z axis vectors are unitless. MCP footprint
+inspection also reports the model record’s `source` and `license`. Neither
+inspection path reads STEP geometry bytes.
+
+The pose maps file coordinates into the 3D view’s `board/1` frame: X follows
+layout X, Y runs opposite layout Y, and Z is zero at the finished top surface.
+For a package model, a linked footprint default or a single visible resolved
+imported body, read `model.world_pose` (`translation_nm`, `axes`, `matrix_mm`).
+With multiple imported bodies, read `model.bodies[].world_pose` instead; each
+body has its own transform, including any scale. Bottom-side poses require a
+finished thickness in Board Setup. Without it, inspection omits the poses and
+reports `model.pose_unavailable_reason`.
 
 Because inspection does not read the model, `model.binding` (the **Model
 binding** row in Properties) is not the verified [model state](../design/3d-model-records.md#model-states).
@@ -54,8 +59,10 @@ not read. Run `pcb.inspect_model_states` for the verified state, including
 `bound`.
 
 Visible imported (KiCad) STEP bodies are reported as `imported`, which is not a
-model state. Inspection lists each body whose bytes the project carries and
-leaves out a body whose bytes it does not carry (`unbound` when none remain).
+model state. Inspection lists visible STEP bodies with embedded bytes or linked
+bytes verified in the current session. Linked bytes are not saved in the project.
+An unavailable visible STEP asset gives a `reason` and, if no body remains
+available, a `geometry_unavailable` binding.
 `pcb.inspect_model_states` checks only package bindings and linked footprint
 defaults, so it lists such a footprint as `unbound`.
 
@@ -64,16 +71,32 @@ and, unless `dry_run: true`, apply it to a **returned editor draft**:
 
 - `model.align_face`: seats a chosen model face (`model_min_z`, `model_max_z`,
   `{pick: [nx, ny, nz]}`, or explicit `point_nm` and `normal`) onto the board
-  plane or target point. `in_plane_rotation_mdeg` spins about the axis opposite
+  plane or target point. Supply `normal` only without `face`. Use `point_nm`
+  with `normal` or `{pick: ...}`, not with either Z extremum. Without
+  `target_point_nm` the alignment’s X and Y offsets are zero.
+  `in_plane_rotation_mdeg` spins about the axis opposite
   the outward `target_normal` (positive Z for the default downward normal),
   preserving the chosen face direction. For oblique `{pick: [nx, ny, nz]}` without `point_nm`,
   the supporting plane is derived from bound STEP geometry; when only
   axis-aligned `model_bounds` are supplied, provide `point_nm`.
 - `model.align_two_points`: registers two model points onto two target points
-  or footprint pads, refusing span mismatches beyond `tolerance_nm`.
+  or footprint pads. Supply either `target_points` or `pads`, not both. The
+  command refuses span mismatches beyond `tolerance_nm`. For spans with an XY
+  heading it turns about Z before correcting the difference in elevation.
 - `model.align_auto`: centres and seats a model on its footprint bounds,
   choosing the quarter turn that best matches the footprint aspect ratio.
-  Pin 1 breaks ties between equally good orientations.
+  Supply `model_pin1_nm` to break ties between equally good orientations.
+  The target is `footprint_pin1_nm` if supplied; otherwise a placed footprint
+  uses the pad named by `orientation.pin_1`, then pad `1` or `A1` in that order.
+  Without a target the first matching quarter turn wins.
+
+Pad targets use the selected placement’s Pad Properties overrides in local
+footprint coordinates. Named pads and the pin-one landmark use the centre of
+the rotated mounting copper bounds for surface-mount pads and the drill or slot
+centre for through-hole pads. Automatic bounds use mounting copper contours, or the hole extents when
+through-hole mounting copper is omitted. A surface-mount pad without mounting
+copper supplies neither bounds nor a landmark and is refused as a named target.
+Pad overrides are not copied into the library draft.
 
 Use `dry_run: true` to preview a different `source_frame` or, for automatic
 alignment, a different `model`. Applying an alignment changes neither field,
@@ -86,7 +109,7 @@ Editor item with its default STEP alignment updated. Review and publish the
 draft as a new library revision, then adopt it explicitly. Neither operation
 is automatic: the project revision, undo history and pinned definitions are
 unchanged. A dry run returns only the preview, without a draft.
-All three commands are refused in read-only sessions (`OutOfScope`). In live
+All three commands are refused in read-only sessions (`out_of_scope`). In live
 desktop sessions, `model.align_face` and `model.align_auto` run on the
 background worker so reading, verifying and parsing STEP geometry never blocks
 the editor frame.
@@ -107,6 +130,11 @@ Press `0` for the isometric view and `2` to inspect the two parts underneath.
 [![Six resistors on the top face of a routed board](../book/images/board-3d-components.png)](../book/images/board-3d-components.png)
 [![R7 and R8 on the underside of the same board](../book/images/board-3d-components-bottom.png)](../book/images/board-3d-components-bottom.png)
 
+To check how quickly a large populated board appears and rotates, see the
+[3D board view diagnostics](../testing/performance-testing.md#3d-board-view-diagnostics).
+The offscreen probe times the first complete frame and camera orbit. A separate
+CPU report breaks down the work before upload.
+
 Unbound parts and packages marked as having no body leave the board visible.
 Use `pcb.inspect_model_states` to check missing records, unavailable files,
 hash mismatches or STEP reader failures. To bound memory, the viewer limits
@@ -114,6 +142,10 @@ each model to 500,000 triangles and all placed models to 1,000,000 triangles.
 If a placement exceeds the remaining budget, the viewer skips that whole
 occurrence. Models assigned to a package come first, so footprint defaults are
 left out before them. Headless snapshots still show the bare board.
+
+On desktop, use [**File → Export STEP…**](step-export.md) to take the board and
+its parts to a mechanical CAD program. Exported models keep their pose from this
+view and use their reference designators. Browser builds cannot export STEP.
 
 On desktop, **Recent projects** includes the primary board’s embedded STEP
 models in the thumbnail. Home skips linked models so that browsing recent files
@@ -217,6 +249,24 @@ openings). The substrate hides parts and pads behind it unless **Substrate** is
 hidden; cut-outs in the outline don't let a click through. Selection is view
 state only: it doesn't change the project or add an undo step. To select from
 3D, open a PCB Layout pane for the same board.
+
+## Model coverage
+
+In the desktop app, **Check models** in the 3D ribbon opens the **Models** panel under the Browser
+and reports the [3D model state](../design/3d-model-records.md#model-states) of
+each placed footprint on the shown board. The check runs
+`pcb.inspect_model_states` on a background worker, so reading library bytes and
+STEP files never blocks the editor. The panel counts footprints by state and
+lists each one without a usable body. When the check knows why, the reason
+appears on hover; `no_body` and `unbound` need none. An edit marks the result as
+changed since the check until **Check again**. The panel is hidden until opened,
+and Close gives its space back to the canvas and stops a check still running;
+reopening it shows the last result without checking again. The browser build does not offer the panel.
+
+Live MCP clients open it through the `toolbar:Models:Check models` target, check
+again with `render_models:check` and close it with `panel:Models:close`.
+`view.set_render_card` with `models` collapses it, and the render inspection
+reports `models_open`. Headless clients call `pcb.inspect_model_states` directly.
 
 ## Headless CLI and MCP snapshots
 

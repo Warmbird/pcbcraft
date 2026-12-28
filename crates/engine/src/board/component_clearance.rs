@@ -1128,13 +1128,14 @@ fn capture_component_geometry(project: &Project, catalog: &Catalog, footprint_id
         }
     };
 
-    match select_footprint_model(project, footprint, Some(catalog), true) {
+    // Use the detailed inspection below for imported bodies, including non-STEP faults.
+    match select_footprint_model(project, footprint, Some(catalog), false) {
         SelectedFootprintModel::NoBody => CapturedGeometry::NoBody,
-        SelectedFootprintModel::Unbound | SelectedFootprintModel::Imported(_) => {
+        SelectedFootprintModel::Unbound | SelectedFootprintModel::Imported { .. } => {
             let Some(fp_def) = project.board.definition_for(footprint) else {
                 return CapturedGeometry::Missing("no 3D model is bound to this placement".into());
             };
-            let (bodies, faults) = inspect_imported_bodies(project, fp_def);
+            let (bodies, faults, _) = inspect_imported_bodies(project, fp_def);
             let missing: Vec<&str> = faults
                 .iter()
                 .filter_map(|fault| match fault {

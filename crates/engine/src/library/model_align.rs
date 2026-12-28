@@ -19,7 +19,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     Command, CommandError, Param, ParamKind, Project, Session,
     board::{
-        definition::FootprintDefinition,
+        Footprint,
+        definition::{CopperBinding, FootprintDefinition, RectPad},
         footprint_assets::default_step,
         model_pose::{model_to_footprint_transform, source_frame_transform, transform_to_json},
     },
@@ -546,7 +547,7 @@ impl Session {
     /// `model.align_face` or `model.align_auto` job. Never reads STEP bytes or touches disk.
     ///
     /// # Errors
-    /// Read-only scope, stale revision, invalid parameters or an invalid apply target fail before
+    /// Read-only scope, stale revision, invalid parameters or an invalid target fail before
     /// scheduling background work.
     pub fn prepare_model_align(&self, command: &str, params: &Value) -> Result<Job, CommandError> {
         self.authorize_command(command)?;
@@ -558,7 +559,7 @@ impl Session {
         };
         self.validate_project_command(command_id, params)?;
         let source = capture_source(self);
-        validate_apply_target(&source, params)?;
+        validate_target(&source, params)?;
         Ok(Job { source, command: command_id, params: params.clone(), result: None, done: false, canceled: Arc::new(AtomicBool::new(false)) })
     }
 }
@@ -574,22 +575,44 @@ fn capture_source(session: &Session) -> Source {
     }
 }
 
-/// Validate apply-mode revision, target binding and hypothetical parameter guards using metadata
-/// only (never reading STEP bytes).
-fn validate_apply_target<'a>(source: &'a Source, params: &'a Value) -> Result<Option<(&'a Project, &'a str)>, CommandError> {
+enum ValidatedTarget<'a> {
+    DryRun { placed: Option<&'a Footprint> },
+    Apply { project: &'a Project, placed: &'a Footprint, fp_id: &'a str },
+}
+
+fn resolve_placed_footprint<'a>(project: &'a Project, board_id: Option<&str>, fp_id: &str) -> Result<&'a Footprint, CommandError> {
+    let _target = project.resolve_board(board_id)?;
+    let numeric = fp_id
+        .strip_prefix("footprint-")
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| CommandError::InvalidParams("invalid footprint ID".into()))?;
+    project.board.footprints().iter().find(|f| f.id == numeric).ok_or_else(|| CommandError::NotFound(format!("unknown footprint {fp_id}")))
+}
+
+/// Validate target board and footprint addressing (for both previews and apply) plus apply-mode
+/// revision, binding and hypothetical parameter guards using metadata only (never reading STEP bytes).
+fn validate_target<'a>(source: &'a Source, params: &'a Value) -> Result<ValidatedTarget<'a>, CommandError> {
     let dry_run = params.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let board_id = params.get("board").and_then(Value::as_str);
+    let fp_id = params.get("footprint").and_then(Value::as_str);
     if dry_run {
-        return Ok(None);
+        if let Some(fp_id) = fp_id {
+            let project =
+                source.project.as_deref().ok_or_else(|| CommandError::Unavailable("open a project to resolve a placed footprint".into()))?;
+            let placed = resolve_placed_footprint(project, board_id, fp_id)?;
+            return Ok(ValidatedTarget::DryRun { placed: Some(placed) });
+        }
+        if let Some(board_id) = board_id {
+            let project = source.project.as_deref().ok_or_else(|| CommandError::Unavailable("open a project to address a board".into()))?;
+            let _target = project.resolve_board(Some(board_id))?;
+        }
+        return Ok(ValidatedTarget::DryRun { placed: None });
     }
     if params["expected_revision"].as_u64() != Some(source.revision) {
         return Err(CommandError::StaleRevision { current: source.revision });
     }
-    let fp_id = params
-        .get("footprint")
-        .and_then(Value::as_str)
-        .ok_or_else(|| CommandError::InvalidParams("`footprint` is required when `dry_run` is not true.".into()))?;
+    let fp_id = fp_id.ok_or_else(|| CommandError::InvalidParams("`footprint` is required when `dry_run` is not true.".into()))?;
     let project = source.project.as_deref().ok_or_else(|| CommandError::Unavailable("open a project to apply model alignment".into()))?;
-    let board_id = params.get("board").and_then(Value::as_str);
     // The draft changes only alignment. Reject hypothetical inputs before reading geometry.
     let target = resolve_alignment_target(project, board_id, fp_id, &source.libraries)?;
     if let Some(model) = parse_optional::<Reference>(params, "model")?
@@ -602,28 +625,32 @@ fn validate_apply_target<'a>(source: &'a Source, params: &'a Value) -> Result<Op
     {
         return Err(CommandError::InvalidParams("`source_frame` must match the bound model's source frame".into()));
     }
-    Ok(Some((project, fp_id)))
+    Ok(ValidatedTarget::Apply { project, placed: target.placed, fp_id })
 }
 
 /// Shared execution body for headless `Session::execute` and background [`Job::step`].
 fn execute_captured(source: &Source, id: &str, params: &Value) -> Result<Value, CommandError> {
     let project = source.project.as_deref();
     let libraries = source.libraries.as_ref();
-    let target = validate_apply_target(source, params)?;
+    let target = validate_target(source, params)?;
+    let placed = match target {
+        ValidatedTarget::DryRun { placed } => placed,
+        ValidatedTarget::Apply { placed, .. } => Some(placed),
+    };
     let (alignment, mut reply) = match id {
-        ALIGN_FACE => align_face(params, project, libraries)?,
-        ALIGN_TWO_POINTS => align_two_points(params, project, libraries)?,
-        ALIGN_AUTO => align_auto(params, project, libraries)?,
+        ALIGN_FACE => align_face(params, project, placed, libraries)?,
+        ALIGN_TWO_POINTS => align_two_points(params, project, placed, libraries)?,
+        ALIGN_AUTO => align_auto(params, project, placed, libraries)?,
         _ => return Err(CommandError::Unknown(id.to_owned())),
     };
 
-    let Some((project, fp_id)) = target else {
+    let ValidatedTarget::Apply { project, placed, fp_id } = target else {
         reply["dry_run"] = json!(true);
         reply["applied"] = json!(false);
         reply["revision"] = json!(source.revision);
         return Ok(reply);
     };
-    reply["draft"] = alignment_draft(project, libraries, fp_id, alignment)?;
+    reply["draft"] = alignment_draft(project, placed, libraries, fp_id, alignment)?;
     reply["dry_run"] = json!(false);
     reply["applied"] = json!(true);
     reply["footprint"] = json!(fp_id);
@@ -640,14 +667,13 @@ pub(crate) fn execute(session: &Session, id: &str, params: &Value) -> Result<Val
 
 /// Start from the exact pin, not a potentially newer catalog revision. Use the same draft
 /// types as the part form and Footprint Editor, never a replacement project dependency.
-fn alignment_draft(project: &Project, libraries: &Catalog, fp_id: &str, alignment: Option<Alignment>) -> Result<Value, CommandError> {
-    let numeric = fp_id
-        .strip_prefix("footprint-")
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or_else(|| CommandError::InvalidParams("invalid footprint ID".into()))?;
-    let placed =
-        project.board.footprints().iter().find(|f| f.id == numeric).ok_or_else(|| CommandError::NotFound(format!("unknown footprint {fp_id}")))?;
-
+fn alignment_draft(
+    project: &Project,
+    placed: &Footprint,
+    libraries: &Catalog,
+    fp_id: &str,
+    alignment: Option<Alignment>,
+) -> Result<Value, CommandError> {
     // Follow the exact binding precedence of model inspection: an explicit `NoBody` package must
     // refuse alignment before touching any shared footprint-level default STEP.
     let part = placed.schematic_owner().and_then(|owner| project.components.get(&owner)).and_then(|c| c.part.as_ref());
@@ -683,10 +709,23 @@ fn alignment_draft(project: &Project, libraries: &Catalog, fp_id: &str, alignmen
     Err(CommandError::InvalidParams(format!("footprint {fp_id} has no bound 3D model to align")))
 }
 
-fn align_face(params: &Value, project: Option<&Project>, libraries: &Catalog) -> Result<(Option<Alignment>, Value), CommandError> {
+/// Seat an extremal face, a picked face, or a point with its own normal. Reject
+/// conflicting selectors rather than silently dropping a caller's point or normal.
+fn align_face(
+    params: &Value,
+    project: Option<&Project>,
+    placed: Option<&Footprint>,
+    libraries: &Catalog,
+) -> Result<(Option<Alignment>, Value), CommandError> {
     let face: Option<FaceSelector> = params.get("face").filter(|v| !v.is_null()).map(parse_face_selector).transpose()?;
     let explicit_point: Option<PointNm> = parse_optional(params, "point_nm")?;
     let explicit_normal: Option<[f64; 3]> = parse_optional(params, "normal")?;
+    if face.is_some() && explicit_normal.is_some() {
+        return Err(CommandError::InvalidParams("`face` already specifies the normal; omit `normal`.".into()));
+    }
+    if matches!(face, Some(FaceSelector::MinZ | FaceSelector::MaxZ)) && explicit_point.is_some() {
+        return Err(CommandError::InvalidParams("use `point_nm` with `normal` or `face.pick`, not with `model_min_z` or `model_max_z`.".into()));
+    }
     let explicit_bounds: Option<Bounds3d> = parse_optional(params, "model_bounds")?;
     let mut source_frame: Option<SourceFrame> = parse_optional(params, "source_frame")?;
     let target_normal_raw: [f64; 3] = parse_optional(params, "target_normal")?.unwrap_or([0.0, 0.0, -1.0]);
@@ -697,7 +736,7 @@ fn align_face(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
     let board_id: Option<String> = parse_optional(params, "board")?;
 
     if source_frame.is_none() {
-        source_frame = infer_source_frame(footprint_id.as_deref(), None, project, libraries);
+        source_frame = infer_source_frame(placed, None, project, libraries);
     }
 
     let bad_normal = || CommandError::InvalidParams("`normal` must be a finite non-zero 3D vector.".into());
@@ -832,14 +871,21 @@ fn resolve_bounds_for_face(
     Ok((min, max, record.source_frame))
 }
 
-fn align_two_points(params: &Value, project: Option<&Project>, libraries: &Catalog) -> Result<(Option<Alignment>, Value), CommandError> {
+/// Match the span headings, then their inclinations, preserving the model's up
+/// direction for reversed planar pins. A vertical span has no preferred heading.
+fn align_two_points(
+    params: &Value,
+    project: Option<&Project>,
+    placed: Option<&Footprint>,
+    libraries: &Catalog,
+) -> Result<(Option<Alignment>, Value), CommandError> {
     let model_pts: [PointNm; 2] = parse_field(params, "model_points")?;
     let explicit_targets: Option<[PointNm; 2]> = parse_optional(params, "target_points")?;
     let pads: Option<[String; 2]> = parse_optional(params, "pads")?;
     let tolerance_nm: i64 = parse_optional(params, "tolerance_nm")?.unwrap_or(DEFAULT_TWO_POINT_TOLERANCE_NM);
     let mut source_frame: Option<SourceFrame> = parse_optional(params, "source_frame")?;
     if source_frame.is_none() {
-        source_frame = infer_source_frame(params.get("footprint").and_then(Value::as_str), None, project, libraries);
+        source_frame = infer_source_frame(placed, None, project, libraries);
     }
     let anchor: String = parse_optional(params, "anchor")?.unwrap_or_else(|| "midpoint".to_owned());
     if anchor != "midpoint" && anchor != "first" {
@@ -857,17 +903,7 @@ fn align_two_points(params: &Value, project: Option<&Project>, libraries: &Catal
                 .and_then(Value::as_str)
                 .ok_or_else(|| CommandError::InvalidParams("`footprint` is required when resolving `pads`.".into()))?;
             let project = project.ok_or_else(|| CommandError::Unavailable("open a project to resolve footprint pads".into()))?;
-            let _target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-            let numeric = fp_id
-                .strip_prefix("footprint-")
-                .and_then(|s| s.parse::<u64>().ok())
-                .ok_or_else(|| CommandError::InvalidParams("invalid footprint ID".into()))?;
-            let placed = project
-                .board
-                .footprints()
-                .iter()
-                .find(|f| f.id == numeric)
-                .ok_or_else(|| CommandError::NotFound(format!("unknown footprint {fp_id}")))?;
+            let placed = placed.ok_or_else(|| CommandError::NotFound(format!("unknown footprint {fp_id}")))?;
             let def = project
                 .board
                 .definition_for(placed)
@@ -875,8 +911,7 @@ fn align_two_points(params: &Value, project: Option<&Project>, libraries: &Catal
             let find_pad = |name: &str| -> Result<PointNm, CommandError> {
                 let pad =
                     def.pads.iter().find(|p| p.number == name).ok_or_else(|| CommandError::NotFound(format!("pad `{name}` not found on {fp_id}")))?;
-                // Model frame has +X = footprint +X, +Y = footprint -Y, Z = 0 on board surface.
-                Ok(PointNm { x_nm: pad.center.x_nm, y_nm: pad.center.y_nm.saturating_neg(), z_nm: 0 })
+                pad_registration_target(effective_pad(placed, pad), fp_id)
             };
             [find_pad(&pad_a)?, find_pad(&pad_b)?]
         }
@@ -917,12 +952,13 @@ fn align_two_points(params: &Value, project: Option<&Project>, libraries: &Catal
 
     let dm_xy = dm[0].hypot(dm[1]);
     let dt_xy = dt[0].hypot(dt[1]);
-    // Yaw preserves elevation, not just Z displacement when the spans differ in length.
-    let elevation_delta = dm[2].atan2(dm_xy) - dt[2].atan2(dt_xy);
-    let rotation_mdeg = if elevation_delta.abs() <= f64::EPSILON && dm_xy >= 1.0 && dt_xy >= 1.0 {
+    let rotation_mdeg = if dm_xy >= 1.0 && dt_xy >= 1.0 {
+        // The shortest 3D turn can roll the model upside down for nearly opposite spans.
+        // Turn around Z first, then tilt about the horizontal axis across the target heading.
         let yaw = dt[1].atan2(dt[0]) - dm[1].atan2(dm[0]);
-        let z = radians_to_mdeg(yaw);
-        RotationMdeg { x: 0, y: 0, z }
+        let tilt = dm[2].atan2(dm_xy) - dt[2].atan2(dt_xy);
+        let across = [-dt[1] / dt_xy, dt[0] / dt_xy, 0.0];
+        rotation_axes_to_mdeg(mat_mul(axis_angle_axes(across, tilt), axis_angle_axes([0.0, 0.0, 1.0], yaw)))
     } else {
         let n_m = normalize(dm).ok_or_else(|| CommandError::InvalidParams("`model_points` must be distinct.".into()))?;
         let n_t = normalize(dt).ok_or_else(|| CommandError::InvalidParams("`target_points` must be distinct.".into()))?;
@@ -972,7 +1008,12 @@ fn align_two_points(params: &Value, project: Option<&Project>, libraries: &Catal
     ))
 }
 
-fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) -> Result<(Option<Alignment>, Value), CommandError> {
+fn align_auto(
+    params: &Value,
+    project: Option<&Project>,
+    placed: Option<&Footprint>,
+    libraries: &Catalog,
+) -> Result<(Option<Alignment>, Value), CommandError> {
     let explicit_model_bounds: Option<Bounds3d> = parse_optional(params, "model_bounds")?;
     let explicit_fp_bounds: Option<FootprintBounds> = parse_optional(params, "footprint_bounds")?;
     let mut source_frame: Option<SourceFrame> = parse_optional(params, "source_frame")?;
@@ -988,7 +1029,7 @@ fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
         source_frame = if model_ref.is_some() {
             infer_source_frame(None, model_ref.as_ref(), project, libraries)
         } else {
-            infer_source_frame(footprint_id.as_deref(), None, project, libraries)
+            infer_source_frame(placed, None, project, libraries)
         };
     }
 
@@ -996,31 +1037,14 @@ fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
     let mut resolved_model_bounds =
         explicit_model_bounds.map(|b| ([b.min_nm.x_nm, b.min_nm.y_nm, b.min_nm.z_nm], [b.max_nm.x_nm, b.max_nm.y_nm, b.max_nm.z_nm]));
 
-    if let Some(fp_id) = footprint_id.as_deref() {
-        let project = project.ok_or_else(|| CommandError::Unavailable("open a project to resolve a placed footprint".into()))?;
-        let _target = project.resolve_board(board_id.as_deref())?;
-        let numeric = fp_id
-            .strip_prefix("footprint-")
-            .and_then(|s| s.parse::<u64>().ok())
-            .ok_or_else(|| CommandError::InvalidParams("invalid footprint ID".into()))?;
-        let placed = project
-            .board
-            .footprints()
-            .iter()
-            .find(|f| f.id == numeric)
-            .ok_or_else(|| CommandError::NotFound(format!("unknown footprint {fp_id}")))?;
+    if let (Some(project), Some(placed), Some(fp_id)) = (project, placed, footprint_id.as_deref()) {
+        let definition = project.board.definition_for(placed);
         if resolved_fp_bounds.is_none() {
-            let def = project
-                .board
-                .definition_for(placed)
-                .ok_or_else(|| CommandError::Unavailable(format!("footprint {fp_id} has no pinned footprint definition")))?;
-            let (bounds, pad1) = footprint_definition_model_bounds(def)?;
-            resolved_fp_bounds = Some(bounds);
-            if fp_pin1.is_none() {
-                fp_pin1 = pad1;
-            }
-        } else if model_pin1.is_some() && fp_pin1.is_none() {
-            fp_pin1 = project.board.definition_for(placed).and_then(footprint_definition_pad1);
+            let def = definition.ok_or_else(|| CommandError::Unavailable(format!("footprint {fp_id} has no pinned footprint definition")))?;
+            resolved_fp_bounds = Some(placed_model_bounds(def, placed)?);
+        }
+        if model_pin1.is_some() && fp_pin1.is_none() {
+            fp_pin1 = definition.and_then(|def| placed_pin1(def, placed));
         }
         if resolved_model_bounds.is_none() && model_ref.is_none() {
             let (record, bytes) = resolve_footprint_step_bytes(project, board_id.as_deref(), fp_id, libraries)?;
@@ -1126,18 +1150,16 @@ fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
     ))
 }
 
-/// Infer the bound model record's `source_frame` from `footprint` or `model_ref` using metadata
-/// only (never reading STEP bytes).
+/// Infer the bound model record's `source_frame` from an already-validated placed footprint or
+/// `model_ref` using metadata only (never reading STEP bytes).
 fn infer_source_frame(
-    footprint_id: Option<&str>,
+    placed: Option<&Footprint>,
     model_ref: Option<&Reference>,
     project: Option<&Project>,
     libraries: &Catalog,
 ) -> Option<SourceFrame> {
     if let Some(project) = project
-        && let Some(fp_id) = footprint_id
-        && let Some(numeric) = fp_id.strip_prefix("footprint-").and_then(|s| s.parse::<u64>().ok())
-        && let Some(placed) = project.board.footprints().iter().find(|f| f.id == numeric)
+        && let Some(placed) = placed
         && let Some(sf) = crate::board::model_pose::resolve_footprint_model(project, placed, Some(libraries)).source_frame
     {
         return Some(sf);
@@ -1159,7 +1181,8 @@ fn infer_source_frame(
     None
 }
 
-struct AlignmentTarget {
+struct AlignmentTarget<'a> {
+    placed: &'a Footprint,
     definition: Reference,
     record: Arc<crate::library::parts::ModelRecord>,
     storage: ModelMode,
@@ -1175,14 +1198,13 @@ fn resolve_footprint_step_bytes(
     read_model_record_bytes(target.record, target.storage, Some(project), libraries)
 }
 
-fn resolve_alignment_target(project: &Project, board_id: Option<&str>, fp_id: &str, libraries: &Catalog) -> Result<AlignmentTarget, CommandError> {
-    let _target = project.resolve_board(board_id)?;
-    let numeric = fp_id
-        .strip_prefix("footprint-")
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or_else(|| CommandError::InvalidParams("invalid footprint ID".into()))?;
-    let placed =
-        project.board.footprints().iter().find(|f| f.id == numeric).ok_or_else(|| CommandError::NotFound(format!("unknown footprint {fp_id}")))?;
+fn resolve_alignment_target<'a>(
+    project: &'a Project,
+    board_id: Option<&str>,
+    fp_id: &str,
+    libraries: &Catalog,
+) -> Result<AlignmentTarget<'a>, CommandError> {
+    let placed = resolve_placed_footprint(project, board_id, fp_id)?;
     let resolved = crate::board::model_pose::resolve_footprint_model(project, placed, Some(libraries));
     match resolved.status {
         crate::board::model_pose::ModelBindingStatus::NoBody => {
@@ -1208,23 +1230,47 @@ fn resolve_alignment_target(project: &Project, board_id: Option<&str>, fp_id: &s
     let definition = resolved.definition.ok_or_else(|| CommandError::Unavailable(format!("footprint {fp_id} has no bound 3D model")))?;
     let record = resolved.record.ok_or_else(|| CommandError::Unavailable(format!("footprint {fp_id} model record metadata is unavailable")))?;
     let storage = resolved.storage.unwrap_or(ModelMode::Link);
-    Ok(AlignmentTarget { definition, record, storage })
+    Ok(AlignmentTarget { placed, definition, record, storage })
 }
 
-fn pad_model_center(pad: &crate::board::definition::RectPad) -> Point2dNm {
-    let center = pad
-        .mounting_land()
-        .or_else(|| Some(crate::board::padstack::OffsetLand { geometry: pad.land(), offset: crate::schematic::Point { x_nm: 0, y_nm: 0 } }))
-        .and_then(|offset_land| offset_land.place(pad.center, &|point| point))
-        .map_or(pad.center, |land| land.center);
-    Point2dNm { x_nm: center.x_nm, y_nm: center.y_nm.saturating_neg() }
+// Board-local replacements are already in footprint coordinates. Do not apply the
+// placement transform here or copy the replacement into the library draft.
+fn effective_pad<'a>(placed: &'a Footprint, default: &'a RectPad) -> &'a RectPad {
+    placed.pad_overrides.get(&default.number).unwrap_or(default)
 }
 
-fn footprint_definition_pad1(def: &FootprintDefinition) -> Option<Point2dNm> {
-    def.pads.iter().find(|pad| pad.number == "1").map(pad_model_center)
+/// Named targets require a landmark, whereas automatic pin-one selection may omit it.
+fn pad_registration_target(pad: &RectPad, fp_id: &str) -> Result<PointNm, CommandError> {
+    let center = pad_model_center(pad)
+        .ok_or_else(|| CommandError::InvalidParams(format!("pad `{}` on {fp_id} has no usable mounting copper land to align against", pad.number)))?;
+    Ok(PointNm { x_nm: center.x_nm, y_nm: center.y_nm, z_nm: 0 })
 }
 
-fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(FootprintBounds, Option<Point2dNm>), CommandError> {
+/// Use the rotated mounting copper bounds, not the electrical anchor of an asymmetric
+/// land. Drilled and slotted pins instead follow the hole, even with omitted copper.
+fn pad_model_center(pad: &RectPad) -> Option<Point2dNm> {
+    let (x_nm, y_nm) = match pad.copper {
+        CopperBinding::ComponentSide => {
+            let land = pad.mounting_land()?.place(pad.center, &|point| point)?;
+            let [left, top, right, bottom] = land.contour().bounds();
+            if ![left, top, right, bottom].into_iter().all(f64::is_finite) || left > right || top > bottom {
+                return None;
+            }
+            (left.midpoint(right).round() as i64, top.midpoint(bottom).round() as i64)
+        }
+        CopperBinding::AllCopper => (pad.center.x_nm, pad.center.y_nm),
+    };
+    Some(Point2dNm { x_nm, y_nm: y_nm.saturating_neg() })
+}
+
+fn placed_pin1(def: &FootprintDefinition, placed: &Footprint) -> Option<Point2dNm> {
+    // Match the assembly pin-one convention used by IPC-2581, even when a pad numbered 1 exists.
+    let authored = def.orientation.as_ref().and_then(|orientation| orientation.pin_1.as_deref());
+    let pad = authored.into_iter().chain(["1", "A1"]).find_map(|key| def.pads.iter().find(|pad| pad.number == key))?;
+    pad_model_center(effective_pad(placed, pad))
+}
+
+fn placed_model_bounds(def: &FootprintDefinition, placed: &Footprint) -> Result<FootprintBounds, CommandError> {
     if def.pads.is_empty() {
         return Err(CommandError::InvalidParams("footprint definition has no pads to align against".into()));
     }
@@ -1232,37 +1278,59 @@ fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(Footp
     let mut max_x = i64::MIN;
     let mut min_y = i64::MAX;
     let mut max_y = i64::MIN;
-    for pad in &def.pads {
-        let land = pad
-            .mounting_land()
-            .or_else(|| Some(crate::board::padstack::OffsetLand { geometry: pad.land(), offset: crate::schematic::Point { x_nm: 0, y_nm: 0 } }))
-            .and_then(|offset_land| offset_land.place(pad.center, &|point| point));
-        let Some(land) = land else {
-            for corner in pad.local_corners() {
-                min_x = min_x.min(corner.x_nm);
-                max_x = max_x.max(corner.x_nm);
-                min_y = min_y.min(corner.y_nm.saturating_neg());
-                max_y = max_y.max(corner.y_nm.saturating_neg());
+    let mut has_geometry = false;
+    let mut include_box = |x0: i64, x1: i64, y0: i64, y1: i64| {
+        min_x = min_x.min(x0);
+        max_x = max_x.max(x1);
+        min_y = min_y.min(y0);
+        max_y = max_y.max(y1);
+        has_geometry = true;
+    };
+    for default in &def.pads {
+        let pad = effective_pad(placed, default);
+        let Some(offset_land) = pad.mounting_land() else {
+            if pad.copper == CopperBinding::AllCopper {
+                if let Some(diameter_nm) = pad.drill_nm {
+                    let radius = diameter_nm.max(0) / 2;
+                    let cy = pad.center.y_nm.saturating_neg();
+                    include_box(
+                        pad.center.x_nm.saturating_sub(radius),
+                        pad.center.x_nm.saturating_add(radius),
+                        cy.saturating_sub(radius),
+                        cy.saturating_add(radius),
+                    );
+                } else if let Some(slot) = pad.plated_slot.and_then(|s| s.resolve(pad.center, 0, false)) {
+                    let radius = slot.width_nm().max(0) / 2;
+                    for end in slot.cap_centres() {
+                        let cy = end.y_nm.saturating_neg();
+                        include_box(
+                            end.x_nm.saturating_sub(radius),
+                            end.x_nm.saturating_add(radius),
+                            cy.saturating_sub(radius),
+                            cy.saturating_add(radius),
+                        );
+                    }
+                } else {
+                    let cy = pad.center.y_nm.saturating_neg();
+                    include_box(pad.center.x_nm, pad.center.x_nm, cy, cy);
+                }
             }
+            continue;
+        };
+        let Some(land) = offset_land.place(pad.center, &|point| point) else {
             continue;
         };
         let [left, top, right, bottom] = land.contour().bounds();
         if left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite() && left <= right && top <= bottom {
             // Convert footprint coordinates (+Y down) into the footprint's 3D model frame (+Y up).
-            min_x = min_x.min(left.round() as i64);
-            max_x = max_x.max(right.round() as i64);
-            min_y = min_y.min((bottom.round() as i64).saturating_neg());
-            max_y = max_y.max((top.round() as i64).saturating_neg());
-        } else {
-            for corner in pad.local_corners() {
-                min_x = min_x.min(corner.x_nm);
-                max_x = max_x.max(corner.x_nm);
-                min_y = min_y.min(corner.y_nm.saturating_neg());
-                max_y = max_y.max(corner.y_nm.saturating_neg());
-            }
+            include_box(left.round() as i64, right.round() as i64, (bottom.round() as i64).saturating_neg(), (top.round() as i64).saturating_neg());
         }
     }
-    Ok((FootprintBounds { min_x_nm: min_x, max_x_nm: max_x, min_y_nm: min_y, max_y_nm: max_y }, footprint_definition_pad1(def)))
+    drop(include_box);
+    if !has_geometry {
+        return Err(CommandError::InvalidParams("footprint definition has no mounting copper or hole geometry to align against".into()));
+    }
+    Ok(FootprintBounds { min_x_nm: min_x, max_x_nm: max_x, min_y_nm: min_y, max_y_nm: max_y })
 }
 
 fn read_model_record_bytes(

@@ -119,6 +119,26 @@ fn align_face_rejects_degenerate_normal_and_out_of_range_offset_and_supports_tar
 }
 
 #[test]
+fn align_face_rejects_conflicting_points_and_normals() {
+    let mut session = Session::default();
+    let point = json!({"x_nm": 2_000_000, "y_nm": 1_000_000, "z_nm": 0});
+    let target = json!({"x_nm": 5_000_000, "y_nm": -3_000_000, "z_nm": 0});
+    let bounds = json!({"min_nm": {"x_nm": 0, "y_nm": 0, "z_nm": 0}, "max_nm": {"x_nm": 3_000_000, "y_nm": 2_000_000, "z_nm": 500_000}});
+    for face in [json!("model_min_z"), json!("model_max_z"), json!({"pick": [0, 0, -1]})] {
+        let mut params = json!({"face": face, "model_bounds": bounds, "target_point_nm": target, "dry_run": true, "normal": [1, 0, 0]});
+        assert_eq!(session.execute(ALIGN_FACE, &params).unwrap_err().code(), crate::error_codes::ErrorCode::InvalidParams);
+        params.as_object_mut().unwrap().remove("normal");
+        params["point_nm"] = point.clone();
+        if face.is_string() {
+            assert_eq!(session.execute(ALIGN_FACE, &params).unwrap_err().code(), crate::error_codes::ErrorCode::InvalidParams);
+        } else {
+            let result = session.execute(ALIGN_FACE, &params).unwrap();
+            assert_eq!(parse_alignment(&result).unwrap().to_transform().apply_point_nm([2_000_000, 1_000_000, 0]), [5_000_000, -3_000_000, 0]);
+        }
+    }
+}
+
+#[test]
 fn align_face_preserves_direction_for_large_finite_normals() {
     let mut session = Session::default();
     let mut params = json!({"point_nm": {"x_nm": 0, "y_nm": 0, "z_nm": 0}, "normal": [1.0, 0.0, 0.0], "dry_run": true});
@@ -192,6 +212,24 @@ fn align_two_points_registers_pins_to_pads_for_quarter_arbitrary_and_source_fram
     assert_eq!(composed.apply_point_nm([0, 500_000, 0]), [0, 0, 0]);
     assert_eq!(composed.apply_point_nm([0, 500_000, -2_000_000]), [2_000_000, 0, 0]);
     assert_eq!(with_sf["max_residual_nm"], 0);
+}
+
+#[test]
+fn align_two_points_keeps_up_when_swapping_pads_with_a_small_height_difference() {
+    let (mut session, fp_id) = bound_resistor_0603();
+    let result = session
+        .execute(
+            ALIGN_TWO_POINTS,
+            &json!({
+                "footprint": fp_id, "pads": ["2", "1"], "dry_run": true,
+                "model_points": [{"x_nm": -750_000, "y_nm": 0, "z_nm": 0}, {"x_nm": 750_000, "y_nm": 0, "z_nm": 1_000}]
+            }),
+        )
+        .unwrap();
+    let tf = parse_alignment(&result).unwrap().to_transform();
+    assert!(tf.apply_vector([0., 0., 1.])[2] > 0.999_999, "{result}");
+    assert!(tf.apply_vector([1., 0., 0.])[0] < -0.999_999, "{result}");
+    assert!(result["max_residual_nm"].as_i64().unwrap() <= 7, "{result}");
 }
 
 #[test]
@@ -1107,6 +1145,111 @@ fn align_face_and_align_auto_apply_pinned_source_frame_for_explicit_inputs() {
     assert_eq!(auto_apply["draft"]["record"]["packages"]["0603"]["model"]["alignment"]["offset"]["z_nm"], -1_000_000);
     assert_eq!(session.revision(), rev);
     assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"], before);
+
+    // 5. Dry-run previews with an explicit valid board resolve the target's pinned source_frame,
+    // while a foreign board UUID (even with a colliding local footprint ID) or an absent footprint
+    // must be refused with NotFound in both immediate and deferred paths.
+    let local_board = session.project().unwrap().board_target().unwrap().board;
+    let foreign_board = if local_board == uuid::Uuid::nil() { uuid::Uuid::from_u128(1) } else { uuid::Uuid::nil() }.to_string();
+    let valid_board = local_board.to_string();
+    let missing_fp = "footprint-999999";
+
+    let valid_face = session
+        .execute(ALIGN_FACE, &json!({"board": valid_board, "footprint": fp_id, "point_nm": origin, "normal": [0.0, 0.0, -1.0], "dry_run": true}))
+        .unwrap();
+    assert_eq!(parse_alignment(&valid_face).unwrap().offset, Some(PointNm { x_nm: 0, y_nm: 0, z_nm: -1_000_000 }));
+    let mut deferred_valid_face = session
+        .prepare_model_align(
+            ALIGN_FACE,
+            &json!({"board": valid_board, "footprint": fp_id, "point_nm": origin, "normal": [0.0, 0.0, -1.0], "dry_run": true}),
+        )
+        .unwrap();
+    assert!(deferred_valid_face.step());
+    assert_eq!(deferred_valid_face.take_result().unwrap().unwrap(), valid_face);
+
+    let valid_two_points = session
+        .execute(
+            ALIGN_TWO_POINTS,
+            &json!({"board": valid_board, "footprint": fp_id, "model_points": points, "target_points": points, "dry_run": true}),
+        )
+        .unwrap();
+    assert_eq!(parse_alignment(&valid_two_points).unwrap().offset, Some(PointNm { x_nm: 0, y_nm: 0, z_nm: -1_000_000 }));
+
+    let fp_bounds = json!({"min_x_nm": -800_000, "max_x_nm": 800_000, "min_y_nm": -400_000, "max_y_nm": 400_000});
+    let explicit_preview_cases = [
+        (ALIGN_FACE, json!({"point_nm": origin, "normal": [0.0, 0.0, -1.0], "dry_run": true})),
+        (ALIGN_FACE, json!({"face": "model_min_z", "model_bounds": bounds, "dry_run": true})),
+        (ALIGN_FACE, json!({"face": {"pick": [0.0, 0.0, -1.0]}, "point_nm": origin, "dry_run": true})),
+        (ALIGN_FACE, json!({"point_nm": origin, "normal": [0.0, 0.0, -1.0], "source_frame": other_frame, "dry_run": true})),
+        (ALIGN_TWO_POINTS, json!({"model_points": points, "target_points": points, "dry_run": true})),
+        (ALIGN_TWO_POINTS, json!({"model_points": points, "target_points": points, "source_frame": other_frame, "dry_run": true})),
+        (ALIGN_AUTO, json!({"model_bounds": bounds, "footprint_bounds": fp_bounds, "dry_run": true})),
+    ];
+
+    for (cmd, base) in &explicit_preview_cases {
+        // Foreign board UUID with colliding local footprint ID.
+        let mut foreign_with_fp = base.clone();
+        foreign_with_fp["board"] = json!(foreign_board);
+        foreign_with_fp["footprint"] = json!(fp_id);
+        let err = session.execute(cmd, &foreign_with_fp).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::NotFound, "foreign board + colliding footprint must fail for {cmd}: {foreign_with_fp}");
+        if *cmd != ALIGN_TWO_POINTS {
+            let deferred_err = session.prepare_model_align(cmd, &foreign_with_fp).err().unwrap();
+            assert_eq!(
+                deferred_err.code(),
+                crate::error_codes::ErrorCode::NotFound,
+                "deferred foreign board + colliding footprint must fail for {cmd}"
+            );
+        }
+
+        // Foreign board UUID alone (no footprint).
+        let mut foreign_only = base.clone();
+        foreign_only["board"] = json!(foreign_board);
+        let err = session.execute(cmd, &foreign_only).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::NotFound, "foreign board without footprint must fail for {cmd}: {foreign_only}");
+        if *cmd != ALIGN_TWO_POINTS {
+            let deferred_err = session.prepare_model_align(cmd, &foreign_only).err().unwrap();
+            assert_eq!(deferred_err.code(), crate::error_codes::ErrorCode::NotFound, "deferred foreign board without footprint must fail for {cmd}");
+        }
+
+        // Absent footprint ID on the open board (with omitted and explicit valid board).
+        for board_opt in [None, Some(valid_board.as_str())] {
+            let mut absent_fp = base.clone();
+            absent_fp["footprint"] = json!(missing_fp);
+            if let Some(board) = board_opt {
+                absent_fp["board"] = json!(board);
+            }
+            let err = session.execute(cmd, &absent_fp).unwrap_err();
+            assert_eq!(err.code(), crate::error_codes::ErrorCode::NotFound, "absent footprint must fail for {cmd}: {absent_fp}");
+            if *cmd != ALIGN_TWO_POINTS {
+                let deferred_err = session.prepare_model_align(cmd, &absent_fp).err().unwrap();
+                assert_eq!(deferred_err.code(), crate::error_codes::ErrorCode::NotFound, "deferred absent footprint must fail for {cmd}");
+            }
+        }
+    }
+
+    // Untargeted projectless previews keep working, while targeted previews without a project fail Unavailable.
+    let mut empty = Session::default();
+    let untargeted_face = json!({"point_nm": origin, "normal": [0.0, 0.0, -1.0], "dry_run": true});
+    assert_eq!(empty.execute(ALIGN_FACE, &untargeted_face).unwrap()["applied"], false);
+    let mut deferred_empty = empty.prepare_model_align(ALIGN_FACE, &untargeted_face).unwrap();
+    assert!(deferred_empty.step());
+    assert_eq!(deferred_empty.take_result().unwrap().unwrap()["applied"], false);
+    let empty_two = empty.execute(ALIGN_TWO_POINTS, &json!({"model_points": points, "target_points": points, "dry_run": true})).unwrap();
+    assert_eq!(empty_two["applied"], false);
+    for (cmd, params) in [
+        (ALIGN_FACE, json!({"footprint": fp_id, "point_nm": origin, "normal": [0.0, 0.0, -1.0], "dry_run": true})),
+        (ALIGN_FACE, json!({"board": foreign_board, "point_nm": origin, "normal": [0.0, 0.0, -1.0], "dry_run": true})),
+        (ALIGN_TWO_POINTS, json!({"footprint": fp_id, "model_points": points, "target_points": points, "dry_run": true})),
+        (ALIGN_TWO_POINTS, json!({"board": foreign_board, "model_points": points, "target_points": points, "dry_run": true})),
+    ] {
+        assert_eq!(empty.execute(cmd, &params).unwrap_err().code(), crate::error_codes::ErrorCode::Unavailable, "{cmd}: {params}");
+        if cmd != ALIGN_TWO_POINTS {
+            let deferred_err = empty.prepare_model_align(cmd, &params).err().unwrap();
+            assert_eq!(deferred_err.code(), crate::error_codes::ErrorCode::Unavailable, "deferred {cmd}: {params}");
+        }
+    }
+
     assert_eq!(reads.load(Ordering::SeqCst), 0, "explicit geometry inputs must never read STEP bytes");
 }
 
@@ -1239,7 +1382,7 @@ fn align_helpers_refuse_no_body_without_mutating_shared_footprint_default() {
 }
 
 /// F5 regression test: a 4×1 mm rectangular pad rotated 60° spans ~2.866×3.964 mm (long axis
-/// along Y); `footprint_definition_model_bounds` and `model.align_auto` must use the rotated
+/// along Y); `placed_model_bounds` and `model.align_auto` must use the rotated
 /// pad bounds and select the 90° orientation rather than treating the pad as unrotated.
 #[test]
 fn align_auto_uses_rotated_pad_bounds_for_oblique_rectangular_pad() {
@@ -1284,7 +1427,7 @@ fn align_auto_uses_rotated_pad_bounds_for_oblique_rectangular_pad() {
     pad.pad_stack = None;
     fp_def.pads = vec![pad];
 
-    let (bounds, _) = footprint_definition_model_bounds(&fp_def).unwrap();
+    let bounds = placed_model_bounds(&fp_def, &candidate.board.footprints()[0]).unwrap();
     let width_nm = bounds.max_x_nm - bounds.min_x_nm;
     let height_nm = bounds.max_y_nm - bounds.min_y_nm;
     // 4*cos(60°) + 1*sin(60°) = 2.866025 mm; 4*sin(60°) + 1*cos(60°) = 3.964102 mm.
@@ -1312,15 +1455,7 @@ fn align_auto_uses_rotated_pad_bounds_for_oblique_rectangular_pad() {
     assert_eq!(reply["rotation_deg"], 90, "expected 90° rotation for 60° oblique pad: {reply}");
 }
 
-/// Review 11a F1 regression: supplying explicit `footprint_bounds` equal to the placed footprint's
-/// inferred bounds must still look up placed pad 1 when `model_pin1_nm` is given and
-/// `footprint_pin1_nm` is omitted, in both preview and draft modes. Explicit `footprint_pin1_nm`
-/// remains authoritative, and footprints without pad 1 stay bounds-only.
-#[test]
-fn align_auto_preserves_placed_pad1_polarity_with_explicit_footprint_bounds() {
-    use crate::board::definition::{FootprintDefinition, PadShape, RectPad};
-    use crate::schematic::Point as BoardPoint;
-
+fn bound_resistor_0603() -> (Session, String) {
     const BOX: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/box.step");
 
     let mut session = Session::default();
@@ -1389,6 +1524,17 @@ fn align_auto_preserves_placed_pad1_polarity_with_explicit_footprint_bounds() {
     session.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": comp, "x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
     let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
 
+    (session, fp_id)
+}
+
+/// Preview and draft use the same pin-one target with inferred or explicit bounds:
+/// an explicit landmark, then the assembly orientation, then conventional pad numbers.
+#[test]
+fn align_auto_preserves_placed_pad1_polarity_with_explicit_footprint_bounds() {
+    use crate::board::definition::{FootprintDefinition, PadShape, RectPad};
+    use crate::schematic::Point as BoardPoint;
+
+    let (mut session, fp_id) = bound_resistor_0603();
     // Replace pads with symmetric 4×2 mm bounds centered at origin: pad 1 at (-1, 0) mm, pad 2 at (+1, 0) mm.
     let mut candidate = session.project().unwrap().clone();
     let fp_key = candidate.board.footprints()[0].key().unwrap();
@@ -1407,7 +1553,9 @@ fn align_auto_preserves_placed_pad1_polarity_with_explicit_footprint_bounds() {
         p
     };
     fp_def.pads = vec![make_pad("1", -1_000_000), make_pad("2", 1_000_000)];
-    let (inferred_bounds, inferred_pad1) = footprint_definition_model_bounds(&fp_def).unwrap();
+    let placed = &candidate.board.footprints()[0];
+    let inferred_bounds = placed_model_bounds(&fp_def, placed).unwrap();
+    let inferred_pad1 = placed_pin1(&fp_def, placed);
     assert_eq!(inferred_bounds, FootprintBounds { min_x_nm: -2_000_000, max_x_nm: 2_000_000, min_y_nm: -1_000_000, max_y_nm: 1_000_000 });
     assert_eq!(inferred_pad1, Some(Point2dNm { x_nm: -1_000_000, y_nm: 0 }));
     Arc::make_mut(&mut candidate.board).definitions.insert(fp_key.clone(), Arc::new(fp_def));
@@ -1480,9 +1628,51 @@ fn align_auto_preserves_placed_pad1_polarity_with_explicit_footprint_bounds() {
         .unwrap();
     assert_eq!(override_pin1["rotation_deg"], 0, "explicit footprint_pin1_nm must override placed pad 1: {override_pin1}");
 
-    // 4. Bounds-only operation still succeeds when the placed footprint has no pad named "1".
+    // 4. The assembly mark points to pad 2, even though a pad numbered 1 also exists.
+    let mut polarized = session.project().unwrap().clone();
+    let def = Arc::make_mut(Arc::make_mut(&mut polarized.board).definitions.get_mut(&fp_key).unwrap());
+    def.format = crate::board::definition::ORIENTATION_FORMAT.into();
+    def.orientation = Some(crate::board::definition::Orientation { polarized: true, pin_1: Some("2".into()), zero: None });
+    session.change(polarized).unwrap();
+    for explicit_bounds in [false, true] {
+        for dry_run in [true, false] {
+            let mut params = json!({
+                "footprint": fp_id, "model_bounds": model_bounds, "model_pin1_nm": model_pin1, "dry_run": dry_run
+            });
+            if explicit_bounds {
+                params["footprint_bounds"] = explicit_fp_bounds.clone();
+            }
+            if !dry_run {
+                params["expected_revision"] = json!(session.revision());
+            }
+            let aligned = session.execute(ALIGN_AUTO, &params).unwrap();
+            assert_eq!(aligned["rotation_deg"], 0, "{params}: {aligned}");
+            assert!(aligned["alignment"].is_null());
+            if !dry_run {
+                let model = &aligned["draft"]["record"]["packages"]["0603"]["model"];
+                assert_eq!(model["kind"], "library");
+                assert!(model.get("alignment").is_none(), "identity alignment must be omitted: {model}");
+            }
+
+            params["footprint_pin1_nm"] = json!({"x_nm": -1_000_000, "y_nm": 0});
+            let overridden = session.execute(ALIGN_AUTO, &params).unwrap();
+            assert_eq!(overridden["rotation_deg"], 180, "{params}: {overridden}");
+            if !dry_run {
+                assert_eq!(overridden["draft"]["record"]["packages"]["0603"]["model"]["alignment"]["rotation_mdeg"]["z"], 180_000);
+            }
+        }
+    }
+
+    // 5. Without an authored target, prefer 1 to A1 and fall back to bounds if neither exists.
     let mut candidate_no_pad1 = session.project().unwrap().clone();
     let mut fp_no_pad1: FootprintDefinition = (**candidate_no_pad1.board.definitions.get(&fp_key).unwrap()).clone();
+    fp_no_pad1.orientation = None;
+    fp_no_pad1.pads[0].number = "A1".into();
+    fp_no_pad1.pads[1].number = "1".into();
+    let placed = &candidate_no_pad1.board.footprints()[0];
+    assert_eq!(placed_pin1(&fp_no_pad1, placed), Some(Point2dNm { x_nm: 1_000_000, y_nm: 0 }));
+    fp_no_pad1.pads[1].number = "B1".into();
+    assert_eq!(placed_pin1(&fp_no_pad1, placed), Some(Point2dNm { x_nm: -1_000_000, y_nm: 0 }));
     fp_no_pad1.pads[0].number = "A".into();
     fp_no_pad1.pads[1].number = "B".into();
     Arc::make_mut(&mut candidate_no_pad1.board).definitions.insert(fp_key, Arc::new(fp_no_pad1));
@@ -2235,4 +2425,715 @@ fn fitted_step_model_aligns_with_align_auto_and_align_face() {
         assert_eq!(face_min_z_res.unwrap_err().code(), crate::error_codes::ErrorCode::Unavailable);
         assert_eq!(face_pick_res.unwrap_err().code(), crate::error_codes::ErrorCode::Unavailable);
     }
+}
+
+/// Unavailable imported STEP bodies keep readable siblings for previews, mark the footprint
+/// `geometry_unavailable` in `placed_models_and_rows`, and surface the reason in inspection.
+#[test]
+fn unavailable_imported_step_bodies_are_reported_in_rows_and_inspection() {
+    use crate::board::footprint_assets::{Asset, BodyModel, MediaType, Storage};
+    use crate::board::model_pose::ModelBindingStatus;
+    use crate::board::model_states::State;
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let rev = session.revision();
+    session.apply(crate::PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    let symbol = session.project().unwrap().symbols().last().unwrap().id();
+    let rev = session.revision();
+    session
+        .apply(
+            crate::PLACE_FOOTPRINT,
+            &json!({
+                "symbol": symbol,
+                "definition": "resistor-0402",
+                "mapping": {"1": "1", "2": "2"},
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
+
+    let payload_a: Arc<[u8]> = Arc::from(b"stub-step-present".as_slice());
+    let sha_a = format!("{:x}", Sha256::digest(&payload_a));
+    let sha_missing = format!("{:x}", Sha256::digest(b"stub-step-missing"));
+    let path_a = format!("models/assets/{sha_a}.step");
+    let path_missing = format!("models/assets/{sha_missing}.step");
+
+    let mut candidate = session.project().unwrap().clone();
+    Arc::make_mut(&mut candidate.asset_payloads).insert(path_a.clone(), Arc::clone(&payload_a));
+    let fp_key = candidate.board.footprints()[0].key().unwrap();
+    let mut fp_def = (**candidate.board.definitions.get(&fp_key).unwrap()).clone();
+    fp_def.assets = vec![
+        Asset { id: "body-a".into(), sha256: sha_a, media_type: MediaType::Step, storage: Storage::Packaged, path: path_a },
+        Asset { id: "body-missing".into(), sha256: sha_missing, media_type: MediaType::Step, storage: Storage::LibraryRelative, path: path_missing },
+    ];
+    fp_def.imported_body_models = vec![
+        BodyModel {
+            asset: Some("body-a".into()),
+            source_path: Some("parts/housing.step".into()),
+            offset: None,
+            rotation_mdeg: None,
+            scale_ppm: None,
+            opacity_ppm: None,
+            visible: Some(true),
+        },
+        BodyModel {
+            asset: Some("body-missing".into()),
+            source_path: Some("parts/missing.step".into()),
+            offset: None,
+            rotation_mdeg: None,
+            scale_ppm: None,
+            opacity_ppm: None,
+            visible: Some(true),
+        },
+    ];
+    Arc::make_mut(&mut candidate.board).definitions.insert(fp_key.clone(), Arc::new(fp_def.clone()));
+    session.change(candidate).unwrap();
+
+    // Partial availability: readable sibling is placed, row is geometry_unavailable, inspection keeps body + reason.
+    let (rows, placed_models) = session.project().unwrap().placed_models_and_rows(Some(session.libraries()));
+    assert_eq!(placed_models.len(), 1);
+    assert_eq!(rows[0].state, State::GeometryUnavailable);
+    assert_eq!(rows[0].reason.as_deref(), Some("linked STEP body unavailable"));
+    let partial = session.inspect();
+    let partial_model = &partial["project"]["board"]["footprints"][0]["model"];
+    assert_eq!(partial_model["binding"], "imported");
+    assert_eq!(partial_model["reason"], "linked STEP body unavailable");
+    assert_eq!(partial_model["bodies"].as_array().unwrap().len(), 1);
+
+    // Alignment helpers still refuse incomplete imported footprints rather than treating them as native bindings.
+    let err = session
+        .execute(
+            ALIGN_TWO_POINTS,
+            &json!({
+                "footprint": fp_id,
+                "model_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0, "z_nm": 0}],
+                "target_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0, "z_nm": 0}],
+                "expected_revision": session.revision()
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), crate::error_codes::ErrorCode::Unavailable);
+
+    // Total unavailability: no bodies placed, both row and inspection report geometry_unavailable.
+    let mut candidate = session.project().unwrap().clone();
+    fp_def.imported_body_models.remove(0);
+    Arc::make_mut(&mut candidate.board).definitions.insert(fp_key, Arc::new(fp_def));
+    session.change(candidate).unwrap();
+    let (rows, placed_models) = session.project().unwrap().placed_models_and_rows(Some(session.libraries()));
+    assert!(placed_models.is_empty());
+    assert_eq!(rows[0].state, State::GeometryUnavailable);
+    assert_eq!(rows[0].reason.as_deref(), Some("linked STEP body unavailable"));
+    let board_target = session.project().unwrap().resolve_board(None).unwrap();
+    let resolved = session.project().unwrap().board_view(board_target).unwrap().footprint_model(&fp_id, Some(session.libraries())).unwrap();
+    assert_eq!(resolved.status, ModelBindingStatus::GeometryUnavailable);
+    assert_eq!(resolved.reason.as_deref(), Some("linked STEP body unavailable"));
+    assert!(resolved.bodies.is_empty());
+    let err = session
+        .execute(
+            ALIGN_TWO_POINTS,
+            &json!({
+                "footprint": fp_id,
+                "model_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0, "z_nm": 0}],
+                "target_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0, "z_nm": 0}],
+                "expected_revision": session.revision()
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), crate::error_codes::ErrorCode::Unavailable);
+}
+
+/// Named pad registration in `model.align_two_points` uses the placed mounting copper land center
+/// (with model Y inversion) for component-side pads, refuses an omitted SMD mounting land instead
+/// of inventing copper, and preserves the physical drill/slot anchor for through-hole pads.
+#[test]
+fn align_two_points_pads_uses_mounting_land_for_smd_and_hole_anchor_for_through_hole() {
+    use crate::board::{
+        definition::{CURRENT_FORMAT, CopperBinding, FootprintDefinition, LAYER_PADSTACK_FORMAT, PadShape, RectPad},
+        padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack},
+        slot::PlatedSlot,
+    };
+    use crate::schematic::Point as BoardPoint;
+
+    const BOX: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/box.step");
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let rev = session.revision();
+    session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+
+    let mut docs: Documents = [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+        ("manufacturer-parts/test-resistor.json", include_str!("../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")),
+    ]
+    .into_iter()
+    .map(|(p, t)| (p.into(), t.into()))
+    .collect();
+
+    let mut part: Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+    part["format"] = json!(crate::library::parts::BOUND_PART_FORMAT);
+    part["packages"]["0603"]["model"] = json!({
+        "kind": "library",
+        "definition": {"library": "parts-demo", "id": "resistor-body", "revision": 1}
+    });
+    docs.insert("parts/resistor.json".into(), part.to_string());
+    let sha = format!("{:x}", Sha256::digest(BOX));
+    docs.insert(
+        "models/resistor-body.json".into(),
+        json!({
+            "format": "pcbcraft-model/1",
+            "library": "parts-demo",
+            "id": "resistor-body",
+            "revision": 1,
+            "name": "Resistor Body",
+            "license": "CC0-1.0",
+            "source": {"kind": "original", "reference": "pcbcraft", "locator": "tests"},
+            "redistribution": "allowed",
+            "geometry": {"kind": "step", "sha256": sha, "size_bytes": BOX.len()}
+        })
+        .to_string(),
+    );
+    let source = NativeSource::load(&docs).unwrap().with_model_reader(|_| Ok(BOX.to_vec()));
+    session.install_library_source("native-parts", Arc::new(source)).unwrap();
+
+    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let digest = crate::library::sources::part_digest(session.libraries.resolve_part(&reference).unwrap());
+    let rev = session.revision();
+    session
+        .apply(
+            crate::part_instances::PLACE_PART,
+            &json!({
+                "library": "parts-demo",
+                "definition": "resistor",
+                "definition_revision": 1,
+                "package": "0603",
+                "definition_digest": digest,
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let comp = session.project().unwrap().components.values().next().unwrap().id();
+    let rev = session.revision();
+    session.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": comp, "x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
+    let fp_key = session.project().unwrap().board.footprints()[0].key().unwrap();
+    let base_fp_def: FootprintDefinition = (**session.project().unwrap().board.definitions.get(&fp_key).unwrap()).clone();
+    let base_pad: RectPad = base_fp_def.pads[0].clone();
+
+    let replace_pads = |session: &mut Session, format: &str, pads: Vec<RectPad>| {
+        let mut candidate = session.project().unwrap().clone();
+        let mut fp_def = base_fp_def.clone();
+        fp_def.format = format.into();
+        fp_def.pads = pads;
+        fp_def.validate().unwrap();
+        Arc::make_mut(&mut candidate.board).definitions.insert(fp_key.clone(), Arc::new(fp_def));
+        session.change(candidate).unwrap();
+    };
+
+    // 1. Two 0.4 mm square SMD lands with anchors at (±1, 0) mm and mounting offsets (0, +0.6) mm.
+    // Model pins at (±1, 0, 0) mm must translate by Y = -600_000 nm so both land on actual copper.
+    let make_offset_smd = |number: &str, x_nm: i64| {
+        let mut pad = base_pad.clone();
+        pad.number = number.into();
+        pad.center = BoardPoint { x_nm, y_nm: 0 };
+        pad.width_nm = 400_000;
+        pad.height_nm = 400_000;
+        pad.rotation = 0;
+        pad.shape = PadShape::Rectangle;
+        pad.copper = CopperBinding::ComponentSide;
+        pad.corner_radius_nm = 0;
+        pad.drill_nm = None;
+        pad.plated_slot = None;
+        let land = OffsetLand { geometry: pad.land(), offset: BoardPoint { x_nm: 0, y_nm: 600_000 } };
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land } }],
+            ..PadStack::default()
+        }));
+        pad
+    };
+    let smd_pads = vec![make_offset_smd("1", -1_000_000), make_offset_smd("2", 1_000_000)];
+    let expected_land_centers: Vec<[i64; 3]> = smd_pads
+        .iter()
+        .map(|pad| {
+            let c = pad.mounting_land().unwrap().place(pad.center, &|p| p).unwrap().center;
+            [c.x_nm, c.y_nm.saturating_neg(), 0]
+        })
+        .collect();
+    assert_eq!(expected_land_centers, vec![[-1_000_000, -600_000, 0], [1_000_000, -600_000, 0]]);
+    replace_pads(&mut session, LAYER_PADSTACK_FORMAT, smd_pads);
+
+    let pins = [[-1_000_000_i64, 0, 0], [1_000_000, 0, 0]];
+    let model_points = json!([
+        {"x_nm": pins[0][0], "y_nm": pins[0][1], "z_nm": pins[0][2]},
+        {"x_nm": pins[1][0], "y_nm": pins[1][1], "z_nm": pins[1][2]}
+    ]);
+    let preview =
+        session.execute(ALIGN_TWO_POINTS, &json!({"footprint": fp_id, "model_points": model_points, "pads": ["1", "2"], "dry_run": true})).unwrap();
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["residuals_nm"], json!([0, 0]));
+    assert_eq!(preview["max_residual_nm"], 0);
+    let preview_align = parse_alignment(&preview).unwrap();
+    assert_eq!(preview_align.offset, Some(PointNm { x_nm: 0, y_nm: -600_000, z_nm: 0 }));
+    assert_eq!(preview_align.rotation_mdeg, None);
+
+    let rev = session.revision();
+    let draft = session
+        .execute(ALIGN_TWO_POINTS, &json!({"footprint": fp_id, "model_points": model_points, "pads": ["1", "2"], "expected_revision": rev}))
+        .unwrap();
+    assert_eq!(draft["applied"], true);
+    assert_eq!(draft["residuals_nm"], json!([0, 0]));
+    assert_eq!(draft["alignment"], preview["alignment"]);
+    let stored: Alignment = serde_json::from_value(draft["draft"]["record"]["packages"]["0603"]["model"]["alignment"].clone()).unwrap();
+    assert_eq!(stored.offset, Some(PointNm { x_nm: 0, y_nm: -600_000, z_nm: 0 }));
+    assert_eq!(stored.rotation_mdeg, None);
+    let tf = stored.to_transform();
+    assert_eq!(tf.apply_point_nm(pins[0]), expected_land_centers[0]);
+    assert_eq!(tf.apply_point_nm(pins[1]), expected_land_centers[1]);
+
+    // 2. An SMD pad whose mounting copper is explicitly omitted must be refused instead of inventing copper.
+    let mut omitted_smd = make_offset_smd("1", -1_000_000);
+    let mask_land = OffsetLand { geometry: omitted_smd.land(), offset: BoardPoint { x_nm: 0, y_nm: 0 } };
+    omitted_smd.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+        mounting_mask: Some(LayerFeature::Shape { land: mask_land }),
+        ..PadStack::default()
+    }));
+    replace_pads(&mut session, LAYER_PADSTACK_FORMAT, vec![omitted_smd, make_offset_smd("2", 1_000_000)]);
+    let rev = session.revision();
+    for params in [
+        json!({"footprint": fp_id, "model_points": model_points, "pads": ["1", "2"], "dry_run": true}),
+        json!({"footprint": fp_id, "model_points": model_points, "pads": ["1", "2"], "expected_revision": rev}),
+    ] {
+        let err = session.execute(ALIGN_TWO_POINTS, &params).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::InvalidParams, "omitted SMD copper must be refused: {params}");
+    }
+
+    // 3a. Through-hole drilled pads preserve physical drill anchors even with offset or omitted mounting copper.
+    let make_th_drill = |number: &str, x_nm: i64, feature: LayerFeature| {
+        let mut pad = base_pad.clone();
+        pad.number = number.into();
+        pad.center = BoardPoint { x_nm, y_nm: 0 };
+        pad.width_nm = 2_000_000;
+        pad.height_nm = 2_000_000;
+        pad.rotation = 0;
+        pad.shape = PadShape::Circle;
+        pad.copper = CopperBinding::AllCopper;
+        pad.corner_radius_nm = 0;
+        pad.drill_nm = Some(600_000);
+        pad.plated_slot = None;
+        pad.pad_stack = Some(Box::new(PadStack { copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature }], ..PadStack::default() }));
+        pad
+    };
+    let mut th_pad_1 = make_th_drill("1", -1_270_000, LayerFeature::Omitted);
+    let th_offset_land = OffsetLand { geometry: th_pad_1.land(), offset: BoardPoint { x_nm: 0, y_nm: 400_000 } };
+    th_pad_1.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land: th_offset_land } }],
+        ..PadStack::default()
+    }));
+    let th_pad_2 = make_th_drill("2", 1_270_000, LayerFeature::Omitted);
+    replace_pads(&mut session, LAYER_PADSTACK_FORMAT, vec![th_pad_1, th_pad_2]);
+
+    let th_pins = json!([{"x_nm": -1_270_000, "y_nm": 0, "z_nm": 0}, {"x_nm": 1_270_000, "y_nm": 0, "z_nm": 0}]);
+    let th_preview =
+        session.execute(ALIGN_TWO_POINTS, &json!({"footprint": fp_id, "model_points": th_pins, "pads": ["1", "2"], "dry_run": true})).unwrap();
+    assert!(th_preview["alignment"].is_null(), "TH drill anchors must stay at (±1.27, 0): {th_preview}");
+    assert_eq!(th_preview["residuals_nm"], json!([0, 0]));
+    let rev = session.revision();
+    let th_draft = session
+        .execute(ALIGN_TWO_POINTS, &json!({"footprint": fp_id, "model_points": th_pins, "pads": ["1", "2"], "expected_revision": rev}))
+        .unwrap();
+    assert_eq!(th_draft["applied"], true);
+    assert!(th_draft["alignment"].is_null());
+    assert!(th_draft["draft"]["record"]["packages"]["0603"]["model"].get("alignment").is_none());
+
+    // 3b. Through-hole plated-slot pads preserve physical slot anchors (with model Y inversion).
+    let make_th_slot = |number: &str, x_nm: i64, y_nm: i64| {
+        let mut pad = base_pad.clone();
+        pad.number = number.into();
+        pad.center = BoardPoint { x_nm, y_nm };
+        pad.width_nm = 2_000_000;
+        pad.height_nm = 1_400_000;
+        pad.rotation = 0;
+        pad.shape = PadShape::Oval;
+        pad.copper = CopperBinding::AllCopper;
+        pad.corner_radius_nm = 0;
+        pad.drill_nm = None;
+        pad.plated_slot = Some(PlatedSlot::new(600_000, 1_200_000, 0).unwrap());
+        pad.pad_stack = None;
+        pad
+    };
+    replace_pads(&mut session, CURRENT_FORMAT, vec![make_th_slot("1", -1_500_000, 500_000), make_th_slot("2", 1_500_000, 500_000)]);
+    let slot_pins = json!([{"x_nm": -1_500_000, "y_nm": 0, "z_nm": 0}, {"x_nm": 1_500_000, "y_nm": 0, "z_nm": 0}]);
+    let slot_preview =
+        session.execute(ALIGN_TWO_POINTS, &json!({"footprint": fp_id, "model_points": slot_pins, "pads": ["1", "2"], "dry_run": true})).unwrap();
+    assert_eq!(parse_alignment(&slot_preview).unwrap().offset, Some(PointNm { x_nm: 0, y_nm: -500_000, z_nm: 0 }));
+    assert_eq!(slot_preview["residuals_nm"], json!([0, 0]));
+    let rev = session.revision();
+    let slot_draft = session
+        .execute(ALIGN_TWO_POINTS, &json!({"footprint": fp_id, "model_points": slot_pins, "pads": ["1", "2"], "expected_revision": rev}))
+        .unwrap();
+    assert_eq!(slot_draft["applied"], true);
+    assert_eq!(slot_draft["draft"]["record"]["packages"]["0603"]["model"]["alignment"], slot_preview["alignment"]);
+}
+
+/// Both registration and pin-one selection must use the centre of the rotated copper,
+/// including the mounting offset, even when the electrical anchor is off centre.
+#[test]
+fn alignment_landmarks_follow_rotated_polygon_and_compound_copper_bounds() {
+    use crate::board::{
+        compound_pad::{Anchor, CompoundPad, Primitive},
+        definition::PadShape,
+        padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack},
+    };
+    let (session, fp_id) = bound_resistor_0603();
+    let project = session.project().unwrap();
+    let placed = &project.board.footprints()[0];
+    let mut def = (**project.board.definitions.get(&placed.key().unwrap()).unwrap()).clone();
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let outline = vec![point(-200_000, -200_000), point(800_000, -200_000), point(800_000, 200_000), point(-200_000, 200_000)];
+    let compound =
+        CompoundPad { anchor: Anchor::Rectangle, primitives: vec![Primitive::Polygon { points: outline.clone(), stroke_nm: 0, filled: true }] };
+    for shape in [
+        PadShape::Polygon { points: outline.into(), stroke_nm: 0 },
+        PadShape::Compound { geometry: Arc::new(compound), offset_nm: 0, paste_anchor_height_nm: None },
+    ] {
+        let pad = def.pads.iter_mut().find(|pad| pad.number == "1").unwrap();
+        pad.center = point(-750_000, 100_000);
+        let mut geometry = pad.land();
+        geometry.width_nm = 400_000;
+        geometry.height_nm = 400_000;
+        geometry.corner_radius_nm = 0;
+        geometry.rotation = 90;
+        geometry.shape = shape;
+        let land = OffsetLand { geometry, offset: point(50_000, 25_000) };
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land } }],
+            ..PadStack::default()
+        }));
+        // +300 µm along local X rotates to -300 µm in layout Y, before model Y inversion.
+        let target = pad_registration_target(pad, &fp_id).unwrap();
+        assert_eq!(target, PointNm { x_nm: -700_000, y_nm: 175_000, z_nm: 0 });
+        let pin = placed_pin1(&def, placed).unwrap();
+        assert_eq!([pin.x_nm, pin.y_nm], [target.x_nm, target.y_nm]);
+    }
+}
+
+#[test]
+fn alignment_uses_board_local_pad_edits_for_registration_bounds_and_landmarks() {
+    use crate::board::{
+        definition::PadShape,
+        padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
+    };
+
+    let (mut session, fp_id) = bound_resistor_0603();
+    let board = &session.project().unwrap().board;
+    let pads = board.definition_for(&board.footprints()[0]).unwrap().pads.clone();
+    let edit = |session: &mut Session, pad: &RectPad, properties: Option<&RectPad>| {
+        let params = json!({"footprint": fp_id, "pad": pad.number, "properties": properties, "expected_revision": session.revision()});
+        session.apply(SET_PAD_PROPERTIES, &params).unwrap();
+    };
+    let pins = json!([{"x_nm": -750_000, "y_nm": 0, "z_nm": 0}, {"x_nm": 750_000, "y_nm": 0, "z_nm": 0}]);
+    let named = json!({"footprint": fp_id, "model_points": pins, "pads": ["1", "2"]});
+    let auto = json!({
+        "footprint": fp_id,
+        "model_bounds": {
+            "min_nm": {"x_nm": -200_000, "y_nm": -200_000, "z_nm": 0},
+            "max_nm": {"x_nm": 200_000, "y_nm": 200_000, "z_nm": 500_000}
+        },
+        "model_pin1_nm": {"x_nm": 130_000, "y_nm": 100_000, "z_nm": 0}
+    });
+    let run = |session: &mut Session, command: &str, mut params: Value, dry_run: bool| {
+        let revision = session.revision();
+        params["dry_run"] = json!(dry_run);
+        if !dry_run {
+            params["expected_revision"] = json!(revision);
+        }
+        let result = session.execute(command, &params);
+        assert_eq!(session.revision(), revision);
+        if let Ok(reply) = &result {
+            assert_eq!(reply["applied"], !dry_run);
+            if !dry_run {
+                assert_eq!(reply["draft"]["record"]["packages"]["0603"]["model"]["alignment"], reply["alignment"]);
+            }
+        }
+        result
+    };
+
+    // Keep the original anchors. Shift only the mounting copper, using the same edit as Pad Properties.
+    for default in &pads {
+        let mut pad = default.clone();
+        pad.shape = PadShape::Rectangle;
+        pad.corner_radius_nm = 0;
+        pad.width_nm = 400_000;
+        pad.height_nm = 400_000;
+        let land = OffsetLand { geometry: pad.land(), offset: Point { x_nm: 0, y_nm: 600_000 } };
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land } }],
+            ..PadStack::default()
+        }));
+        edit(&mut session, default, Some(&pad));
+    }
+    for dry_run in [true, false] {
+        let registered = run(&mut session, ALIGN_TWO_POINTS, named.clone(), dry_run).unwrap();
+        assert_eq!(registered["residuals_nm"], json!([0, 0]));
+        let offset = Some(PointNm { x_nm: 0, y_nm: -600_000, z_nm: 0 });
+        assert_eq!(parse_alignment(&registered).unwrap().offset, offset);
+        let inferred = run(&mut session, ALIGN_AUTO, auto.clone(), dry_run).unwrap();
+        assert_eq!(inferred["footprint_bounds_nm"], json!({"min_x_nm": -950_000, "max_x_nm": 950_000, "min_y_nm": -800_000, "max_y_nm": -400_000}));
+        assert_eq!(parse_alignment(&inferred).unwrap().offset, offset);
+        // Relative to the new centre the landmark is due west; the old anchor would select 90°.
+        assert_eq!(inferred["rotation_deg"], 180);
+        let mut explicit = auto.clone();
+        explicit["footprint_bounds"] = inferred["footprint_bounds_nm"].clone();
+        assert_eq!(run(&mut session, ALIGN_AUTO, explicit, dry_run).unwrap()["alignment"], inferred["alignment"]);
+    }
+
+    let mut mask_only = pads[0].clone();
+    let land = OffsetLand { geometry: mask_only.land(), offset: Point { x_nm: 0, y_nm: 0 } };
+    mask_only.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+        mounting_mask: Some(LayerFeature::Shape { land }),
+        ..PadStack::default()
+    }));
+    edit(&mut session, &pads[0], Some(&mask_only));
+    for dry_run in [true, false] {
+        let err = run(&mut session, ALIGN_TWO_POINTS, named.clone(), dry_run).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::InvalidParams);
+        let targets = json!({"footprint": fp_id, "model_points": pins, "target_points": pins});
+        assert!(run(&mut session, ALIGN_TWO_POINTS, targets, dry_run).unwrap()["alignment"].is_null());
+        let inferred = run(&mut session, ALIGN_AUTO, auto.clone(), dry_run).unwrap();
+        assert_eq!(parse_alignment(&inferred).unwrap().offset, Some(PointNm { x_nm: 750_000, y_nm: -600_000, z_nm: 0 }));
+        assert_eq!(inferred["rotation_deg"], 0);
+        let mut explicit = auto.clone();
+        explicit["footprint_bounds"] = inferred["footprint_bounds_nm"].clone();
+        assert_eq!(run(&mut session, ALIGN_AUTO, explicit.clone(), dry_run).unwrap()["rotation_deg"], 0);
+        explicit["footprint_pin1_nm"] = json!({"x_nm": 550_000, "y_nm": -600_000});
+        assert_eq!(run(&mut session, ALIGN_AUTO, explicit, dry_run).unwrap()["rotation_deg"], 180);
+    }
+    for pad in &pads {
+        edit(&mut session, pad, None);
+    }
+    assert!(run(&mut session, ALIGN_TWO_POINTS, named, false).unwrap()["alignment"].is_null());
+    let original = run(&mut session, ALIGN_AUTO, auto, true).unwrap();
+    assert_eq!(original["rotation_deg"], 180);
+    assert_eq!(parse_alignment(&original).unwrap().offset, None);
+}
+
+#[test]
+fn align_auto_skips_omitted_smd_mounting_lands_and_declines_empty_geometry() {
+    use crate::board::{
+        definition::{CURRENT_FORMAT, CopperBinding, FootprintDefinition, LAYER_PADSTACK_FORMAT, PadShape, RectPad},
+        padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack},
+    };
+    use crate::schematic::Point as BoardPoint;
+
+    const BOX: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/box.step");
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let rev = session.revision();
+    session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+
+    let mut docs: Documents = [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+        ("manufacturer-parts/test-resistor.json", include_str!("../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")),
+    ]
+    .into_iter()
+    .map(|(p, t)| (p.into(), t.into()))
+    .collect();
+
+    let mut part: Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+    part["format"] = json!(crate::library::parts::BOUND_PART_FORMAT);
+    part["packages"]["0603"]["model"] = json!({
+        "kind": "library",
+        "definition": {"library": "parts-demo", "id": "resistor-body", "revision": 1}
+    });
+    docs.insert("parts/resistor.json".into(), part.to_string());
+    let sha = format!("{:x}", Sha256::digest(BOX));
+    docs.insert(
+        "models/resistor-body.json".into(),
+        json!({
+            "format": "pcbcraft-model/1",
+            "library": "parts-demo",
+            "id": "resistor-body",
+            "revision": 1,
+            "name": "Resistor Body",
+            "license": "CC0-1.0",
+            "source": {"kind": "original", "reference": "pcbcraft", "locator": "tests"},
+            "redistribution": "allowed",
+            "geometry": {"kind": "step", "sha256": sha, "size_bytes": BOX.len()}
+        })
+        .to_string(),
+    );
+    let source = NativeSource::load(&docs).unwrap().with_model_reader(|_| Ok(BOX.to_vec()));
+    session.install_library_source("native-parts", Arc::new(source)).unwrap();
+
+    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let digest = crate::library::sources::part_digest(session.libraries.resolve_part(&reference).unwrap());
+    let rev = session.revision();
+    session
+        .apply(
+            crate::part_instances::PLACE_PART,
+            &json!({
+                "library": "parts-demo",
+                "definition": "resistor",
+                "definition_revision": 1,
+                "package": "0603",
+                "definition_digest": digest,
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let comp = session.project().unwrap().components.values().next().unwrap().id();
+    let rev = session.revision();
+    session.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": comp, "x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
+    let fp_key = session.project().unwrap().board.footprints()[0].key().unwrap();
+    let base_fp_def: FootprintDefinition = (**session.project().unwrap().board.definitions.get(&fp_key).unwrap()).clone();
+    let base_pad: RectPad = base_fp_def.pads[0].clone();
+
+    let replace_pads = |session: &mut Session, format: &str, pads: Vec<RectPad>| {
+        let mut candidate = session.project().unwrap().clone();
+        let mut fp_def = base_fp_def.clone();
+        fp_def.format = format.into();
+        fp_def.pads = pads;
+        fp_def.validate().unwrap();
+        Arc::make_mut(&mut candidate.board).definitions.insert(fp_key.clone(), Arc::new(fp_def));
+        session.change(candidate).unwrap();
+    };
+
+    let make_offset_smd = |number: &str, x_nm: i64| {
+        let mut pad = base_pad.clone();
+        pad.number = number.into();
+        pad.center = BoardPoint { x_nm, y_nm: 0 };
+        pad.width_nm = 400_000;
+        pad.height_nm = 400_000;
+        pad.rotation = 0;
+        pad.shape = PadShape::Rectangle;
+        pad.copper = CopperBinding::ComponentSide;
+        pad.corner_radius_nm = 0;
+        pad.drill_nm = None;
+        pad.plated_slot = None;
+        let offset_land = OffsetLand { geometry: pad.land(), offset: BoardPoint { x_nm: 0, y_nm: 600_000 } };
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land: offset_land } }],
+            ..PadStack::default()
+        }));
+        pad
+    };
+
+    let make_omitted_smd = |number: &str, x_nm: i64| {
+        let mut pad = make_offset_smd(number, x_nm);
+        let mask_land = OffsetLand { geometry: pad.land(), offset: BoardPoint { x_nm: 0, y_nm: 0 } };
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+            mounting_mask: Some(LayerFeature::Shape { land: mask_land }),
+            ..PadStack::default()
+        }));
+        pad
+    };
+
+    let model_bounds = json!({
+        "min_nm": {"x_nm": -200_000, "y_nm": -200_000, "z_nm": 0},
+        "max_nm": {"x_nm": 200_000, "y_nm": 200_000, "z_nm": 500_000}
+    });
+
+    // 1. Mixed case: pad 1 at (-1, 0) mm has only mask; pad 2 has a 0.4 mm square at (1, -0.6) mm in model coordinates.
+    replace_pads(&mut session, LAYER_PADSTACK_FORMAT, vec![make_omitted_smd("1", -1_000_000), make_offset_smd("2", 1_000_000)]);
+    let preview = session
+        .execute(
+            ALIGN_AUTO,
+            &json!({
+                "footprint": fp_id,
+                "model_bounds": model_bounds,
+                "model_pin1_nm": {"x_nm": 100_000, "y_nm": 0, "z_nm": 0},
+                "dry_run": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(preview["footprint_bounds_nm"], json!({"min_x_nm": 800_000, "max_x_nm": 1_200_000, "min_y_nm": -800_000, "max_y_nm": -400_000}));
+    let preview_align = parse_alignment(&preview).expect("non-identity offset expected");
+    assert_eq!(preview_align.offset, Some(PointNm { x_nm: 1_000_000, y_nm: -600_000, z_nm: 0 }));
+    assert_eq!(preview_align.rotation_mdeg, None, "omitted pad 1 must not act as a fabricated landmark");
+
+    let rev = session.revision();
+    let draft = session
+        .execute(
+            ALIGN_AUTO,
+            &json!({
+                "footprint": fp_id,
+                "model_bounds": model_bounds,
+                "model_pin1_nm": {"x_nm": 100_000, "y_nm": 0, "z_nm": 0},
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    assert_eq!(draft["applied"], true);
+    assert_eq!(draft["footprint_bounds_nm"], preview["footprint_bounds_nm"]);
+    assert_eq!(draft["alignment"], preview["alignment"]);
+    let stored: Alignment = serde_json::from_value(draft["draft"]["record"]["packages"]["0603"]["model"]["alignment"].clone()).unwrap();
+    assert_eq!(stored.offset, Some(PointNm { x_nm: 1_000_000, y_nm: -600_000, z_nm: 0 }));
+    assert_eq!(stored.rotation_mdeg, None);
+
+    // 2. All-omitted SMD case: decline inferred bounds in both preview and draft, while explicit bounds still work.
+    replace_pads(&mut session, LAYER_PADSTACK_FORMAT, vec![make_omitted_smd("1", -1_000_000), make_omitted_smd("2", 1_000_000)]);
+    let rev = session.revision();
+    for params in [
+        json!({"footprint": fp_id, "model_bounds": model_bounds, "dry_run": true}),
+        json!({"footprint": fp_id, "model_bounds": model_bounds, "expected_revision": rev}),
+    ] {
+        let err = session.execute(ALIGN_AUTO, &params).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::InvalidParams, "all-omitted SMD copper must be declined: {params}");
+    }
+    let explicit_preview = session
+        .execute(
+            ALIGN_AUTO,
+            &json!({
+                "footprint": fp_id,
+                "model_bounds": model_bounds,
+                "footprint_bounds": {"min_x_nm": 800_000, "max_x_nm": 1_200_000, "min_y_nm": -800_000, "max_y_nm": -400_000},
+                "dry_run": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(parse_alignment(&explicit_preview).unwrap().offset, Some(PointNm { x_nm: 1_000_000, y_nm: -600_000, z_nm: 0 }));
+
+    // 3. Through-hole pads with omitted mounting copper still use their physical hole anchors.
+    let make_th_drill = |number: &str, x_nm: i64| {
+        let mut pad = base_pad.clone();
+        pad.number = number.into();
+        pad.center = BoardPoint { x_nm, y_nm: 0 };
+        pad.width_nm = 2_000_000;
+        pad.height_nm = 2_000_000;
+        pad.rotation = 0;
+        pad.shape = PadShape::Circle;
+        pad.copper = CopperBinding::AllCopper;
+        pad.corner_radius_nm = 0;
+        pad.drill_nm = Some(600_000);
+        pad.plated_slot = None;
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+            ..PadStack::default()
+        }));
+        pad
+    };
+    replace_pads(&mut session, CURRENT_FORMAT, vec![make_th_drill("1", -1_270_000), make_th_drill("2", 1_270_000)]);
+    let th_preview = session.execute(ALIGN_AUTO, &json!({"footprint": fp_id, "model_bounds": model_bounds, "dry_run": true})).unwrap();
+    assert_eq!(th_preview["footprint_bounds_nm"], json!({"min_x_nm": -1_570_000, "max_x_nm": 1_570_000, "min_y_nm": -300_000, "max_y_nm": 300_000}));
+    assert!(th_preview["alignment"].is_null());
 }

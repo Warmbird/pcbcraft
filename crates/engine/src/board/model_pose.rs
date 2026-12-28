@@ -134,9 +134,10 @@ pub(crate) fn placement_world_pose(
 /// `hash_mismatch`) mean the same and come from the same metadata checks; `resolved` means the
 /// binding and its record resolve and any embedded payload is carried with the record's size,
 /// but the bytes were not read. `imported` means the footprint shows visible imported (KiCad)
-/// STEP bodies whose bytes the project carries; it is not a contract state, because imported
-/// bodies are not a package or default-STEP binding, so `pcb.inspect_model_states` lists such a
-/// footprint as `unbound`.
+/// STEP bodies whose bytes the project carries (recording `reason` if a sibling visible STEP
+/// body is unavailable, or `geometry_unavailable` when no carried body remains); `imported` is
+/// not a contract state, because imported bodies are not a package or default-STEP binding, so
+/// `pcb.inspect_model_states` lists such a footprint as `unbound`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelBindingStatus {
@@ -218,7 +219,7 @@ pub(crate) enum SelectedFootprintModel<'a> {
     Unbound,
     RecordMissing { definition: Reference, mode: Option<ModelMode>, alignment: Option<Alignment>, reason: String },
     Native { definition: Reference, record: Arc<ModelRecord>, alignment: Option<Alignment>, embedded: bool, assigned: bool },
-    Imported(Vec<SelectedImportedBody<'a>>),
+    Imported { bodies: Vec<SelectedImportedBody<'a>>, unavailable_reason: Option<String> },
 }
 
 /// Select the model binding(s) for `footprint` using the shared renderer precedence without
@@ -252,9 +253,9 @@ pub(crate) fn select_footprint_model<'a>(
             };
             let Some(link) = default_step::read(&fp_def.assets, &fp_def.imported_body_models) else {
                 if include_imported {
-                    let bodies = select_imported_bodies(project, fp_def);
-                    if !bodies.is_empty() {
-                        return SelectedFootprintModel::Imported(bodies);
+                    let (bodies, _, unavailable_reason) = inspect_imported_bodies(project, fp_def);
+                    if !bodies.is_empty() || unavailable_reason.is_some() {
+                        return SelectedFootprintModel::Imported { bodies, unavailable_reason };
                     }
                 }
                 return SelectedFootprintModel::Unbound;
@@ -288,12 +289,14 @@ pub(crate) enum ImportedBodyFault {
 
 /// Inspect every visible imported body model on `fp_def`, separating resolved STEP bodies
 /// from unresolved (missing or unsupported) visible bodies. Unlike renderer filtering, no
-/// visible body is silently dropped.
+/// visible body is silently dropped. The last result is the first unavailable STEP payload
+/// for preview/export, which still need the readable siblings and a concise reason.
 pub(crate) fn inspect_imported_bodies<'a>(
     project: &'a Project,
     fp_def: &'a crate::board::definition::FootprintDefinition,
-) -> (Vec<SelectedImportedBody<'a>>, Vec<ImportedBodyFault>) {
+) -> (Vec<SelectedImportedBody<'a>>, Vec<ImportedBodyFault>, Option<String>) {
     let mut selected = Vec::new();
+    let mut unavailable_reason = None;
     let mut faults = Vec::new();
     for body in &fp_def.imported_body_models {
         if body.visible == Some(false) || body.opacity_ppm == Some(0) {
@@ -315,6 +318,8 @@ pub(crate) fn inspect_imported_bodies<'a>(
         let embedded = asset.storage == Storage::Packaged;
         let bytes = if embedded { project.asset_payloads.get(&asset.path) } else { project.linked_steps.get(&asset.sha256) };
         let Some(bytes) = bytes else {
+            let source = if embedded { "embedded" } else { "linked" };
+            unavailable_reason.get_or_insert_with(|| format!("{source} STEP body unavailable"));
             if embedded && project.rejected_model_assets.contains(&asset.path) {
                 faults.push(ImportedBodyFault::Unsupported(format!("imported packaged STEP asset '{}' failed verification", asset.path)));
             } else if embedded {
@@ -329,13 +334,7 @@ pub(crate) fn inspect_imported_bodies<'a>(
         let alignment = (body.offset.is_some() || rotation_mdeg.is_some()).then_some(Alignment { offset: body.offset, rotation_mdeg });
         selected.push(SelectedImportedBody { body, record, embedded, bytes, alignment });
     }
-    (selected, faults)
-}
-
-/// Select all visible imported STEP bodies whose verified payload is carried by `project`,
-/// without parsing or reading STEP bytes.
-fn select_imported_bodies<'a>(project: &'a Project, fp_def: &'a crate::board::definition::FootprintDefinition) -> Vec<SelectedImportedBody<'a>> {
-    inspect_imported_bodies(project, fp_def).0
+    (selected, faults, unavailable_reason)
 }
 
 /// One resolved 3D model body on a placed footprint (either the single native/linked model or
@@ -589,7 +588,12 @@ pub(crate) fn resolve_footprint_model(project: &Project, footprint: &Footprint, 
                 pose_unavailable_reason,
             }
         }
-        SelectedFootprintModel::Imported(selected_bodies) => {
+        SelectedFootprintModel::Imported { bodies: selected_bodies, unavailable_reason } => {
+            if selected_bodies.is_empty() {
+                let mut resolved = base(ModelBindingStatus::GeometryUnavailable);
+                resolved.reason = unavailable_reason;
+                return resolved;
+            }
             let mut pose_unavailable_reason = None;
             let mut bodies = Vec::with_capacity(selected_bodies.len());
             for item in selected_bodies {
@@ -630,7 +634,7 @@ pub(crate) fn resolve_footprint_model(project: &Project, footprint: &Footprint, 
                     world_pose: first.world_pose,
                     bodies,
                     thickness_nm: declared_thickness_nm,
-                    reason: None,
+                    reason: unavailable_reason,
                     pose_unavailable_reason,
                 }
             } else {
@@ -652,7 +656,7 @@ pub(crate) fn resolve_footprint_model(project: &Project, footprint: &Footprint, 
                     world_pose: None,
                     bodies,
                     thickness_nm: declared_thickness_nm,
-                    reason: None,
+                    reason: unavailable_reason,
                     pose_unavailable_reason,
                 }
             }
