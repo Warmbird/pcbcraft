@@ -749,7 +749,7 @@ fn three_amp_class_target_resolves_the_worked_example_widths() {
 
     // A layer-specific floor can conflict with a preference even without an authored minimum,
     // both when inspecting the minimum and when inspecting the preference directly.
-    let preferred_id = apply(
+    apply(
         &mut s,
         CREATE,
         json!({"definition":{
@@ -766,8 +766,7 @@ fn three_amp_class_target_resolves_the_worked_example_widths() {
             "priority":0,
             "enabled":{"live":true,"full":true}
         }}),
-    )["rule"]["id"]
-        .clone();
+    );
     let min_query = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"track","at":{"x":1000000,"y":1000000},"kind":"min_track_width_nm","mode":"full"}});
     let pref_query = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"track","at":{"x":1000000,"y":1000000},"kind":"preferred_track_width_nm","mode":"full"}});
     let pref_miss = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"via","at":{"x":1000000,"y":1000000},"kind":"preferred_track_width_nm","mode":"full"}});
@@ -797,7 +796,7 @@ fn three_amp_class_target_resolves_the_worked_example_widths() {
     assert_eq!(finished["derived"]["thickness_basis"], "minimum");
     let pref_ok = s.execute(INSPECT, &pref_query).unwrap();
     assert_eq!(pref_ok["conflicts"], json!([]));
-    assert_eq!(pref_ok["winner"]["id"], preferred_id);
+    assert_eq!(pref_ok["winner"]["name"], "Preferred");
     assert_eq!(pref_ok["value_nm"], 1_200_000);
     assert!(pref_ok["derived"].is_null());
     let miss_ok = s.execute(INSPECT, &pref_miss).unwrap();
