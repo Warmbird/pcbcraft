@@ -722,8 +722,8 @@ impl Effective {
     /// An explicit diagnostic minimum (request override or fabrication profile floor) applies
     /// even when it equals or sits below the board default.
     pub(super) fn requested_clearance(&self) -> Option<i64> {
-        let explicit = matches!(self.sources.get("clearance_nm"), Some(Source::Request | Source::FabricationProfile { .. }))
-            .then_some(self.values.clearance_nm);
+        let explicit =
+            matches!(self.sources.get("clearance_nm"), Some(Source::Request | Source::FabricationProfile { .. })).then_some(self.values.clearance_nm);
         match (explicit, self.profile_clearance_nm) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
