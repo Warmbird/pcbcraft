@@ -480,7 +480,7 @@ impl CheckKind {
     /// Route swap reads independently of blocking and ticketed board checks.
     fn pool(self) -> WorkerPool {
         match self {
-            Self::Design | Self::Reference | Self::Models | Self::RoutedImpedance => WorkerPool::Shared,
+            Self::Design | Self::Reference | Self::Models | Self::ComponentClearance | Self::RoutedImpedance => WorkerPool::Shared,
             Self::Swaps => WorkerPool::Swaps,
         }
     }
@@ -851,7 +851,7 @@ impl Work for RemoteCheckJob {
     /// Match the live admission slot with the corresponding process-wide worker permit.
     fn worker_pool(&self) -> WorkerPool {
         match self {
-            Self::Design(_) | Self::Reference(_) | Self::Models(_) | Self::RoutedImpedance(_) => WorkerPool::Shared,
+            Self::Design(_) | Self::Reference(_) | Self::Models(_) | Self::ComponentClearance(_) | Self::RoutedImpedance(_) => WorkerPool::Shared,
             Self::Swaps(_) => WorkerPool::Swaps,
         }
     }
