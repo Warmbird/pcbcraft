@@ -61,6 +61,39 @@ fn saved_sheet_ranges_preview_overlaps_and_outside_references() {
     assert_eq!(encode_documents(decode_packed(&packed).unwrap().project).unwrap(), documents);
 }
 
+/// Only an exact placeholder for the part's own prefix can stay unnumbered without a range finding.
+#[test]
+fn ranged_annotation_still_rejects_invalid_kept_references() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let parent = session.project().unwrap().sheet_target().id();
+    session
+        .apply(
+            crate::hierarchy::CREATE_CHILD,
+            &json!({"sheet":parent,"name":"Child","x_nm":0,"y_nm":-100_000_000,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let child = session.project().unwrap().sheets().find(|sheet| sheet.name == "Child").unwrap().target.id();
+    set(&mut session, parent, json!([{"prefix":"R","start":100,"end":199}]));
+    set(&mut session, child, json!([{"prefix":"R","start":150,"end":159}]));
+    place(&mut session, parent, 0).unwrap();
+    let symbol = session.project().unwrap().all_symbols().next().unwrap().id();
+    for reference in ["C?", "R??", "C100", "R50", "R150"] {
+        session
+            .apply(
+                SET_SYMBOL_FIELDS,
+                &json!({"sheet":parent,"symbol":symbol,"reference":reference,"value":"fixture","expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let preview = session.execute(PREVIEW, &json!({"sheet":parent})).unwrap();
+        let errors = preview["annotation_preview"]["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["code"], "outside_range");
+        assert_eq!(errors[0]["reference"], reference);
+        assert!(matches!(session.apply(APPLY, &json!({"token":preview["token"]})), Err(CommandError::Unavailable(_))));
+    }
+}
+
 /// Child rules reserve their interval from the parent, and other children inherit the parent pool.
 #[test]
 fn annotation_inherits_rules_and_reserves_nested_prefix_intervals() {
@@ -445,16 +478,15 @@ fn range_overlap_preview_is_bounded_at_both_authored_caps() {
     assert_eq!((session.undo.len(), session.redo.len()), history);
 }
 
-/// Exercise the real aggregate writer limit. Legal sheet parameters supply enough escaped
-/// bytes to leave exactly one short range record of headroom without oversized documents.
+/// Fill the real folder budget, including an ordinary asset but excluding embedded STEP bytes.
+/// Cold and cached range edits must agree at the limit and reject actual non-model overflow.
 #[test]
 fn range_command_checks_exact_native_document_budget_before_publication() {
     use crate::{
         parameters::{MAX_PARAMETERS, MAX_VALUE_LEN},
-        persistence::{MAX_DOCUMENTS_BYTES, annotation_range_bytes},
+        persistence::{MAX_DOCUMENTS_BYTES, annotation_range_bytes, assets, is_model_asset_path},
     };
-    let mut session = Session::default();
-    session.apply("project.new", &json!({})).unwrap();
+    let mut session = crate::part_instances::tests::embedded_body_fixture();
     let target = session.project().unwrap().sheet_target().id();
     for i in 1..33 {
         sheet(&mut session, &format!("Page {i}"));
@@ -464,7 +496,10 @@ fn range_command_checks_exact_native_document_budget_before_publication() {
     for sheet in Arc::make_mut(&mut fixture.sheets) {
         sheet.parameters = Arc::new(parameters.clone());
     }
-    let total = |project| encode_documents(project).unwrap().values().map(Vec::len).sum::<usize>();
+    let (ordinary, _) = assets::store(Arc::make_mut(&mut fixture.asset_payloads), vec![1, 2, 3]).unwrap();
+    let total = |project| {
+        encode_documents(project).unwrap().iter().filter(|(path, _)| !is_model_asset_path(path)).map(|(_, bytes)| bytes.len()).sum::<usize>()
+    };
     let short = json!([{"start":1,"end":1}]);
     let delta = annotation_range_bytes(&ranges::parse(&short).unwrap()).unwrap();
     let mut remaining = MAX_DOCUMENTS_BYTES - total(Arc::new(fixture.clone())) - delta;
@@ -482,9 +517,30 @@ fn range_command_checks_exact_native_document_budget_before_publication() {
     assert_eq!(remaining, 0);
     session.open_snapshot(Arc::new(fixture));
     assert_eq!(total(session.snapshot().unwrap()), MAX_DOCUMENTS_BYTES - delta);
-    let (_, cold) = super::tests::measure_work(|| set(&mut session, target, short));
+    let (_, cold) = super::tests::measure_work(|| set(&mut session, target, short.clone()));
     assert_eq!(cold.range_native_encodes, 1);
     assert_eq!(total(session.snapshot().unwrap()), MAX_DOCUMENTS_BYTES);
+    let replacement = json!([{"start":2,"end":2}]);
+    let (_, warm) = super::tests::measure_work(|| set(&mut session, target, replacement.clone()));
+    assert_eq!(warm.range_native_encodes, 0);
+    {
+        let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert!(saved.values().map(Vec::len).sum::<usize>() > MAX_DOCUMENTS_BYTES);
+        let (model, bytes) = saved.iter().find(|(path, _)| is_model_asset_path(path)).unwrap();
+        let reopened = decode_documents(&saved).unwrap();
+        assert_eq!(reopened.asset_payload(model), Some(bytes.as_slice()));
+        assert_eq!(reopened.asset_payload(&ordinary), Some([1, 2, 3].as_slice()));
+        assert_eq!(json!(reopened.annotation_ranges()), replacement);
+    }
+    let (_, warm) = super::tests::measure_work(|| set(&mut session, target, json!([])));
+    assert_eq!(warm.range_native_encodes, 0);
+    assert!(session.project().unwrap().annotation_ranges().is_empty());
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(json!(session.project().unwrap().annotation_ranges()), replacement);
+    let (_, cold) = super::tests::measure_work(|| set(&mut session, target, json!([])));
+    assert_eq!(cold.range_native_encodes, 1);
+    assert!(session.project().unwrap().annotation_ranges().is_empty());
+    set(&mut session, target, short);
     let grow = |revision| json!({"sheet":target,"ranges":[{"start":1,"end":100}],"expected_revision":revision});
     for cached in [true, false] {
         if !cached {

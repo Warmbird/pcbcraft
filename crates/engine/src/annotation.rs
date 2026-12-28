@@ -327,13 +327,14 @@ async fn plan<'a>(
             }
         }
     }
+    let is_placeholder = |part: &PartInstance| part.reference().strip_prefix(part.definition.reference_prefix()) == Some("?");
     let eligible = |part: &PartInstance| {
         if options.reset_duplicates {
             to_rename.contains(&part.ordinal)
         } else {
             part.can_annotate_designator()
                 && occupied.get(part.reference()).is_some_and(|parts| parts.len() == 1)
-                && (options.renumber_unlocked || part.reference().strip_prefix(part.definition.reference_prefix()) == Some("?"))
+                && (options.renumber_unlocked || is_placeholder(part))
         }
     };
     let mut reserved = BTreeSet::new();
@@ -481,6 +482,7 @@ async fn plan<'a>(
                 }
             }
         } else if let Some((_, range)) = rule
+            && !is_placeholder(part)
             && !ranges::in_range(part.reference(), prefix, range, children)
         {
             errors.push(Finding::OutsideRange {
