@@ -43,9 +43,9 @@ pub const MAX_DOCUMENT_BYTES: usize = 18 * 1024 * 1024;
 pub const MAX_DOCUMENTS_BYTES: usize = 48 * 1024 * 1024;
 /// Bound directory metadata as well as payload allocation.
 pub const MAX_DOCUMENTS: usize = 4096;
-/// Project/86 with optional sizing targets and required UUIDs on every component and
+/// Project/87 with optional panels and required UUIDs on every component and
 /// sheet schematic object record. The first save of an opened older project upgrades it.
-/// Formats `pcbcraft-project/87` through `pcbcraft-project/90` are reserved for other pending
+/// Formats `pcbcraft-project/88` through `pcbcraft-project/90` are reserved for other pending
 /// features and are explicitly refused by this build.
 pub const CURRENT_PROJECT_FORMAT: &str = "pcbcraft-project/91";
 /// The pre-UUID base project entry-point version. Read-only for modern opens (upgraded to
@@ -109,9 +109,11 @@ pub const MATCHING_PROJECT_FORMAT: &str = "pcbcraft-project/85";
 /// report a newer file instead of an unknown intent field, and voltage-only projects keep their
 /// header.
 pub(crate) const SIZING_PROJECT_FORMAT: &str = "pcbcraft-project/86";
+/// Project/86 with optional sizing targets and at least one repeated-board recipe.
+pub const PANEL_PROJECT_FORMAT: &str = "pcbcraft-project/87";
 /// Formats reserved for other pending features (tracked separately from schematic UUIDs).
 /// Explicitly refused by this build rather than parsed as an older or newer project format.
-pub(crate) const RESERVED_PROJECT_FORMATS: &[&str] = &["pcbcraft-project/87", "pcbcraft-project/88", "pcbcraft-project/89", "pcbcraft-project/90"];
+pub(crate) const RESERVED_PROJECT_FORMATS: &[&str] = &["pcbcraft-project/88", "pcbcraft-project/89", "pcbcraft-project/90"];
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
 pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     DECOUPLING_PROJECT_FORMAT,
@@ -121,6 +123,7 @@ pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     CLASS_HOLE_PROJECT_FORMAT,
     MATCHING_PROJECT_FORMAT,
     SIZING_PROJECT_FORMAT,
+    PANEL_PROJECT_FORMAT,
     CURRENT_PROJECT_FORMAT,
 ];
 /// Project-relative file owned by an entry point with authored Simulation settings.
@@ -503,12 +506,13 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | CLASS_HOLE_PROJECT_FORMAT
                     | MATCHING_PROJECT_FORMAT
                     | SIZING_PROJECT_FORMAT
+                    | PANEL_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether a project of `format` claims the Simulation setup document through its
-/// `simulation_setup` field, true when present: `/75`, `/76`, `/78` to `/86`, and `/91`. `/74`
+/// `simulation_setup` field, true when present: `/75`, `/76`, `/78` to `/87`, and `/91`. `/74`
 /// claims it without the field, and other formats cannot hold a setup.
 pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
     matches!(
@@ -524,12 +528,13 @@ pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
             | CLASS_HOLE_PROJECT_FORMAT
             | MATCHING_PROJECT_FORMAT
             | SIZING_PROJECT_FORMAT
+            | PANEL_PROJECT_FORMAT
             | CURRENT_PROJECT_FORMAT
     )
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78` to `/86`, and `/91` do when their
+/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78` to `/87`, and `/91` do when their
 /// `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -544,7 +549,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
 }
 
 /// Whether this entry point owns the top-level `comments` folder: `pcbcraft-project/79` always
-/// does, and `/80` to `/86` and `/91` do when their `comments` field is true. In other projects
+/// does, and `/80` to `/87` and `/91` do when their `comments` field is true. In other projects
 /// that folder belongs to the user.
 pub fn project_owns_comments(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -591,12 +596,16 @@ struct EnvelopeNeeds {
     matching_groups: bool,
     /// Current or temperature-rise targets on a net or net class.
     sizing: bool,
+    /// Repeated-board panel configuration in at least one output recipe.
+    panels: bool,
 }
 
 /// Identified snapshots use project/91. Raw pre-upgrade snapshots keep their feature-selected envelope.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
     if needs.object_ids {
         CURRENT_PROJECT_FORMAT
+    } else if needs.panels {
+        PANEL_PROJECT_FORMAT
     } else if needs.sizing {
         SIZING_PROJECT_FORMAT
     } else if needs.matching_groups {
@@ -636,6 +645,11 @@ fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
     }
 }
 
+/// Panel recipes need the new envelope even when ordinary recipes precede them.
+fn has_panels(project: &Project) -> bool {
+    project.output_recipes().iter().any(|recipe| recipe.content.panel.is_some())
+}
+
 fn has_placement_columns(project: &Project) -> bool {
     project.output_recipes().iter().any(|recipe| recipe.content.placement_columns.is_some())
 }
@@ -669,6 +683,7 @@ fn project_write_format(project: &Project) -> &'static str {
         rating_rules: !project.rating_rules.is_empty(),
         erc_waivers: !project.erc_waivers.is_empty(),
         placement_columns: has_placement_columns(project),
+        panels: has_panels(project),
         matching_groups: !project.schematic_matching_groups().is_empty(),
         sizing: project.net_registry.has_sizing() || project.net_classes.has_sizing(),
     })
@@ -786,7 +801,7 @@ struct ProjectDocument {
     /// Project/82, which requires it, and later: accepted ERC findings.
     #[serde(default, deserialize_with = "present")]
     erc_waivers: Option<Vec<crate::erc::waivers::Waiver>>,
-    /// Required in project/85, optional in project/86 and project/91: the matching groups of a project without a board.
+    /// Required in project/85 and optional later: the matching groups of a project without a board.
     #[serde(default, deserialize_with = "crate::board::matching_groups::stored_groups")]
     matching_groups: Option<Vec<crate::board::matching_groups::MatchingGroup>>,
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
@@ -1023,6 +1038,7 @@ impl ProjectDocument {
             | CLASS_HOLE_PROJECT_FORMAT
             | MATCHING_PROJECT_FORMAT
             | SIZING_PROJECT_FORMAT
+            | PANEL_PROJECT_FORMAT
             | CURRENT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
@@ -1368,7 +1384,7 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// Project/17 requires a nonempty validated net registry in the sole instance home;
 /// older project/instance headers refuse that vocabulary instead of discarding it.
 /// Project/91 requires a `uuid` on every component and sheet schematic object record;
-/// earlier project headers refuse these fields. Project/87 through project/90 are reserved
+/// earlier project headers refuse these fields. Project/88 through project/90 are reserved
 /// for other pending features and are explicitly refused by this build.
 /// Project/24 and project/39 require a nonempty part-group catalog. Expanded memberships use
 /// board-owned instances/5, and compact memberships use instances/7 with a bounded UUID dictionary.
@@ -1396,6 +1412,7 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// Project/84 makes the columns optional and requires class hole limits.
 /// Project/85 makes class hole limits optional as well and requires `matching_groups` and no registered board.
 /// Project/86 makes the groups optional and requires a current or temperature-rise target on a net or net class.
+/// Project/87 makes those optional too and requires a panel recipe referencing a registered board.
 /// They own the comment documents only when their `comments` field is true;
 /// false is refused, and so is the field in project/79 and earlier.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
@@ -1464,15 +1481,18 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // groups are checked below, once the net registry is loaded.
     // Project/86 makes the groups optional and requires a current or temperature-rise target, which is
     // also checked once the registry and the class catalog are loaded.
+    // Project/87 makes sizing targets optional too and requires a panel recipe referencing a registered board.
+    let panel_format = project.format == PANEL_PROJECT_FORMAT;
     let sizing_format = project.format == SIZING_PROJECT_FORMAT;
     let matching_format = project.format == MATCHING_PROJECT_FORMAT;
     let schematic_groups = project.matching_groups.take();
-    if !object_id_format && !sizing_format && matching_format != schematic_groups.is_some() {
+    let optional_sizing = object_id_format || panel_format;
+    if !optional_sizing && !sizing_format && matching_format != schematic_groups.is_some() {
         check_project_field(&project.format, "matching_groups", matching_format, schematic_groups.is_some())?;
     }
     let class_hole_format = project.format == CLASS_HOLE_PROJECT_FORMAT;
     let requires_columns = project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
-    let placement_format = object_id_format || sizing_format || matching_format || class_hole_format || requires_columns;
+    let placement_format = optional_sizing || sizing_format || matching_format || class_hole_format || requires_columns;
     let waiver_format = placement_format || project.format == WAIVER_PROJECT_FORMAT;
     let erc_waivers = match (waiver_format, project.erc_waivers.take()) {
         (true, None) if placement_format => Vec::new(),
@@ -1558,7 +1578,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT} or {CURRENT_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT} or {CURRENT_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -1649,6 +1669,11 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         );
     }
     let mut output_recipes = project.output_recipes.take().unwrap_or_default();
+    if !object_id_format && panel_format != output_recipes.iter().any(|recipe| recipe.content.panel.is_some()) {
+        return Err(format!(
+            "{ENTRY_POINT}: panel recipes require {PANEL_PROJECT_FORMAT} or {CURRENT_PROJECT_FORMAT}, and {PANEL_PROJECT_FORMAT} requires at least one panel recipe."
+        ));
+    }
     let mut has_columns = false;
     for columns in output_recipes.iter().filter_map(|recipe| recipe.content.placement_columns.as_deref()) {
         if !placement_format {
@@ -2026,15 +2051,15 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     }
     let sizing =
         stored_registry.is_some_and(crate::nets::Registry::has_sizing) || net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_sizing);
-    if (sizing_format && !sizing) || (sizing && !sizing_format && !object_id_format) {
+    if (sizing_format && !sizing) || (sizing && !sizing_format && !optional_sizing) {
         return Err(format!(
-            "Current and temperature-rise targets require {SIZING_PROJECT_FORMAT} or {CURRENT_PROJECT_FORMAT}, and {SIZING_PROJECT_FORMAT} requires at least one target."
+            "Current and temperature-rise targets require {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT} or {CURRENT_PROJECT_FORMAT}, and {SIZING_PROJECT_FORMAT} requires at least one target."
         ));
     }
     let class_holes = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_hole_limits);
-    if (class_hole_format && !class_holes) || (class_holes && !class_hole_format && !matching_format && !sizing_format && !object_id_format) {
+    if (class_hole_format && !class_holes) || (class_holes && !class_hole_format && !matching_format && !sizing_format && !optional_sizing) {
         return Err(format!(
-            "Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT} or {CURRENT_PROJECT_FORMAT}, and {CLASS_HOLE_PROJECT_FORMAT} requires at least one limit."
+            "Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT} or {CURRENT_PROJECT_FORMAT}, and {CLASS_HOLE_PROJECT_FORMAT} requires at least one limit."
         ));
     }
     let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
@@ -3922,7 +3947,7 @@ pub(crate) fn newest_format(format: &str) -> Option<&'static str> {
     let family = |tag: &str| tag.split_once('/').map(|(family, _)| family.to_owned());
     // Merge may try alternate feature envelopes, but never change the UUID contract.
     if format.starts_with("pcbcraft-project/") && format != CURRENT_PROJECT_FORMAT {
-        return Some(SIZING_PROJECT_FORMAT);
+        return Some(PANEL_PROJECT_FORMAT);
     }
     let newest = [ProjectDocument::NEWEST, InstancesDocument::NEWEST, SheetDocument::NEWEST, BoardDocument::NEWEST];
     family(format).and_then(|wanted| newest.into_iter().find(|tag| family(tag).as_deref() == Some(wanted.as_str())))
@@ -4119,6 +4144,7 @@ fn writes_comments_flag(p: &Project, has_sizing: bool) -> bool {
             || !p.rating_rules.is_empty()
             || !p.erc_waivers.is_empty()
             || has_placement_columns(p)
+            || has_panels(p)
             || p.net_classes.has_hole_limits()
             || !p.schematic_matching_groups().is_empty()
             || has_sizing)
@@ -4135,6 +4161,7 @@ fn writes_simulation_setup_flag(p: &Project, has_alternates: bool, has_sizing: b
         || !p.rating_rules.is_empty()
         || !p.erc_waivers.is_empty()
         || has_placement_columns(p)
+        || has_panels(p)
         || p.net_classes.has_hole_limits()
         || !p.schematic_matching_groups().is_empty()
         || has_sizing)
@@ -4875,7 +4902,7 @@ impl DocumentsEncoder {
             .iter()
             .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
             .collect::<Vec<_>>();
-        // /75, /76, /78 to /86, and /91 own the setup document only through this flag; /74 owns it implicitly.
+        // /75, /76, /78 to /87, and /91 own the setup document only through this flag; /74 owns it implicitly.
         if self.header.write_setup_flag {
             self.bytes.extend_from_slice(SIMULATION_SETUP_FLAG_FIELD);
         }
@@ -5098,6 +5125,7 @@ impl DocumentsEncoder {
                         rating_rules: !p.rating_rules.is_empty(),
                         erc_waivers: !p.erc_waivers.is_empty(),
                         placement_columns: has_placement_columns(p),
+                        panels: has_panels(p),
                         matching_groups: !p.schematic_matching_groups().is_empty(),
                         sizing: self.header.has_sizing,
                     });
@@ -5174,7 +5202,7 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /80 to /86 and /91 own the `comments` folder only through this flag; /79 owns it implicitly.
+                    // /80 to /87 and /91 own the `comments` folder only through this flag; /79 owns it implicitly.
                     if self.header.write_comments_flag {
                         self.bytes.extend_from_slice(COMMENTS_FLAG_FIELD);
                     }
@@ -7094,7 +7122,10 @@ impl BoardChecks {
                     if self.copper_ids.contains(&intent.id) || !self.teardrop_sites.insert((intent.via, intent.track)) {
                         return Err("duplicate teardrop attachment or copper identity".into());
                     }
-                    intent.on(view.target).derive(view).map_err(|error| format!("invalid teardrop {}: {error:?}", intent.id))?;
+                    intent
+                        .on(view.target)
+                        .derive(view)
+                        .map_err(|error| format!("invalid teardrop {}: {}", intent.id, crate::board::teardrop::reason_name(error)))?;
                     self.index += 1;
                 } else {
                     self.advance();

@@ -167,8 +167,9 @@ every earlier record optional too and a required `rating_rules` list of `categor
 required `erc_waivers` list with one waiver per line, `pcbcraft-project/83` while any output
 recipe stores custom placement columns, `pcbcraft-project/84` while a net class overrides
 a plated drill or slot width limit, `pcbcraft-project/85` while it has no board
-and has [matching groups](matching-groups.md#groups-before-there-is-a-board), or `pcbcraft-project/86` while a net or
-net class has a [current or temperature-rise target](#authored-electrical-intent), each with every earlier
+and has [matching groups](matching-groups.md#groups-before-there-is-a-board), `pcbcraft-project/86` while a net or
+net class has a [current or temperature-rise target](#authored-electrical-intent), or
+`pcbcraft-project/87` while an output recipe contains a panel, each with every earlier
 record optional. The `/85` `matching_groups` list is required, with one group per line; a board saves
 its groups in its own document instead. The list is optional in `/86`, which adds no top-level field).
 Project version 68 adds optional authored electrical intent to version 63, and
@@ -1117,6 +1118,25 @@ A one-off export override never changes the project format.
 Layer and profile references record intent, not a
 resolved snapshot; changes to those records do not invalidate a native save.
 Unknown members and null values inside the record are refused.
+
+Only `pcbcraft-project/87` accepts panel recipes and it requires at least one.
+It also accepts sizing targets, class hole limits and custom placement columns on other recipes.
+Removing the last panel restores the format selected by the remaining records.
+An optional [bare-board `panel`](../manufacturing/fabrication-mcp.md) stores
+`rows`, `columns`, signed `spacing_nm`, `min_gap_nm` (default zero), row-major `rotations`, `rails_nm`
+(top, right, bottom, left), and `fiducials` and `tooling_holes` as lists of
+`[x_nm, y_nm, diameter_nm]`. The last four fields default to no rotations,
+zero widths and empty lists. The recipe's `board` is the only source reference;
+no geometry, copied boards or spacing findings are saved.
+
+**Recovery before saving.** If you enable Recovery snapshots and the recorder
+writes a state containing a panel recipe, recovering that state requires a build
+that reads `pcbcraft-project/87`. This is separate from replaying an interrupted
+folder save. Even if an older build can still open the saved project, it cannot
+recover unrelated edits from that snapshot because it must decode the whole
+project. A failed recovery leaves the files intact, but **Keep for later** does
+not prevent cleanup by age or entry count. Recover with a compatible build or
+copy the recovery files to a safe location before continuing on the older build.
 
 `pcb.set_output_recipe` creates, replaces or removes a recipe in one Undo step.
 With no recipes, a save omits the field and keeps project/91. Output Setup can
@@ -2764,7 +2784,12 @@ inspect it. Neither command overwrites a current project or adopts the copy into
 a running editor. On the desktop, the Local History tab of **File → Version
 History…** lists the same versions and restores one as a copy beside the saved
 project; live MCP clients use `file.versions` and `file.restore_local_version`
-(see [the live MCP guide](../mcp.md)). Headless MCP does not offer local history yet.
+(see [the live MCP guide](../mcp.md)). A headless MCP session started with a project
+file lists them with `file.local_versions` and copies one out with
+`file.restore_local_version` (see [the headless
+guide](../automation/headless-mcp.md#restore-a-version-from-local-history)). Over MCP,
+`as_folder` exports an archive version as a portable project folder. Listing and
+restoring use the retention limits above and never change the store.
 
 ## Unsaved-work recovery store
 

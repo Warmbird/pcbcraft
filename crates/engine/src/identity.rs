@@ -11,7 +11,7 @@
 //!
 //! Opening a project that has no saved schematic UUIDs allocates random IDs once for that
 //! open. Saving upgrades the project to `pcbcraft-project/91`, which requires a `uuid` on each
-//! component and sheet schematic object. Formats `pcbcraft-project/87` through
+//! component and sheet schematic object. Formats `pcbcraft-project/88` through
 //! `pcbcraft-project/90` are reserved for other pending features and are refused by this build.
 //! Sheet and board instance format numbers do not change for this upgrade. Opening a saved
 //! project keeps its recorded IDs.
