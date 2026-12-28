@@ -532,8 +532,10 @@ other files you would get from the current settings:
 | Assembly with neither | The default Gerber and drill files, and those of each saved recipe of the board |
 
 The compared files are not generated, and their names end in
-`(not generated, from current settings)`. The check names projected Gerbers and drill
-files as a set by source, adding the recipe ID if names repeat. Names without that
+`(not generated, from current settings)`. Each projected fabrication set is named by
+source and selected file kinds: Gerbers, drill files (including any NPTH machining,
+PTH post-plating and via protection schedules), the test netlist and X3 assembly
+Gerbers. If recipe names repeat, the check adds the recipe ID. Names without that
 ending are files of this export (previewed only for `dry_run: true`). As in the
 separate check, the largest group is the reference, with ties broken by increasing
 board X then Y. The reference can therefore be a set of projected files. Each other

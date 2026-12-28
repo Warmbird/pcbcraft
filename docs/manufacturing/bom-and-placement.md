@@ -433,7 +433,7 @@ right of the board's placement origin, a plain export returns `status: "warning"
 with this message:
 
 ```text
-Gerber and drill files of recipe "Prototype" (not generated, from current settings) (placement_origin (10.000000 mm, 0.000000 mm)) relative to Demo-Placement.csv, default Gerber and drill files (not generated, from current settings) (board_origin (0.000000 mm, 0.000000 mm)): X -10000000 nm, Y +0 nm (top view, Y up). Placement for this export: Demo-Placement.csv (preview only in a dry run). Gerber and drill files are not generated.
+Gerber files, drill files (including any machining and via protection schedules) of recipe "Prototype" (not generated, from current settings) (placement_origin (10.000000 mm, 0.000000 mm)) relative to Demo-Placement.csv, default Gerber files, drill files (including any machining and via protection schedules) (not generated, from current settings) (board_origin (0.000000 mm, 0.000000 mm)): X -10000000 nm, Y +0 nm (top view, Y up). Placement for this export: Demo-Placement.csv (preview only in a dry run). Fabrication files are not generated.
 ```
 
 The largest group at one point is the reference. If several recipes share a different

@@ -115,27 +115,19 @@ fn check_export_origins(exported: Vec<NamedOrigin>, current: Vec<NamedOrigin>, c
 impl GerberSource<'_> {
     /// Name the files this source would give by what it selects.
     fn describe(self, recipes: &[Recipe]) -> String {
-        let content = match self {
-            Self::Defaults => return "default Gerber and drill files".into(),
-            Self::Configuration(content) => content,
-            Self::Recipe(recipe) => &recipe.content,
-        };
-        let files = match (content.gerber_layers.is_empty(), content.drill) {
-            (false, true) => "Gerber and drill files",
-            (false, false) => "Gerber files",
-            (true, _) => "drill files",
-        };
+        let files = self.file_kinds();
         match self {
+            Self::Defaults => format!("default {files}"),
+            Self::Configuration(_) => format!("{files} of this configuration"),
             Self::Recipe(recipe) => {
                 // Recipe IDs are unique, but names and file stems need not be.
-                let label = format!("{files} of recipe \"{}\"", content.name);
-                if recipes.iter().any(|other| other.id != recipe.id && other.content.name == content.name) {
+                let label = format!("{files} of recipe \"{}\"", recipe.content.name);
+                if recipes.iter().any(|other| other.id != recipe.id && other.content.name == recipe.content.name) {
                     format!("{label} ({})", recipe.id)
                 } else {
                     label
                 }
             }
-            _ => format!("{files} of this configuration"),
         }
     }
 }
@@ -183,7 +175,7 @@ impl BoardView<'_> {
         let current = sources.iter().map(|source| source.describe(recipes)).zip(self.gerber_origins(&sources)).collect();
         // The largest group may consist of recipes, so a finding can compare two projected
         // sets. Identify this export separately without changing the reference or the offset.
-        let context = format!(" Placement for this export: {placement} (preview only in a dry run). Gerber and drill files are not generated.");
+        let context = format!(" Placement for this export: {placement} (preview only in a dry run). Fabrication files are not generated.");
         check_export_origins(vec![(placement, origin)], current, &context)
     }
 }

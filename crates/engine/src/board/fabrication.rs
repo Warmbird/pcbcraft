@@ -1170,6 +1170,25 @@ pub(super) enum GerberSource<'a> {
 }
 
 impl<'a> GerberSource<'a> {
+    /// Describe the whole projected set without generating files or assuming optional members exist.
+    pub(super) fn file_kinds(self) -> String {
+        let selection = self.selection();
+        let mut kinds = Vec::new();
+        if selection.content().is_none_or(|content| !content.gerber_layers.is_empty()) {
+            kinds.push("Gerber files");
+        }
+        if selection.drill() {
+            kinds.push("drill files (including any machining and via protection schedules)");
+        }
+        if selection.test_netlist() {
+            kinds.push("test netlist");
+        }
+        if selection.assembly_layers() {
+            kinds.push("X3 assembly Gerbers");
+        }
+        kinds.join(", ")
+    }
+
     fn selection(self) -> Selection<'a> {
         match self {
             Self::Defaults => Selection::default(),

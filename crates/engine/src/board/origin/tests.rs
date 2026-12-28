@@ -854,10 +854,15 @@ fn assert_origin_replay(s: &mut Session, check: &Value) {
     assert_eq!(&replay, separate);
 }
 
-/// The origin check of an assembly export, after checking that its preview gives the same one.
+const DRILL_FILES: &str = "drill files (including any machining and via protection schedules)";
+
+/// The origin check of an assembly export, after checking that its ZIP and preview give the same one.
 fn assembly_check(s: &mut Session, mut params: Value) -> Value {
     let full = s.execute(crate::EXPORT_ASSEMBLY, &params).unwrap()["assembly"]["origin_check"].clone();
     assert_origin_replay(s, &full);
+    let mut zipped = params.clone();
+    zipped["format"] = json!("zip");
+    assert_eq!(s.execute(crate::EXPORT_ASSEMBLY, &zipped).unwrap()["assembly"]["origin_check"], full);
     params["dry_run"] = json!(true);
     assert_eq!(s.execute(crate::EXPORT_ASSEMBLY, &params).unwrap()["assembly"]["origin_check"], full);
     full
@@ -893,6 +898,8 @@ fn fabrication_export_warns_about_a_shifted_placement_file() {
     assert!(message.ends_with("the others are from this export."), "{message}");
 
     assert_origin_replay(&mut s, check);
+    let zipped = s.execute(EXPORT_FABRICATION, &json!({"configuration":content,"format":"zip"})).unwrap();
+    assert_eq!(&zipped["fabrication"]["origin_check"], check);
 
     let files = s.export_fabrication(&params).unwrap();
     assert_eq!(reply["files"], json!(files));
@@ -951,7 +958,8 @@ fn exports_with_matching_origins_do_not_warn() {
         assert_eq!(check["findings"], json!([]));
     }
     assert_eq!(fabrication["outputs"].as_array().unwrap().last().unwrap()["name"], "saved-Placement.csv (not generated, from current settings)");
-    assert_eq!(assembly["outputs"][1]["name"], "Gerber and drill files of recipe \"Shifted\" (not generated, from current settings)");
+    let expected = format!("Gerber files, {DRILL_FILES} of recipe \"Shifted\" (not generated, from current settings)");
+    assert_eq!(assembly["outputs"][1]["name"], expected);
 
     let mut content = json!({"board":view(&s).target.board,"name":"Inline","units":"mm","file_stem":"inline",
         "gerber_layers":[layer],"drill":false,"origin":{"kind":"point","x_nm":0,"y_nm":0}});
@@ -999,6 +1007,35 @@ fn assembly_warning_distinguishes_same_named_recipes() {
     assert_eq!(s.export_assembly_archive(&json!({})).unwrap(), archive);
 }
 
+/// Both the test netlist and X3 assembly Gerbers share the recipe's shift. X3 does not
+/// require any bare-board Gerber layers to be selected.
+#[test]
+fn assembly_warning_names_optional_fabrication_outputs() {
+    let mut s = synced_manufacturing_board();
+    let board = view(&s).target.board;
+    let layer = outline_layer(&s);
+    let shifted = json!({"kind":"point","x_nm":10 * MM,"y_nm":0});
+    for (id, name, layers, netlist, assembly) in [(0x6120, "Test", vec![layer], true, false), (0x6121, "Parts", vec![], false, true)] {
+        let content = json!({"board":board,"name":name,"units":"mm","file_stem":"kit","origin":shifted,
+            "gerber_layers":layers,"drill":true,"test_netlist":netlist,"assembly_layers":assembly});
+        let params = json!({"recipe":Uuid::from_u128(id),"expected_revision":s.revision(),"content":content});
+        s.apply(crate::SET_OUTPUT_RECIPE, &params).unwrap();
+    }
+    let check = assembly_check(&mut s, json!({}));
+    assert_eq!(check["status"], "warning");
+    assert_eq!(check["findings"].as_array().unwrap().len(), 1);
+    let finding = &check["findings"][0];
+    assert_eq!(finding["offset"], json!({"x_nm":-10 * MM,"y_nm":0}));
+    let outputs = finding["outputs"].as_array().unwrap();
+    let test = format!("Gerber files, {DRILL_FILES}, test netlist of recipe \"Test\"");
+    let parts = format!("{DRILL_FILES}, X3 assembly Gerbers of recipe \"Parts\"");
+    for label in [test, parts] {
+        let projected = format!("{label} (not generated, from current settings)");
+        assert!(outputs.contains(&json!(projected)), "{finding}");
+        assert!(finding["message"].as_str().unwrap().contains(&projected));
+    }
+}
+
 /// Without a recipe or setup, the placement file is compared with every saved recipe. Recipes
 /// that share an origin share a warning, each other origin adds one, every message identifies
 /// the placement file, and a recipe that cannot be generated is unverified with its reason.
@@ -1007,7 +1044,7 @@ fn default_assembly_export_checks_every_saved_recipe() {
     let mut s = synced_manufacturing_board();
     let layer = outline_layer(&s);
     let placement = s.export_assembly(&json!({})).unwrap()[2].name.clone();
-    let recipe_files = |name: &str| format!("Gerber and drill files of recipe \"{name}\" (not generated, from current settings)");
+    let recipe_files = |name: &str| format!("Gerber files, {DRILL_FILES} of recipe \"{name}\" (not generated, from current settings)");
     let shifted = json!({"kind":"point","x_nm":10 * MM,"y_nm":0});
     for (id, name) in [(0x6021, "A"), (0x6022, "B"), (0x6023, "C")] {
         save_recipe(&mut s, id, name, layer, shifted.clone());
@@ -1016,7 +1053,7 @@ fn default_assembly_export_checks_every_saved_recipe() {
     assert_eq!(check["status"], "warning");
     let findings = check["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 1, "{check}");
-    let mut names = [placement.clone(), "default Gerber and drill files (not generated, from current settings)".to_owned()];
+    let mut names = [placement.clone(), format!("default Gerber files, {DRILL_FILES} (not generated, from current settings)")];
     names.sort();
     let reference = ["A", "B", "C"].map(recipe_files);
     assert_eq!(findings[0]["outputs"], json!([reference[0], reference[1], reference[2], names[0], names[1]]));
@@ -1033,7 +1070,7 @@ fn default_assembly_export_checks_every_saved_recipe() {
     assert_eq!(findings.len(), 2);
     let context = format!("Placement for this export: {placement} (preview only in a dry run).");
     assert!(findings.iter().all(|finding| finding["message"].as_str().unwrap().contains(&context)), "{check}");
-    let holes = "drill files of recipe \"Holes\" (not generated, from current settings)";
+    let holes = format!("{DRILL_FILES} of recipe \"Holes\" (not generated, from current settings)");
     assert_eq!(findings[1]["outputs"], json!([reference[0], reference[1], reference[2], holes]));
     assert_eq!(findings[1]["offset"], json!({"x_nm":10 * MM,"y_nm":MM}));
 
