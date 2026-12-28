@@ -122,14 +122,20 @@ fn displaced_runs_of_one_net_stay_apart() {
 #[test]
 fn board_rule_area_scopes_earlier_displaced_legs_like_placement() {
     use std::task::{Context, Poll, Waker};
-    for (gap, spacing, layer, legal) in
-        [(150_000, 100_000, 0, true), (150_000, 100_000, 1, false), (300_000, 500_000, 0, false), (300_000, 500_000, 1, true)]
-    {
+    // A top edge at 1 mm leaves the upper run outside, even on the selected layer.
+    for (gap, spacing, layer, top, legal) in [
+        (150_000, 100_000, 0, 17, true),
+        (150_000, 100_000, 1, 17, false),
+        (150_000, 100_000, 0, 10, false),
+        (300_000, 500_000, 0, 17, false),
+        (300_000, 500_000, 1, 17, true),
+        (300_000, 500_000, 0, 10, true),
+    ] {
         let mut s = board();
         let lower = add(&mut s, vec![p(0, 0), p(100, 0)], 200_000)[0];
         let upper = add(&mut s, vec![p(0, 20), p(100, 20)], 200_000)[0];
         let area = json!({"id":Uuid::from_u128(42),"name":"Channel","layers":[copper_layers(&s)[layer]],"containment":"center",
-            "outline":{"min":p(-5, 3),"max":p(105, 17)},"clearance_nm":spacing});
+            "outline":{"min":p(-5, 3),"max":p(105, top)},"clearance_nm":spacing});
         let rules = view(&s).effective_rules().values;
         let params = json!({"board":view(&s).target.board,"rules":rules,"rule_areas":[area],"expected_revision":s.revision()});
         s.apply(crate::SET_RULES, &params).unwrap();
@@ -167,11 +173,14 @@ fn board_rule_area_scopes_earlier_displaced_legs_like_placement() {
             Poll::Pending => None,
             Poll::Ready(ok) => Some(ok),
         });
-        assert_eq!(preview, Some(legal), "gap={gap} spacing={spacing} layer={layer}");
+        assert_eq!(preview, Some(legal), "gap={gap} spacing={spacing} layer={layer} top={top}");
         let candidate = json!({"board":view(&s).target.board,"layer":request.layer,"width_nm":request.width_nm,"points":[request.head,request.target],
             "replacements":parts,"via_moves":[],"merge_same_net":false});
         let result = place(&mut s, &candidate);
-        assert_eq!(result.is_ok(), legal, "gap={gap} spacing={spacing} layer={layer}: {result:?}");
+        assert_eq!(result.is_ok(), legal, "gap={gap} spacing={spacing} layer={layer} top={top}: {result:?}");
+        if let Err(error) = result {
+            assert!(matches!(error, CommandError::InvalidParams(ref message) if message.contains("clearance")), "{error:?}");
+        }
     }
 }
 
