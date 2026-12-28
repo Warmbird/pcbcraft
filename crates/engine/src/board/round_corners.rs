@@ -1254,12 +1254,11 @@ fn check_candidate(
     let mut changed: Vec<(String, Point, &str)> = arcs.iter().map(|(id, corner, _)| (id.to_string(), *corner, "the arc rounding")).collect();
     let corner_of: BTreeMap<Uuid, Point> = arcs.iter().flat_map(|(_, corner, tracks)| tracks.iter().map(move |id| (*id, *corner))).collect();
     let old_tracks = before.tracks();
-    let has_rule_areas = after.authored_rules().is_some_and(|rules| !rules.rule_areas.is_empty());
     for track in after.tracks() {
         let Some(&corner) = corner_of.get(&track.id) else { continue };
         let moved = old_tracks.binary_search_by_key(&track.id, |old| old.id).is_ok_and(|index| {
             let old = &old_tracks[index];
-            (track.start != old.start || track.end != old.end) && (has_rule_areas || off_line(old, track.start) || off_line(old, track.end))
+            (track.start != old.start || track.end != old.end) && (off_line(old, track.start) || off_line(old, track.end))
         });
         if moved || !geometry.areas.is_empty() {
             changed.push((track.id.to_string(), corner, "the track shortened by rounding"));
