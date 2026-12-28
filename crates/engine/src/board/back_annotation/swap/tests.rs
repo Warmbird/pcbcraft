@@ -1270,6 +1270,7 @@ fn swap_preview_reports_affected_unplaced_peers_and_excludes_unrelated_ones() {
     let board = params["board"].clone();
     let u3 = s.project().unwrap().symbols()[0].id();
 
+    let resistor = crate::board::definition::basic_components("resistor-0402").unwrap();
     // Add an affected peer on U3.2: assigned to the board, but never placed.
     run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":60*GRID_NM,"y_nm":20*GRID_NM}));
     let affected_sym = s.project().unwrap().symbols().last().unwrap().id();
@@ -1278,7 +1279,7 @@ fn swap_preview_reports_affected_unplaced_peers_and_excludes_unrelated_ones() {
     run(
         &mut s,
         ASSIGN_FOOTPRINT,
-        json!({"board":board,"component":affected_part,"definition":"resistor-0402","mapping":{"1":"1","2":"2"}}),
+        json!({"board":board,"component":affected_part,"library":resistor.library,"definition":resistor.id,"definition_revision":resistor.revision,"mapping":{"1":"1","2":"2"}}),
     );
 
     // Add an unrelated peer on U3.14 (not exchanged in 2<->3): assigned, unplaced.
@@ -1289,7 +1290,7 @@ fn swap_preview_reports_affected_unplaced_peers_and_excludes_unrelated_ones() {
     run(
         &mut s,
         ASSIGN_FOOTPRINT,
-        json!({"board":board,"component":unrelated_part,"definition":"resistor-0402","mapping":{"1":"1","2":"2"}}),
+        json!({"board":board,"component":unrelated_part,"library":resistor.library,"definition":resistor.id,"definition_revision":resistor.revision,"mapping":{"1":"1","2":"2"}}),
     );
 
     run(&mut s, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
@@ -1357,7 +1358,7 @@ fn swap_checks_and_discloses_jumper_connected_auxiliary_pads() {
         run(
             &mut s,
             ASSIGN_FOOTPRINT,
-            json!({"board":board,"component":part,"library":"swap-tests","definition":"quad-package","definition_revision":1,"mapping":mapping}),
+            json!({"board":board,"component":part,"library":"swap-tests","definition":"quad-package","definition_revision":1,"mapping":mapping,"unconnected_pads":["15"]}),
         );
         run(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"board":board,"component":part,"x_nm":0,"y_nm":0}));
         let footprint = s.project().unwrap().boards().next().unwrap().footprint_ids().next().unwrap();
