@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 pub(in crate::board) mod arcs;
 mod batch;
+mod bites;
 mod cache;
 mod connectivity;
 pub(in crate::board) mod coverage;
@@ -363,7 +364,9 @@ pub(super) fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
 }
 
 /// Resolve closed components and nested cutouts from an already-captured outline, returning the
-/// flattened board material and its maximum chord error (zero for straight outlines).
+/// flattened board material and the distance to keep from its edges beyond a clearance: the
+/// maximum chord error plus the sub-micron stock guard (zero for straight outlines). The guard
+/// is not applied to the returned material, so the caller erodes it once by the whole distance.
 ///
 /// # Errors
 /// Refuses missing closure, unresolved footprint cut-outs, or outlines exceeding the point budget.
@@ -372,7 +375,7 @@ fn board_from_outline(outline: &super::drc::Outline, clearance_nm: i64) -> Resul
     if material.board.is_empty() {
         return Err("Zone fill needs a closed Board Outline.".into());
     }
-    Ok((material.board, material.chord_error_nm))
+    Ok((material.board, material.chord_error_nm + material.guard_nm))
 }
 
 /// Resolve the same closed components and nested cutouts used by DRC and fabrication, with the
@@ -832,7 +835,9 @@ const OPENING_RETRIES: i64 = 3;
 /// the result to the island so no copper moves toward an obstacle. Necks, slivers and spikes
 /// narrower than the width disappear, and convex corners become arcs of half the width; wider
 /// copper and concave corners are unchanged. A neck's removal can split an island in two.
-/// Where the opening itself would leave a thinner neck, [`necks::cut_apart`] cuts it.
+/// Where the opening itself would leave a thinner neck, [`necks::cut_apart`] cuts it. Where it
+/// bites a few micrometres out of the copper beside an obstacle's corner, [`bites::restore`]
+/// first puts the island's own copper back.
 /// Islands with no part that wide vanish and are returned as removed, with their area and
 /// bounds before the opening. A width of 0 returns the islands unchanged.
 ///
@@ -863,8 +868,11 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
         let direct = island.try_open_island(radius, || is_canceled(canceled));
         // A stopped offset must never enter the general geometry fallback.
         check_cancel(canceled)?;
+        // Put back the copper bitten out beside corners first, so the neck cut sees the final
+        // boundary.
+        let finish = |opened: Regions| necks::cut_apart(bites::restore(opened, &island, radius, narrowest), radius, narrowest);
         if let Some(opened) = direct {
-            kept.extend(necks::cut_apart(opened, radius, narrowest).islands());
+            kept.extend(finish(opened).islands());
             continue;
         }
         let opened = match open_in_parts(&island, radius, canceled)? {
@@ -876,7 +884,7 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
             let bounds_nm = island.bounds_nm().ok_or("Removed island has no bounds.")?;
             removed.push(RemovedIsland { reason: RemovalReason::MinimumWidth, area_nm2, bounds_nm });
         } else {
-            kept.extend(necks::cut_apart(opened, radius, narrowest).islands());
+            kept.extend(finish(opened).islands());
         }
     }
     Ok((kept, removed))
@@ -1024,6 +1032,64 @@ pub fn compute(view: BoardView<'_>) -> Result<Arc<Fill>, String> {
     compute_cancellable(view, None, &mut |_| {})
 }
 
+/// Whether an authored copper zone joins two routed copper islands that are otherwise physically
+/// separate, so omitting zones would change connectivity.
+///
+/// Uses an already completed fill for this snapshot when one is current; otherwise computes the
+/// fill without claiming the cache. Returns `Ok(false)` when the board has no zones. Returns an
+/// error when the fill or its contacts cannot be resolved, so an unavailable fill is never
+/// mistaken for a pour without connectivity effects.
+pub(in crate::board) fn zones_change_connectivity(view: BoardView<'_>) -> Result<bool, String> {
+    if view.zones().is_empty() {
+        return Ok(false);
+    }
+    let fill = match view.filled_zones() {
+        Some(Ok(fill)) if fill.board == view.target => fill,
+        Some(Err(message)) => return Err(message),
+        _ => compute(view)?,
+    };
+    if let Some(problem) = fill.problems.iter().find(|problem| problem.kind == ProblemKind::Unavailable) {
+        return Err(problem.message.clone());
+    }
+    let (geometry, copper, _) = BoardGeometry::try_with_physical_islands(view)?;
+    let mut baseline = BTreeMap::new();
+    for (logical, nodes) in geometry.members.iter().enumerate() {
+        for &node in nodes {
+            baseline.insert(geometry.items[node].island, logical);
+        }
+    }
+    let mut seen = BTreeMap::<usize, usize>::new();
+    let mut check = |fill_island: usize, raw: usize| -> Result<bool, String> {
+        let before = *baseline.get(&raw).ok_or_else(|| "Routed copper island is missing from the fill geometry.".to_owned())?;
+        match seen.get(&fill_island) {
+            Some(&existing) if existing != before => Ok(true),
+            Some(_) => Ok(false),
+            None => {
+                seen.insert(fill_island, before);
+                Ok(false)
+            }
+        }
+    };
+    let mut joined = false;
+    for (key, &island) in &fill.copper.pads {
+        let raw = *copper.pads.get(key).ok_or_else(|| "Fill copper is missing a pad island.".to_owned())?;
+        joined |= check(island, raw)?;
+    }
+    for (key, &island) in &fill.copper.tracks {
+        let raw = *copper.tracks.get(key).ok_or_else(|| "Fill copper is missing a track island.".to_owned())?;
+        joined |= check(island, raw)?;
+    }
+    for (key, &island) in &fill.copper.vias {
+        let raw = *copper.vias.get(key).ok_or_else(|| "Fill copper is missing a via island.".to_owned())?;
+        joined |= check(island, raw)?;
+    }
+    for (key, &island) in &fill.copper.arcs {
+        let raw = *copper.arcs.get(key).ok_or_else(|| "Fill copper is missing an arc island.".to_owned())?;
+        joined |= check(island, raw)?;
+    }
+    Ok(joined)
+}
+
 /// Worker calculation samples cancellation before preparation, between zones and between
 /// indivisible kernel operations, and calls `report` with the count of zones completed so far.
 /// A set flag returns the "Zone fill canceled." error: aborted calculations return no partial
@@ -1081,6 +1147,8 @@ pub(in crate::board) fn compute_cancellable(
                     .get_or_init(|| {
                         // Flattened curved edges can lie up to the chord error outside the true
                         // curve, so keep that much farther away to hold the clearance from it.
+                        // The distance includes any sub-micron guard: one erosion, since the
+                        // kernel cannot erode an already guarded curved board a second time.
                         let edge = edge_clearance_nm + CLEARANCE_RESERVE_NM + chord_error_nm;
                         let inset = keep_away(&board, -edge)?;
                         match outline.open_edge_exclusions(edge_clearance_nm + CLEARANCE_RESERVE_NM)? {
@@ -1164,7 +1232,14 @@ pub(in crate::board) async fn compute_incremental(view: BoardView<'_>, canceled:
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
     let root = |node: usize| geometry.items[node].island;
     let objects = obstacles(view, &geometry)?;
-    let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members, island_components: Vec::new() };
+    let mut fill = Fill {
+        board: view.target,
+        zones: Vec::new(),
+        problems: Vec::new(),
+        copper,
+        members,
+        island_components: Vec::new(),
+    };
     if view.zones().is_empty() {
         join_contacts_incremental(&geometry.members, root, &mut fill, canceled).await?;
         return Ok(Arc::new(fill));
@@ -1249,6 +1324,10 @@ pub(in crate::board) async fn compute_incremental(view: BoardView<'_>, canceled:
         }
     }
     join_contacts_incremental(&geometry.members, root, &mut fill, canceled).await?;
+    super::work::yield_unit().await;
+    check_cancel(Some(canceled))?;
+    connectivity::classify(&mut fill, view, &geometry.lands, false)?;
+    check_cancel(Some(canceled))?;
     Ok(Arc::new(fill))
 }
 
