@@ -761,15 +761,15 @@ fn three_amp_class_target_resolves_the_worked_example_widths() {
                 "net_classes":[power],
                 "layer":layer,
                 "object_kinds":["track"],
-                "regions":[{"min":{"x":0,"y":0},"max":{"x":5000000,"y":5000000}}]
+                "regions":[{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":5000000,"y_nm":5000000}}]
             },
             "priority":0,
             "enabled":{"live":true,"full":true}
         }}),
     );
-    let min_query = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"track","at":{"x":1000000,"y":1000000},"kind":"min_track_width_nm","mode":"full"}});
-    let pref_query = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"track","at":{"x":1000000,"y":1000000},"kind":"preferred_track_width_nm","mode":"full"}});
-    let pref_miss = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"via","at":{"x":1000000,"y":1000000},"kind":"preferred_track_width_nm","mode":"full"}});
+    let min_query = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"track","at":{"x_nm":1000000,"y_nm":1000000},"kind":"min_track_width_nm","mode":"full"}});
+    let pref_query = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"track","at":{"x_nm":1000000,"y_nm":1000000},"kind":"preferred_track_width_nm","mode":"full"}});
+    let pref_miss = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"via","at":{"x_nm":1000000,"y_nm":1000000},"kind":"preferred_track_width_nm","mode":"full"}});
     let conflict = s.execute(INSPECT, &min_query).unwrap();
     assert_eq!(conflict["value_nm"], stated["value_nm"]);
     assert_eq!(conflict["conflicts"][0]["properties"], json!(["preferred_track_width_nm", "min_track_width_nm"]));
