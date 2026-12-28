@@ -411,7 +411,7 @@ fn routing_layers_schematic_only_logical_intent_survives_save_board_update_mappi
 
     // Names are limited to 64 characters, not bytes, as in the published schema.
     let named = |length: usize| json!({"project":project,"kind":"net_class","owner":class_id,"logical_layers":["層".repeat(length)]});
-    assert!(edit(&mut s, layers::SET, named(65)).is_err());
+    assert!(matches!(edit(&mut s, layers::SET, named(65)), Err(CommandError::InvalidParams(_))));
     edit(&mut s, layers::SET, named(64)).unwrap();
     let long = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(encode_documents(decode_documents(&long).unwrap()).unwrap(), long);
@@ -487,6 +487,18 @@ fn routing_layers_schematic_only_logical_intent_survives_save_board_update_mappi
     let net_src = mapped["sources"].as_array().unwrap().iter().find(|src| src["kind"] == "net").unwrap();
     assert_eq!(net_src["mapped"], true);
     assert_eq!(net_src["logical_layers"], json!(["inner_1", "outer"]));
+
+    // Overlength raw input (64 characters plus whitespace) must fail before mutating a mapped policy.
+    let padded = format!("{} ", "x".repeat(64));
+    let before_invalid = (s.revision(), s.undo.len(), s.redo.len());
+    let before_snapshot = s.snapshot().cloned();
+    assert!(matches!(
+        edit(&mut s, layers::SET, json!({"project":project,"kind":"net_class","owner":class_id,"logical_layers":[padded]})),
+        Err(CommandError::InvalidParams(_))
+    ));
+    assert_eq!((s.revision(), s.undo.len(), s.redo.len()), before_invalid);
+    assert_eq!(s.snapshot(), before_snapshot.as_ref());
+    assert_eq!(s.execute(layers::INSPECT, &board_query).unwrap(), mapped);
 
     // Undo reverts mapping back to explicitly unmapped logical intent.
     s.apply("edit.undo", &Value::Null).unwrap();
