@@ -1623,7 +1623,7 @@ fn stitch_pour_islands_cases(coverage: &mut Coverage) {
     let rect = |x0: i64, y0: i64, x1: i64, y1: i64| json!([mm(x0, y0), mm(x1, y0), mm(x1, y1), mm(x0, y1)]);
     seed(&mut s, "pcb.add_drawing", json!({"layer":outline,"points":rect(0, 0, 30, 20),"closed":true}));
 
-    let (r1_pad1, r3_pad1, target) = {
+    let (r1_pad1, r1_via, r3_pad1, r3_up, target) = {
         let project = s.project().unwrap();
         let board_target = project.board_target().unwrap();
         let view = project.board_view(board_target).unwrap();
@@ -1631,11 +1631,17 @@ fn stitch_pour_islands_cases(coverage: &mut Coverage) {
         let p1 = fps[0].pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
         let p3 = fps[2].pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
         let target = view.net_class_target_for_copper(&format!("{}:1", fps[0].id)).unwrap().unwrap();
-        (json!({"x_nm":p1.x_nm,"y_nm":p1.y_nm}), json!({"x_nm":p3.x_nm,"y_nm":p3.y_nm}), target)
+        (
+            json!({"x_nm":p1.x_nm,"y_nm":p1.y_nm}),
+            json!({"x_nm":p1.x_nm,"y_nm":6_000_000}),
+            json!({"x_nm":p3.x_nm,"y_nm":p3.y_nm}),
+            json!({"x_nm":p3.x_nm,"y_nm":19_000_000}),
+            target,
+        )
     };
-    seed(&mut s, "pcb.add_tracks", json!({"layer":copper[0],"width_nm":250_000,"points":[r1_pad1, mm(5, 10)]}));
-    seed(&mut s, "pcb.add_via", json!({"at":mm(5, 10),"via_diameter_nm":600_000,"via_drill_nm":300_000}));
-    seed(&mut s, "pcb.add_tracks", json!({"layer":copper[0],"width_nm":500_000,"points":[r3_pad1, mm(12, 17), mm(12, 1)]}));
+    seed(&mut s, "pcb.add_tracks", json!({"layer":copper[0],"width_nm":250_000,"points":[r1_pad1, r1_via]}));
+    seed(&mut s, "pcb.add_via", json!({"at":r1_via,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    seed(&mut s, "pcb.add_tracks", json!({"layer":copper[0],"width_nm":500_000,"points":[r3_pad1, r3_up, mm(12, 19), mm(12, 1)]}));
     seed(&mut s, "pcb.add_zone", json!({"layer":copper[0],"target":target,"points":rect(1, 2, 22, 14),"options":{"min_island_area_nm2":0}}));
     let top_zone = s.project().unwrap().boards().next().unwrap().zones()[0].id;
     let net = s.project().unwrap().boards().next().unwrap().zones()[0].net;

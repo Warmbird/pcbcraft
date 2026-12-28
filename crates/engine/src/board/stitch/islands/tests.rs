@@ -53,6 +53,22 @@ fn two_layer_board() -> (Session, Uuid, Uuid, Value, Value) {
     (s, copper[0], copper[1], json!(net_a), json!(net_b))
 }
 
+fn route_pad_via(s: &mut Session, board: Uuid, layer: Uuid, pad: Point, via_y_mm: i64) -> Point {
+    let via_at = Point { x_nm: pad.x_nm, y_nm: via_y_mm * 1_000_000 };
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": layer, "width_nm": 250_000, "points": [pad, via_at], "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_VIA, &json!({"board": board, "at": via_at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+    via_at
+}
+
+fn route_barrier(s: &mut Session, board: Uuid, layer: Uuid, r3_pad1: Point, barrier_x_mm: i64) {
+    let up = Point { x_nm: r3_pad1.x_nm, y_nm: 19_000_000 };
+    s.apply(
+        ADD_TRACKS,
+        &json!({"board": board, "layer": layer, "width_nm": 500_000, "points": [r3_pad1, up, mm(barrier_x_mm, 19), mm(barrier_x_mm, 1)], "expected_revision": s.revision()}),
+    )
+    .unwrap();
+}
+
 /// Place a foreign-net barrier track across a top-layer zone to split it into two islands
 /// (left connected to R1:1, right floating) while a bottom-layer zone spans both sides and
 /// connects to the same net via a via near R1:1.
@@ -60,15 +76,10 @@ fn repairable_plus_connected_fixture() -> (Session, Uuid, Uuid, Uuid) {
     let (mut s, front, back, net_a, _net_b) = two_layer_board();
     let board = view(&s).target.board;
     let r1_pad1 = view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
-    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 250_000, "points": [r1_pad1, mm(5, 10)], "expected_revision": s.revision()})).unwrap();
-    s.apply(ADD_VIA, &json!({"board": board, "at": mm(5, 10), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+    route_pad_via(&mut s, board, front, r1_pad1, 6);
 
     let r3_pad1 = view(&s).footprints().nth(2).unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
-    s.apply(
-        ADD_TRACKS,
-        &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [r3_pad1, mm(12, 17), mm(12, 1)], "expected_revision": s.revision()}),
-    )
-    .unwrap();
+    route_barrier(&mut s, board, front, r3_pad1, 12);
 
     let opts = Options { min_island_area_nm2: 0, ..Options::default() };
     s.apply(
@@ -182,10 +193,9 @@ fn same_zone_multilayer_and_non_zone_track_overlap() {
     let (mut s, front, back, net_a, _net_b) = two_layer_board();
     let board = view(&s).target.board;
     let r1_pad1 = view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
-    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 250_000, "points": [r1_pad1, mm(5, 10)], "expected_revision": s.revision()})).unwrap();
-    s.apply(ADD_VIA, &json!({"board": board, "at": mm(5, 10), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+    route_pad_via(&mut s, board, front, r1_pad1, 6);
     let r3_pad1 = view(&s).footprints().nth(2).unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
-    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [r3_pad1, mm(12, 17), mm(12, 1)], "expected_revision": s.revision()})).unwrap();
+    route_barrier(&mut s, board, front, r3_pad1, 12);
     let opts = Options { min_island_area_nm2: 0, ..Options::default() };
     s.apply(
         ADD_ZONE,
@@ -202,11 +212,10 @@ fn same_zone_multilayer_and_non_zone_track_overlap() {
     let (mut s2, front2, back2, net_a2, _) = two_layer_board();
     let board2 = view(&s2).target.board;
     let r1_p1 = view(&s2).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
-    s2.apply(ADD_TRACKS, &json!({"board": board2, "layer": front2, "width_nm": 250_000, "points": [r1_p1, mm(5, 10)], "expected_revision": s2.revision()})).unwrap();
-    s2.apply(ADD_VIA, &json!({"board": board2, "at": mm(5, 10), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s2.revision()})).unwrap();
-    s2.apply(ADD_TRACKS, &json!({"board": board2, "layer": back2, "width_nm": 1_000_000, "points": [mm(5, 10), mm(5, 8), mm(20, 8)], "expected_revision": s2.revision()})).unwrap();
+    let via_at = route_pad_via(&mut s2, board2, front2, r1_p1, 6);
+    s2.apply(ADD_TRACKS, &json!({"board": board2, "layer": back2, "width_nm": 1_000_000, "points": [via_at, mm(20, 6)], "expected_revision": s2.revision()})).unwrap();
     let r3_p1 = view(&s2).footprints().nth(2).unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
-    s2.apply(ADD_TRACKS, &json!({"board": board2, "layer": front2, "width_nm": 500_000, "points": [r3_p1, mm(12, 17), mm(12, 1)], "expected_revision": s2.revision()})).unwrap();
+    route_barrier(&mut s2, board2, front2, r3_p1, 12);
     s2.apply(
         ADD_ZONE,
         &json!({"board": board2, "layer": front2, "target": net_a2, "points": rect(1, 2, 22, 14), "options": opts, "expected_revision": s2.revision()}),
@@ -226,12 +235,11 @@ fn two_patches_sharing_component_use_single_via() {
     let (mut s, front, back, net_a, _) = two_layer_board();
     let board = view(&s).target.board;
     let r1_pad1 = view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
-    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 250_000, "points": [r1_pad1, mm(5, 10)], "expected_revision": s.revision()})).unwrap();
-    s.apply(ADD_VIA, &json!({"board": board, "at": mm(5, 10), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+    route_pad_via(&mut s, board, front, r1_pad1, 6);
 
     let r3_pad1 = view(&s).footprints().nth(2).unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
-    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [r3_pad1, mm(10, 17), mm(10, 1)], "expected_revision": s.revision()})).unwrap();
-    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [mm(10, 17), mm(16, 17), mm(16, 1)], "expected_revision": s.revision()})).unwrap();
+    route_barrier(&mut s, board, front, r3_pad1, 10);
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [mm(10, 19), mm(16, 19), mm(16, 1)], "expected_revision": s.revision()})).unwrap();
 
     // Connect middle and right patches together via a detached via+track bridge on back (still split from R1:1).
     s.apply(ADD_VIA, &json!({"board": board, "at": mm(13, 12), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
@@ -259,7 +267,7 @@ fn isolated_destination_is_not_repaired() {
     let (mut s, front, back, net_a, _) = two_layer_board();
     let board = view(&s).target.board;
     let r3_pad1 = view(&s).footprints().nth(2).unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
-    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [r3_pad1, mm(12, 17), mm(12, 1)], "expected_revision": s.revision()})).unwrap();
+    route_barrier(&mut s, board, front, r3_pad1, 12);
 
     let opts = Options { min_island_area_nm2: 0, ..Options::default() };
     s.apply(ADD_ZONE, &json!({"board": board, "layer": front, "target": net_a, "points": rect(1, 2, 22, 14), "options": opts, "expected_revision": s.revision()})).unwrap();
@@ -285,17 +293,15 @@ fn blocked_first_choice_void_foreign_obstacle_and_partial_success() {
     let (mut s, front, back, net_a, _) = two_layer_board();
     let board = view(&s).target.board;
     let r1_pad1 = view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
-    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 250_000, "points": [r1_pad1, mm(5, 10)], "expected_revision": s.revision()})).unwrap();
-    s.apply(ADD_VIA, &json!({"board": board, "at": mm(5, 10), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+    route_pad_via(&mut s, board, front, r1_pad1, 6);
 
     let r3_pad1 = view(&s).footprints().nth(2).unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
-    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [r3_pad1, mm(10, 17), mm(10, 1)], "expected_revision": s.revision()})).unwrap();
-    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [mm(10, 17), mm(18, 17), mm(18, 1)], "expected_revision": s.revision()})).unwrap();
+    route_barrier(&mut s, board, front, r3_pad1, 10);
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [mm(10, 19), mm(18, 19), mm(18, 1)], "expected_revision": s.revision()})).unwrap();
 
     // Foreign-net obstacle on BACK layer right through the center of the middle patch (x=14, y=2..14).
-    s.apply(ADD_VIA, &json!({"board": board, "at": mm(14, 17), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
-    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 250_000, "points": [mm(10, 17), mm(14, 17)], "expected_revision": s.revision()})).unwrap();
-    s.apply(ADD_TRACKS, &json!({"board": board, "layer": back, "width_nm": 1_000_000, "points": [mm(14, 17), mm(14, 2)], "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_VIA, &json!({"board": board, "at": mm(14, 19), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": back, "width_nm": 1_000_000, "points": [mm(14, 19), mm(14, 2)], "expected_revision": s.revision()})).unwrap();
 
     let opts = Options { min_island_area_nm2: 0, ..Options::default() };
     s.apply(ADD_ZONE, &json!({"board": board, "layer": front, "target": net_a, "points": rect(1, 2, 24, 14), "options": opts, "expected_revision": s.revision()})).unwrap();
@@ -346,7 +352,7 @@ fn stale_canceled_browser_parity_unfilled_and_group_checks() {
     let mut job = s.prepare_copper_edit(STITCH_POUR_ISLANDS, &params).unwrap();
     job.cancellation().store(true, std::sync::atomic::Ordering::Release);
     while !job.step(16) {}
-    assert!(job.take_result().is_err());
+    assert!(job.take_result().unwrap().is_none());
     assert_eq!(s.revision(), rev);
     assert!(Arc::ptr_eq(&snap, &s.snapshot().unwrap()));
 
