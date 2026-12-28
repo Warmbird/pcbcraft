@@ -145,7 +145,7 @@ impl Work for pcbcraft_engine::board::model_states::Job {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Work for pcbcraft_engine::board::component_clearance::Job {
-    type Output = pcbcraft_engine::board::component_clearance::Report;
+    type Output = Result<serde_json::Value, pcbcraft_engine::CommandError>;
     type Source = CheckSource;
 
     fn source(&self) -> &CheckSource {
@@ -157,8 +157,9 @@ impl Work for pcbcraft_engine::board::component_clearance::Job {
     fn step(&mut self, _budget: usize) -> bool {
         self.step()
     }
+    /// Build the JSON on the worker and keep limit refusals distinct from cancellation.
     fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
-        Ok(self.take_report())
+        Ok(self.take_report().map(|result| result.map(|report| report.reply(self.source()))))
     }
     fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         Some(self.cancellation())

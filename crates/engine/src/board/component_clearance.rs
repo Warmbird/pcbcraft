@@ -49,6 +49,43 @@ pub const CHECK_COMPONENT_CLEARANCE: &str = "pcb.check_component_clearance";
 /// Upper bound on distinct component pairs evaluated in one clearance check.
 pub const MAX_PAIRS: usize = 65_536;
 
+/// Bound the encoded report independently of the pair count. Live callers also check
+/// the complete transport frame (revision, result wrapper and warnings included).
+const MAX_REPORT_BYTES: usize = 16 << 20;
+
+/// Count compact JSON as each row is built, without retaining another encoded copy.
+struct ReportBudget(usize);
+
+impl std::io::Write for ReportBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.checked_sub(bytes.len()).ok_or_else(|| std::io::Error::other("component clearance byte limit exceeded"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ReportBudget {
+    fn charge(&mut self, value: &impl Serialize) -> Result<(), CommandError> {
+        serde_json::to_writer(self, value).map_err(|_| {
+            CommandError::CapExceeded(
+                "Component clearance exceeds the report byte limit. Narrow the first or second scope by group, area or side.".into(),
+            )
+        })
+    }
+
+    fn push<T: Serialize>(&mut self, rows: &mut Vec<T>, row: T) -> Result<(), CommandError> {
+        if !rows.is_empty() {
+            self.0 = self.0.saturating_sub(1); // array separator; the empty report accounts for the brackets
+        }
+        self.charge(&row)?;
+        rows.push(row);
+        Ok(())
+    }
+}
+
 /// Discoverable through the ordinary engine catalog by GUI and MCP clients.
 pub(crate) const COMMAND: Command = Command {
     id: CHECK_COMPONENT_CLEARANCE,
@@ -806,48 +843,57 @@ fn evaluate_component_height(
     }
 }
 
-fn build_report<'a>(
+fn check_cancellation(canceled: Option<&AtomicBool>) -> Result<(), CommandError> {
+    if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(CommandError::Unavailable("Component clearance check canceled.".into()));
+    }
+    Ok(())
+}
+
+fn build_heights(
+    components: &[ComponentIdentity],
+    geometries: &[ComponentGeometry<'_>],
+    max_height_nm: Option<u64>,
+    declared_thickness_nm: Option<i64>,
+    canceled: Option<&AtomicBool>,
+    budget: &mut ReportBudget,
+) -> Result<Option<Vec<ComponentHeightFinding>>, CommandError> {
+    let Some(limit) = max_height_nm else { return Ok(None) };
+    let mut heights = Vec::new();
+    for (identity, &geom) in components.iter().zip(geometries) {
+        check_cancellation(canceled)?;
+        let outcome = evaluate_component_height(identity, geom, limit, declared_thickness_nm);
+        budget.push(&mut heights, ComponentHeightFinding { component: identity.clone(), outcome })?;
+    }
+    Ok(Some(heights))
+}
+
+fn build_report(
     board: BoardView<'_>,
     rule: ComponentClearanceRule,
     selection: &ScopedSelection,
-    geometries: &[ComponentGeometry<'a>],
+    geometries: &[ComponentGeometry<'_>],
     declared_thickness_nm: Option<i64>,
     canceled: Option<&AtomicBool>,
-) -> Option<Report> {
-    let mut findings = Vec::with_capacity(selection.pairs.len());
+    mut budget: ReportBudget,
+) -> Result<Report, CommandError> {
+    let mut findings = Vec::new();
     let mut counts = BTreeMap::new();
     let skipped_no_body_components = geometries.iter().filter(|g| matches!(g, ComponentGeometry::NoBody)).count();
 
     for &(i, j) in &selection.pairs {
-        if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return None;
-        }
+        check_cancellation(canceled)?;
         let first = &selection.components[i];
         let second = &selection.components[j];
         let Some(outcome) = evaluate_component_pair(first, geometries[i], second, geometries[j], rule) else {
             continue;
         };
         *counts.entry(outcome.kind()).or_default() += 1;
-        findings.push(ComponentClearanceFinding { first: first.clone(), second: second.clone(), outcome });
+        budget.push(&mut findings, ComponentClearanceFinding { first: first.clone(), second: second.clone(), outcome })?;
     }
 
-    let height_checks = rule.max_height_nm.map(|max_height_nm| {
-        selection
-            .components
-            .iter()
-            .zip(geometries.iter())
-            .map(|(identity, &geom)| ComponentHeightFinding {
-                component: identity.clone(),
-                outcome: evaluate_component_height(identity, geom, max_height_nm, declared_thickness_nm),
-            })
-            .collect()
-    });
-
-    if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        return None;
-    }
-
-    Some(Report {
+    let height_checks = build_heights(&selection.components, geometries, rule.max_height_nm, declared_thickness_nm, canceled, &mut budget)?;
+    let mut report = Report {
         board: board.target,
         min_clearance_nm: rule.min_clearance_nm,
         vertical: rule.vertical,
@@ -855,9 +901,13 @@ fn build_report<'a>(
         checked_pairs: findings.len(),
         skipped_no_body_components,
         counts,
-        findings,
-        height_checks,
-    })
+        findings: Vec::new(),
+        height_checks: rule.max_height_nm.map(|_| Vec::new()),
+    };
+    budget.charge(&report)?;
+    report.findings = findings;
+    report.height_checks = height_checks;
+    Ok(report)
 }
 
 fn evaluate_labeled_pair(
@@ -962,14 +1012,18 @@ fn build_reference_report<'a>(
     components: &[ComponentIdentity],
     geometries: &[ComponentGeometry<'a>],
     declared_thickness_nm: Option<i64>,
-) -> ReferenceReport {
-    let mut findings = Vec::with_capacity(1 + components.len());
+) -> Result<ReferenceReport, CommandError> {
+    let mut budget = ReportBudget(MAX_REPORT_BYTES);
+    let mut findings = Vec::new();
     let mut counts = BTreeMap::new();
     let skipped_no_body_components = geometries.iter().filter(|g| matches!(g, ComponentGeometry::NoBody)).count();
 
     if let Some(outcome) = evaluate_labeled_pair("board", board_geometry, &reference.id, reference_geometry, rule, false, false) {
         *counts.entry(outcome.kind()).or_default() += 1;
-        findings.push(ReferenceClearanceFinding { subject: ReferenceSubjectIdentity::Board { board }, reference: reference.clone(), outcome });
+        budget.push(
+            &mut findings,
+            ReferenceClearanceFinding { subject: ReferenceSubjectIdentity::Board { board }, reference: reference.clone(), outcome },
+        )?;
     }
 
     for (identity, &geom) in components.iter().zip(geometries.iter()) {
@@ -977,25 +1031,14 @@ fn build_reference_report<'a>(
             continue;
         };
         *counts.entry(outcome.kind()).or_default() += 1;
-        findings.push(ReferenceClearanceFinding {
-            subject: ReferenceSubjectIdentity::Component(identity.clone()),
-            reference: reference.clone(),
-            outcome,
-        });
+        budget.push(
+            &mut findings,
+            ReferenceClearanceFinding { subject: ReferenceSubjectIdentity::Component(identity.clone()), reference: reference.clone(), outcome },
+        )?;
     }
 
-    let height_checks = rule.max_height_nm.map(|max_height_nm| {
-        components
-            .iter()
-            .zip(geometries.iter())
-            .map(|(identity, &geom)| ComponentHeightFinding {
-                component: identity.clone(),
-                outcome: evaluate_component_height(identity, geom, max_height_nm, declared_thickness_nm),
-            })
-            .collect()
-    });
-
-    ReferenceReport {
+    let height_checks = build_heights(components, geometries, rule.max_height_nm, declared_thickness_nm, None, &mut budget)?;
+    let mut report = ReferenceReport {
         board,
         reference,
         min_clearance_nm: rule.min_clearance_nm,
@@ -1004,9 +1047,13 @@ fn build_reference_report<'a>(
         checked_pairs: findings.len(),
         skipped_no_body_components,
         counts,
-        findings,
-        height_checks,
-    }
+        findings: Vec::new(),
+        height_checks: rule.max_height_nm.map(|_| Vec::new()),
+    };
+    budget.charge(&report)?;
+    report.findings = findings;
+    report.height_checks = height_checks;
+    Ok(report)
 }
 
 impl BoardView<'_> {
@@ -1023,7 +1070,7 @@ impl BoardView<'_> {
         let selection = select_scoped(project, board, rule)?;
         let declared_thickness_nm = project.board.setup.as_ref().and_then(|setup| setup.stackup().finished_thickness_nm);
         let geometries: Vec<ComponentGeometry<'a>> = selection.components.iter().map(|c| geometry(board.target, &c.footprint)).collect();
-        build_report(board, rule, &selection, &geometries, declared_thickness_nm, None).ok_or_else(|| "component clearance check canceled".into())
+        build_report(board, rule, &selection, &geometries, declared_thickness_nm, None, ReportBudget(MAX_REPORT_BYTES)).map_err(|err| err.to_string())
     }
 
     /// Check the board solid and scoped components against one read-only mechanical reference
@@ -1044,15 +1091,8 @@ impl BoardView<'_> {
         let components = select_reference_components(project, board, rule)?;
         let declared_thickness_nm = project.board.setup.as_ref().and_then(|setup| setup.stackup().finished_thickness_nm);
         let geometries: Vec<ComponentGeometry<'a>> = components.iter().map(|c| component_geometry(board.target, &c.footprint)).collect();
-        Ok(build_reference_report(
-            board.target,
-            rule,
-            (reference, reference_geometry),
-            board_geometry,
-            &components,
-            &geometries,
-            declared_thickness_nm,
-        ))
+        build_reference_report(board.target, rule, (reference, reference_geometry), board_geometry, &components, &geometries, declared_thickness_nm)
+            .map_err(|err| err.to_string())
     }
 }
 
@@ -1115,8 +1155,9 @@ fn read_exact_step_bodies(bytes: &[u8]) -> Result<Vec<Body>, AssetLoadError> {
     read.placed_bodies().map_err(|err| AssetLoadError::Unsupported(err.to_string()))
 }
 
-fn capture_component_geometry(project: &Project, catalog: &Catalog, footprint_id: &str, declared_thickness_nm: Option<i64>) -> CapturedGeometry {
-    let Some(footprint) = project.board.footprints().iter().find(|f| format!("footprint-{}", f.id) == footprint_id) else {
+fn capture_component_geometry(board: BoardView<'_>, catalog: &Catalog, footprint_id: &str, declared_thickness_nm: Option<i64>) -> CapturedGeometry {
+    let project = board.project();
+    let Some(footprint) = board.placement(footprint_id) else {
         return CapturedGeometry::Missing("placement is no longer on the board".into());
     };
     let position = Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm };
@@ -1198,21 +1239,33 @@ fn capture_component_geometry(project: &Project, catalog: &Catalog, footprint_id
     }
 }
 
-fn resolve_captured_geometries(captured: &[CapturedGeometry], catalog: &Catalog, canceled: Option<&AtomicBool>) -> Option<Vec<OwnedGeometry>> {
-    if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        return None;
+fn resolve_geometries(
+    board: BoardView<'_>,
+    components: &[ComponentIdentity],
+    catalog: &Catalog,
+    declared_thickness_nm: Option<i64>,
+    canceled: Option<&AtomicBool>,
+) -> Result<Vec<OwnedGeometry>, CommandError> {
+    // Bound diagnostic storage before it can multiply across reused footprint definitions.
+    let mut diagnostics = ReportBudget(MAX_REPORT_BYTES);
+    let mut captured = Vec::new();
+    for component in components {
+        check_cancellation(canceled)?;
+        let geometry = capture_component_geometry(board, catalog, &component.footprint, declared_thickness_nm);
+        if let CapturedGeometry::Missing(reason) | CapturedGeometry::Unsupported(reason) = &geometry {
+            diagnostics.charge(reason)?;
+        }
+        captured.push(geometry);
     }
 
     // Resolve each distinct library/project asset lookup at most once, and parse each distinct
     // verified STEP payload at most once.
     let mut loaded_assets: BTreeMap<AssetKey, Result<VerifiedBytesKey, AssetLoadError>> = BTreeMap::new();
     let mut parsed_bodies: BTreeMap<VerifiedBytesKey, Result<Vec<Body>, AssetLoadError>> = BTreeMap::new();
-    for item in captured {
+    for item in &captured {
         let CapturedGeometry::Models(models) = item else { continue };
         for model in models {
-            if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                return None;
-            }
+            check_cancellation(canceled)?;
             if loaded_assets.contains_key(&model.key) {
                 continue;
             }
@@ -1238,13 +1291,11 @@ fn resolve_captured_geometries(captured: &[CapturedGeometry], catalog: &Catalog,
     // Transform loaded bodies into the board/1 world frame for each scoped component.
     let mut resolved: Vec<OwnedGeometry> = Vec::with_capacity(captured.len());
     for item in captured {
-        if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return None;
-        }
+        check_cancellation(canceled)?;
         let owned = match item {
             CapturedGeometry::NoBody => OwnedGeometry::NoBody,
-            CapturedGeometry::Missing(reason) => OwnedGeometry::Missing(reason.clone()),
-            CapturedGeometry::Unsupported(reason) => OwnedGeometry::Unsupported(reason.clone()),
+            CapturedGeometry::Missing(reason) => OwnedGeometry::Missing(reason),
+            CapturedGeometry::Unsupported(reason) => OwnedGeometry::Unsupported(reason),
             CapturedGeometry::Models(models) => {
                 let mut placed = Vec::new();
                 let mut missing: Option<String> = None;
@@ -1290,8 +1341,10 @@ fn resolve_captured_geometries(captured: &[CapturedGeometry], catalog: &Catalog,
                     }
                 }
                 if let Some(reason) = missing {
+                    diagnostics.charge(&reason)?;
                     OwnedGeometry::Missing(reason)
                 } else if let Some(reason) = unsupported {
+                    diagnostics.charge(&reason)?;
                     OwnedGeometry::Unsupported(reason)
                 } else {
                     OwnedGeometry::Bodies(placed)
@@ -1301,7 +1354,7 @@ fn resolve_captured_geometries(captured: &[CapturedGeometry], catalog: &Catalog,
         resolved.push(owned);
     }
 
-    Some(resolved)
+    Ok(resolved)
 }
 
 /// A captured, read-only component clearance job. Only its host publishes the report.
@@ -1312,9 +1365,7 @@ pub struct Job {
     catalog: Arc<Catalog>,
     rule: ComponentClearanceRule,
     declared_thickness_nm: Option<i64>,
-    selection: ScopedSelection,
-    captured: Vec<CapturedGeometry>,
-    report: Option<Report>,
+    report: Option<Result<Report, CommandError>>,
     done: bool,
     canceled: Arc<AtomicBool>,
 }
@@ -1340,20 +1391,24 @@ impl Job {
         if self.done {
             return true;
         }
-        let Some(resolved) = resolve_captured_geometries(&self.captured, &self.catalog, Some(&self.canceled)) else {
-            self.done = true;
-            return true;
-        };
-        let refs: Vec<ComponentGeometry<'_>> = resolved.iter().map(OwnedGeometry::as_ref).collect();
-        if let Some(board) = self.source.snapshot.board_view(self.source.target()) {
-            self.report = build_report(board, self.rule, &self.selection, &refs, self.declared_thickness_nm, Some(&self.canceled));
-        }
+        self.report = Some(self.run(ReportBudget(MAX_REPORT_BYTES)));
         self.done = true;
         true
     }
 
-    /// Take the complete report once; a canceled or unfinished job returns `None`.
-    pub fn take_report(&mut self) -> Option<Report> {
+    fn run(&self, budget: ReportBudget) -> Result<Report, CommandError> {
+        let canceled = Some(self.canceled.as_ref());
+        check_cancellation(canceled)?;
+        let project = &self.source.snapshot;
+        let board = project.board_view(self.source.target()).ok_or_else(|| CommandError::NotFound("Unknown board.".into()))?;
+        let selection = select_scoped(project, board, self.rule).map_err(CommandError::InvalidParams)?;
+        let resolved = resolve_geometries(board, &selection.components, &self.catalog, self.declared_thickness_nm, canceled)?;
+        let refs: Vec<ComponentGeometry<'_>> = resolved.iter().map(OwnedGeometry::as_ref).collect();
+        build_report(board, self.rule, &selection, &refs, self.declared_thickness_nm, canceled, budget)
+    }
+
+    /// Take the complete report or refusal once; a canceled or unfinished job returns `None`.
+    pub fn take_report(&mut self) -> Option<Result<Report, CommandError>> {
         if self.canceled.load(Ordering::Acquire) || !self.done {
             return None;
         }
@@ -1373,13 +1428,8 @@ impl Session {
         let target = snapshot.resolve_board(params["board"].as_str())?;
         let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown board.".into()))?;
         let effective = view.effective_rules();
-        let selection = select_scoped(&snapshot, view, rule).map_err(CommandError::InvalidParams)?;
+        validate_rule_on_project(&snapshot, rule).map_err(CommandError::InvalidParams)?;
         let declared_thickness_nm = snapshot.board.setup.as_ref().and_then(|setup| setup.stackup().finished_thickness_nm);
-        let captured = selection
-            .components
-            .iter()
-            .map(|c| capture_component_geometry(&snapshot, self.libraries(), &c.footprint, declared_thickness_nm))
-            .collect();
         Ok(Job {
             source: Source {
                 fill_authority: snapshot.fill_authority(),
@@ -1394,8 +1444,6 @@ impl Session {
             catalog: self.libraries.clone(),
             rule,
             declared_thickness_nm,
-            selection,
-            captured,
             report: None,
             done: false,
             canceled: Arc::new(AtomicBool::new(false)),
@@ -1406,7 +1454,7 @@ impl Session {
     pub(crate) fn component_clearance_check(&self, params: &Value) -> Result<Value, CommandError> {
         let mut job = self.component_clearance_job(params)?;
         while !job.step() {}
-        let report = job.take_report().ok_or_else(|| CommandError::Unavailable("Component clearance check canceled.".into()))?;
+        let report = job.take_report().ok_or_else(|| CommandError::Unavailable("Component clearance check canceled.".into()))??;
         Ok(report.reply(job.source()))
     }
 
@@ -1431,12 +1479,9 @@ impl Session {
         let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown board.".into()))?;
         let components = select_reference_components(&snapshot, view, rule).map_err(CommandError::InvalidParams)?;
         let declared_thickness_nm = snapshot.board.setup.as_ref().and_then(|setup| setup.stackup().finished_thickness_nm);
-        let captured: Vec<CapturedGeometry> =
-            components.iter().map(|c| capture_component_geometry(&snapshot, self.libraries(), &c.footprint, declared_thickness_nm)).collect();
-        let resolved = resolve_captured_geometries(&captured, self.libraries(), None)
-            .ok_or_else(|| CommandError::Unavailable("Component clearance check canceled.".into()))?;
+        let resolved = resolve_geometries(view, &components, self.libraries(), declared_thickness_nm, None)?;
         let refs: Vec<ComponentGeometry<'_>> = resolved.iter().map(OwnedGeometry::as_ref).collect();
-        Ok(build_reference_report(view.target, rule, (reference, reference_geometry), board_geometry, &components, &refs, declared_thickness_nm))
+        build_reference_report(view.target, rule, (reference, reference_geometry), board_geometry, &components, &refs, declared_thickness_nm)
     }
 }
 
@@ -1454,6 +1499,65 @@ mod tests {
 
     fn cuboid(name: &str, origin_nm: [i64; 3], size_nm: [i64; 3]) -> Body {
         Body::cuboid(name, origin_nm, size_nm).unwrap()
+    }
+
+    #[test]
+    fn repeated_missing_diagnostics_and_heights_share_one_report_budget() {
+        let session = routed_fixture();
+        let board = view(&session);
+        let rule = parse_rule(&json!({"min_clearance_nm":1,"max_height_nm":2})).unwrap();
+        let selection = select_scoped(board.project(), board, rule).unwrap();
+        let reason = "missing \"parts\\body.step\"\n".repeat(64);
+        let geometries = vec![ComponentGeometry::Missing(&reason); selection.components.len()];
+        let build = |limit| build_report(board, rule, &selection, &geometries, None, None, ReportBudget(limit));
+        let report = build(MAX_REPORT_BYTES).unwrap();
+        assert_eq!(report.checked_pairs, 3);
+        assert_eq!(report.height_checks.as_ref().unwrap().len(), 3);
+        let full = serde_json::to_vec(&report).unwrap().len();
+        assert_eq!(build(full).unwrap(), report);
+        let one_pair = serde_json::to_vec(&report.findings[0]).unwrap().len();
+        let pairs_only = serde_json::to_vec(&report.findings).unwrap().len();
+        for limit in [one_pair, pairs_only, full - 1] {
+            let err = build(limit).unwrap_err();
+            assert!(matches!(err, CommandError::CapExceeded(message) if message.contains("Narrow")));
+        }
+        let job = session.component_clearance_job(&json!({"min_clearance_nm":1})).unwrap();
+        assert!(matches!(job.run(ReportBudget(32)), Err(CommandError::CapExceeded(_))));
+    }
+
+    #[test]
+    fn broad_scope_against_singleton_defers_indexed_placement_lookups() {
+        use crate::{PLACE_FOOTPRINT, PLACE_RESISTOR, board::PLACEMENT_LOOKUP_PROBES};
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        for i in 0..64 {
+            let x = (i % 8) * 5_000_000;
+            let y = (i / 8) * 5_000_000;
+            session.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":y,"expected_revision":session.revision()})).unwrap();
+            let symbol = session.project().unwrap().symbols().last().unwrap().id();
+            session
+                .apply(
+                    PLACE_FOOTPRINT,
+                    &json!({"symbol":symbol,"definition":"generic-through-hole-2","pin_1_pad":1,
+                "x_nm":x,"y_nm":y,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+        let board = view(&session);
+        PLACEMENT_LOOKUP_PROBES.set(0);
+        for id in board.footprint_ids() {
+            assert!(board.placement(&id).is_some());
+        }
+        let one_pass = PLACEMENT_LOOKUP_PROBES.get();
+        assert!((64..=64 * 7).contains(&one_pass));
+        let params = json!({"min_clearance_nm":1,"second":{"area":{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":1000,"y_nm":1000}}}});
+        PLACEMENT_LOOKUP_PROBES.set(0);
+        let mut job = session.component_clearance_job(&params).unwrap();
+        assert_eq!(PLACEMENT_LOOKUP_PROBES.get(), 0, "the editor only captures snapshot authority");
+        assert!(job.step());
+        assert_eq!(job.take_report().unwrap().unwrap().checked_pairs, 63);
+        assert_eq!(PLACEMENT_LOOKUP_PROBES.get(), 2 * one_pass, "one indexed pass for selection and one for model lookup");
     }
 
     #[test]

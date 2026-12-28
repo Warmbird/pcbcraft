@@ -87,10 +87,21 @@ pub fn check_library_adoption_reply_size(request: &Value, report: &Value, extra_
     })
 }
 
+/// Include the revision, success envelope and any warnings in the clearance transport budget.
+pub fn check_component_clearance_reply_size(request: &Value, reply: &Value, warnings: &[Value], max_bytes: usize) -> Result<(), Failure> {
+    check_execute_reply_size_with_warnings(request, reply, warnings, max_bytes).map_err(|_| {
+        Failure::new(
+            ErrorCode::CapExceeded,
+            "Component clearance exceeds the 16 MiB live reply limit. Narrow the first or second scope by group, area or side.",
+        )
+    })
+}
+
 /// Count the serialized result, envelope and warnings before sending a large read-only
 /// report. Keep the transport limit out of desktop file saves and headless commands.
 fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: usize) -> Result<(), Failure> {
     let guidance = match id {
+        pcbcraft_engine::CHECK_COMPONENT_CLEARANCE => return check_component_clearance_reply_size(request, reply, &[], max_bytes),
         pcbcraft_engine::PLACE_FOOTPRINT_ARRAY if reply["dry_run"] == true => {
             "The footprint array preview exceeds the 16 MiB live reply limit; no edit was applied. Select fewer footprints or reduce the array size."
         }
@@ -1407,6 +1418,7 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                 if matches!(
                     id,
                     pcbcraft_engine::board::fill::INSPECT_FILL
+                        | pcbcraft_engine::CHECK_COMPONENT_CLEARANCE
                         | pcbcraft_engine::board::impedance::SOLVE_ROUTED_NET
                         | pcbcraft_engine::schematic_pdf::EXPORT_PDF
                         | pcbcraft_engine::easyeda_export::EXPORT_SCHEMATIC
@@ -1612,6 +1624,25 @@ mod tests {
             serde_json::from_slice::<Value>(&bytes).unwrap()["result"],
             json!({"revision":42,"inspection_omitted":true,"report_omitted":true})
         );
+    }
+
+    /// The result alone may fit while the live frame does not. A limit failure must not
+    /// become a compact success that silently omits clearance findings.
+    #[test]
+    fn component_clearance_reply_budget_includes_envelope_and_warnings() {
+        let id = pcbcraft_engine::CHECK_COMPONENT_CLEARANCE;
+        let request = json!({"method":"engine.execute","params":{"command":id,"params":{}}});
+        let reply = json!({"revision":7,"component_clearance":{"findings":[{"outcome":"missing","reason":"x".repeat(256)}]}});
+        let size = serde_json::to_vec(&json!({"result":reply})).unwrap().len();
+        check_report_reply_size(id, &request, &reply, size).unwrap();
+        let error = check_report_reply_size(id, &request, &reply, size - 1).unwrap_err();
+        assert_eq!(error.code(), "cap_exceeded");
+        assert!(error.to_string().contains("Narrow"));
+        let warnings = [json!({"code":"example"})];
+        let warned_size = serde_json::to_vec(&json!({"result":reply,"warnings":warnings})).unwrap().len();
+        check_component_clearance_reply_size(&request, &reply, &warnings, warned_size).unwrap();
+        let error = check_component_clearance_reply_size(&request, &reply, &warnings, warned_size - 1).unwrap_err();
+        assert_eq!(error.code(), "cap_exceeded");
     }
 
     /// Both inspection modes acknowledge a committed array, but never turn a preview into an acknowledgment.

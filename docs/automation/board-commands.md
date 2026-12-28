@@ -152,13 +152,19 @@ on `front`, `z = -finished_thickness_nm` on `back`).
 
 `component_clearance` returns the board target, rule settings, `checked_pairs`,
 `skipped_no_body_components`, `counts`, deterministic `findings` (each carrying
-both component identities, measured distances and board-frame witness points)
+both component identities and, when measurable, distances and board-frame witness points)
 and optional `height_checks`. Only construction-proven analytic geometry yields
 `verified_clear`; tessellated STEP models yield `approximate_clear` or
 `approximate_violation`, and missing or unsupported geometry (including
 unbound placements, missing records/bytes, hash mismatches, refused solids or
 undeclared board thickness on bottom placements) is reported explicitly as
 `missing` or `unsupported` rather than skipped or promoted to a pass.
+
+A check accepts up to 65,536 candidate pairs. The check limits accumulated
+model diagnostics and the encoded report to 16 MiB each. The live 16 MiB
+limit also includes the reply envelope and warnings. A byte-limit refusal
+returns `cap_exceeded`, not partial findings. Narrow `first` or `second`
+by group, area or side and retry.
 
 ## Assembly orientation check
 

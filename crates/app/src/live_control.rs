@@ -825,7 +825,7 @@ enum RemoteCheckReport {
     Design(Box<drc::Report>),
     Reference(reference_check::Report),
     Models(model_states::Report),
-    ComponentClearance(component_clearance::Report),
+    ComponentClearance(Result<Value, CommandError>),
     Swaps(Result<Value, CommandError>),
     RoutedImpedance(impedance::RoutedImpedanceReport),
 }
@@ -837,8 +837,7 @@ impl RemoteCheckReport {
             Self::Design(report) => json!({"revision":source.revision(),"design_check":report.as_ref()}),
             Self::Reference(report) => report.reply(source),
             Self::Models(report) => report.reply(source),
-            Self::ComponentClearance(report) => report.reply(source),
-            Self::Swaps(report) => report?,
+            Self::ComponentClearance(report) | Self::Swaps(report) => report?,
             Self::RoutedImpedance(report) => report.reply(source),
         })
     }
@@ -1710,6 +1709,14 @@ impl PcbApp {
                         self.session.cache_routed_impedance_geometry(routed);
                     }
                     let reply = report.reply(&completion.source)?;
+                    if matches!(pending.kind, CheckKind::ComponentClearance) {
+                        pcbcraft_mcp::live::check_component_clearance_reply_size(
+                            pending.request.body(),
+                            &reply,
+                            &pending.request.warnings,
+                            pcbcraft_mcp::live::MAX_REPLY_BYTES,
+                        )?;
+                    }
                     if is_routed_impedance && pcbcraft_mcp::live::check_reply_size(&reply).is_err() {
                         return Err(Failure::new(
                             ErrorCode::CapExceeded,
