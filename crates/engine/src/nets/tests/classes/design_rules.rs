@@ -80,8 +80,8 @@ fn layer_specificity_precedes_priority_inside_each_level_but_never_beats_the_nex
 #[test]
 fn combined_scope_intersects_live_classes_and_net_sets_without_relaxing_a_minimum() {
     let (mut s, pins) = circuit(6, true);
-    for pair in pins.chunks_exact(2) {
-        connect(&mut s, &pair[0], &pair[1]);
+    for [left, right] in pins.as_chunks::<2>().0 {
+        connect(&mut s, left, right);
     }
     let power = class(&mut s, "Power", json!({}));
     let signal = class(&mut s, "Signal", json!({}));
