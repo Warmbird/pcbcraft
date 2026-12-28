@@ -2325,13 +2325,29 @@ fn one_click_stitch_disconnected_islands_in_pour_inspector() {
 
     let rev_before = h.state().session.revision();
     let vias_before = h.state().session.project().unwrap().boards().next().unwrap().vias().len();
+    assert_eq!(h.state().views.active.board.pour_inspector.fill_state(), crate::board_panels::pour_inspector::FillState::Ready);
+    assert_eq!(
+        h.state().views.active.board.pour_inspector.highlighted,
+        Some(crate::board_panels::pour_inspector::PourKey { zone: top_zone, layer: front })
+    );
     h.get_by_label("Stitch disconnected islands").click();
-    for _ in 0..40 {
-        h.run();
+    h.step();
+    assert!(
+        h.state().views.active.board.pour_inspector.stitch_busy() || h.state().views.active.board.pour_inspector.stitch_feedback.is_some(),
+        "clicking Stitch disconnected islands must start job or set feedback (fill={:?}, highlighted={:?}, open={}, msg={:?})",
+        h.state().views.active.board.pour_inspector.fill_state(),
+        h.state().views.active.board.pour_inspector.highlighted,
+        h.state().views.active.board.pour_inspector.open,
+        h.state().message,
+    );
+    for _ in 0..200 {
+        h.step();
         if !h.state().views.active.board.pour_inspector.stitch_busy() {
             break;
         }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    h.run();
     assert!(!h.state().views.active.board.pour_inspector.stitch_busy());
     assert_eq!(h.state().session.revision(), rev_before, "already-connected pour must be a clean no-op");
     assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().vias().len(), vias_before);
