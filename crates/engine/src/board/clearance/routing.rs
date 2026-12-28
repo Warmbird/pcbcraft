@@ -334,6 +334,43 @@ mod tests {
     use super::*;
     use crate::board::track::tests::{copper_layers, routed_fixture, view};
 
+    /// A fragment spanning both layers picks up the area only on the probe's selected layer.
+    #[test]
+    fn board_rule_area_scopes_batched_fragments_after_exclusions() {
+        use serde_json::json;
+        use std::task::{Context, Poll, Waker};
+        let mut s = routed_fixture();
+        let layers = copper_layers(&s);
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let area = json!({"id":Uuid::from_u128(42),"name":"Route","layers":[layers[0]],"containment":"entire",
+            "outline":{"min":point(-2_000_000,-22_000_000),"max":point(2_000_000,-18_000_000)},"clearance_nm":500_000});
+        let rules = view(&s).effective_rules().values;
+        let params = json!({"board":view(&s).target.board,"rules":rules,"rule_areas":[area],"expected_revision":s.revision()});
+        s.apply(crate::SET_RULES, &params).unwrap();
+        let base = s.clearance_query_with_rules(view(&s).target, &json!({})).unwrap();
+        let leg = |y| Contour::capsule(point(0, y), point(1_000_000, y), 100_000.);
+        let probe = leg(-20_000_000);
+        let first = base.objects().len();
+        let mut fragments = RouteFragments::default();
+        fragments.push(&base, probe.clone(), layers.clone(), Some(0)).unwrap();
+        fragments.push(&base, leg(-19_500_000), layers.clone(), None).unwrap();
+        let obstacles = RouteObstacles::new(&base, &fragments);
+        let exclude = |i| i == first;
+        for (layer, expected) in [(layers[0], 500_000), (layers[1], rules.clearance_nm)] {
+            let mut batch = RouteBatch::default();
+            let selected = [layer];
+            let mut job = std::pin::pin!(obstacles.probe_membership_batched_without(&probe, &selected, &[], &exclude, &mut batch));
+            let Poll::Ready(result) = job.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+                panic!("two fragments should fit one batch")
+            };
+            let decisions = result.unwrap().decisions;
+            assert_eq!(decisions.len(), 1);
+            assert_eq!(decisions[0].second, first + 1);
+            assert_eq!(decisions[0].clearance_nm, expected);
+            assert_eq!(decisions[0].clearance_violation, layer == layers[0]);
+        }
+    }
+
     /// Appended indexed blocks and their tail produce the same exact hits,
     /// net union and clearance decisions as a materialized projection.
     #[test]

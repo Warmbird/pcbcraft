@@ -1,22 +1,50 @@
 //! End-to-end retained-island observations from real accepted copper.
 use super::*;
 
-/// Resumable planners must see the same island classifications as a normal refill, even without meshes.
-#[test]
-fn retained_connectivity_matches_incremental_fill_without_meshes() {
+/// Run a resumable planner pour without display meshes.
+fn incremental_fill(board: BoardView<'_>) -> Arc<Fill> {
     use std::task::{Context, Poll, Waker};
-    let s = two_islands(false);
-    let board = view(&s);
     let canceled = std::sync::atomic::AtomicBool::new(false);
     let mut work = std::pin::pin!(compute_incremental(board, &canceled, false));
     let mut cx = Context::from_waker(Waker::noop());
-    let actual = loop {
+    loop {
         if let Poll::Ready(result) = std::future::Future::poll(work.as_mut(), &mut cx) {
             break result.unwrap();
         }
-    };
+    }
+}
+
+/// Resumable planners must see the same island classifications as a normal refill, even without meshes.
+#[test]
+fn retained_connectivity_matches_incremental_fill_without_meshes() {
+    let s = two_islands(false);
+    let board = view(&s);
+    let actual = incremental_fill(board);
     assert!(!actual.connectivity.is_empty());
     assert_eq!(actual.connectivity, compute(board).unwrap().connectivity);
+}
+
+/// Area diagnostics keep native obstacle geometry without changing the worker's island evidence.
+#[test]
+fn board_rule_area_preserves_retained_connectivity() {
+    let mut s = two_islands(false);
+    let v = view(&s);
+    let area = json!({"id":Uuid::from_u128(42),"name":"Pour","layers":[v.zones()[0].layers[0]],"containment":"entire",
+        "outline":{"min":{"x_nm":-6_000_000,"y_nm":-6_000_000},"max":{"x_nm":66_000_000,"y_nm":36_000_000}},"clearance_nm":300_000});
+    let params = json!({"board":v.target.board,"rules":v.effective_rules().values,"rule_areas":[area],"expected_revision":s.revision()});
+    s.apply(crate::SET_RULES, &params).unwrap();
+    let board = view(&s);
+    let native = compute(board).unwrap();
+    let incremental = incremental_fill(board);
+    let mut job = s.prepare_zone_fill(board.target, true).unwrap();
+    let response = worker::execute(&job.worker_request().unwrap());
+    let browser = job.accept_worker_response(&response).unwrap().unwrap();
+    assert_eq!(native.connectivity[0].len(), 2);
+    assert_eq!(incremental.connectivity, native.connectivity);
+    assert_eq!(browser.connectivity, native.connectivity);
+    assert!(native.has_area_obstacles() && incremental.has_area_obstacles());
+    assert!(!browser.has_area_obstacles());
+    assert!(browser.island_components.is_empty());
 }
 
 /// A single back pour reaches two front pads on the left, one on the right and nothing

@@ -117,6 +117,64 @@ fn displaced_runs_of_one_net_stay_apart() {
     }
 }
 
+/// Hold the two candidate displacements fixed so another search strategy cannot mask a
+/// disagreement between the local-contact check and compound placement.
+#[test]
+fn board_rule_area_scopes_earlier_displaced_legs_like_placement() {
+    use std::task::{Context, Poll, Waker};
+    for (gap, spacing, layer, legal) in
+        [(150_000, 100_000, 0, true), (150_000, 100_000, 1, false), (300_000, 500_000, 0, false), (300_000, 500_000, 1, true)]
+    {
+        let mut s = board();
+        let lower = add(&mut s, vec![p(0, 0), p(100, 0)], 200_000)[0];
+        let upper = add(&mut s, vec![p(0, 20), p(100, 20)], 200_000)[0];
+        let area = json!({"id":Uuid::from_u128(42),"name":"Channel","layers":[copper_layers(&s)[layer]],"containment":"center",
+            "outline":{"min":p(-5, 3),"max":p(105, 17)},"clearance_nm":spacing});
+        let rules = view(&s).effective_rules().values;
+        let params = json!({"board":view(&s).target.board,"rules":rules,"rule_areas":[area],"expected_revision":s.revision()});
+        s.apply(crate::SET_RULES, &params).unwrap();
+        let y = 1_000_000 + gap;
+        let parts = [
+            Replacement { track: lower, points: vec![p(0, 0), p(8, 8), p(92, 8), p(100, 0)] },
+            Replacement { track: upper, points: vec![p(0, 20), nm(2_000_000 - y, y), nm(8_000_000 + y, y), p(100, 20)] },
+        ];
+        let request = Request { head: p(15, -20), target: p(85, -20), ..request(&s) };
+        let query = query(&s);
+        let mut work = std::pin::pin!(async {
+            let chains = chains::capture(&query).await.unwrap();
+            let pickup = pickup(&query, &request).unwrap();
+            let progress = Arc::new(AtomicUsize::new(0));
+            let search = Search::prepare(&query, &chains, &request, DEFAULT_BUDGET, progress, pickup, &BTreeSet::new()).await.unwrap();
+            let mut replaced = BTreeSet::new();
+            let mut placed = Vec::new();
+            for part in &parts {
+                let member = chains.tracks.iter().find(|(_, t)| t.id == part.track).unwrap().0;
+                let owner = chains.owner[*member];
+                replaced.insert(owner);
+                let chain = &chains.units[&owner];
+                let run = std::slice::from_ref(part);
+                let mut blocker = None;
+                if !search.keeps_local_contacts(chain, run, &replaced, &placed, &mut blocker).await.unwrap() {
+                    assert_eq!(blocker, Some(lower.to_string()));
+                    return false;
+                }
+                placed.extend(final_legs(&chains, chain, run));
+            }
+            true
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        let preview = (0..DEFAULT_BUDGET).find_map(|_| match work.as_mut().poll(&mut cx) {
+            Poll::Pending => None,
+            Poll::Ready(ok) => Some(ok),
+        });
+        assert_eq!(preview, Some(legal), "gap={gap} spacing={spacing} layer={layer}");
+        let candidate = json!({"board":view(&s).target.board,"layer":request.layer,"width_nm":request.width_nm,"points":[request.head,request.target],
+            "replacements":parts,"via_moves":[],"merge_same_net":false});
+        let result = place(&mut s, &candidate);
+        assert_eq!(result.is_ok(), legal, "gap={gap} spacing={spacing} layer={layer}: {result:?}");
+    }
+}
+
 /// The cheap test that skips an earlier displaced leg never skips one inside the clearance:
 /// boxes count as apart only when one axis alone already separates them by that much.
 #[test]
