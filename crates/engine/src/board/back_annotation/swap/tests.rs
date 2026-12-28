@@ -1322,10 +1322,8 @@ fn swap_refuses_splitting_internal_jumper_across_different_nets() {
     let b = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
     let key = b.footprints[0].key().unwrap();
     let def = Arc::make_mut(b.definitions.get_mut(&key).unwrap());
-    def.jumper_groups = vec![
-        Group { id: "j1".into(), pads: vec!["2".into(), "14".into()] },
-        Group { id: "j2".into(), pads: vec!["14".into(), "4".into()] },
-    ];
+    def.jumper_groups =
+        vec![Group { id: "j1".into(), pads: vec!["2".into(), "14".into()] }, Group { id: "j2".into(), pads: vec!["14".into(), "4".into()] }];
     s.open_snapshot(snapshot);
 
     let mut pin_params = pin_swap_params(params);

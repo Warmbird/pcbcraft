@@ -262,8 +262,11 @@ impl TerminalSwapJob {
             check_swap_preconditions(snapshot, board, &params)?;
         let board_view = snapshot.board_view(board).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         let placed = snapshot.board.footprint_for_part_instance(component);
-        let direct_pads: BTreeSet<&str> =
-            swap.exchange.keys().filter_map(|&terminal| package.mapping.get(terminal).and_then(|pads| pads.pads().first()).map(String::as_str)).collect();
+        let direct_pads: BTreeSet<&str> = swap
+            .exchange
+            .keys()
+            .filter_map(|&terminal| package.mapping.get(terminal).and_then(|pads| pads.pads().first()).map(String::as_str))
+            .collect();
         let touched_jumpers: Vec<BTreeSet<&str>> = placed
             .and_then(|fp| snapshot.board.definition_for(fp))
             .map(|def| {
