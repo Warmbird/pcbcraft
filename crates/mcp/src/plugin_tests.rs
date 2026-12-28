@@ -39,6 +39,7 @@ fn tool_call(server: &mut Server, id: u64, name: &str, args: Value) -> Value {
             "params": {"name": name, "arguments": args}
         }))
         .unwrap();
+    assert!(reply.get("error").is_none(), "{name} rejected by JSON-RPC: {reply}");
     reply["result"].clone()
 }
 
@@ -83,7 +84,7 @@ fn headless_mcp_discovers_inspects_runs_and_records_plugin_timing_phases() {
     let described_run = parse_text_result(&tool_call(&mut server, 2, "describe_command", json!({"command": "plugin.run"})));
     assert_eq!(described_run["id"], "plugin.run");
     assert!(described_run["title"].as_str().is_some_and(|title| !title.is_empty()));
-    let compact = parse_text_result(&tool_call(&mut server, 100, "list_commands", json!({"detail": false, "query": "plugin."})));
+    let compact = parse_text_result(&tool_call(&mut server, 100, "list_commands", json!({"detail": false, "filter": "plugin."})));
     for id in ["plugin.inspect", "plugin.run"] {
         let entry = compact.as_array().unwrap().iter().find(|entry| entry["id"] == id).expect("plugin command in compact list");
         assert!(entry["summary"].as_str().is_some_and(|summary| !summary.is_empty()), "{id} missing compact summary: {entry}");
