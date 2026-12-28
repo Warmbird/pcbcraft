@@ -934,6 +934,21 @@ fn routed_impedance_job_observes_cancellation() {
     assert!(job.take_report().unwrap().is_none());
 }
 
+/// Live capture and synchronous dispatch resolve a derived anchor once and echo its UUID.
+#[test]
+fn routed_impedance_preserves_a_uuid_target() {
+    let mut f = four_layer_fixture();
+    let target = crate::board::power::tests::command::drop_command::derived_uuid_target(&f.session, &f.net_a);
+    let params = json!({"board":f.board,"target":target});
+    f.session.set_address_mode(crate::identity::AddressMode::UuidOnly);
+    let mut job = f.session.routed_impedance_job(&params).unwrap();
+    while !job.step() {}
+    let reply = job.take_report().unwrap().unwrap().reply(job.source());
+    assert_eq!(reply["routed_impedance"]["net"]["target"], target);
+    assert_eq!(f.session.execute(SOLVE_ROUTED_NET, &params).unwrap(), reply);
+    f.session.apply(SOLVE_ROUTED_NET, &params).unwrap();
+}
+
 /// Matching a net to the board happens in the job's first step, so a pending board update is
 /// reported by the job, with the same refusal as a direct call, and not while capturing it.
 #[test]

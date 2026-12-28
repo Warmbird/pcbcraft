@@ -11454,8 +11454,7 @@ impl Session {
             return self.estimate_impedance_query(params);
         }
         if id == board::impedance::SOLVE_ROUTED_NET {
-            self.validate_project_command(id, params)?;
-            return self.solve_routed_net_query(params);
+            return self.solve_routed_net_query(params, request_params);
         }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
@@ -13301,7 +13300,7 @@ impl Session {
                 self.estimate_impedance_query(params)?;
             }
             board::impedance::SOLVE_ROUTED_NET => {
-                self.solve_routed_net_query(params)?;
+                self.solve_routed_net_query(params, params)?;
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;

@@ -1059,6 +1059,12 @@ impl Session {
     pub(crate) fn routed_impedance_job_within(&self, params: &Value, reply_budget: usize) -> Result<RoutedImpedanceJob, CommandError> {
         self.authorize_command(SOLVE_ROUTED_NET)?;
         self.refuse_stale(SOLVE_ROUTED_NET, params)?;
+        let resolved = self.resolve_object_uuids(SOLVE_ROUTED_NET, params)?;
+        self.routed_impedance_job_resolved(resolved.as_ref(), params, reply_budget)
+    }
+
+    /// Use the resolved target for lookup, but paginate and report the original address.
+    fn routed_impedance_job_resolved(&self, params: &Value, request: &Value, reply_budget: usize) -> Result<RoutedImpedanceJob, CommandError> {
         self.validate_project_command(SOLVE_ROUTED_NET, params)?;
 
         let invalid = |message: &str| CommandError::InvalidParams(message.to_owned());
@@ -1117,8 +1123,8 @@ impl Session {
             None => None,
         };
 
-        let target_json = params.get("target").ok_or_else(|| invalid("A scoped net target is required."))?.clone();
-        let target = ClassTarget::parse(&target_json)?;
+        let target_json = request.get("target").ok_or_else(|| invalid("A scoped net target is required."))?.clone();
+        let target = ClassTarget::parse(&params["target"])?;
         net_target_anchor(&snapshot, &target)?;
         let cached_geometry = self.cached_board_geometry(&snapshot, board);
         let effective = view.effective_rules();
@@ -1151,8 +1157,8 @@ impl Session {
 
     /// Execute read-only `pcb.solve_routed_net` without mutating the project, revision or history.
     /// The result remains available when MCP suppresses ordinary project inspection.
-    pub(crate) fn solve_routed_net_query(&self, params: &Value) -> Result<Value, CommandError> {
-        let mut job = self.routed_impedance_job(params)?;
+    pub(crate) fn solve_routed_net_query(&self, params: &Value, request: &Value) -> Result<Value, CommandError> {
+        let mut job = self.routed_impedance_job_resolved(params, request, MAX_REPLY_BYTES)?;
         while !job.step() {}
         let report = job
             .take_report()
