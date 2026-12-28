@@ -1282,11 +1282,11 @@ fn swap_preview_reports_affected_unplaced_peers_and_excludes_unrelated_ones() {
         json!({"board":board,"component":affected_part,"library":resistor.library,"definition":resistor.id,"definition_revision":resistor.revision,"mapping":{"1":"1","2":"2"}}),
     );
 
-    // Add an unrelated peer on U3.14 (not exchanged in 2<->3): assigned, unplaced.
+    // Add an unrelated peer on U3.1 (not exchanged in 2<->3): assigned, unplaced.
     run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":80*GRID_NM,"y_nm":20*GRID_NM}));
     let unrelated_sym = s.project().unwrap().symbols().last().unwrap().id();
     let unrelated_part = s.project().unwrap().symbols().last().unwrap().component_id();
-    run(&mut s, CONNECT_PINS, json!({"from":{"symbol":u3,"terminal":"14"},"to":{"symbol":unrelated_sym,"terminal":"1"}}));
+    run(&mut s, CONNECT_PINS, json!({"from":{"symbol":u3,"terminal":"1"},"to":{"symbol":unrelated_sym,"terminal":"1"}}));
     run(
         &mut s,
         ASSIGN_FOOTPRINT,
@@ -1341,15 +1341,15 @@ fn swap_refuses_splitting_internal_jumper_across_different_nets() {
 fn swap_checks_and_discloses_jumper_connected_auxiliary_pads() {
     use crate::{
         ADD_TRACKS, INITIALIZE_BOARD_SETUP,
-        board::{
-            pad_groups::Group,
-            setup::{LayerPurpose, Side},
-        },
+        board::setup::{LayerPurpose, Side},
     };
     let setup_with_jumper = |jumper_pads: Vec<&str>| {
         let mut s = Session::default();
         run(&mut s, "project.new", json!({"create_board":true}));
-        place_with_package(&mut s, &quad_symbol(), &package_with_pad_count(15));
+        let mut pkg = package_with_pad_count(15);
+        pkg["format"] = json!("pcbcraft-footprint/14");
+        pkg["jumper_groups"] = json!([{"id":"aux","pads":jumper_pads}]);
+        place_with_package(&mut s, &quad_symbol(), &pkg);
         let first = s.project().unwrap().symbols()[0].id();
         let part = s.project().unwrap().symbols()[0].component_id();
         run(&mut s, SET_SYMBOL_FIELDS, json!({"symbol":first,"reference":"U3"}));
@@ -1374,13 +1374,6 @@ fn swap_checks_and_discloses_jumper_connected_auxiliary_pads() {
         }
         run(&mut s, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
         run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":board,"copper_layers":2,"resolve_existing_footprints":true}));
-
-        let mut snapshot = s.snapshot().unwrap();
-        let b = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
-        let key = b.footprints[0].key().unwrap();
-        let def = Arc::make_mut(b.definitions.get_mut(&key).unwrap());
-        def.jumper_groups = vec![Group { id: "aux".into(), pads: jumper_pads.into_iter().map(str::to_owned).collect() }];
-        s.open_snapshot(snapshot);
 
         let p = s.project().unwrap();
         let view = p.board_view(p.board_target().unwrap()).unwrap();
