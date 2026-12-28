@@ -13,7 +13,8 @@
 //!   constrictions between opposing boundary corners (including stepped edge endpoints),
 //!   opposing straight walls, and receding corners projected perpendicularly onto opposing
 //!   straight edge interiors. Wider copper on both sides can anchor a throat even if the
-//!   rule opening removes the entire island.
+//!   rule opening removes the entire island. For a constant-width bend, reopen just above
+//!   its width to follow the connected bridge around the turn to both wider ends.
 //! - An isolated copper island with no part as wide as the sliver limit, or a single-contact
 //!   protruding copper wedge/finger extending further than the sliver limit beyond the opened
 //!   body, is a copper sliver. Normal rectangular (90°), chamfered (135°) and 45° corners
@@ -924,12 +925,13 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
             }
         }
     }
+    let mut bends = BTreeMap::new();
     for i in 0..arcs.len() {
         yield_unit().await;
         let arc = arcs[i];
         for &other in &arcs[i + 1..] {
             yield_unit().await;
-            if let Some(throat) = arc_arc_throat(ctx, &mut shoulders, arc, other, markers).await {
+            if let Some(throat) = arc_arc_throat(ctx, &mut shoulders, arc, other, markers, &mut bends).await {
                 candidates.push(throat);
             }
         }
@@ -940,6 +942,7 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
             }
         }
     }
+    let mut recovered = recover_bent_necks(ctx, bends, found, markers).await;
     let mut coalesced = Vec::with_capacity(markers.len());
     for &marker in markers.iter() {
         yield_unit().await;
@@ -947,6 +950,9 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
     }
     while let Some(throat) = candidates.pop() {
         yield_unit().await;
+        if is_duplicate_neck(None, throat.mid, &[], &recovered).await {
+            continue;
+        }
         let mut duplicate = false;
         for &marker in markers.iter() {
             yield_unit().await;
@@ -972,6 +978,9 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
         markers.push(throat.mid);
         coalesced.push(throat.mid);
         publish(found, width_finding(Kind::ConnectionWidth, ctx.layer, throat.width, ctx.limit, point_round(throat.mid), items)).await;
+    }
+    while recovered.pop().is_some() {
+        yield_unit().await;
     }
     while coalesced.pop().is_some() {
         yield_unit().await;
@@ -1032,12 +1041,60 @@ async fn validate_curved_throat(
     Some(DirectThroat { width, mid, run: None })
 }
 
+/// A tangent bend need not have a sightline to either land. Open once per distinct
+/// bend radius threshold, just above the measured half-width. The lost component
+/// must contain the bend and have two contacts with surviving wider copper. Keep
+/// that whole component for deduplication, including its straight approach runs.
+async fn recover_bent_necks(
+    ctx: &StraightNeckContext<'_>,
+    mut bends: BTreeMap<i64, Vec<[f64; 2]>>,
+    found: &mut CopperPass<'_>,
+    markers: &mut Vec<[f64; 2]>,
+) -> Vec<Regions> {
+    let mut recovered = Vec::new();
+    while let Some((radius, mids)) = bends.pop_first() {
+        yield_unit().await;
+        let Some(mut result) = open_and_diff(ctx.island, radius, 0).await else { continue };
+        for d in result.diff {
+            yield_unit().await;
+            let candidate = d.component;
+            let mut contains_bend = false;
+            for &mid in &mids {
+                yield_unit().await;
+                if candidate.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| m <= 0.0) {
+                    contains_bend = true;
+                    break;
+                }
+            }
+            if !contains_bend {
+                continue;
+            }
+            // No detached-terminal exception here: a one-contact bend can be a free stub.
+            let Some((width, at)) = measure_neck(ctx.island, &result.opened, &result.opened_islands, &candidate, &[], ctx.limit).await else {
+                continue;
+            };
+            let pt = [at.x_nm as f64, at.y_nm as f64];
+            if !is_duplicate_neck(Some(&candidate), pt, markers, ctx.reported_regions).await {
+                markers.push(pt);
+                let items = attribute_items(&candidate, ctx.members).await;
+                publish(found, width_finding(Kind::ConnectionWidth, ctx.layer, width, ctx.limit, at, items)).await;
+            }
+            recovered.push(candidate);
+        }
+        while result.opened_islands.pop().is_some() {
+            yield_unit().await;
+        }
+    }
+    recovered
+}
+
 async fn arc_arc_throat(
     ctx: &StraightNeckContext<'_>,
     shoulders: &mut ShoulderSearch<'_>,
     a: ArcEdge,
     b: ArcEdge,
     markers: &[[f64; 2]],
+    bends: &mut BTreeMap<i64, Vec<[f64; 2]>>,
 ) -> Option<DirectThroat> {
     // Two convex arcs facing across copper can only form a local maximum, never a neck.
     if a.sweep > 0.0 && b.sweep > 0.0 {
@@ -1057,6 +1114,14 @@ async fn arc_arc_throat(
                 let n1 = [-dir[0] * a.sweep.signum(), -dir[1] * a.sweep.signum()];
                 let n2 = [-dir[0] * b.sweep.signum(), -dir[1] * b.sweep.signum()];
                 if dot(n1, axis) > 1.0 - 1e-6 && dot(n2, axis) < -1.0 + 1e-6 {
+                    let mid = [(p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5];
+                    let radius = opening_radius(width.round() as i64);
+                    if radius < opening_radius(ctx.limit) {
+                        yield_unit().await;
+                        if -ctx.island.signed_point_margin_nm(mid).ok()?? + WIDTH_TOL_NM >= width * 0.5 {
+                            bends.entry(radius).or_default().push(mid);
+                        }
+                    }
                     best = Some((width, p1, p2));
                 }
             }

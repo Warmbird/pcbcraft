@@ -1045,6 +1045,54 @@ fn narrow_bridge_survives_loss_of_both_terminal_lands() {
     }
 }
 
+/// The two lands are both west of the turn. No straight line through copper from
+/// the middle of the arc can see them, and neither survives the 150 µm opening.
+#[test]
+fn bent_bridge_survives_loss_of_both_terminal_lands() {
+    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+    use crate::board::definition::PadShape;
+
+    for (land, return_x, bridge) in [(140_000, 9 * MM, true), (140_000, 8 * MM, false), (100_000, 9 * MM, false)] {
+        let mut s = contact_board(PadShape::Rectangle, MM, land, [[6 * MM, 5 * MM], [6 * MM, 7 * MM]]);
+        let top = copper_layers(&s)[0];
+        let board = view(&s).target.board;
+        for (y_nm, end) in [(5 * MM, 9 * MM), (7 * MM, return_x)] {
+            let points = [6 * MM, end].map(|x_nm| Point { x_nm, y_nm });
+            s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":100_000,"points":points,"expected_revision":s.revision()})).unwrap();
+        }
+        let arc = ArcTrack {
+            id: Uuid::from_u128(0xa11c_0001),
+            layer: top,
+            width_nm: 100_000,
+            center: Point { x_nm: 9 * MM, y_nm: 6 * MM },
+            start: Point { x_nm: 9 * MM, y_nm: 5 * MM },
+            end: Point { x_nm: 9 * MM, y_nm: 7 * MM },
+            direction: Direction::Clockwise,
+        };
+        s.apply(SET_ARCS, &json!({"board":board,"expected_revision":s.revision(),"arcs":[arc]})).unwrap();
+        let revision = s.revision();
+        for limit in [130_000, 150_000, 100_000] {
+            let params = json!({"board":board,"min_connection_width_nm":limit});
+            let response = s.execute(CHECK_DESIGN, &params).unwrap();
+            let report = &response["design_check"];
+            let necks = findings(report, "connection_width");
+            assert_eq!(necks.len(), usize::from(bridge && limit > 100_000), "land={land}, return={return_x}, limit={limit}: {report:#}");
+            if let Some(neck) = necks.first() {
+                assert_eq!(neck["measure"], json!({"value":100_000,"limit":limit,"layer":top}));
+                let x = neck["at"]["x_nm"].as_i64().unwrap();
+                let y = neck["at"]["y_nm"].as_i64().unwrap();
+                let on_run = (6_500_000..=9 * MM).contains(&x) && (y == 5 * MM || y == 7 * MM);
+                let on_arc = x >= 9 * MM && ((x - 9 * MM) as f64).hypot((y - 6 * MM) as f64).round() as i64 == MM;
+                assert!(on_run || on_arc, "{neck:#}");
+            }
+            let mut job = s.design_check_job(&params).unwrap();
+            while !job.step(1) {}
+            assert_eq!(&serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+            assert_eq!(s.revision(), revision);
+        }
+    }
+}
+
 #[test]
 fn direct_pad_contacts_use_the_combined_strip_width() {
     let s = contact_board(crate::board::definition::PadShape::Rectangle, MM, 80_000, [[5_500_000, 5_040_000], [5_500_000, 5_100_000]]);
