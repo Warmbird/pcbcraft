@@ -233,9 +233,15 @@ For example, set 100000 nm in a BGA field on a board with a 300000 nm
 minimum. A pair with only one member inside still needs 300000 nm or its
 stricter class or class-pair minimum. An explicit pad minimum still applies
 on either side. Pour cuts are conservative: an area can enlarge a cut but
-cannot shrink the inherited cut. An explicit diagnostic clearance or fabrication profile copper spacing ignores
-areas below that minimum without changing the saved rules.
-Of overlapping areas the largest clearance wins, then the lowest UUID.
+cannot shrink the inherited cut. Of overlapping areas the largest clearance
+wins, then the lowest UUID.
+
+For one design check, an explicit clearance or a fabrication profile's copper
+spacing excludes areas below that minimum without changing the saved rules.
+If no qualifying area remains, the inherited rules apply. For example, a
+200000 nm profile minimum excludes a 100000 nm area on a 300000 nm board.
+The check then uses 300000 nm and keeps the board as the source. A 500000 nm
+profile minimum raises the board limit and names the profile as the source.
 These areas are not footprint keepouts or placement groups.
 
 To inspect a point, send `pcb.route_rules` with `at` and a copper `layer` UUID.

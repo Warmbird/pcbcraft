@@ -504,7 +504,7 @@ fn fabrication_profile_copper_spacing_overrides_relaxing_rule_area() {
     assert!(baseline["counts"].get("clearance").is_none(), "{baseline}");
 
     let profile_id = Uuid::from_u128(92);
-    for (min_spacing, expect_profile_source) in [(200_000, false), (500_000, true)] {
+    for (min_spacing, expect_profile_source) in [(200_000, false), (300_000, false), (500_000, true)] {
         let profile = json!({"format":crate::board::fabrication_profile::CURRENT_FORMAT,"id":profile_id,"revision":1,"name":"Fab",
             "version_date":"2026-12-13","provenance":{"document":"Synthetic capability table"},"units":{"length":"nm","ratio":"1"},
             "constraints":{"copper":{"min_copper_spacing_nm":min_spacing}}});
@@ -512,10 +512,10 @@ fn fabrication_profile_copper_spacing_overrides_relaxing_rule_area() {
         let report = s.check_design(&params).unwrap();
         super::finding_tests::validate_report(&report);
         assert!(report["counts"]["clearance"].as_u64().unwrap() > 0, "min_spacing={min_spacing}: {report}");
-        assert!(
-            report["violations"].as_array().unwrap().iter().filter(|v| v["kind"] == "clearance").all(|v| v["rule_source"] == "sources"),
-            "min_spacing={min_spacing}: {report}"
-        );
+        for finding in report["violations"].as_array().unwrap().iter().filter(|v| v["kind"] == "clearance") {
+            assert_eq!(finding["rule_source"], "sources");
+            assert_eq!(finding["measure"]["limit"], min_spacing.max(300_000));
+        }
         if expect_profile_source {
             assert_eq!(
                 report["sources"]["clearance_nm"],
@@ -523,6 +523,7 @@ fn fabrication_profile_copper_spacing_overrides_relaxing_rule_area() {
             );
         } else {
             assert_eq!(report["rules"]["clearance_nm"], 300_000);
+            assert_eq!(report["sources"]["clearance_nm"], baseline["sources"]["clearance_nm"]);
         }
         let mut job = s.design_check_job(&params).unwrap();
         while !job.step(7) {}
