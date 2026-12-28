@@ -2,7 +2,8 @@
 //! separate enabling for live and full checks. Each rule keeps a stable UUID across edits. Rules
 //! live beside the net-class catalog, so class rules can be authored before a board exists.
 //!
-//! Unary resolution ranks enabled matches by scope, priority and finally stable identity.
+//! Unary resolution ranks enabled matches by level, layer specificity and priority. Tied bounds
+//! tighten and tied preferences must agree; identity only stabilizes equivalent results.
 //! Applying the result to routing and checks is separate from inspecting the winner.
 use crate::{CommandError, Project, Session, net_classes::Property};
 use serde::{Deserialize, Serialize};

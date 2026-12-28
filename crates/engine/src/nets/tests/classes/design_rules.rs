@@ -78,6 +78,54 @@ fn layer_specificity_precedes_priority_inside_each_level_but_never_beats_the_nex
 }
 
 #[test]
+fn combined_scope_intersects_live_classes_and_net_sets_without_relaxing_a_minimum() {
+    let (mut s, pins) = circuit(6, true);
+    for pair in pins.chunks_exact(2) {
+        connect(&mut s, &pair[0], &pair[1]);
+    }
+    let power = class(&mut s, "Power", json!({}));
+    let signal = class(&mut s, "Signal", json!({}));
+    let other = class(&mut s, "Other", json!({}));
+    let a = assign(&mut s, &pins[0], &[power]);
+    let b = assign(&mut s, &pins[2], &[signal]);
+    let c = assign(&mut s, &pins[4], &[power]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let layer = project.board_setup().unwrap().copper_stack().next().unwrap().layer;
+    let scope = json!({
+        "boards":[board],"nets":[a,b],"net_classes":[signal,power],"layer":layer,"object_kinds":["track","arc"],
+        "regions":[{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":100,"y_nm":100}}]
+    });
+    let minimum = "min_track_width_nm";
+    let preferred = "preferred_track_width_nm";
+    for (kind, value_nm, selector) in [(minimum, 300_000, scope), (preferred, 200_000, json!({}))] {
+        let definition = json!({"name":kind,"kind":kind,"scope":selector,"value_nm":value_nm,"priority":0,"enabled":{"live":true,"full":true}});
+        apply(&mut s, CREATE, json!({"definition":definition}));
+    }
+    let query = |net: Uuid, kind: &str| {
+        json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"arc","at":{"x_nm":50,"y_nm":100},"kind":kind,"mode":"live"}})
+    };
+    for net in [a, b] {
+        let bound = s.execute(INSPECT, &query(net, minimum)).unwrap();
+        assert_eq!(bound["level"], "net");
+        assert_eq!(bound["value_nm"], 300_000);
+        let conflict = s.execute(INSPECT, &query(net, preferred)).unwrap();
+        assert!(conflict["winner"].is_null());
+        assert_eq!(conflict["conflicts"][0]["properties"], json!([preferred, minimum]));
+    }
+    // Class alone cannot admit c; net identity alone cannot keep a after rebinding.
+    assert_eq!(assign(&mut s, &pins[0], &[other]), a);
+    for net in [a, c] {
+        assert!(s.execute(INSPECT, &query(net, minimum)).unwrap()["winner"].is_null());
+        let allowed = s.execute(INSPECT, &query(net, preferred)).unwrap();
+        assert_eq!(allowed["winner"]["value_nm"], 200_000);
+        assert_eq!(allowed["conflicts"], json!([]));
+    }
+    round_trip(&s);
+}
+
+#[test]
 fn track_width_explains_each_fallback_when_the_winning_rule_is_removed() {
     let (mut s, pins) = circuit(2, true);
     connect(&mut s, &pins[0], &pins[1]);

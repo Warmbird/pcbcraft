@@ -107,8 +107,8 @@ to consider only rules without layer selectors. Supply `object_kind` or `at`
 to evaluate rules with `object_kinds` or `regions` terms; omitting either
 skips rules that constrain that term. `object_kinds` and `regions` filter
 matches without changing specificity level or layer rank; to make a kind- or
-region-scoped rule beat an unrestricted rule at the same level, give it a
-higher priority. Within each level, an exact layer beats a matching group,
+region-scoped rule beat one without those filters at the same level and
+layer specificity, give it a higher priority. Within each level, an exact layer beats a matching group,
 which beats an unrestricted rule. Ties (including overlapping groups) go to
 the highest priority. For each kind, combine the rules tied at that level,
 layer specificity and priority:
