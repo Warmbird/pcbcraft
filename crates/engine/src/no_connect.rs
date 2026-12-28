@@ -398,7 +398,16 @@ fn connectivity_view<'a>(project: &'a Project, built: Option<&'a BuiltConnectivi
 }
 
 impl CheckJob {
-    pub(crate) fn new(project: Arc<Project>, revision: u64) -> Self {
+    /// Wire and pin-marker waiver fingerprints require the full graph and a scan of the
+    /// project pins, even when the graph is warm. Leave this rule to the registry's final
+    /// synchronous pass in that case. Open-pin waivers only inspect the effective pin.
+    pub(crate) fn for_stepping(project: Arc<Project>, revision: u64) -> Option<Self> {
+        if project.erc_waivers().iter().any(|waiver| {
+            let id = &waiver.finding;
+            id.sheet.is_none() && (id.key.starts_with("no_connect_") || id.key.starts_with("dangling_wire/"))
+        }) {
+            return None;
+        }
         let cold = project.cached_electrical_connectivity().is_none();
         let sheet_work: usize = project.sheets.iter().map(|sheet| sheet.symbols.len() + sheet.wires.len() + 1).sum();
         let wire_end_work: usize = project
@@ -417,7 +426,7 @@ impl CheckJob {
             .sum();
         let total = (if cold { sheet_work } else { 0 }) + sheet_work + project.components.len() + wire_end_work;
         let report = empty_report(project.id(), revision);
-        Self {
+        Some(Self {
             project,
             phase: if cold { 0 } else { 1 },
             connectivity_job: cold.then(ConnectivityJob::default),
@@ -432,7 +441,7 @@ impl CheckJob {
             completed: 0,
             total,
             report: Some(report),
-        }
+        })
     }
 
     pub(crate) fn progress(&self) -> (usize, usize) {

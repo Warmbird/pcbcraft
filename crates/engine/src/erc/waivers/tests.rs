@@ -39,6 +39,86 @@ fn keys(session: &Session) -> [String; 2] {
     [check.findings[0].key.clone(), check.wire_findings[0].key.clone()]
 }
 
+/// Use a separate snapshot for the oracle so running it cannot warm the job's graph.
+fn assert_job_parity(session: &Session) {
+    let snapshot = session.snapshot().unwrap();
+    for budget in [1, 7, 256] {
+        let mut project = (*snapshot).clone();
+        project.named_graph = Arc::default();
+        let mut cold = Session::default();
+        cold.open_snapshot(Arc::new(project));
+        let expected = serde_json::to_vec(&erc::run(&snapshot, cold.libraries(), cold.revision())).unwrap();
+        for cancel in [true, false] {
+            let mut job = cold.erc_run_job().unwrap();
+            let mut steps = 0;
+            while job.progress().stage != "Finishing electrical rules check" {
+                assert!(!job.step(budget));
+                steps += 1;
+                assert!(steps < 10_000);
+            }
+            assert!(steps > 0);
+            assert!(job.take_report().is_none());
+            assert!(cold.project().unwrap().cached_electrical_connectivity().is_none(), "budget={budget}");
+            if cancel {
+                drop(job);
+                assert!(cold.erc_report().is_none());
+                continue;
+            }
+            assert!(job.step(budget));
+            assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), expected, "cold budget={budget}");
+        }
+        assert!(cold.project().unwrap().cached_electrical_connectivity().is_some());
+        let mut warm = cold.erc_run_job().unwrap();
+        while !warm.step(budget) {}
+        assert_eq!(serde_json::to_vec(&warm.take_report().unwrap()).unwrap(), expected, "warm budget={budget}");
+    }
+}
+
+#[test]
+fn run_job_defers_wire_waiver_until_finalization() {
+    let mut session = stub();
+    let [pin, wire] = keys(&session);
+    waive(&mut session, &wire, "Test point").unwrap();
+    waive(&mut session, &pin, "Unused").unwrap();
+    let footprint = report(&session).footprint().unwrap().findings[0].key.clone();
+    waive(&mut session, &footprint, "Package pending").unwrap();
+    let expected = report(&session);
+    let order: Vec<_> = expected.waived.iter().map(|row| row.id.key.as_str()).collect();
+    assert_eq!(order, [pin.as_str(), wire.as_str(), footprint.as_str()]);
+    assert_job_parity(&session);
+}
+
+#[test]
+fn run_job_defers_connected_pin_waiver_until_finalization() {
+    let mut session = stub();
+    let project = session.snapshot().unwrap();
+    let terminal = project.symbols()[0].terminals()[1];
+    let target = project.no_connect_target(terminal).unwrap();
+    let at = project.terminal_position(terminal).unwrap();
+    apply(&mut session, no_connect::SET, json!({"target":target,"marked":true})).unwrap();
+    apply(&mut session, crate::net_labels::ADD, json!({"name":"SPARE","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm})).unwrap();
+    let before = report(&session);
+    let finding = &before.no_connect().unwrap().findings[0];
+    assert_eq!(finding.rule, "no_connect_connected");
+    waive(&mut session, &finding.key, "Reviewed connection").unwrap();
+    assert_eq!(report(&session).waived.len(), 1);
+    assert_job_parity(&session);
+}
+
+#[test]
+fn run_job_agrees_on_exact_contact_at_a_marked_wire_end_before_and_after_waiving() {
+    let mut session = stub();
+    let (target, at) = session.project().unwrap().wire_end_targets().next().unwrap();
+    apply(&mut session, no_connect::SET, json!({"target":target,"marked":true})).unwrap();
+    apply(&mut session, crate::net_labels::ADD, json!({"name":"SPARE","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm})).unwrap();
+    let before = report(&session);
+    let finding = &before.no_connect().unwrap().wire_findings[0];
+    assert_eq!(finding.rule, "no_connect_not_dangling");
+    assert_job_parity(&session);
+    waive(&mut session, &finding.key, "Reviewed termination").unwrap();
+    assert_job_parity(&session);
+}
+
 /// A waived finding leaves the list and the counts and stays in the report with its reason. Undo
 /// and removing the waiver both count it again.
 #[test]
@@ -91,6 +171,7 @@ fn a_changed_circuit_brings_the_finding_back() {
     assert_eq!(changed.no_connect().unwrap().wire_findings[0].key, wire);
     let stale: Vec<_> = changed.stale_waivers.iter().map(|stale| (stale.status, stale.waiver.finding.key.as_str())).collect();
     assert_eq!(stale, [(Stale::Changed, wire.as_str())]);
+    assert_job_parity(&session);
 
     waive(&mut session, &wire, "Still open on purpose").unwrap();
     let again = report(&session);
@@ -101,6 +182,7 @@ fn a_changed_circuit_brings_the_finding_back() {
     let gone = report(&session);
     let stale: Vec<_> = gone.stale_waivers.iter().map(|stale| (stale.status, stale.waiver.finding.key.as_str())).collect();
     assert_eq!(stale, [(Stale::NotFound, pin.as_str())]);
+    assert_job_parity(&session);
 }
 
 /// A waiver also works for a finding that the report counts but does not list.
@@ -121,6 +203,7 @@ fn waivers_reach_findings_beyond_the_list() {
     let after = report(&session);
     assert_eq!((after.total_findings, after.waived.len()), (389, 1));
     assert!(matches!(&after.waived[0].finding, Finding::Pin(finding) if finding.appearances.len() == 1));
+    assert_job_parity(&session);
 }
 
 /// A pin conflict can be waived until another pin joins its net. The driver rule reports the same

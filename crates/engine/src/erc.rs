@@ -505,9 +505,8 @@ pub struct RunJob {
     phase: u8,
     screen: Screen,
     footprint_screen: Screen,
-    no_connect: no_connect::CheckJob,
+    no_connect: Option<no_connect::CheckJob>,
     footprint: footprint::CheckJob,
-    no_connect_report: Option<no_connect::Report>,
     report: Option<Report>,
 }
 
@@ -519,7 +518,7 @@ impl RunJob {
 
     /// Coarse progress across all registered rules.
     pub fn progress(&self) -> Progress {
-        let (nc_done, nc_total) = self.no_connect.progress();
+        let (nc_done, nc_total) = self.no_connect.as_ref().map_or((0, 0), no_connect::CheckJob::progress);
         let (fp_done, fp_total) = self.footprint.progress();
         let total = (nc_total + fp_total).max(1);
         let completed = (nc_done + fp_done).min(total);
@@ -535,13 +534,13 @@ impl RunJob {
     /// more before finalization so callers can cancel by dropping the job. The final call
     /// ignores `budget`: bus entries can initialize the entire named connectivity graph,
     /// hierarchy pairing sorts unmatched labels, and other registry checks scan the nets.
-    /// None of the remaining rules yields.
+    /// With wire or pin-marker waivers the whole no-connect rule also runs in that final
+    /// call, since checking those waivers can scan every pin before truncating the report.
     pub fn step(&mut self, budget: usize) -> bool {
         let budget = budget.max(1);
         match self.phase {
             0 => {
-                if self.no_connect.step(budget, &mut self.screen) {
-                    self.no_connect_report = self.no_connect.take_report();
+                if self.no_connect.as_mut().is_none_or(|job| job.step(budget, &mut self.screen)) {
                     self.phase = 1;
                 }
                 false
@@ -553,13 +552,13 @@ impl RunJob {
                 false
             }
             2 => {
-                if let (Some(nc), Some(fp)) = (self.no_connect_report.take(), self.footprint.take_report()) {
+                if let Some(fp) = self.footprint.take_report() {
                     self.report = Some(run_registry(
                         &self.source.snapshot,
                         &self.footprint.libraries,
                         self.source.revision,
                         std::mem::take(&mut self.screen),
-                        Some(nc),
+                        self.no_connect.as_mut().and_then(no_connect::CheckJob::take_report),
                         Some((fp, std::mem::take(&mut self.footprint_screen))),
                     ));
                 }
@@ -582,8 +581,8 @@ pub fn run(project: &Project, libraries: &Catalog, revision: u64) -> Report {
     run_registry(project, libraries, revision, Screen::new(project.erc_waivers()), None, None)
 }
 
-/// Consume stepped results in registry order. The first rule already used `screen`;
-/// splice in the footprint waivers only at that rule's turn, after the intervening rules.
+/// Consume stepped results in registry order. If no-connect was stepped it already used
+/// `screen`; otherwise evaluate it here. Splice in footprint waivers at that rule's turn.
 fn run_registry(
     project: &Project,
     libraries: &Catalog,
@@ -639,8 +638,8 @@ impl Session {
         Some((cached.report.clone(), status))
     }
 
-    /// Capture the current immutable project and catalog snapshots in O(1). Callers can
-    /// cancel between steps, not during synchronous bus, hierarchy and driver finalization (see
+    /// Capture the current immutable project and catalog snapshots and prepare waiver screens.
+    /// Callers can cancel between steps, not during synchronous finalization (see
     /// [`RunJob::step`]). Never mutates authored project data, history or revision.
     pub fn erc_run_job(&self) -> Result<RunJob, CommandError> {
         self.open_project()?;
@@ -659,14 +658,14 @@ impl Session {
         let footprint_screen = Screen::filtered(snapshot.erc_waivers(), |id| {
             id.sheet.is_none() && (id.key.starts_with("missing_footprint/") || id.key.starts_with("footprint_not_found/"))
         });
+        let no_connect = no_connect::CheckJob::for_stepping(snapshot.clone(), revision);
         Ok(RunJob {
             source,
-            phase: 0,
+            phase: u8::from(no_connect.is_none()),
             screen,
             footprint_screen,
-            no_connect: no_connect::CheckJob::new(snapshot.clone(), revision),
+            no_connect,
             footprint: footprint::CheckJob::new(snapshot, libraries, revision),
-            no_connect_report: None,
             report: None,
         })
     }
