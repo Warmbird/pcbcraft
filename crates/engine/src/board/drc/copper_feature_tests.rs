@@ -2402,31 +2402,19 @@ fn opposing_round_clearance_tips_form_connection_width_neck() {
 /// 100 µm equality or when the cap moves to a 150 µm gap, and match budget-1 `CheckJob`.
 #[test]
 fn reentrant_corner_to_round_clearance_cap_forms_connection_width_neck() {
-    for (cap_dx_nm, cap_dy_nm, limit_nm, expected_count) in [
-        (48_000_i64, 64_000_i64, 150_000_i64, 1_usize),
-        (48_000, 64_000, 100_000, 0),
-        (78_000, 104_000, 150_000, 0),
-    ] {
+    for (cap_dx_nm, cap_dy_nm, limit_nm, expected_count) in
+        [(48_000_i64, 64_000_i64, 150_000_i64, 1_usize), (48_000, 64_000, 100_000, 0), (78_000, 104_000, 150_000, 0)]
+    {
         let (mut s, target) = board_with_net();
         let top = copper_layers(&s)[0];
         set_rules(&mut s, json!(Values { clearance_nm: 19_998, min_track_width_nm: 20_000, ..Values::default() }), None).unwrap();
-        let pts = [
-            Point { x_nm: 7 * MM + cap_dx_nm, y_nm: 10 * MM },
-            Point { x_nm: 7 * MM + cap_dx_nm, y_nm: 7 * MM + cap_dy_nm },
-        ];
+        let pts = [Point { x_nm: 7 * MM + cap_dx_nm, y_nm: 10 * MM }, Point { x_nm: 7 * MM + cap_dx_nm, y_nm: 7 * MM + cap_dy_nm }];
         s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":20_000,"points":pts,"expected_revision":s.revision()})).unwrap();
         let zone = add_zone(
             &mut s,
             top,
             &target,
-            &[
-                [5 * MM, 6_960_000],
-                [6_970_000, 6_960_000],
-                [6_970_000, 5 * MM],
-                [9 * MM, 5 * MM],
-                [9 * MM, 9 * MM],
-                [5 * MM, 9 * MM],
-            ],
+            &[[5 * MM, 6_960_000], [6_970_000, 6_960_000], [6_970_000, 5 * MM], [9 * MM, 5 * MM], [9 * MM, 9 * MM], [5 * MM, 9 * MM]],
             &[],
             Options {
                 connection: Connection::Solid,
