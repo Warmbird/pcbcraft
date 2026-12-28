@@ -1212,11 +1212,11 @@ fn refuse_keepouts(after: BoardView<'_>, arcs: &[(Uuid, Point, [Uuid; 2])]) -> R
 }
 
 /// Check the candidate `after` against the source `before`: every new arc, and every kept segment
-/// whose new integer end left its old line or whose shortened bounds may enter a board rule area,
-/// keeps the effective clearance (board rules, rule areas and net-class rules) to copper of other
-/// nets as stored, unless the sharp corner it replaces already violated its own rule at least as
-/// close to that object (see [`comes_nearer`]). So an accepted rounding passes the design check.
-/// The same holds for edge clearance to
+/// whose new integer end left its old line (or any shortened segment when board rule areas apply),
+/// keeps the effective clearance (board rules, net-class rules, and board rule areas) to copper of
+/// other nets as stored, unless the sharp corner it replaces already violated its own rule and was
+/// at least as close to that object (see [`comes_nearer`]). So an accepted rounding passes the
+/// design check. The same holds for edge clearance to
 /// each edge of the outline and its cutouts, and no new arc enters a footprint area that forbids tracks, unless the area allows the net of a
 /// pad the arc is on. No
 /// two objects that shared a copper island before are separated afterwards, and neither is
@@ -1249,8 +1249,8 @@ fn check_candidate(
     let origin = |name: &str| origins.get(name).cloned().unwrap_or_else(|| vec![name.to_owned()]);
     let outline = after.outline_edges();
     // Each new arc, then each kept segment that an arc shortened to a new integer end off its old
-    // line (or whenever board rule areas exist, since shortening can move a leg's midpoint or
-    // bounds into an area), with the corner that changed it and how a refusal names it.
+    // line (or any shortened segment when board rule areas can cover its new bounds or midpoint),
+    // with the corner that changed it and how a refusal names it.
     let mut changed: Vec<(String, Point, &str)> = arcs.iter().map(|(id, corner, _)| (id.to_string(), *corner, "the arc rounding")).collect();
     let corner_of: BTreeMap<Uuid, Point> = arcs.iter().flat_map(|(_, corner, tracks)| tracks.iter().map(move |id| (*id, *corner))).collect();
     let old_tracks = before.tracks();
@@ -1261,7 +1261,7 @@ fn check_candidate(
             let old = &old_tracks[index];
             (track.start != old.start || track.end != old.end) && (has_rule_areas || off_line(old, track.start) || off_line(old, track.end))
         });
-        if moved {
+        if moved || !geometry.areas.is_empty() {
             changed.push((track.id.to_string(), corner, "the track shortened by rounding"));
         }
     }
@@ -1293,7 +1293,10 @@ fn check_candidate(
                 let what = if crosses {
                     "would cross the board edge or a cutout".to_owned()
                 } else {
-                    format!("would be {:.0} nm from the board edge or a cutout, below the {required} nm edge clearance", gap.max(0.))
+                    format!(
+                        "would be {} nm from the board edge or a cutout, below the {required} nm edge clearance",
+                        crate::board::gap_text::whole_nm(gap.max(0.))
+                    )
                 };
                 return Err(CommandError::InvalidValue {
                     reason: "corner_edge_clearance",
@@ -1318,13 +1321,18 @@ fn check_candidate(
                 .filter(|old| old.clearance_violation || old.conflicting_nets)
                 .map(|old| old.gap_nm)
                 .fold(f64::INFINITY, f64::min);
-            if !comes_nearer(earlier, decision.gap_nm, decision.clearance_nm as f64) {
+            if earlier <= decision.gap_nm + CLEARANCE_SLACK_NM {
                 continue;
             }
             let what = if decision.touches {
                 format!("would touch {}", object_name(obstacle))
             } else {
-                format!("would be {:.0} nm from {}, below the {} nm clearance", decision.gap_nm.max(0.), object_name(obstacle), decision.clearance_nm)
+                format!(
+                    "would be {} nm from {}, below the {} nm clearance",
+                    crate::board::gap_text::whole_nm(decision.gap_nm.max(0.)),
+                    object_name(obstacle),
+                    decision.clearance_nm
+                )
             };
             return Err(CommandError::InvalidValue {
                 reason: "corner_clearance",

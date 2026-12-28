@@ -297,6 +297,7 @@ fn fixtures() -> Vec<Report> {
     reports.push(report(&mut crate::board::fill::tests::one_spoke_board(), json!({})));
     reports.push(report(&mut crate::board::footprint_rule_area::tests::report_board(), json!({})));
     reports.push(report(&mut super::jumper_tests::report_board(), json!({})));
+    reports.push(report(&mut crate::board::matching_groups::report::tests::report_board(), json!({})));
     reports.push(report(&mut super::mask_bridge_tests::report_board(), json!({})));
     reports.push(report(
         &mut super::mask_tests::report_board(),
@@ -436,6 +437,203 @@ fn every_kind_has_a_valid_serialized_fixture() {
         via_rules,
         ["min_via_diameter_nm", "max_via_diameter_nm", "min_via_drill_nm", "max_via_drill_nm"].map(String::from).into_iter().collect()
     );
+}
+
+#[test]
+fn board_rule_area_clearance_validates_schema_and_reports_rule_areas_source() {
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let board = view(&session).target.board;
+    let pt = |x_nm, y_nm| json!({"x_nm": x_nm, "y_nm": y_nm});
+    let add_track = |session: &mut Session, y_nm: i64| {
+        let points = [pt(-60_000_000, y_nm), pt(-50_000_000, y_nm)];
+        apply(session, crate::ADD_TRACKS, json!({"layer": layer, "points": points, "width_nm": 250_000}));
+    };
+    add_track(&mut session, -30_000_000);
+    add_track(&mut session, -29_400_000);
+    let area = json!({
+        "id": Uuid::from_u128(0xA4EA),
+        "name": "Tight Zone",
+        "outline": {"min": pt(-62_000_000, -32_000_000), "max": pt(-48_000_000, -28_000_000)},
+        "layers": [layer],
+        "containment": "entire",
+        "clearance_nm": 500_000
+    });
+    apply(&mut session, crate::SET_RULES, json!({"board": board, "rules": Rules::default(), "rule_areas": [area]}));
+    let checked = report(&mut session, json!({}));
+    assert_eq!(checked.rule_areas.len(), 1);
+    let finding = checked
+        .violations
+        .iter()
+        .find(|v| v.kind == Kind::Clearance && v.message.contains("Tight Zone"))
+        .expect("expected rule-area clearance violation");
+    assert_eq!(json!(finding)["rule_id"], "clearance_nm");
+    assert_eq!(json!(finding)["rule_source"], "rule_areas");
+    assert_eq!(finding.measure.unwrap().limit, 500_000);
+}
+
+#[test]
+fn board_rule_area_filled_copper_reports_rule_areas_without_measure_or_waiver() {
+    use crate::board::{
+        fill::{self, diagnostics_for_fill_incremental},
+        setup::LayerPurpose,
+        zones::{ADD_ZONE, Connection, Options},
+    };
+    use std::{
+        future::Future,
+        sync::atomic::AtomicBool,
+        task::{Context, Poll, Waker},
+    };
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2}));
+    for (x, y) in [(4_000_000, 4_000_000), (8_000_000, 4_000_000), (22_000_000, 4_000_000), (26_000_000, 4_000_000)] {
+        apply(&mut session, "schematic.place_symbol", json!({"definition": "resistor", "x_nm": x, "y_nm": y}));
+        let symbol = session.project().unwrap().symbols().last().unwrap().id();
+        apply(
+            &mut session,
+            crate::PLACE_FOOTPRINT,
+            json!({"symbol": symbol, "definition": "resistor-0402", "mapping": {"1": "1", "2": "2"}, "x_nm": x, "y_nm": y}),
+        );
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|sym| sym.id()).collect();
+    apply(
+        &mut session,
+        "schematic.connect_pins",
+        json!({"from": {"symbol": symbols[0], "terminal": "1"}, "to": {"symbol": symbols[1], "terminal": "1"}}),
+    );
+    apply(
+        &mut session,
+        "schematic.connect_pins",
+        json!({"from": {"symbol": symbols[2], "terminal": "1"}, "to": {"symbol": symbols[3], "terminal": "1"}}),
+    );
+    apply(&mut session, crate::INITIALIZE_UPDATE_BASELINE, json!({}));
+
+    let pt = |x_nm, y_nm| Point { x_nm, y_nm };
+    let outline_layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let outline_pts = [pt(-2_000_000, -2_000_000), pt(32_000_000, -2_000_000), pt(32_000_000, 22_000_000), pt(-2_000_000, 22_000_000)];
+    apply(&mut session, crate::ADD_DRAWING, json!({"layer": outline_layer, "points": outline_pts, "closed": true}));
+
+    let front = copper_layers(&session)[0];
+    let board = view(&session).target.board;
+    let fps: Vec<_> = view(&session).footprints().map(|fp| fp.id.clone()).collect();
+    let net_a = view(&session).net_class_target_for_copper(&format!("{}:1", fps[0])).unwrap().unwrap();
+    let net_b = view(&session).net_class_target_for_copper(&format!("{}:1", fps[2])).unwrap().unwrap();
+
+    // Zone A has a 0.4 mm tail extending outside the entire-mode rule area; min_width_nm trims
+    // the tail after initial cuts, leaving a retained island completely inside the rule area.
+    let tailed_zone = [
+        pt(2_000_000, 10_000_000),
+        pt(14_000_000, 10_000_000),
+        pt(14_000_000, 13_800_000),
+        pt(28_000_000, 13_800_000),
+        pt(28_000_000, 14_200_000),
+        pt(14_000_000, 14_200_000),
+        pt(14_000_000, 18_000_000),
+        pt(2_000_000, 18_000_000),
+    ];
+    let zone_a_opts = Options { priority: 0, connection: Connection::Solid, min_width_nm: 600_000, ..Options::default() };
+    apply(&mut session, ADD_ZONE, json!({"layer": front, "target": net_a, "points": tailed_zone, "options": zone_a_opts}));
+    let zone_b_pts = [pt(8_000_000, 15_000_000), pt(12_000_000, 15_000_000), pt(12_000_000, 17_000_000), pt(8_000_000, 17_000_000)];
+    let zone_b_opts = Options { priority: 1, connection: Connection::Solid, ..Options::default() };
+    apply(&mut session, ADD_ZONE, json!({"layer": front, "target": net_b, "points": zone_b_pts, "options": zone_b_opts}));
+    let track_pts = [pt(4_000_000, 12_000_000), pt(12_000_000, 12_000_000)];
+    apply(&mut session, crate::ADD_TRACKS, json!({"layer": front, "width_nm": 200_000, "points": track_pts}));
+
+    let area = json!({
+        "id": Uuid::from_u128(0xA4EB),
+        "name": "Tight Pour",
+        "outline": {"min": pt(0, 8_000_000), "max": pt(20_000_000, 20_000_000)},
+        "layers": [front],
+        "containment": "entire",
+        "clearance_nm": 500_000
+    });
+    apply(&mut session, crate::SET_RULES, json!({"board": board, "rules": Rules::default(), "rule_areas": [area]}));
+
+    // Native check_design + DesignCheckJob (step(1) and step(1024)) + schema validation.
+    let native = report(&mut session, json!({}));
+    assert_eq!(native.rule_areas.len(), 1);
+    let revision = session.revision();
+    let check_findings = |checked: &Report, label: &str| {
+        let envelope = json!({"revision": revision, "design_check": checked});
+        draft2020_12::validate(schema(), &envelope).unwrap_or_else(|err| panic!("{label}: schema error: {err}"));
+        for text in ["another zone's clearance", "another net's clearance"] {
+            let finding = checked
+                .violations
+                .iter()
+                .find(|v| v.kind == Kind::Clearance && v.message.contains(text))
+                .unwrap_or_else(|| panic!("{label}: missing {text} in {:?}", checked.violations));
+            assert!(finding.measure.is_none(), "{label}: filled-copper area finding must not invent measure");
+            assert!(!finding.can_be_waived(), "{label}: unmeasured filled-copper finding must not be waivable");
+            assert!(finding.message.ends_with("(rule area \"Tight Pour\" requires 500000 nm)"), "{label}: {}", finding.message);
+            let row = json!(finding);
+            assert_eq!(row["rule_id"], "clearance_nm", "{label}: {row}");
+            assert_eq!(row["rule_source"], "rule_areas", "{label}: {row}");
+            assert!(row.get("measure").is_none(), "{label}: {row}");
+        }
+    };
+    check_findings(&native, "native");
+
+    // Confirm waivers are refused through the command path as well.
+    let zone_finding = native.violations.iter().find(|v| v.kind == Kind::Clearance && v.message.contains("another zone's clearance")).unwrap();
+    assert!(
+        session
+            .apply(
+                waivers::WAIVE_FINDING,
+                &json!({"board": board, "finding": zone_finding, "reason": "Reviewed", "expected_revision": session.revision()}),
+            )
+            .is_err()
+    );
+
+    // Worker path: browser_zone_request -> worker::execute -> accept_browser_zones.
+    let mut worker_job = session.design_check_job(&json!({})).unwrap();
+    let request = worker_job.browser_zone_request().unwrap().unwrap();
+    let response = fill::worker::execute(&request);
+    worker_job.accept_browser_zones(&response).unwrap();
+    while !worker_job.step(7) {}
+    let from_worker = worker_job.take_report().unwrap();
+    assert_eq!(json!(from_worker), json!(native));
+    check_findings(&from_worker, "worker");
+
+    // Incremental path: diagnostics_for_fill_incremental -> CheckJob::for_snapshot_with_fill.
+    let snapshot = session.snapshot().unwrap();
+    let target = view(&session).target;
+    let effective = view(&session).effective_rules();
+    let cached_fill = view(&session).fill_for_check().unwrap();
+    let canceled = AtomicBool::new(false);
+    let inc_problems = {
+        let board_view = snapshot.board_view(target).unwrap();
+        let mut work = std::pin::pin!(diagnostics_for_fill_incremental(board_view, &cached_fill, &canceled));
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(result) = Future::poll(work.as_mut(), &mut cx) {
+                break result.unwrap();
+            }
+        }
+    };
+    assert!(inc_problems.iter().filter(|p| p.kind == fill::ProblemKind::Clearance).all(|p| p.rule_area));
+    let mut inc_job = CheckJob::for_snapshot_with_fill(snapshot, target, effective, Some(cached_fill), inc_problems);
+    while !inc_job.step(1) {}
+    let from_incremental = inc_job.take_report().unwrap();
+    assert_eq!(json!(from_incremental), json!(native));
+    check_findings(&from_incremental, "incremental");
+
+    // Schema still rejects invalid measure on an unmeasured rule_areas finding.
+    let mut bad = json!({"revision": session.revision(), "design_check": native});
+    let idx = native.violations.iter().position(|v| v.kind == Kind::Clearance && v.message.contains("another zone's clearance")).unwrap();
+    bad["design_check"]["violations"][idx]["measure"] = json!(null);
+    assert!(draft2020_12::validate(schema(), &bad).is_err());
+
+    // An explicit request stricter than the 500,000 nm area keeps ordinary zone_region provenance.
+    let stricter = report(&mut session, json!({"clearance_nm": 600_000}));
+    let req_finding = stricter
+        .violations
+        .iter()
+        .find(|v| v.kind == Kind::Clearance && v.message.contains("another net's clearance"))
+        .expect("expected request-driven zone clearance violation");
+    assert!(req_finding.measure.is_none() && !req_finding.can_be_waived());
+    assert_eq!(json!(req_finding)["rule_source"], "zone_region");
 }
 
 #[test]

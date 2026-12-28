@@ -631,6 +631,7 @@ mod tests {
             at: Point { x_nm: 0, y_nm: 0 },
             items: Vec::new(),
             measure: None,
+            rule_area: false,
         });
         let (ready, omitted) = ready_zones(view, Some(&partial)).unwrap();
         assert_eq!(ready.len(), 1, "the not-ready zone is omitted, not refused");

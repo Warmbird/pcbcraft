@@ -10,6 +10,7 @@ pub(crate) enum Origin {
     Standard,
     Class,
     Pad,
+    RuleArea,
     Parallel(usize),
     Project,
     Tie,
@@ -46,6 +47,9 @@ impl Violation {
     /// bounds still have a valid board source; all contributions remain in class_rules.
     pub(super) fn identify(&mut self, rules: Rules) {
         let (Some(property), Some(m)) = (self.property(), self.measure) else { return };
+        if self.origin == Origin::RuleArea {
+            return;
+        }
         if m.limit == property.value(&rules) {
             self.origin = Origin::Standard;
         } else if self.origin != Origin::Pad {
@@ -62,6 +66,7 @@ impl Violation {
                 let source = match self.origin {
                     Origin::Pad => "pad",
                     Origin::Class => "class_rules",
+                    Origin::RuleArea => "rule_areas",
                     _ if self.measure.is_none() => "zone_region",
                     _ => "sources",
                 };
@@ -78,6 +83,8 @@ impl Violation {
             ParallelRun => ("length_nm", "parallel_runs"),
             ParallelRunUnavailable => ("parallel_class_resolution", "parallel_runs"),
             DecouplingDistance => ("max_distance_nm", if self.origin == Origin::Project { "project" } else { "tie" }),
+            MatchingGroupLength => ("tolerance", "matching_groups"),
+            MatchingGroupPairSkew => ("max_pair_skew_nm", "matching_groups"),
             ThermalSpokes => implicit("min_thermal_spokes"),
             ZoneNetUnavailable => implicit("zone_net_resolution"),
             ZoneDisconnected => implicit("zone_pad_connectivity"),
@@ -98,6 +105,7 @@ impl Violation {
             SolderMaskBridge => implicit("mask_net_separation"),
             MaskSliverUnavailable => implicit("sliver_availability"),
             DecouplingUnavailable => implicit("decoupling_availability"),
+            MatchingGroupUnchecked => implicit("matching_group_measurement"),
             RuleArea => implicit("rule_area_restriction"),
             JumperNets => implicit("jumper_net_consistency"),
         })

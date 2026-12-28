@@ -68,6 +68,49 @@ fn completed_check(session: &Session, params: &Value) -> CompletedCheck {
     panic!("fixture DRC did not complete");
 }
 
+/// Verify a captured fabrication run sets `uses_rule_overrides` only when a fabrication profile
+/// strictly raises at least one effective design-rule minimum.
+#[test]
+fn captured_fabrication_run_marks_only_profile_limits_that_raised_a_minimum() {
+    let (mut session, content) = clean_fixture();
+    set_recipe(&mut session, &content);
+    let checked_revision = session.revision();
+    let clearance = crate::board::drc::DEFAULT_CLEARANCE_NM;
+    for (spacing, uses_rule_overrides) in [(clearance - 1, false), (clearance, false), (clearance + 1, true)] {
+        let profile = json!({"format":crate::board::fabrication_profile::CURRENT_FORMAT,"id":Uuid::from_u128(7),"revision":1,"name":"Standard",
+            "version_date":"2026-12-13","provenance":{"document":"Synthetic capability table"},"units":{"length":"nm","ratio":"1"},
+            "constraints":{"copper":{"min_copper_spacing_nm":spacing}}});
+        let completed = completed_check(&session, &json!({"board":content["board"],"fabrication_profile":profile}));
+        let captured = session.capture_fabrication_run(RECIPE, checked_revision, Some(&completed)).unwrap();
+        assert_eq!(captured.drc(), DrcFreshness::Clean { checked_revision, uses_rule_overrides });
+    }
+}
+
+/// Verify a fabrication profile that strips a relaxing board rule area marks `uses_rule_overrides`
+/// even when the profile's copper spacing stays at or below the board default.
+#[test]
+fn captured_fabrication_run_marks_profile_that_strips_relaxing_rule_area() {
+    let (mut session, content) = clean_fixture();
+    let front = copper_layers(&session)[0];
+    let p = |x_nm: i64, y_nm: i64| json!({"x_nm":x_nm,"y_nm":y_nm});
+    let area = json!({"id":Uuid::from_u128(99),"name":"Relaxed","layers":[front],"containment":"entire",
+        "outline":{"min":p(1_000_000,1_000_000),"max":p(5_000_000,5_000_000)},"clearance_nm":100_000});
+    let authored = crate::board::rules::Values { clearance_nm: 300_000, ..crate::board::rules::Values::default() };
+    session
+        .apply(crate::SET_RULES, &json!({"board":content["board"],"rules":authored,"rule_areas":[area],"expected_revision":session.revision()}))
+        .unwrap();
+    set_recipe(&mut session, &content);
+    let checked_revision = session.revision();
+    for (spacing, uses_rule_overrides) in [(100_000, false), (200_000, true)] {
+        let profile = json!({"format":crate::board::fabrication_profile::CURRENT_FORMAT,"id":Uuid::from_u128(8),"revision":1,"name":"Standard",
+            "version_date":"2026-12-13","provenance":{"document":"Synthetic capability table"},"units":{"length":"nm","ratio":"1"},
+            "constraints":{"copper":{"min_copper_spacing_nm":spacing}}});
+        let completed = completed_check(&session, &json!({"board":content["board"],"fabrication_profile":profile}));
+        let captured = session.capture_fabrication_run(RECIPE, checked_revision, Some(&completed)).unwrap();
+        assert_eq!(captured.drc(), DrcFreshness::Clean { checked_revision, uses_rule_overrides });
+    }
+}
+
 /// A saved recipe selects the original outline layer, even after another precedes it.
 #[test]
 fn selected_outline_keeps_the_saved_gerber_layer() {
@@ -105,7 +148,6 @@ fn selected_outline_keeps_the_saved_gerber_layer() {
     s.apply(crate::SET_OUTLINE_FROM_DRAWINGS, &params).unwrap();
     generate(&s);
 }
-
 /// A clean DRC records `Clean`, stays isolated in an already captured run across later edits,
 /// and turns `Stale` on any post-capture edit while a fresh check restores `Clean`.
 #[test]
