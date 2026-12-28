@@ -124,6 +124,7 @@ impl Project {
         let view = self.boards().find(|view| view.target.board == board).ok_or_else(|| CommandError::NotFound(format!("Unknown board {board}.")))?;
         let context = super::layers::LayerContext::new(view.setup(), layer)?;
         let mut sizing = None;
+        let mut floor = None;
         let mut classes = BTreeSet::new();
         if let Some(id) = net {
             let record = self.net_registry.canonical_record(id).ok_or_else(|| CommandError::NotFound(format!("Unknown net {id}.")))?;
@@ -133,6 +134,9 @@ impl Project {
             classes.extend(record.class_bindings.iter().map(|binding| binding.class));
             if kind == Property::MinTrackWidthNm {
                 sizing = self.width_target(record, &classes, view.setup(), layer);
+                floor = sizing.as_ref().and_then(|(width, _)| *width);
+            } else if kind == Property::PreferredTrackWidthNm && layer.is_some() {
+                floor = self.width_target(record, &classes, view.setup(), layer).and_then(|(width, _)| width);
             }
         }
         let mut groups: BTreeMap<Property, Vec<Input<'_>>> = BTreeMap::new();
@@ -156,13 +160,12 @@ impl Project {
             let (value_nm, source) = self.design_rules.dimension(rule)?;
             group.push(Input { rule, value_nm, source: source.map(AsRef::as_ref) });
         }
-        let mut result = resolve_groups(&groups, kind, sizing.as_ref().and_then(|(width, _)| *width));
-        let authored = result.value_nm;
-        result.value_nm = match &sizing {
-            Some((width, _)) => width.map(|w| authored.map_or(w, |a| a.max(w))),
-            None => authored,
-        };
-        result.derived = sizing.map(|(_, report)| report);
+        let mut result = resolve_groups(&groups, kind, floor);
+        if let Some((width, report)) = sizing {
+            let authored = result.value_nm;
+            result.value_nm = width.map(|w| authored.map_or(w, |a| a.max(w)));
+            result.derived = Some(report);
+        }
         Ok(result)
     }
 

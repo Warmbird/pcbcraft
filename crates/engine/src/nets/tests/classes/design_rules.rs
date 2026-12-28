@@ -747,26 +747,63 @@ fn three_amp_class_target_resolves_the_worked_example_widths() {
     assert!(derived["thickness_basis"].is_null());
     assert_eq!(derived["source"]["net_classes"], json!([power]));
 
-    // A layer-specific floor can conflict with a preference even without an authored minimum.
-    apply(
+    // A layer-specific floor can conflict with a preference even without an authored minimum,
+    // both when inspecting the minimum and when inspecting the preference directly.
+    let preferred_id = apply(
         &mut s,
         CREATE,
-        json!({"definition":{"name":"Preferred","kind":"preferred_track_width_nm","value_nm":1200000,"scope":{},"priority":0,"enabled":{"live":true,"full":true}}}),
-    );
-    let conflict = s.execute(INSPECT, &query).unwrap();
+        json!({"definition":{
+            "name":"Preferred",
+            "kind":"preferred_track_width_nm",
+            "value_nm":1200000,
+            "scope":{
+                "boards":[board],
+                "net_classes":[power],
+                "layer":layer,
+                "object_kinds":["track"],
+                "regions":[{"min":{"x":0,"y":0},"max":{"x":5000000,"y":5000000}}]
+            },
+            "priority":0,
+            "enabled":{"live":true,"full":true}
+        }}),
+    )["rule"]["id"]
+        .clone();
+    let min_query = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"track","at":{"x":1000000,"y":1000000},"kind":"min_track_width_nm","mode":"full"}});
+    let pref_query = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"track","at":{"x":1000000,"y":1000000},"kind":"preferred_track_width_nm","mode":"full"}});
+    let pref_miss = json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"via","at":{"x":1000000,"y":1000000},"kind":"preferred_track_width_nm","mode":"full"}});
+    let conflict = s.execute(INSPECT, &min_query).unwrap();
     assert_eq!(conflict["value_nm"], stated["value_nm"]);
     assert_eq!(conflict["conflicts"][0]["properties"], json!(["preferred_track_width_nm", "min_track_width_nm"]));
     assert_eq!(conflict["contributors"][0]["value_nm"], 1_200_000);
+    let pref_conflict = s.execute(INSPECT, &pref_query).unwrap();
+    assert!(pref_conflict["winner"].is_null());
+    assert!(pref_conflict["value_nm"].is_null());
+    assert!(pref_conflict["derived"].is_null());
+    assert_eq!(pref_conflict["conflicts"][0]["properties"], json!(["preferred_track_width_nm", "min_track_width_nm"]));
+    let miss = s.execute(INSPECT, &pref_miss).unwrap();
+    assert!(miss["winner"].is_null());
+    assert!(miss["value_nm"].is_null());
+    assert!(miss["derived"].is_null());
+    assert_eq!(miss["conflicts"], json!([]));
 
     setup["stackup"]["strata"][0]["thickness_nm"] = json!(46_000);
     setup["stackup"]["strata"][0]["thickness_basis"] = json!("minimum");
     apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
-    let finished = s.execute(INSPECT, &query).unwrap();
+    let finished = s.execute(INSPECT, &min_query).unwrap();
     assert_eq!(finished["conflicts"], json!([]));
     assert_eq!(finished["value_nm"], 1_040_134, "{finished}");
     assert_eq!(finished["derived"]["thickness_nm"], 46_000);
     assert_eq!(finished["derived"]["thickness_source"], "finished");
     assert_eq!(finished["derived"]["thickness_basis"], "minimum");
+    let pref_ok = s.execute(INSPECT, &pref_query).unwrap();
+    assert_eq!(pref_ok["conflicts"], json!([]));
+    assert_eq!(pref_ok["winner"]["id"], preferred_id);
+    assert_eq!(pref_ok["value_nm"], 1_200_000);
+    assert!(pref_ok["derived"].is_null());
+    let miss_ok = s.execute(INSPECT, &pref_miss).unwrap();
+    assert!(miss_ok["winner"].is_null());
+    assert!(miss_ok["value_nm"].is_null());
+    assert_eq!(miss_ok["conflicts"], json!([]));
 }
 
 /// A minimum-width rule borrowing its value from a named rule set participates in the resolved
