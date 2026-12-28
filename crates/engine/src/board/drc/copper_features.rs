@@ -834,8 +834,8 @@ async fn collect_shoulder_centers(island: &Regions, boundaries: &[Boundary], lin
     shoulder_centers
 }
 
-/// Test opposing boundary corners, opposing straight walls, and receding corners opposite straight
-/// edge interiors directly for sub-limit constrictions (including grazing joins, short bridges,
+/// Test opposing corners, straight and curved walls, and receding corners opposite wall
+/// interiors directly for sub-limit constrictions (including grazing joins, short bridges,
 /// sharp notch pinches bridged by morphological regrowth, stepped edge endpoints, and near-limit
 /// bridges below kernel tolerance). Each side must connect continuously through island copper to a
 /// legal shoulder disk on the outgoing side of the throat, rejecting dead-end stubs, air-gap
@@ -1158,16 +1158,14 @@ async fn corner_arc_throat(
     arc: ArcEdge,
     markers: &[[f64; 2]],
 ) -> Option<DirectThroat> {
-    // Only a concave arc facing a reflex corner across copper forms a local minimum.
-    if arc.sweep >= 0.0 {
-        return None;
-    }
     let radial = sub(corner.at, arc.center);
     let r_len = hypot(radial);
-    if r_len <= arc.radius + WIDTH_TOL_NM {
+    if r_len <= 1e-9 {
         return None;
     }
-    let width = r_len - arc.radius;
+    // Copper lies inside a convex wall and outside a concave one. A positive signed
+    // width puts the corner on the copper side of the radial projection.
+    let width = (arc.radius - r_len) * arc.sweep.signum();
     if width <= WIDTH_TOL_NM || width + WIDTH_TOL_NM >= ctx.limit as f64 {
         return None;
     }
@@ -1175,18 +1173,20 @@ async fn corner_arc_throat(
     if !arc_accepts(dir, arc.start_angle, arc.sweep) {
         return None;
     }
-    let in_len = hypot(corner.incoming);
-    let out_len = hypot(corner.outgoing);
-    if in_len <= 1e-9 || out_len <= 1e-9 {
-        return None;
-    }
-    // `toward` points from `corner.at` to `p_arc` (`-dir`). Both incident branches must
-    // stay outside the `r_len`-radius circle around `arc.center` (allowing a tangent branch
-    // that widens on the concave-arc side).
-    let toward = [-dir[0], -dir[1]];
-    const EPS: f64 = 1e-9;
-    if dot(corner.incoming, toward) < -EPS * in_len || dot(corner.outgoing, toward) > EPS * out_len {
-        return None;
+    if arc.sweep > 0.0 {
+        // Project outward. A straight tangent would approach the convex wall, not recede.
+        if !corner.recedes_from(dir) {
+            return None;
+        }
+    } else {
+        // Project inward. A tangent branch widens away from a concave wall, too.
+        let toward = [-dir[0], -dir[1]];
+        let in_len = hypot(corner.incoming);
+        let out_len = hypot(corner.outgoing);
+        const EPS: f64 = 1e-9;
+        if in_len <= EPS || out_len <= EPS || dot(corner.incoming, toward) < -EPS * in_len || dot(corner.outgoing, toward) > EPS * out_len {
+            return None;
+        }
     }
     let p_arc = [arc.center[0] + dir[0] * arc.radius, arc.center[1] + dir[1] * arc.radius];
     validate_curved_throat(ctx, shoulders, corner.at, p_arc, markers).await

@@ -2447,6 +2447,62 @@ fn opposing_round_clearance_tips_form_connection_width_neck() {
     }
 }
 
+/// A foreign arc cuts a convex wall of radius 605 − 55 − 50 = 500 µm into the zone.
+/// The notch tip at (240, 320) µm projects outward to (300, 400) µm on that wall.
+#[test]
+fn reentrant_corner_to_convex_arc_forms_connection_width_neck() {
+    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+
+    for (tip, limit, expected) in [([240_i64, 320], 150_000, 1), ([240, 320], 100_000, 0), ([210, 280], 150_000, 0)] {
+        let (mut s, target) = board_with_net();
+        let top = copper_layers(&s)[0];
+        let board = view(&s).target.board;
+        set_rules(
+            &mut s,
+            json!(Values { clearance_nm: 50_000 - crate::board::fill::CLEARANCE_RESERVE_NM, min_track_width_nm: 100_000, ..Values::default() }),
+            None,
+        )
+        .unwrap();
+        let arc = ArcTrack {
+            id: Uuid::from_u128(0xa11c_0001),
+            layer: top,
+            width_nm: 110_000,
+            center: Point { x_nm: 7 * MM, y_nm: 7 * MM },
+            start: Point { x_nm: 7_605_000, y_nm: 7 * MM },
+            end: Point { x_nm: 6_395_000, y_nm: 7 * MM },
+            direction: Direction::Clockwise,
+        };
+        s.apply(SET_ARCS, &json!({"board":board,"expected_revision":s.revision(),"arcs":[arc]})).unwrap();
+        let pts = [[-376, 32], [-200, -100], tip, [-40, -220], [120, -340], [552, 236], [56, 608]].map(|point| point.map(|um| 7 * MM + um * 1_000));
+        let zone = add_zone(
+            &mut s,
+            top,
+            &target,
+            &pts,
+            &[],
+            Options {
+                connection: Connection::Solid,
+                min_island_area_nm2: 0,
+                min_width_nm: 0,
+                remove_unconnected_islands: false,
+                ..Options::default()
+            },
+        );
+        let params = json!({"min_connection_width_nm":limit});
+        let report = check(&s, params.clone());
+        let found = findings(&report, "connection_width");
+        assert_eq!(found.len(), expected, "tip={tip:?} limit={limit}: {report:#}");
+        if let Some(v) = found.first() {
+            assert_eq!(v["items"], json!([zone]));
+            assert_eq!(v["measure"], json!({"value":100_000,"limit":limit,"layer":top}));
+            assert_eq!(v["at"], json!({"x_nm":7_270_000,"y_nm":7_360_000}));
+        }
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    }
+}
+
 /// A square reentrant zone corner facing the interior of a round track-clearance cap forms
 /// a 100 µm corner-to-arc neck that opening regrows across. Direct curved-throat detection
 /// must report one `connection_width` finding at (7, 7) mm under 150 µm, stay quiet at
