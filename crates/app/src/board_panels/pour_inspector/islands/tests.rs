@@ -2310,7 +2310,7 @@ fn one_click_stitch_disconnected_islands_in_pour_inspector() {
             .session
             .apply(
                 ADD_ZONE,
-                &json!({"board": b.board, "layer": back, "net": net, "points": rect_mm(1, 1, 29, 19), "options": Options { min_island_area_nm2: 0, ..Options::default() }, "expected_revision": rev}),
+                &json!({"board": b.board, "layer": back, "net": net, "points": rect_mm(1, 29, 1, 19), "options": Options { min_island_area_nm2: 0, ..Options::default() }, "expected_revision": rev}),
             )
             .unwrap();
         (front, b.board, z.id)

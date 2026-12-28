@@ -8703,7 +8703,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     },
     Command {
         id: STITCH_POUR_ISLANDS,
-        title: "Stitch Disconnected Pour Islands",
+        title: "Stitch Disconnected Islands",
         summary: "Stitch disconnected islands of a pour to same-net copper. Places verified through-vias from floating or split retained islands of the selected pour to physically reachable same-net copper on another copper layer, in one fresh stitch group and one undo step. Reports placed, already_connected, skipped and still_disconnected patches with reasons. dry_run reports without editing.",
         params: &[
             Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },

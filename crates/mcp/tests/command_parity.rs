@@ -1659,10 +1659,10 @@ fn stitch_pour_islands_cases(coverage: &mut Coverage) {
     seed(&mut s, "pcb.add_tracks", json!({"layer":copper[0],"width_nm":250_000,"points":[r1_pad1, r1_via]}));
     seed(&mut s, "pcb.add_via", json!({"at":r1_via,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
     seed(&mut s, "pcb.add_tracks", json!({"layer":copper[0],"width_nm":500_000,"points":[r3_pad1, r3_up, mm(12, 19), mm(12, 1)]}));
-    seed(&mut s, "pcb.add_zone", json!({"layer":copper[0],"target":target,"points":rect(1, 2, 22, 14),"options":{"min_island_area_nm2":0}}));
+    seed(&mut s, "pcb.add_zone", json!({"layer":copper[0],"target":target,"points":rect(1, 2, 22, 14)}));
     let top_zone = s.project().unwrap().boards().next().unwrap().zones()[0].id;
     let net = s.project().unwrap().boards().next().unwrap().zones()[0].net;
-    seed(&mut s, "pcb.add_zone", json!({"layer":copper[1],"net":net,"points":rect(1, 2, 22, 14),"options":{"min_island_area_nm2":0}}));
+    seed(&mut s, "pcb.add_zone", json!({"layer":copper[1],"net":net,"points":rect(1, 2, 22, 14)}));
     s.execute("pcb.refill_zones", &json!({"board":board})).unwrap();
 
     let group = "33333333-3333-4333-8333-333333333333";
