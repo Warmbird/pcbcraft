@@ -175,6 +175,8 @@ fn splits_of(project: &Project, net: Uuid) -> u32 {
 
 /// Count the records whose immutable lineage names this net, including historical descendants.
 pub(crate) fn splits_in(records: &[Record], net: Uuid) -> u32 {
+    #[cfg(test)]
+    super::LINEAGE_RECORD_VISITS.with(|c| c.set(c.get() + records.len()));
     let count = records.iter().filter(|record| record.lineage.iter().any(|source| source.net == Some(net))).count();
     u32::try_from(count).unwrap_or(u32::MAX)
 }
@@ -462,7 +464,11 @@ impl IntentV1 {
 
     /// A new split of the owning net makes its sizing targets uncertain until sizing is reviewed.
     pub(crate) fn needs_width_review(&self, project: &Project, net: Uuid) -> bool {
-        splits_of(project, net) > self.sizing_net_splits_seen
+        self.needs_width_review_at(splits_of(project, net))
+    }
+
+    pub(crate) fn needs_width_review_at(&self, splits: u32) -> bool {
+        splits > self.sizing_net_splits_seen
     }
 
     /// Validate saved references using the local registry, retaining historical IDs but refusing

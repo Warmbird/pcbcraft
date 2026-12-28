@@ -122,7 +122,9 @@ ladder: `Project < Board < NetClass < Net < Branch`.
 - **Preferences.** A legal branch preference overrides inherited preferences.
   When a branch sets `current_a` or `min_width_nm` without `preferred_width_nm`,
   the resolver chooses `max(inherited_preferred, effective_layer_minimum)`,
-  subject to the effective ceiling.
+  subject to the effective ceiling. Unresolved ties retain their original
+  level, source IDs, revisions and values in `preference_conflicts` and in
+  `rules.inspect` contributors.
 - **Clearances remain net-scoped.** Branches never override clearances,
   including voltage, insulation, class pairs, local areas or keepouts.
 - **IPC-2221A derivation.** When `current_a` is set, minimum width per copper
@@ -134,19 +136,26 @@ ladder: `Project < Board < NetClass < Net < Branch`.
   agreeing net-class `allowed_temperature_rise` (skipping a net rise awaiting
   post-split review). Missing or conflicting `temp_rise_k` or unknown copper
   thickness reports `incomplete_intent` instead of assuming 10 K or unknown
-  copper. Conservative parallel via count uses
+  copper. A net or class current target independently sets a width floor,
+  even for a branch with less current or no current of its own. Each layer's
+  `inherited_derivation` reports that calculation or its unresolved status;
+  `derivation` describes only the branch's own current. Conservative parallel via count uses
   `ceil(current_a / pessimistic_barrel_capacity_a)` at 20 um barrel plating
   wall and takes the greater of that derived count and explicit `min_via_count`.
 - **Stale exclusions and fast path.** Membership and split history are
   rechecked before applying any branch; `needs_review` branches are excluded
-  from automatic choices with warnings and reasons. Boards without branches
+  from automatic choices with warnings and reasons. Querying a saved pad
+  address still reports those reasons if it moved nets or lost its assignment.
+  Boards without branches
   take the existing fast path (`fast_path: true`).
 - **Contact-aware queries (`pcb.route_rules`).** Query by `at` (point),
   `pad` (`{footprint, pad}`), `copper` (track, arc or via UUID), or `branch`
   (branch UUID), with optional `layer`. At a shared pad, active candidates
   order by descending effective preferred width, descending minimum width,
-  ascending name, then ascending UUID. For `copper`, work stays bounded to the
-  contacted net and connected component: unfinished compatible branches
+  ascending name, then ascending UUID. When a point hits separate components
+  on the same net, `ambiguous_contact` asks for a layer or copper UUID rather
+  than combining the hits. For `copper`, after snapshot indexing, work stays
+  local to the contacted net and component: unfinished compatible branches
   (members both on and off the component, with a track at least the candidate
   minimum width, or a via) outrank completed compatible branches; a track below
   every candidate minimum stays at Net Default while keeping offered candidates

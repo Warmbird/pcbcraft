@@ -78,7 +78,7 @@ impl BoardView<'_> {
     /// Sorted, deduplicated net-class UUIDs currently bound to persistent net `net` in this
     /// project's net registry, filtered to classes present in the project's net-class catalog.
     pub fn net_class_ids(self, net: uuid::Uuid) -> Vec<uuid::Uuid> {
-        let Some(record) = self.project.net_registry.record(net) else {
+        let Some(record) = self.project.net_registry.canonical_record(net) else {
             return Vec::new();
         };
         let classes = self.project.net_classes();

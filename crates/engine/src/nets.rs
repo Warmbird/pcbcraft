@@ -199,8 +199,18 @@ impl Registry {
 
     /// Resolve an exact identity, including historical reservations, without promoting a net.
     pub fn record(&self, id: Uuid) -> Option<&Record> {
-        self.records.iter().find(|record| record.id == id)
+        self.records.iter().find(|record| {
+            #[cfg(test)]
+            LINEAR_REGISTRY_VISITS.with(|c| c.set(c.get() + 1));
+            record.id == id
+        })
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static LINEAR_REGISTRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static LINEAGE_RECORD_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

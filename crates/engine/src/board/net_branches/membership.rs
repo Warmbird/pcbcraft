@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 /// As in electrical intent, each descendant counts a given lineage source only once.
 pub(super) fn split_counts(project: &Project) -> BTreeMap<Uuid, u32> {
+    #[cfg(test)]
+    crate::nets::LINEAGE_RECORD_VISITS.with(|c| c.set(c.get() + project.net_registry.records.len()));
     let mut counts = BTreeMap::new();
     for record in project.net_registry.records.iter() {
         for net in record.lineage.iter().filter_map(|source| source.net).collect::<BTreeSet<_>>() {
@@ -36,7 +38,7 @@ pub(super) struct Membership {
     pads: BTreeMap<PadRef, LivePad>,
     names: BTreeMap<Uuid, String>,
     locals: BTreeSet<Uuid>,
-    splits: BTreeMap<Uuid, u32>,
+    pub(super) splits: BTreeMap<Uuid, u32>,
 }
 
 impl Membership {
@@ -148,7 +150,8 @@ impl Membership {
         result["health"] = json!(if reasons.is_empty() { "active" } else { "needs_review" });
         result["review_reasons"] = json!(reasons);
         if include_resolution {
-            result["resolution"] = json!(super::resolve::resolve_branch_with_reasons(view, row, reasons, None));
+            result["resolution"] =
+                json!(super::resolve::resolve_branch_with_reasons(view, row, reasons, self.splits.get(&row.net).copied().unwrap_or_default()));
         }
         result
     }

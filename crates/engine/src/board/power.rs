@@ -588,6 +588,7 @@ struct StackFacts {
 
 /// Invert IPC-2221A Figure 6-4, rounding up to a whole nanometre. Reject
 /// unrepresentable rules rather than clamping an unsafe result to the track limit.
+#[cfg(test)]
 fn width_min(current_a: f64, rise_k: f64, thickness_nm: i64, class: CopperClass) -> Option<i64> {
     if !current_a.is_finite() || current_a <= 0.0 || !rise_k.is_finite() || rise_k <= 0.0 || thickness_nm <= 0 {
         return None;
@@ -612,7 +613,7 @@ pub(crate) fn width_estimate(setup: Option<&BoardSetup>, layer: Uuid, current: &
         .get(&layer)
         .map(|&(nm, basis)| (nm, basis, "finished"))
         .or_else(|| facts.base.get(&layer).map(|&nm| (nm, None, "stated_base")));
-    let width = copper.and_then(|(nm, _, _)| width_min(current.parse().ok()?, rise.parse().ok()?, nm, class));
+    let width = copper.and_then(|(nm, _, _)| ipc2221_min_width_nm_exact(current, nm, rise, class)).filter(|&w| w <= super::track::MAX_WIDTH_NM);
     let status = if copper.is_none() {
         "unknown_thickness"
     } else if width.is_none() {

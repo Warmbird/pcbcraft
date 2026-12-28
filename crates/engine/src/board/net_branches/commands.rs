@@ -263,7 +263,7 @@ pub(crate) fn plan(project: &Project, target: BoardTarget, command: &str, params
         if let Some(preview_view) = preview_project.board_view(target) {
             for (index, branch) in resolved_rows {
                 if let Some(branch) = branch {
-                    let resolution = super::resolve::resolve_branch_with_reasons(preview_view, &branch, Vec::new(), None);
+                    let resolution = super::resolve::resolve_branch_with_reasons(preview_view, &branch, Vec::new(), branch.net_splits_seen);
                     previews[index]["resolution"] = json!(resolution);
                 }
             }

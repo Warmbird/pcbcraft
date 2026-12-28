@@ -129,7 +129,7 @@ impl Project {
             }
             classes.extend(record.class_bindings.iter().map(|binding| binding.class));
             if kind == Property::MinTrackWidthNm {
-                sizing = self.width_target(record, &classes, view.setup(), layer);
+                sizing = self.width_target(record, &classes, view.setup(), layer, None);
             }
         }
         let mut groups: BTreeMap<Property, Vec<&Rule>> = BTreeMap::new();
@@ -164,16 +164,19 @@ impl Project {
 
     /// Select one coherent owner's inputs. Equal class targets agree; conflicting
     /// targets need an explicit net declaration, not an arbitrary class tie-break.
-    fn width_target(
+    pub(crate) fn width_target(
         &self,
         record: &crate::nets::Record,
         classes: &BTreeSet<Uuid>,
         setup: Option<&crate::board::setup::BoardSetup>,
         layer: Option<Uuid>,
+        cached_splits: Option<u32>,
     ) -> Option<(Option<i64>, Value)> {
         let (source, inputs) = if let Some(inputs) = record.authored_intent.width_inputs() {
             let source = json!({"net":record.id});
-            if record.authored_intent.needs_width_review(self, record.id) {
+            if cached_splits
+                .map_or_else(|| record.authored_intent.needs_width_review(self, record.id), |n| record.authored_intent.needs_width_review_at(n))
+            {
                 return Some((None, json!({"source":source,"status":"needs_review"})));
             }
             (source, inputs)
@@ -291,16 +294,39 @@ impl Project {
             !conflicts.is_empty() && (kind.is_preference() || conflicts.iter().any(|c| !c.properties.iter().any(|p| p.is_preference())));
 
         let derived = if kind == Property::MinTrackWidthNm {
-            target_layer.and_then(|row| row.derivation.as_ref()).and_then(|d| serde_json::to_value(d).ok())
+            let inherited = target_layer
+                .and_then(|row| row.inherited_derivation.as_ref())
+                .or_else(|| branch_res.default_width.as_ref()?.inherited_derivation.as_ref());
+            let own = target_layer.and_then(|row| row.derivation.as_ref()).map(|d| json!(d));
+            match (own, inherited) {
+                (Some(mut own), Some(base)) if target_layer.is_some_and(|row| row.min_provenance.level == Level::Branch) => {
+                    own["inherited_derivation"] = base.clone();
+                    Some(own)
+                }
+                (Some(own), Some(base)) => {
+                    let mut report = base.clone();
+                    report["branch_derivation"] = own;
+                    Some(report)
+                }
+                (own, base) => own.or_else(|| base.cloned()),
+            }
         } else {
             None
         };
 
         if invalidates_winner {
-            let level = effective_prov.as_ref().map(|(p, _)| p.level).or(Some(Level::Branch));
-            let contributors = effective_prov
+            let tied = branch_res.preference_conflicts.get(&kind);
+            let level = tied
+                .and_then(|sources| sources.first())
+                .map(|p| p.level)
+                .or_else(|| effective_prov.as_ref().map(|(p, _)| p.level))
+                .or(Some(Level::Branch));
+            let contributors = tied
                 .into_iter()
-                .map(|(prov, _)| Contributor {
+                .flatten()
+                .cloned()
+                .chain(effective_prov.into_iter().map(|(prov, _)| prov))
+                .map(|prov| Contributor {
                     id: prov.rule_id.unwrap_or(Uuid::nil()),
                     revision: prov.revision.unwrap_or(0),
                     kind,

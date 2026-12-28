@@ -371,7 +371,7 @@ impl BoardView<'_> {
 /// Resolve the net-class `Applied` policy for a single persistent net, if it has class bindings.
 fn applied_for_persistent_net(view: BoardView<'_>, net: Uuid) -> Result<Option<Applied>, CommandError> {
     let project = view.project();
-    let Some(record) = project.net_registry.record(net) else {
+    let Some(record) = project.net_registry.canonical_record(net) else {
         return Ok(None);
     };
     let classes = view.net_class_ids(net);
@@ -391,11 +391,16 @@ fn applied_for_persistent_net(view: BoardView<'_>, net: Uuid) -> Result<Option<A
 /// of branch storage, preserving full class limits on the no-branch fast path and uniting
 /// classes on conflicting islands consistently with `route_rules_at`.
 fn applied_for_copper(view: BoardView<'_>, baseline: &rules::Effective, copper: Uuid, layer: Option<Uuid>) -> Result<Option<Applied>, CommandError> {
-    let Some(rules) = NetRules::new(view, baseline.clone())? else {
+    use super::net_branches::resolve::{copper_component_memberships, snapshot_index_with_fill};
+    if view.project().board.net_branches.is_empty() {
+        let Some(rules) = NetRules::new(view, baseline.clone())? else { return Ok(None) };
+        return rules.resolve(view.project(), &copper_component_memberships(view, copper, layer)?);
+    }
+    let (index, _) = snapshot_index_with_fill(view)?;
+    let Some(rules) = index.net_rules.get_or_init(|| NetRules::new(view, baseline.clone())).as_ref().map_err(Clone::clone)? else {
         return Ok(None);
     };
-    let members = super::net_branches::resolve::copper_component_memberships(view, copper, layer)?;
-    rules.resolve(view.project(), &members)
+    rules.resolve(view.project(), &copper_component_memberships(view, copper, layer)?)
 }
 
 impl crate::Session {
@@ -635,7 +640,8 @@ impl NetRules {
         }
         let mut bindings = BTreeSet::new();
         for id in ids {
-            let record = project.net_registry.record(*id).ok_or_else(|| CommandError::InvalidParams("Missing classified identity.".into()))?;
+            let record =
+                project.net_registry.canonical_record(*id).ok_or_else(|| CommandError::InvalidParams("Missing classified identity.".into()))?;
             bindings.extend(record.class_bindings.iter().cloned());
         }
         let bindings: Vec<_> = bindings.into_iter().collect();

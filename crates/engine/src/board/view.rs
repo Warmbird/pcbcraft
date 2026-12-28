@@ -728,6 +728,17 @@ impl<'a> BoardView<'a> {
         self.resolve_footprints(placements, ProjectionArtwork::PadCopper)
     }
 
+    /// Project just one placement against the immutable terminal index held by a snapshot.
+    pub(super) fn indexed_copper(self, fp: &'a super::Footprint, index: Option<&super::update::TerminalNets>) -> Option<FootprintView<'a>> {
+        let accepted = if let Some(baseline) = &self.project.board.baseline {
+            let nets = index.filter(|nets| nets.is_for(baseline))?;
+            Some((&**baseline, AcceptedTerminals::Kept(nets)))
+        } else {
+            None
+        };
+        self.resolve_with(std::iter::once(fp), accepted, ProjectionArtwork::PadCopper).next()
+    }
+
     /// Resolve a bounded placement range without constructing skipped footprint graphics.
     /// A resumable job retains its stable range and `index` under one immutable snapshot, so
     /// the accepted terminal index is built on the first batch and reused by the rest; an

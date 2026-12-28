@@ -785,6 +785,12 @@ fn two_net_fixture(copper_layers: u64, label_second: bool, extra_unrelated: usiz
         run(&mut s, crate::net_labels::ADD, json!({"name": "NET_B", "style": "local", "x_nm": at_b.x_nm, "y_nm": at_b.y_nm}));
     }
 
+    // Grow the accepted terminal table and registry, not just the geometry index.
+    for (i, (symbol, _)) in symbols.iter().skip(4).take(10).enumerate() {
+        let pin = crate::Terminal::parse(&json!({"symbol": symbol, "terminal": "1"})).unwrap();
+        let at = s.project().unwrap().terminal_position(pin).unwrap();
+        run(&mut s, crate::net_labels::ADD, json!({"name":format!("DISTANT_{i}"), "style":"local", "x_nm":at.x_nm, "y_nm":at.y_nm}));
+    }
     run(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers": copper_layers, "resolve_existing_footprints": true}));
     run(&mut s, INITIALIZE_BASELINE, json!({}));
 
@@ -808,7 +814,7 @@ fn two_net_fixture(copper_layers: u64, label_second: bool, extra_unrelated: usiz
     };
     let (net_a, pads_a_json) = by_net.iter().find(|(_, p)| p.len() == 4).map(|(&n, p)| (n, p.clone())).expect("4-pad persistent net");
     let pads_a = to_pads(pads_a_json);
-    let (net_b, pads_b) = if let Some((&nb, pb)) = by_net.iter().find(|(n, _)| **n != net_a) {
+    let (net_b, pads_b) = if let Some((&nb, pb)) = by_net.iter().find(|(n, p)| **n != net_a && p.len() == 2) {
         (Some(nb), to_pads(pb.clone()))
     } else {
         // Derived unmapped net on pin 2 of footprints 2 and 3.
@@ -832,15 +838,22 @@ fn two_net_fixture(copper_layers: u64, label_second: bool, extra_unrelated: usiz
 #[test]
 fn f1_locality_reuses_snapshot_index_and_bounds_copper_query_work() {
     use super::resolve::{COPPER_QUERY_BRANCHES_CHECKED, COPPER_QUERY_CANDIDATE_SHAPES, SNAPSHOT_INDEX_BUILDS};
-    use crate::board::view::FOOTPRINT_GEOMETRY_RESOLUTIONS;
+    use crate::board::{update::TERMINAL_NET_INDEX_BUILDS, view::FOOTPRINT_GEOMETRY_RESOLUTIONS};
+    use crate::nets::{LINEAGE_RECORD_VISITS, LINEAR_REGISTRY_VISITS};
 
     let reset = || {
+        TERMINAL_NET_INDEX_BUILDS.set(0);
+        LINEAGE_RECORD_VISITS.set(0);
+        LINEAR_REGISTRY_VISITS.set(0);
         SNAPSHOT_INDEX_BUILDS.with(|c| c.set(0));
         COPPER_QUERY_CANDIDATE_SHAPES.with(|c| c.set(0));
         COPPER_QUERY_BRANCHES_CHECKED.with(|c| c.set(0));
         FOOTPRINT_GEOMETRY_RESOLUTIONS.with(|c| c.set(0));
     };
     let read_counts = || {
+        assert_eq!(TERMINAL_NET_INDEX_BUILDS.get(), 0);
+        assert_eq!(LINEAGE_RECORD_VISITS.get(), 0);
+        assert_eq!(LINEAR_REGISTRY_VISITS.get(), 0);
         (
             SNAPSHOT_INDEX_BUILDS.with(|c| c.get()),
             COPPER_QUERY_CANDIDATE_SHAPES.with(|c| c.get()),
@@ -887,8 +900,19 @@ fn f1_locality_reuses_snapshot_index_and_bounds_copper_query_work() {
     // Large board: identical contacted island + 100 distant footprints, 100 distant tracks, and
     // 10 unrelated branches on NET_B.
     let (mut big, net_big, pads_big, net_b, pads_b) = two_net_fixture(2, true, 100);
+    assert!(big.project().unwrap().net_registry.records.len() > small.project().unwrap().net_registry.records.len());
     let board_big = view(&big).target.board;
     let layer_big = copper_layer_ids(&big)[0];
+    let project = big.project().unwrap().id();
+    let scope = big.project().unwrap().net_scope();
+    run(&mut big, net_classes::CREATE, json!({"name":"LocalClass","rules":{}}));
+    let class = big.project().unwrap().net_classes().definitions[0].id;
+    run(&mut big, crate::nets::SET_CLASSES, json!({"target":{"kind":"persistent","project":project,"scope":scope,"net":net_big},"classes":[class]}));
+    run(
+        &mut big,
+        crate::nets::intent::SET,
+        json!({"version":1,"target":{"kind":"net","address":{"project":project,"scope":scope,"net":net_big}},"intent":{"allowed_temperature_rise":{"value":"10","unit":"K"}}}),
+    );
     let trunk_big: Uuid = serde_json::from_value(
         run(
             &mut big,
@@ -896,6 +920,7 @@ fn f1_locality_reuses_snapshot_index_and_bounds_copper_query_work() {
             json!({
                 "name": "LocalTrunk",
                 "net": net_big,
+                "current_a": "1",
                 "pads": [pads_big[0].1, pads_big[1].1],
                 "min_width_nm": 1_000_000,
                 "preferred_width_nm": 1_500_000
@@ -949,6 +974,13 @@ fn f1_locality_reuses_snapshot_index_and_bounds_copper_query_work() {
     assert_eq!(big_branches, base_branches, "unrelated-net branches must not be checked");
     assert_eq!(big_fps, base_fps, "unrelated footprints must not be resolved");
     assert_eq!(big_shapes, base_shapes, "unrelated copper shapes must not be touched");
+
+    let query = json!({"board":board_big, "copper":track_big, "layer":layer_big});
+    let cold = big.execute(ROUTE_RULES, &query).unwrap();
+    assert!(cold["route_rules"]["applied"].is_object());
+    reset();
+    assert_eq!(big.execute(ROUTE_RULES, &query).unwrap(), cold);
+    assert_eq!(read_counts().0, 0);
 
     // Mutating the board invalidates the snapshot index (rebuilds once, then reuses again).
     run(
@@ -1131,6 +1163,22 @@ fn f4_rules_inspect_matches_effective_branch_resolution_at_every_level() {
         design_rules::CREATE,
         json!({"definition":{"name":"NetPrefB","kind":"preferred_track_width_nm","value_nm":700_000,"scope":{"nets":[net]},"priority":1,"enabled":{"live":true,"full":true}}}),
     );
+
+    let count_only = run(&mut s, CREATE, json!({"name":"CountOnly","net":net,"pads":[pads[0].1,pads[1].1],"min_via_count":2}));
+    let tied = s
+        .execute(
+            design_rules::INSPECT,
+            &json!({"resolve":{"board":board,"branch":count_only["id"],"layer":layer,"kind":"preferred_track_width_nm","mode":"live"}}),
+        )
+        .unwrap();
+    assert_eq!(tied["level"], "net");
+    assert!(tied["winner"].is_null());
+    assert_eq!(tied["conflicts"].as_array().unwrap().len(), 1);
+    let contributors = tied["contributors"].as_array().unwrap();
+    assert_eq!(contributors.len(), 2);
+    for rule in s.project().unwrap().design_rules().iter().filter(|r| r.name.starts_with("NetPref")) {
+        assert!(contributors.contains(&json!({"id":rule.id,"revision":rule.revision,"level":"net","source":"design_rule","kind":"preferred_track_width_nm","value_nm":rule.value_nm})));
+    }
 
     let branch_id: Uuid = serde_json::from_value(
         run(
@@ -1696,6 +1744,125 @@ fn rules_inspect_branch_min_track_width_without_net_returns_value_and_derived() 
     assert_eq!(inspected["value_nm"], json!(expected.layers[0].min_width_nm));
     assert!(inspected["derived"].is_object());
     assert_eq!(inspected["derived"]["derived_min_width_nm"], json!(expected.layers[0].derivation.as_ref().unwrap().derived_min_width_nm));
+}
+
+#[test]
+fn inherited_current_floor_survives_branch_preview_inspection_and_contact() {
+    for class_owner in [false, true] {
+        let (mut s, net, pads) = four_pad_net_fixture(2);
+        configure_copper_strata(&mut s, |_, stratum| {
+            stratum["thickness_nm"] = json!(35_000);
+            stratum["thickness_basis"] = json!("nominal");
+        });
+        let board = view(&s).target.board;
+        let layer = copper_layer_ids(&s)[0];
+        let project = s.project().unwrap().id();
+        let scope = s.project().unwrap().net_scope();
+        let end = Point { x_nm: pads[0].2.x_nm, y_nm: pads[0].2.y_nm + 4_000_000 };
+        run(&mut s, ADD_TRACKS, json!({"board":board,"layer":layer,"points":[pads[0].2,end],"width_nm":800_000}));
+        let contact = view(&s).tracks()[0].id;
+        let target = if class_owner {
+            run(&mut s, net_classes::CREATE, json!({"name":"ClassCurrent","rules":{}}));
+            let class = s.project().unwrap().net_classes().definitions[0].id;
+            run(
+                &mut s,
+                crate::nets::SET_CLASSES,
+                json!({"target":{"kind":"persistent","project":project,"scope":scope,"net":net},"classes":[class]}),
+            );
+            json!({"kind":"net_class","project":project,"class":class})
+        } else {
+            json!({"kind":"net","address":{"project":project,"scope":scope,"net":net}})
+        };
+        run(
+            &mut s,
+            crate::nets::intent::SET,
+            json!({"version":1,"target":target,"intent":{
+                "maximum_continuous_current":{"value":"5","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}
+            }}),
+        );
+        let mut query = json!({"resolve":{"board":board,"net":net,"layer":layer,"kind":"min_track_width_nm","mode":"live"}});
+        let ordinary = s.execute(design_rules::INSPECT, &query).unwrap();
+        assert_eq!(ordinary["value_nm"], 2_765_522);
+        let mut input = json!({"name":"Undersized","net":net,"pads":[pads[0].1,pads[1].1],"preferred_width_nm":800_000});
+        let mut operation = input.clone();
+        operation["op"] = json!("create");
+        let preview = run(&mut s, APPLY, json!({"dry_run":true,"operations":[operation]}));
+        let projected = &preview["operations"][0]["resolution"];
+        assert_eq!(projected["feasible"], false);
+        assert_eq!(projected["layers"][0]["inherited_derivation"], ordinary["derived"]);
+        query["resolve"]["branch"] = run(&mut s, CREATE, input.clone())["id"].clone();
+        let inspected = s.execute(design_rules::INSPECT, &query).unwrap();
+        assert_eq!(inspected["value_nm"], ordinary["value_nm"]);
+        assert_eq!(inspected["derived"], ordinary["derived"]);
+        assert_eq!(inspected["level"], if class_owner { "class" } else { "net" });
+        input.as_object_mut().unwrap().remove("preferred_width_nm");
+        input["name"] = json!("SmallerTarget");
+        input["current_a"] = json!("1");
+        let smaller = run(&mut s, CREATE, input);
+        query["resolve"]["branch"] = smaller["id"].clone();
+        let sized = s.execute(design_rules::INSPECT, &query).unwrap();
+        assert_eq!(sized["value_nm"], ordinary["value_nm"]);
+        assert_eq!(sized["derived"]["source"], ordinary["derived"]["source"]);
+        assert_eq!(sized["derived"]["branch_derivation"]["current_a"], "1");
+        let copper = branches_for_copper(view(&s), contact, Some(layer)).unwrap();
+        assert_eq!(copper.selected_source, SelectedSource::NetDefault);
+        assert_eq!(copper.candidates.len(), 2);
+        assert!(copper.candidates.iter().all(|c| c.status == CandidateStatus::BelowMinimum && c.effective_min_width_nm == 2_765_522));
+        let pad = branches_for_pad(view(&s), pads[0].0, Some(layer)).unwrap();
+        assert_eq!(json!(pad.selected.unwrap().branch_id), smaller["id"]);
+    }
+}
+
+#[test]
+fn separate_same_net_point_hits_require_layer_until_joined() {
+    let (mut s, net, pads) = four_pad_net_fixture(2);
+    let board = view(&s).target.board;
+    let layers = copper_layer_ids(&s);
+    let (top, bottom) = (layers[0], layers[1]);
+    run(&mut s, CREATE, json!({"name":"Crossing","net":net,"pads":[pads[0].1,pads[1].1],"min_width_nm":500_000}));
+    let cross = Point { x_nm: pads[0].2.x_nm, y_nm: pads[0].2.y_nm + 4_000_000 };
+    let far = Point { x_nm: pads[1].2.x_nm, y_nm: cross.y_nm };
+    run(&mut s, ADD_TRACKS, json!({"board":board,"layer":top,"points":[pads[0].2,cross],"width_nm":800_000}));
+    run(&mut s, ADD_TRACKS, json!({"board":board,"layer":top,"points":[pads[1].2,far],"width_nm":800_000}));
+    run(&mut s, ADD_VIA, json!({"board":board,"at":far,"via_diameter_nm":900_000,"via_drill_nm":400_000}));
+    run(&mut s, ADD_TRACKS, json!({"board":board,"layer":bottom,"points":[far,cross],"width_nm":200_000}));
+    let hits = branches_for_point(view(&s), cross, None).unwrap();
+    assert_eq!(hits.net, Some(net));
+    assert_eq!(hits.selected_source, SelectedSource::NetDefault);
+    assert!(hits.candidates.is_empty());
+    assert_eq!(hits.warnings[0].code, "ambiguous_contact");
+    assert_eq!(branches_for_point(view(&s), cross, Some(top)).unwrap().candidates[0].status, CandidateStatus::UnfinishedCompatible);
+    assert_eq!(branches_for_point(view(&s), cross, Some(bottom)).unwrap().candidates[0].status, CandidateStatus::BelowMinimum);
+    run(&mut s, ADD_VIA, json!({"board":board,"at":cross,"via_diameter_nm":900_000,"via_drill_nm":400_000}));
+    let joined = branches_for_point(view(&s), cross, None).unwrap();
+    assert_eq!(joined.candidates[0].status, CandidateStatus::CompletedCompatible);
+    assert!(joined.selected.is_some());
+}
+
+#[test]
+fn changed_pad_and_pair_report_the_original_branch() {
+    let (mut s, net, pads, other, _) = two_net_fixture(2, true, 0);
+    let changed = pads[2].0;
+    let row = run(&mut s, CREATE, json!({"name":"Stale","net":net,"pads":[pads[0].1,pads[2].1],"min_via_count":2}));
+    for (mapping, expected, reason) in [(json!({"2":"2"}), None, "PadUnassigned"), (json!({"1":"2","2":"1"}), other, "PadNetChanged")] {
+        let mut project = (*s.snapshot().unwrap()).clone();
+        let fp = Arc::make_mut(&mut project.board).footprints_mut().iter_mut().find(|fp| fp.id == changed.footprint_id()).unwrap();
+        fp.mapping = Some(crate::board::parse_mapping(&mapping).unwrap());
+        let v = project.board_view(project.board_target().unwrap()).unwrap();
+        let single = branches_for_pad(v, changed, None).unwrap();
+        assert_eq!(single.net, expected);
+        for result in
+            [single, branches_for_pad_pair(v, changed, pads[0].0, None).unwrap(), branches_for_pad_pair(v, pads[0].0, changed, None).unwrap()]
+        {
+            assert_eq!(result.selected_source, SelectedSource::NetDefault);
+            assert!(result.candidates.is_empty());
+            let warning = &result.warnings[0];
+            assert_eq!(warning.code, "needs_review");
+            assert_eq!(json!(warning.branch_id), row["id"]);
+            assert!(warning.reasons.iter().any(|r| r["kind"] == reason && r["pad"] == pads[2].1 && r["actual_net"] == json!(expected)));
+        }
+        assert!(branches_for_pad_pair(v, changed, pads[1].0, None).unwrap().warnings.is_empty());
+    }
 }
 
 #[test]
