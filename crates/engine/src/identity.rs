@@ -10,10 +10,11 @@
 //! ordered by creation.
 //!
 //! Opening a project that has no saved schematic UUIDs allocates random IDs once for that
-//! open. Saving upgrades the project to `pcbcraft-project/87`, which requires a `uuid` on each
-//! component and sheet schematic object. Format `pcbcraft-project/86` is reserved for BOM-only
-//! parts and is refused by this build. Sheet and board instance format numbers do not change
-//! for this upgrade. Opening a saved project keeps its recorded IDs.
+//! open. Saving upgrades the project to `pcbcraft-project/91`, which requires a `uuid` on each
+//! component and sheet schematic object. Formats `pcbcraft-project/87` through
+//! `pcbcraft-project/90` are reserved for other pending features and are refused by this build.
+//! Sheet and board instance format numbers do not change for this upgrade. Opening a saved
+//! project keeps its recorded IDs.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -379,6 +380,15 @@ impl Project {
         self.object_ids.resolve(id)
     }
 
+    /// Resolve one address against the same kind constraint for dispatch and cooperative jobs.
+    pub(crate) fn resolve_typed_uuid(&self, id: Uuid, kinds: &[Kind]) -> Result<Key, CommandError> {
+        let key = self.resolve_object_uuid(id).ok_or_else(|| CommandError::NotFound(format!("no schematic object has UUID {id}")))?;
+        if !kinds.contains(&key.0) {
+            return Err(CommandError::InvalidParams(format!("schematic UUID {id} names an object of the wrong kind")));
+        }
+        Ok(key)
+    }
+
     /// Project and sheet identifiers are reserved separately from the object indexes.
     fn reserved_object_ids(&self) -> BTreeSet<Uuid> {
         self.sheets.iter().map(|sheet| sheet.sheet_id).chain([self.id]).collect()
@@ -521,11 +531,7 @@ pub(crate) fn resolve_uuid_params<'a>(
             }
             let id = parse_uuid(text).ok_or_else(|| CommandError::InvalidParams("expected a permanent schematic UUID".into()))?;
             let project = project.ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
-            let key = project.resolve_object_uuid(id).ok_or_else(|| CommandError::NotFound(format!("no schematic object has UUID {id}")))?;
-            if !kinds.contains(&key.0) {
-                return Err(CommandError::InvalidParams(format!("schematic UUID {id} names an object of the wrong kind")));
-            }
-            Ok(Some(handle(key)))
+            Ok(Some(handle(project.resolve_typed_uuid(id, kinds)?)))
         },
         |value| {
             if handles && value["object"].is_u64() {

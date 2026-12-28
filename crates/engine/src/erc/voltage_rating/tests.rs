@@ -30,6 +30,8 @@ fn session() -> Session {
     with_parts(&[("unrated", None), ("rated", Some("6.3"))])
 }
 
+mod chain_timing;
+mod links;
 mod polarity;
 
 /// Build a test session with capacitor definitions in `LIBRARY`, using bundled
@@ -86,9 +88,14 @@ fn with_parts(parts: &[(&str, Option<&str>)]) -> Session {
 
 /// Place a capacitor with its pins on two named nets, and return its component ID.
 fn place(session: &mut Session, definition: &str, x_nm: i64, nets: [&str; 2]) -> String {
+    place_at(session, definition, [x_nm, 0], nets)
+}
+
+/// [`place`] at any point of the sheet.
+fn place_at(session: &mut Session, definition: &str, [x_nm, y_nm]: [i64; 2], nets: [&str; 2]) -> String {
     let resolved = session.execute(sources::RESOLVE_PART, &json!({"library":LIBRARY,"definition":definition,"definition_revision":1})).unwrap();
     let params =
-        json!({"library":LIBRARY,"definition":definition,"definition_revision":1,"definition_digest":resolved["digest"],"x_nm":x_nm,"y_nm":0});
+        json!({"library":LIBRARY,"definition":definition,"definition_revision":1,"definition_digest":resolved["digest"],"x_nm":x_nm,"y_nm":y_nm});
     apply(session, PLACE_PART, params).unwrap();
     let symbol = session.project().unwrap().symbols().last().unwrap();
     let (component, pins): (_, Vec<Point>) = (format!("component-{}", symbol.component), symbol.pins().to_vec());
@@ -324,7 +331,7 @@ fn rules_are_validated_saved_and_undone() {
 
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let text = String::from_utf8(saved[ENTRY_POINT].to_vec()).unwrap();
-    assert!(text.contains("\"format\": \"pcbcraft-project/87\""), "{text}");
+    assert!(text.contains("\"format\": \"pcbcraft-project/91\""), "{text}");
     assert_eq!(text.lines().filter(|line| line.contains("\"percent\":50")).count(), 1);
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.rating_rules(), session.project().unwrap().rating_rules());
@@ -410,6 +417,30 @@ fn a_waiver_accepts_the_compared_voltages() {
     assert_eq!(higher.stale_waivers[0].status, erc::waivers::Stale::Changed);
 }
 
+/// The power tree lists the findings of this rule and nothing else: none without a rule, the same
+/// values as the check with one, and none once the finding is waived.
+#[test]
+fn the_power_tree_lists_the_unwaived_findings() {
+    let mut session = session();
+    let part = place(&mut session, "rated", 0, ["VCC", "GND"]);
+    declare(&mut session, "VCC", "5", "dc", Some("GND"));
+    let tree = |session: &Session| session.project().unwrap().power_tree(session.revision()).unwrap();
+    assert_eq!((tree(&session).summary.voltage_warnings, tree(&session).voltage_warnings.len()), (0, 0));
+
+    apply(&mut session, SET, rules(50)).unwrap();
+    let (listed, checked) = (tree(&session), report(&session));
+    assert_eq!((listed.summary.voltage_warnings, listed.voltage_warnings.len()), (1, 1));
+    let (warning, finding) = (&listed.voltage_warnings[0], &checked.findings[0]);
+    assert_eq!((&warning.component, warning.severity, &warning.key), (&part, "warning", &finding.key));
+    assert_eq!([&warning.rating_volts, &warning.limit_volts, &warning.applied_volts], ["6.3", "3.15", "5"]);
+    assert_eq!((&warning.nets, &warning.message), (&finding.nets, &finding.message));
+    assert_eq!(serde_json::to_vec(&listed).unwrap(), serde_json::to_vec(&tree(&session)).unwrap());
+
+    let key = finding.key.clone();
+    apply(&mut session, erc::waivers::WAIVE, json!({"finding":{"key":key},"reason":"Short pulses only"})).unwrap();
+    assert_eq!((tree(&session).summary.voltage_warnings, tree(&session).voltage_warnings.len()), (0, 0));
+}
+
 /// A part over its limit keeps the pair of nets it could not compare, so a waiver of the finding
 /// does not hide that the part was only partly checked. Without a voltage over the limit, the
 /// unknown pair leaves the part unchecked as before.
@@ -422,13 +453,14 @@ fn a_part_over_its_limit_keeps_its_unknown_pair() {
         circular: false,
     };
     let (high, ground, floating) = (net(1, Some("10")), net(2, Some("0")), net(3, None));
-    let over = compare(volts("6.3"), 100, &[(0, &high), (1, &ground), (2, &floating)]).unwrap();
+    let highest = |chain: &&Chain, other: &&Chain| chain.highest_to(other);
+    let over = compare(volts("6.3"), 100, &[(0, &high), (1, &ground), (2, &floating)], highest).unwrap();
     assert!(over.over);
     assert_eq!((over.nets, over.applied), ([0, 1], volts("10")));
     assert_eq!(over.unknown, Some((Reason::VoltageUnknown, vec![0, 2])));
-    let within = compare(volts("63"), 100, &[(0, &high), (1, &ground), (2, &floating)]).unwrap_err();
+    let within = compare(volts("63"), 100, &[(0, &high), (1, &ground), (2, &floating)], highest).unwrap_err();
     assert_eq!(within, (Reason::VoltageUnknown, vec![0, 2]));
-    assert!(compare(volts("6.3"), 100, &[(0, &high), (1, &ground)]).unwrap().unknown.is_none());
+    assert!(compare(volts("6.3"), 100, &[(0, &high), (1, &ground)], highest).unwrap().unknown.is_none());
 }
 
 /// A derated limit keeps the fraction of a quantum that the percentage leaves, and a whole limit
@@ -464,7 +496,7 @@ fn rules_and_review_comments_are_saved_together() {
     let path = format!("comments/{id}.json");
     let saved = save(&session);
     crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/81");
-    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!("pcbcraft-project/87"), &json!(true)));
+    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!("pcbcraft-project/91"), &json!(true)));
     assert!(saved.contains_key(&path) && project_owns_comments(&saved[ENTRY_POINT]));
     let opened = decode_documents(&saved).unwrap();
     assert!(has_current_write_formats(&saved, &opened));
@@ -503,7 +535,7 @@ fn rules_and_review_comments_are_saved_together() {
 
     apply(&mut session, SET, json!({"rules":[]})).unwrap();
     let left = save(&session);
-    assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/87"), Some(&json!(true))));
+    assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/91"), Some(&json!(true))));
     assert!(project_owns_comments(&left[ENTRY_POINT]));
 }
 
@@ -520,7 +552,7 @@ fn rules_and_decoupling_are_saved_together() {
     apply(&mut session, SET, rules(50)).unwrap();
     let saved = save(&session);
     let entry: Json = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], json!("pcbcraft-project/87"));
+    assert_eq!(entry["format"], json!("pcbcraft-project/91"));
     assert_eq!(entry["decoupling"], json!({"max_distance_nm":3_000_000}));
     let opened = decode_documents(&saved).unwrap();
     assert!(has_current_write_formats(&saved, &opened));
@@ -528,5 +560,5 @@ fn rules_and_decoupling_are_saved_together() {
     assert_eq!(encode_documents(opened).unwrap(), saved);
     apply(&mut session, SET, json!({"rules":[]})).unwrap();
     let header = |documents: &crate::persistence::Documents| serde_json::from_slice::<Json>(&documents[ENTRY_POINT]).unwrap()["format"].clone();
-    assert_eq!((header(&alone), header(&save(&session))), (json!("pcbcraft-project/87"), json!("pcbcraft-project/87")));
+    assert_eq!((header(&alone), header(&save(&session))), (json!("pcbcraft-project/91"), json!("pcbcraft-project/91")));
 }

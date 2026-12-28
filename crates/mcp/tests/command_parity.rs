@@ -140,10 +140,13 @@ enum Mode {
     /// Same as [`Self::Allocate`], for a creating command whose revision reply also returns the
     /// first allocated identity under the named field.
     AllocateWith(&'static str, &'static [&'static [&'static str]]),
+    /// An authored edit that returns full project inspection plus extra top-level report fields
+    /// and allocates fresh schematic object UUIDs.
+    AllocateEditWith(&'static [&'static str], &'static [&'static [&'static str]]),
 }
 use Mode::{
-    Allocate, AllocateWith, CaptureEdit, CaptureRevision, Cut, Edit, EditReport, EditWith, ParameterEdit, Payload, PreparedClipboard, Read, Revision,
-    VariantEdit, WaiverEdit,
+    Allocate, AllocateEditWith, AllocateWith, CaptureEdit, CaptureRevision, Cut, Edit, EditReport, EditWith, ParameterEdit, Payload,
+    PreparedClipboard, Read, Revision, VariantEdit, WaiverEdit,
 };
 
 /// Paths within a group are aliases of one fresh UUID. Different groups may not alias.
@@ -334,8 +337,17 @@ impl Coverage {
             let variants_before = matches!(mode, VariantEdit).then(|| list_variants(&mut pair));
             let waivers_before = matches!(mode, WaiverEdit).then(|| list_waivers(&mut pair));
             let parameters_before = matches!(mode, ParameterEdit).then(|| list_parameters(&mut pair));
-            let inspect =
-                matches!(mode, Read | Edit | EditWith(_) | ParameterEdit | VariantEdit | WaiverEdit | CaptureEdit | PreparedClipboard { .. });
+            let inspect = matches!(
+                mode,
+                Read | Edit
+                    | EditWith(_)
+                    | AllocateEditWith(_, _)
+                    | ParameterEdit
+                    | VariantEdit
+                    | WaiverEdit
+                    | CaptureEdit
+                    | PreparedClipboard { .. }
+            );
             let request = json!({"command":id,"params":params,"inspect":inspect});
             let (mut reply, captured_after) = match mode {
                 Payload("draft") if id == "library.generate_symbol_from_pin_table" => {
@@ -421,6 +433,28 @@ impl Coverage {
                     assert_eq!(headless_after, live_after, "state after {id}");
                     (headless_reply, Some(headless_after))
                 }
+                AllocateEditWith(fields, paths) => {
+                    let (mut headless_reply, mut live_reply) = pair.replies("engine.execute", &request);
+                    let (mut headless_after, mut live_after) = pair.replies("project.inspect", &json!({}));
+                    let canonicalize = |reply: &mut Value, after: &mut Value| {
+                        let mut reply_without_extras = reply.clone();
+                        for field in fields {
+                            let extra = reply_without_extras.as_object_mut().and_then(|object| object.remove(*field));
+                            assert!(extra.is_some_and(|value| !value.is_null()), "{id} did not return {field}");
+                        }
+                        assert_eq!(reply_without_extras, *after, "{id} did not return project inspection");
+                        let project_paths: Vec<Vec<&str>> =
+                            paths.iter().map(|group| group.iter().copied().filter(|path| path.starts_with("/project/")).collect()).collect();
+                        let project_slices: Vec<&[&str]> = project_paths.iter().map(Vec::as_slice).collect();
+                        match_allocations(reply, &before, paths);
+                        match_allocations(after, &before, &project_slices);
+                    };
+                    canonicalize(&mut headless_reply, &mut headless_after);
+                    canonicalize(&mut live_reply, &mut live_after);
+                    assert_eq!(headless_reply, live_reply, "{id} reply");
+                    assert_eq!(headless_after, live_after, "state after {id}");
+                    (headless_reply, Some(headless_after))
+                }
                 _ => (pair.same_reply("engine.execute", request), None),
             };
             let after = captured_after.unwrap_or_else(|| pair.inspect());
@@ -431,6 +465,7 @@ impl Coverage {
                 Edit
                 | EditReport(_)
                 | EditWith(_)
+                | AllocateEditWith(_, _)
                 | ParameterEdit
                 | VariantEdit
                 | WaiverEdit
@@ -470,7 +505,7 @@ impl Coverage {
             }
             match mode {
                 Edit | ParameterEdit | VariantEdit | WaiverEdit | CaptureEdit => assert_eq!(reply, after, "{id} did not return project inspection"),
-                EditWith(fields) => {
+                EditWith(fields) | AllocateEditWith(fields, _) => {
                     for field in fields {
                         let extra = reply.as_object_mut().and_then(|object| object.remove(*field));
                         assert!(extra.is_some_and(|value| !value.is_null()), "{id} did not return {field}");
@@ -632,8 +667,14 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("library.check_land_pattern_deviation", Payload("report"), land_pattern_check),
             ("library.generate_land_pattern_footprint", Payload("item"), land_pattern_footprint),
             ("library.generate_symbol_from_pin_table", Payload("draft"), json!({"text":"Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n"})),
+            ("library.land_pattern_presets", Payload("presets"), json!({})),
             ("library.list_sources", Read, json!({})),
             ("library.parse_quantity", Read, json!({"quantity":"resistance","value":"100 mΩ"})),
+            (
+                "library.preview_bsdl",
+                Payload("preview"),
+                json!({"text":"entity TINY is port (TDI : in bit; TDO : out bit); constant SOT : PIN_MAP_STRING := \"TDI:1, TDO:2\"; end TINY;"}),
+            ),
             ("library.review_package_map", Payload("packages"), json!({"record":review_part,"package":"0402"})),
             ("library.search", Read, json!({"kind":"symbol","query":"resistor"})),
             (
@@ -690,6 +731,7 @@ fn schematic_cases(coverage: &mut Coverage) {
                 Allocate(&[&["/project/schematic/symbols/3/uuid", "/project/sheets/0/schematic/symbols/3/uuid"], &["/project/components/3/uuid"]]),
                 json!({"definition":"resistor","x_nm":-25_400_000,"y_nm":0,"expected_revision":null}),
             ),
+            ("schematic.power_tree", Read, json!({})),
             (
                 "schematic.prepare_text_paste",
                 PreparedClipboard { board: false },
@@ -979,6 +1021,16 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.board_mass", Payload("mass"), json!({"board":board,"laminate_density_kg_m3":1900})),
         ],
     );
+    let mut routed = Session::default();
+    routed.execute("project.new", &json!({"create_board":true})).unwrap();
+    let ra = seed(&mut routed, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}))["project"]["schematic"]["symbols"][0]["id"].clone();
+    let rb = seed(&mut routed, "schematic.place_resistor", json!({"x_nm":25_400_000,"y_nm":0}))["project"]["schematic"]["symbols"][1]["id"].clone();
+    let r_net = seed(&mut routed, "schematic.connect_pins", json!({"from":{"symbol":ra,"terminal":"1"},"to":{"symbol":rb,"terminal":"1"}}));
+    let r_setup = seed(&mut routed, "pcb.initialize_board_setup", json!({"copper_layers":2}));
+    let r_board = &r_setup["project"]["boards"][0]["id"];
+    let r_reg = routed.project().unwrap().inspect_net_registry().unwrap();
+    let r_target = json!({"kind":"persistent","project":r_net["project"]["id"],"scope":r_reg["scope"],"net":r_reg["nets"][0]["id"]});
+    coverage.run(&routed, &[("pcb.solve_routed_net", Payload("routed_impedance"), json!({"board":r_board,"target":r_target}))]);
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
     let outline = &layers.iter().find(|l| l["purpose"] == "outline").unwrap()["id"];
     let copper = &layers.iter().find(|l| l["purpose"] == "copper").unwrap()["id"];
@@ -1046,6 +1098,8 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.export_fabrication_drawing", Payload("file"), json!({})),
             ("pcb.export_ipc2581", Payload("ipc2581"), json!({})),
             ("pcb.export_specctra_dsn", Payload("specctra_dsn"), json!({})),
+            ("pcb.export_easyeda_pro", Payload("easyeda_pro"), json!({})),
+            ("schematic.export_easyeda_pro", Payload("easyeda_pro_schematic"), json!({})),
             (
                 "pcb.check_capability",
                 Payload("capability_check"),
@@ -1221,7 +1275,7 @@ fn bus_selection_cases(coverage: &mut Coverage) {
         .run(&s, &[("pcb.resolve_bus_connections", Payload("members"), json!({"board":board,"bus":{"name":"D[0..1]"},"expected_revision":null}))]);
 }
 
-/// Fill the assignment and placement cases without relying on any installed library source.
+/// Check assignment and placement parity, including one-step array undo, without an installed library source.
 fn placement_cases(coverage: &mut Coverage) {
     let mut s = Session::default();
     s.execute("project.new", &json!({"create_board":true})).unwrap();
@@ -1268,6 +1322,58 @@ fn placement_cases(coverage: &mut Coverage) {
     );
     let circle = json!({"footprints":footprints,"center":{"x_nm":0,"y_nm":0},"radius_nm":20_000_000,"facing":"center","expected_revision":null});
     coverage.run(&s, &[("pcb.arrange_on_circle", EditWith(&["dragged_tracks", "courtyard_overlaps", "placement"]), circle)]);
+    let array = json!({
+        "footprints":[footprints[0]],
+        "kind":"grid",
+        "rows":2,
+        "columns":3,
+        "column_pitch_nm":5_080_000,
+        "row_pitch_nm":2_540_000,
+        "anchor":"top_left",
+        "expected_revision":null
+    });
+    coverage.run(
+        &s,
+        &[(
+            "pcb.place_footprint_array",
+            AllocateEditWith(
+                &["courtyard_overlaps", "placement"],
+                &[
+                    &[
+                        "/project/schematic/symbols/2/uuid",
+                        "/project/sheets/0/schematic/symbols/2/uuid",
+                        "/placement/schematic_additions/0/symbols/0/uuid",
+                    ],
+                    &[
+                        "/project/schematic/symbols/3/uuid",
+                        "/project/sheets/0/schematic/symbols/3/uuid",
+                        "/placement/schematic_additions/0/symbols/1/uuid",
+                    ],
+                    &[
+                        "/project/schematic/symbols/4/uuid",
+                        "/project/sheets/0/schematic/symbols/4/uuid",
+                        "/placement/schematic_additions/0/symbols/2/uuid",
+                    ],
+                    &[
+                        "/project/schematic/symbols/5/uuid",
+                        "/project/sheets/0/schematic/symbols/5/uuid",
+                        "/placement/schematic_additions/0/symbols/3/uuid",
+                    ],
+                    &[
+                        "/project/schematic/symbols/6/uuid",
+                        "/project/sheets/0/schematic/symbols/6/uuid",
+                        "/placement/schematic_additions/0/symbols/4/uuid",
+                    ],
+                    &["/project/components/2/uuid"],
+                    &["/project/components/3/uuid"],
+                    &["/project/components/4/uuid"],
+                    &["/project/components/5/uuid"],
+                    &["/project/components/6/uuid"],
+                ],
+            ),
+            array,
+        )],
+    );
 
     // Two footprints stacked at one point put each reference over the other's pads and
     // reference, so tidying them moves at least one reference.
@@ -1358,7 +1464,10 @@ fn replication_cases(coverage: &mut Coverage) {
     probed.open_snapshot(s.snapshot().unwrap());
     seed(&mut probed, "pcb.initialize_board_setup", json!({"copper_layers":2,"resolve_existing_footprints":true}));
     let choose = json!({"purpose":"fabrication","side":"top","spacing_nm":100_000,"land_nm":100_000,"expected_revision":null});
-    coverage.run(&probed, &[("pcb.choose_test_points", EditReport("test_points"), choose)]);
+    coverage.run(&probed, &[("pcb.choose_test_points", EditReport("test_points"), choose.clone())]);
+    seed(&mut probed, "pcb.choose_test_points", choose);
+    let board = probed.project().unwrap().board_target().unwrap().board;
+    coverage.run(&probed, &[("pcb.export_test_point_plot", Payload("file"), json!({"board":board,"purpose":"fabrication"}))]);
     let params = json!({"footprints":[footprints[0], footprints[1]]});
     let expected = s.execute("pcb.match_block_targets", &params).unwrap();
     assert_eq!(expected["block"]["targets"].as_array().unwrap().len(), 1);
@@ -1443,6 +1552,125 @@ fn arc_cases(coverage: &mut Coverage) {
     assert_eq!(undone["project"], before["project"]);
     assert_eq!(undone["can_undo"], false);
     assert!(coverage.0.insert("pcb.transform_arc_tracks"));
+}
+
+/// Compare zone stitching dry-run and applied edits across both dispatchers,
+/// canonicalizing only the freshly allocated via UUIDs.
+fn stitch_zones_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let state = seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
+    let board = state["project"]["boards"][0]["id"].clone();
+    let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
+    let outline = layers.iter().find(|l| l["purpose"] == "outline").unwrap()["id"].clone();
+    let copper: Vec<_> = layers.iter().filter(|l| l["purpose"] == "copper").map(|l| l["id"].clone()).collect();
+    let a = seed(&mut s, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}))["project"]["schematic"]["symbols"][0]["id"].clone();
+    let b = seed(&mut s, "schematic.place_resistor", json!({"x_nm":10_000_000,"y_nm":0}))["project"]["schematic"]["symbols"][1]["id"].clone();
+    seed(
+        &mut s,
+        "pcb.place_footprint",
+        json!({"symbol":a,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":2_000_000,"y_nm":2_000_000}),
+    );
+    seed(
+        &mut s,
+        "pcb.place_footprint",
+        json!({"symbol":b,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":12_000_000,"y_nm":2_000_000}),
+    );
+    seed(&mut s, "schematic.connect_pins", json!({"from":{"symbol":a,"terminal":"1"},"to":{"symbol":b,"terminal":"1"}}));
+    seed(&mut s, "pcb.initialize_update_baseline", json!({}));
+    let mm = |x: i64, y: i64| json!({"x_nm":x * 1_000_000,"y_nm":y * 1_000_000});
+    let rect = |x0: i64, y0: i64, x1: i64, y1: i64| json!([mm(x0, y0), mm(x1, y0), mm(x1, y1), mm(x0, y1)]);
+    seed(&mut s, "pcb.add_drawing", json!({"layer":outline,"points":rect(0, 0, 20, 20),"closed":true}));
+    let target = {
+        let project = s.project().unwrap();
+        let target = project.board_target().unwrap();
+        let view = project.board_view(target).unwrap();
+        let fp = view.footprints().next().unwrap().id.clone();
+        view.net_class_target_for_copper(&format!("{fp}:1")).unwrap().unwrap()
+    };
+    seed(&mut s, "pcb.add_zone", json!({"layer":copper[0],"target":target,"points":rect(1, 1, 14, 14)}));
+    seed(&mut s, "pcb.add_zone", json!({"layer":copper[1],"target":target,"points":rect(8, 1, 19, 14)}));
+    let zones: Vec<_> = s.project().unwrap().boards().next().unwrap().zones().iter().map(|z| z.id).collect();
+    assert_eq!(zones.len(), 2);
+
+    let group = "22222222-2222-4222-8222-222222222222";
+    let mut pair = Pair::open(&s);
+    let before = pair.inspect();
+    let before_text = before.to_string();
+    let revision = before["revision"].as_u64().unwrap();
+
+    let normalize = |mut reply: Value, mut state: Value| {
+        let mut map = BTreeMap::new();
+        for (index, via) in reply["stitching"]["vias"].as_array_mut().unwrap().iter_mut().enumerate() {
+            let id = via["id"].as_str().expect("stitched via UUID").to_owned();
+            assert_uuid(&id, "stitching.vias[].id");
+            assert!(!before_text.contains(&id), "reused existing UUID {id}");
+            assert!(map.insert(id, format!("<stitched-via-{index}>")).is_none(), "duplicate stitched via UUID");
+            via["id"] = json!(format!("<stitched-via-{index}>"));
+        }
+        for ptr in ["/project/boards/0/vias", "/project/board/vias"] {
+            if let Some(vias) = state.pointer_mut(ptr).and_then(Value::as_array_mut) {
+                for via in vias.iter_mut() {
+                    if let Some(id) = via["id"].as_str().and_then(|id| map.get(id)) {
+                        via["id"] = json!(id);
+                    }
+                }
+                vias.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+            }
+        }
+        (reply, state)
+    };
+
+    let dry_req = json!({
+        "command": "pcb.stitch_zones",
+        "inspect": false,
+        "params": {
+            "board": board,
+            "expected_revision": revision,
+            "zones": zones,
+            "pitch_nm": 2_000_000,
+            "group": group,
+            "dry_run": true
+        }
+    });
+    let (h_dry, l_dry) = pair.replies("engine.execute", &dry_req);
+    assert!(h_dry["stitching"]["placed"].as_u64().unwrap() > 0);
+    assert_eq!(h_dry["revision"], revision);
+    assert_eq!(h_dry, l_dry);
+    for via in h_dry["stitching"]["vias"].as_array().unwrap() {
+        assert!(via.get("id").is_none());
+        assert!(via["at"].is_object());
+    }
+    assert_eq!(pair.inspect(), before);
+
+    let apply_req = json!({
+        "command": "pcb.stitch_zones",
+        "inspect": false,
+        "params": {
+            "board": board,
+            "expected_revision": revision,
+            "zones": zones,
+            "pitch_nm": 2_000_000,
+            "group": group,
+            "dry_run": false
+        }
+    });
+    let (h_reply, l_reply) = pair.replies("engine.execute", &apply_req);
+    let (h_after, l_after) = pair.replies("project.inspect", &json!({}));
+    assert_eq!(h_reply["revision"], revision + 1);
+    assert_eq!(h_after["revision"], revision + 1);
+    assert_eq!(h_after["can_undo"], true);
+    let placed = h_reply["stitching"]["placed"].as_u64().unwrap();
+    assert!(placed > 0);
+    assert_eq!(h_after["project"]["boards"][0]["vias"].as_array().unwrap().len() as u64, placed);
+    assert_eq!(normalize(h_reply, h_after), normalize(l_reply, l_after));
+
+    let undone = pair.same_reply("engine.execute", json!({"command":"edit.undo","params":{}}));
+    assert_eq!(undone, pair.inspect());
+    assert_eq!(undone["revision"], revision + 2);
+    assert_eq!(undone["project"], before["project"]);
+    assert_eq!(undone["can_undo"], false);
+    assert!(coverage.0.insert("pcb.stitch_zones"));
 }
 
 fn pin_function_case(coverage: &mut Coverage) {
@@ -1596,7 +1824,14 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ("no paired polarized footprint with an orientation finding", &["pcb.check_assembly"]),
     (
         "headless-only commands: omitted from live discovery and refused by live editors",
-        &["library.check", "project.import_altium_schematic", "project.import_kicad_schematic", "schematic.capture_block", "schematic.insert_block"],
+        &[
+            "library.check",
+            "project.import_altium_schematic",
+            "project.import_easyeda_board",
+            "project.import_kicad_schematic",
+            "schematic.capture_block",
+            "schematic.insert_block",
+        ],
     ),
     ("no paired group reflection with mirror-specific state assertions", &["schematic.mirror_items"]),
     (
@@ -1621,6 +1856,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.analyze_track_capacity",
             "pcb.analyze_voltage_drop",
             "pcb.apply_footprint_revision",
+            "pcb.apply_footprint_revisions",
             "pcb.apply_relation_preview",
             "pcb.cancel_relation_preview",
             "pcb.check_fabrication_connectivity",
@@ -1703,6 +1939,7 @@ fn command_parity_catalog_and_successful_cases() {
     pin_function_case(&mut coverage);
     assembly_cases(&mut coverage);
     replication_cases(&mut coverage);
+    stitch_zones_cases(&mut coverage);
     local_footprint_cases(&mut coverage);
     local_symbol_cases(&mut coverage);
     for id in coverage.0 {

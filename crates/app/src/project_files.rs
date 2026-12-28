@@ -102,6 +102,13 @@ pub(super) enum KiCadInput {
     Paths { source: std::path::PathBuf, board: Option<std::path::PathBuf> },
 }
 
+/// Native EasyEDA Pro import either selects a file interactively or receives an explicit path.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) enum EasyedaInput {
+    Picker,
+    Paths { source: std::path::PathBuf },
+}
+
 /// Where a new project's template comes from.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) enum Template {
@@ -123,6 +130,9 @@ pub(super) struct ProjectFiles {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) template_directory: Option<std::path::PathBuf>,
     saved: Option<Saved>,
+    /// Pre-upgrade accepted footprint pins from an opening library migration, retained across
+    /// ordinary saves until the project is replaced or a later board acceptance changes the baseline.
+    design_upgrade: Option<Arc<pcbcraft_engine::board::diff::design::SavedDesign>>,
     /// Clean initial content of a bundled example that has no user-selected location.
     example_baseline: Option<Arc<Project>>,
     job: Option<Job>,
@@ -149,6 +159,10 @@ pub(super) struct ProjectFiles {
     pub(super) kicad_import_source: Option<std::path::PathBuf>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) kicad_import_schematic: Option<std::path::PathBuf>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) easyeda_import_source: Option<std::path::PathBuf>,
+    /// How far the running EasyEDA import has come; the dialog polls it for its progress bar.
+    pub(super) easyeda_progress: Option<pcbcraft_engine::easyeda_import::Progress>,
 }
 
 /// A save waiting for a test to say how the person answered the picker.
@@ -228,6 +242,10 @@ impl Upgrades {
 
     /// The open notice for these changes, or `None` when nothing changed.
     fn notice(self) -> Option<String> {
+        self.notice_for("Project opened")
+    }
+
+    fn notice_for(self, status: &str) -> Option<String> {
         let save = if crate::IN_BROWSER { "Download" } else { "Save" };
         let mut changes = Vec::new();
         if self.libraries {
@@ -246,8 +264,15 @@ impl Upgrades {
             [head @ .., last] => format!("{} and {last}", head.join(", ")),
         };
         let compatibility = if self.object_ids { "; the saved file will require a newer build" } else { "" };
-        Some(format!("Project opened · {save} will {summary}{compatibility}"))
+        Some(format!("{status} · {save} will {summary}{compatibility}"))
     }
+}
+
+/// Preserve the replay result alongside any warning about the next Save or Download.
+pub(super) fn recovery_notice(partial: bool, object_ids: bool) -> String {
+    let status =
+        if partial { "Recovered the last readable state · Some later changes could not be recovered" } else { "Recovered project · Not saved" };
+    Upgrades { object_ids, ..Upgrades::default() }.notice_for(status).unwrap_or_else(|| status.to_owned())
 }
 
 #[derive(Debug)]
@@ -282,6 +307,10 @@ enum Outcome {
         standalone_board: bool,
         remember_directories: Option<Vec<String>>,
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    EasyEDAImported {
+        data: pcbcraft_engine::easyeda_import::Imported,
+    },
     /// A completed desktop save and its captured snapshot. Even when the saved snapshot is
     /// unchanged, the capture lets the session adopt its saved metadata into older history.
     #[cfg(not(target_arch = "wasm32"))]
@@ -313,6 +342,10 @@ pub(super) enum Update {
         standalone_board: bool,
         remember_directories: Option<Vec<String>>,
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    EasyEDAImported {
+        report: pcbcraft_engine::easyeda_import::Report,
+    },
     Message(String),
     Error(String),
 }
@@ -324,6 +357,7 @@ impl ProjectFiles {
             return false;
         }
         self.saved = None;
+        self.design_upgrade = None;
         self.example_baseline = None;
         true
     }
@@ -484,15 +518,23 @@ impl ProjectFiles {
         Some(match self.job.as_ref()?.operation {
             "open" | "open_example" => "Opening project…",
             "pick_template" | "new_from_template" => "Opening template…",
-            "import_kicad" => "Importing project…",
+            "import_kicad" | "import_easyeda" => "Importing project…",
             "save" => "Saving project…",
             _ => "File operation in progress…",
         })
     }
 
+    /// Give Compare the original accepted footprint pins captured before an opening library
+    /// migration, if any. Retained across ordinary saves; [`pcbcraft_engine::board::diff::design::SavedDesign`]
+    /// checks live baseline identity so a later board acceptance stops using these pins.
+    pub(super) fn design_upgrade(&self) -> Option<Arc<pcbcraft_engine::board::diff::design::SavedDesign>> {
+        self.design_upgrade.clone()
+    }
+
     /// Release the closed project's save baseline and location, retaining recent files and job IDs.
     pub(super) fn release_project(&mut self) {
         self.saved = None;
+        self.design_upgrade = None;
         self.example_baseline = None;
     }
 
@@ -771,6 +813,58 @@ impl ProjectFiles {
         Ok(())
     }
 
+    /// Pick and convert an EasyEDA Pro `.epru` row database or `.epro2` archive on a worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn import_easyeda(&mut self, input: EasyedaInput, revision: u64, ctx: &egui::Context) -> Result<(), String> {
+        if self.busy() {
+            return Err("A project file operation is already running".to_owned());
+        }
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (send, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::clone(&cancel);
+        let ctx = ctx.clone();
+        let progress = pcbcraft_engine::easyeda_import::Progress::default();
+        self.easyeda_progress = Some(progress.clone());
+        let destination = match &input {
+            EasyedaInput::Picker => None,
+            EasyedaInput::Paths { source } => Some(source.display().to_string()),
+        };
+        #[cfg(test)]
+        let picked = self.easyeda_import_source.take();
+        std::thread::Builder::new()
+            .name("pcbcraft-import-easyeda".to_owned())
+            .spawn(move || {
+                let result = (|| {
+                    let path = match input {
+                        EasyedaInput::Paths { source } => source,
+                        EasyedaInput::Picker => {
+                            #[cfg(not(test))]
+                            let pick = native::pick_easyeda_source;
+                            #[cfg(test)]
+                            let pick = || picked;
+                            let Some(path) = pick_if_active(&ctx, &cancelled, pick) else {
+                                return Ok(Outcome::Cancelled);
+                            };
+                            path
+                        }
+                    };
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Ok(Outcome::Cancelled);
+                    }
+                    pcbcraft_storage::easyeda::import_project_with_progress(&path, &progress)
+                        .map(|data| Outcome::EasyEDAImported { data })
+                        .map_err(|error| format!("Could not import {}: {error}", path.display()))
+                })();
+                let _ = send.send(result);
+                ctx.request_repaint();
+            })
+            .map_err(|error| format!("Could not start the EasyEDA import: {error}"))?;
+        self.picker_cancel = Some(cancel);
+        self.job = Some(Job { receiver, revision, operation: "import_easyeda", destination });
+        Ok(())
+    }
+
     /// Capture an immutable snapshot. An explicit encoding starts a Save As or browser download.
     /// Browser exports of migrated files encode the current schema instead of reusing old bytes.
     pub(super) fn save(&mut self, session: &Session, encoding: Option<SaveFormat>, ctx: &egui::Context) -> Result<(), String> {
@@ -960,6 +1054,17 @@ impl ProjectFiles {
                 finished.duplicate_references = session.project().map(Project::duplicate_references).unwrap_or_default();
                 saved.opened = session.snapshot().filter(|installed| !Arc::ptr_eq(installed, &saved.snapshot));
                 self.example_baseline = None;
+                self.design_upgrade = saved
+                    .upgrades
+                    .libraries
+                    .then(|| {
+                        saved
+                            .opened
+                            .as_deref()
+                            .and_then(|opened| pcbcraft_engine::board::diff::design::SavedDesign::before_upgrade(&saved.snapshot, opened))
+                            .map(Arc::new)
+                    })
+                    .flatten();
                 self.saved = Some(saved);
                 Some(Update::Opened)
             }
@@ -1007,6 +1112,16 @@ impl ProjectFiles {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Ok(Outcome::Imported { .. }) => {
+                Some(Update::Error("The current project changed during import. Import the file again to open it.".to_owned()))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(Outcome::EasyEDAImported { data }) if session.revision() == revision => {
+                session.open_snapshot(data.project);
+                self.release_project();
+                Some(Update::EasyEDAImported { report: data.report })
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(Outcome::EasyEDAImported { .. }) => {
                 Some(Update::Error("The current project changed during import. Import the file again to open it.".to_owned()))
             }
             #[cfg(not(target_arch = "wasm32"))]

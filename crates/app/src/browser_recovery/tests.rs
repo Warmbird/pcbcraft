@@ -130,6 +130,19 @@ fn documents(session: &Session) -> Documents {
     encode_documents(session.snapshot().unwrap()).unwrap()
 }
 
+/// Create a real browser snapshot with no subsequent edits and recover it without
+/// modifying the stored entry. Used by the incremental download tests.
+pub(crate) fn recover_snapshot(project: Arc<Project>) -> Recovered {
+    let memory = Memory::default();
+    let store = shared(&memory);
+    let entry = Live::start(store.as_ref(), "0000beef", project, 0, &mut Vec::new()).unwrap();
+    let before = memory.snapshot();
+    let (_claim, recovered) = recover(&store, &entry.id, NOBODY).unwrap();
+    assert_eq!(recovered.stop, None);
+    assert_eq!(memory.snapshot(), before);
+    recovered
+}
+
 /// The done test: ten unsaved edits, then the tab dies without any cleanup. A new tab is
 /// offered the entry, and Recover gives a project equal to the state before the tab died,
 /// replayed from the snapshot and journal records.

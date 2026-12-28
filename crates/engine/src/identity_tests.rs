@@ -353,10 +353,11 @@ fn document_role(path: &str) -> String {
 /// Classify a record at a path by its own `id` and `uuid` fields.
 fn form(path: &str, record: &Map<String, Value>) -> Form {
     let canonical = |value: Option<&Value>| {
-        value.and_then(Value::as_str).is_some_and(|text| uuid::Uuid::parse_str(text).is_ok_and(|id| id.hyphenated().to_string() == text))
+        let Some(text) = value.and_then(Value::as_str) else { return false };
+        uuid::Uuid::parse_str(text).is_ok_and(|id| !id.is_nil() && id.hyphenated().to_string() == text)
     };
     let identified = IDENTIFIED.iter().any(|(identified, _)| *identified == path);
-    if identified && record.get("id").is_some_and(Value::is_u64) && (canonical(record.get("uuid")) || !record.contains_key("uuid")) {
+    if identified && record.get("id").is_some_and(Value::is_u64) && canonical(record.get("uuid")) {
         return Form::Identified;
     }
     match record.get("id") {
@@ -512,6 +513,18 @@ fn every_saved_object_kind_has_a_stable_identity_or_is_a_listed_gap() {
         let documents = encode_documents(project).unwrap();
         let (problems, saved) = inventory_problems(&documents);
         assert!(problems.is_empty(), "{}\nsaved records:\n{saved}", problems.join("\n"));
+    }
+}
+
+/// A legacy record has a handle, not a permanent identity. The current-writer audit must
+/// catch the omission even if the writer drops the UUID from an entire collection.
+#[test]
+fn identity_audit_reports_missing_schematic_uuids() {
+    let documents = legacy(&fixture().snapshot().unwrap());
+    let (problems, _) = inventory_problems(&documents);
+    for (path, _) in IDENTIFIED {
+        let expected = format!("record {path} shows {{Counter}}");
+        assert!(problems.iter().any(|problem| problem.starts_with(&expected)), "{path}: {problems:?}");
     }
 }
 
@@ -695,10 +708,20 @@ fn schematic_object_ids_survive_save_reopen_and_conversion() {
     assert!(before.values().all(|id| id.get_version_num() == 4), "objects a command created hold random ids");
 
     // Inspection reports each id, and each id resolves to its object after reopening.
-    let inspected = session.inspect().to_string();
-    for (&(kind, counter), id) in &before {
-        assert!(inspected.contains(&id.to_string()), "inspection omits {}", identity::handle((kind, counter)));
-        assert_eq!(reopened.resolve_object_uuid(*id), Some((kind, counter)));
+    let inspected = session.inspect();
+    let project_view = &inspected["project"];
+    let mut records: Vec<_> = project_view["components"].as_array().unwrap().iter().collect();
+    for sheet in project_view["sheets"].as_array().unwrap() {
+        for list in ["symbols", "wires", "junctions", "net_labels", "hierarchical_labels", "sheet_symbols"] {
+            records.extend(sheet["schematic"][list].as_array().unwrap());
+        }
+    }
+    assert_eq!(records.len(), before.len());
+    for (&key, id) in &before {
+        let handle = identity::handle(key);
+        let record = records.iter().find(|record| record["id"] == handle).unwrap_or_else(|| panic!("inspection omits {handle}"));
+        assert_eq!(record["uuid"], json!(id), "wrong UUID for {handle}");
+        assert_eq!(reopened.resolve_object_uuid(*id), Some(key));
     }
 
     // A command names a symbol by its UUID after reopening; the edit keeps every id.
@@ -733,6 +756,36 @@ fn schematic_object_ids_survive_save_reopen_and_conversion() {
     assert_eq!(session.project().unwrap().resolve_object_uuid(*new[0].1), None, "an undone object no longer resolves");
     session.execute("edit.redo", &Value::Null).unwrap();
     assert_eq!(object_ids(session.project().unwrap()), added, "redo");
+}
+
+/// Walk the actual creation edits, not just an unrelated edit while the objects exist.
+/// Undo must remove their reverse mappings, and redo must not allocate replacements.
+#[test]
+fn undo_and_redo_restore_the_creation_ids_of_each_schematic_kind() {
+    let mut session = fixture();
+    let mut restored = BTreeSet::new();
+    while !session.undo.is_empty() {
+        let after = object_ids(session.project().unwrap());
+        if after.is_empty() {
+            break; // Do not undo project.new itself.
+        }
+        session.execute("edit.undo", &Value::Null).unwrap();
+        let earlier = session.project().unwrap();
+        let before = object_ids(earlier);
+        for (&key, &id) in &after {
+            if let Some(old) = before.get(&key) {
+                assert_eq!(*old, id, "edit changed {}", identity::handle(key));
+            } else {
+                assert_eq!(earlier.resolve_object_uuid(id), None);
+                restored.insert(key.0);
+            }
+        }
+        session.execute("edit.redo", &Value::Null).unwrap();
+        assert_eq!(object_ids(session.project().unwrap()), after);
+        session.execute("edit.undo", &Value::Null).unwrap();
+        assert_eq!(object_ids(session.project().unwrap()), before);
+    }
+    assert_eq!(restored, identity::Kind::ALL.into_iter().collect());
 }
 
 /// Saved schematic UUIDs coexist with optional profiles and both membership encodings, in
@@ -964,33 +1017,32 @@ fn malformed_saved_object_ids_are_refused() {
     let mut repeated = valid.clone();
     repeated.insert(sheet.clone(), text.replacen(field, &format!("{field},{field}"), 1).into_bytes());
     assert!(decode_documents(&repeated).unwrap_err().contains("duplicate field `uuid`"));
-    // Component UUIDs require the current project format (project/87); older formats including
-    // 68, 75 and 79 refuse them, format 86 is reserved for BOM-only parts and refused explicitly,
-    // and format 88 is refused as saved by a newer PCBCraft.
+    // Component UUIDs require the current project format (project/91); older formats including
+    // 68, 75, 79 and 86 refuse them, formats 87 through 90 are reserved for other pending
+    // features and refused explicitly, and format 92 is refused as saved by a newer PCBCraft.
     let component_requirement = format!("component uuids require {}", persistence::CURRENT_PROJECT_FORMAT);
-    for older in ["pcbcraft-project/23", "pcbcraft-project/25", "pcbcraft-project/68", "pcbcraft-project/75", "pcbcraft-project/79"] {
+    for older in
+        ["pcbcraft-project/23", "pcbcraft-project/25", "pcbcraft-project/68", "pcbcraft-project/75", "pcbcraft-project/79", "pcbcraft-project/86"]
+    {
         let error = edit(ENTRY_POINT, &|value| value["format"] = json!(older));
         assert!(error.contains(&component_requirement), "{older}: {error}");
     }
-    let reserved = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/86"));
+    for reserved_format in persistence::RESERVED_PROJECT_FORMATS {
+        let expected_reserved = format!("project format {reserved_format} is reserved and is not supported by this version.");
+        let reserved = edit(ENTRY_POINT, &|value| value["format"] = json!(reserved_format));
+        assert!(reserved.contains(&expected_reserved), "{reserved_format}: {reserved}");
+        let reserved_with_extra = edit(ENTRY_POINT, &|value| {
+            value["format"] = json!(reserved_format);
+            for part in value["components"].as_array_mut().unwrap() {
+                part.as_object_mut().unwrap().remove("uuid");
+            }
+            value["components"][0]["pending_feature_field"] = json!([{"mpn": "HEATSINK-1"}]);
+        });
+        assert!(reserved_with_extra.contains(&expected_reserved), "{reserved_format}: {reserved_with_extra}");
+    }
+    let future = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/92"));
     assert!(
-        reserved.contains("project format pcbcraft-project/86 is reserved for BOM-only parts and is not supported by this version."),
-        "{reserved}"
-    );
-    let reserved_bom = edit(ENTRY_POINT, &|value| {
-        value["format"] = json!("pcbcraft-project/86");
-        for part in value["components"].as_array_mut().unwrap() {
-            part.as_object_mut().unwrap().remove("uuid");
-        }
-        value["components"][0]["bom_parts"] = json!([{"mpn": "HEATSINK-1"}]);
-    });
-    assert!(
-        reserved_bom.contains("project format pcbcraft-project/86 is reserved for BOM-only parts and is not supported by this version."),
-        "{reserved_bom}"
-    );
-    let future = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/88"));
-    assert!(
-        future.contains("saved by a newer PCBCraft in format pcbcraft-project/88; this version reads formats up to pcbcraft-project/87."),
+        future.contains("saved by a newer PCBCraft in format pcbcraft-project/92; this version reads formats up to pcbcraft-project/91."),
         "{future}"
     );
     let project_id = project.id.to_string();
@@ -999,15 +1051,15 @@ fn malformed_saved_object_ids_are_refused() {
     assert!(edit(&sheet, &|value| value["symbols"][0]["uuid"] = component.clone()).contains("not unique"), "ids are unique across documents");
     assert!(edit(ENTRY_POINT, &|value| _ = value["components"][0].as_object_mut().unwrap().remove("uuid")).contains(REQUIRED));
 
-    // Removing every component uuid in project/87 is refused because project/87 requires them.
+    // Removing every component uuid in project/91 is refused because project/91 requires them.
     let error = edit(ENTRY_POINT, &|value| {
         for part in value["components"].as_array_mut().unwrap() {
             part.as_object_mut().unwrap().remove("uuid");
         }
     });
-    assert!(error.contains("pcbcraft-project/87 requires a uuid on every component"), "{error}");
+    assert!(error.contains("pcbcraft-project/91 requires a uuid on every component"), "{error}");
 
-    // Labeling a UUID-less document set as project/87 is also refused.
+    // Labeling a UUID-less document set as project/91 is also refused.
     let mut mislabeled = documents.clone();
     let mut entry: Value = serde_json::from_slice(&mislabeled[ENTRY_POINT]).unwrap();
     entry["format"] = json!(persistence::CURRENT_PROJECT_FORMAT);
