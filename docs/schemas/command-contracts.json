@@ -33324,6 +33324,55 @@
         "type": "object"
       }
     },
+    "pcb.stitch_pour_islands": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "group": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          },
+          "layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "via_diameter_nm": {
+            "maximum": 10000000,
+            "minimum": 50001,
+            "type": "integer"
+          },
+          "via_drill_nm": {
+            "maximum": 9999999,
+            "minimum": 50000,
+            "type": "integer"
+          },
+          "zone": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "zone"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.stitch_zones": {
       "params": {
         "additionalProperties": false,

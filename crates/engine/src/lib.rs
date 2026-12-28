@@ -90,7 +90,7 @@ pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::{CHECK_OUTPUT_ORIGINS, SET_PLACEMENT_ORIGIN};
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
-pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP, STITCH_ZONES};
+pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP, STITCH_POUR_ISLANDS, STITCH_ZONES};
 pub use board::test_point_report::{EXPORT_TEST_POINT_PLOT, EXPORT_TEST_POINTS};
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
@@ -8702,6 +8702,41 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: STITCH_POUR_ISLANDS,
+        title: "Stitch Disconnected Pour Islands",
+        summary: "Stitch disconnected islands of a pour to same-net copper. Places verified through-vias from floating or split retained islands of the selected pour to physically reachable same-net copper on another copper layer, in one fresh stitch group and one undo step. Reports placed, already_connected, skipped and still_disconnected patches with reasons. dry_run reports without editing.",
+        params: &[
+            Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "zone", required: true, summary: "Selected pour zone UUID from inspection", kind: ParamKind::DrawingId },
+            Param {
+                name: "layer",
+                required: false,
+                summary: "Optional copper layer UUID of the selected zone; omitted stitches all layers of that zone",
+                kind: ParamKind::DrawingId,
+            },
+            Param {
+                name: "group",
+                required: false,
+                summary: "Optional unused stitch group UUID; omitted generates one fresh group when vias are placed",
+                kind: ParamKind::StitchGroupId,
+            },
+            Param {
+                name: "via_diameter_nm",
+                required: false,
+                summary: "Via diameter; defaults to the net class or board preferred via diameter",
+                kind: ParamKind::ViaDiameter,
+            },
+            Param {
+                name: "via_drill_nm",
+                required: false,
+                summary: "Via drill; defaults to the net class or board preferred via drill",
+                kind: ParamKind::ViaDrill,
+            },
+            Param { name: "dry_run", required: false, summary: "Report the planned repairs without changing revision or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
         id: DELETE_TRACKS,
         title: "Delete Tracks",
         summary: "Remove addressed track segments and vias, leaving footprints and other copper unchanged. One undo step.",
@@ -10688,6 +10723,7 @@ impl Session {
             | REMOVE_STITCH_GROUP
             | SET_VIA_PROTECTION
             | STITCH_ZONES
+            | STITCH_POUR_ISLANDS
             | board::drc::waivers::WAIVE_FINDING
             | board::drc::waivers::REMOVE_WAIVER
             | DRAW_WIRE
@@ -11571,6 +11607,9 @@ impl Session {
         if id == STITCH_ZONES {
             return self.stitch_zones(params);
         }
+        if id == STITCH_POUR_ISLANDS {
+            return self.stitch_pour_islands(params);
+        }
         if matches!(id, ESCAPE_PADS | FANOUT_PADS) {
             return self.plan_pads(id, params);
         }
@@ -12342,7 +12381,7 @@ impl Session {
                     | board::statistics::STATISTICS
                     | board::mass::BOARD_MASS
             )
-            && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION | STITCH_ZONES) || !board::track::preparation::is_copper_edit(id))
+            && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION | STITCH_ZONES | STITCH_POUR_ISLANDS) || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -12479,6 +12518,7 @@ impl Session {
                 | REMOVE_STITCH_GROUP
                 | SET_VIA_PROTECTION
                 | STITCH_ZONES
+                | STITCH_POUR_ISLANDS
                 | board::drc::waivers::WAIVE_FINDING
                 | board::drc::waivers::REMOVE_WAIVER
         ) {
@@ -13249,6 +13289,9 @@ impl Session {
             REMOVE_STITCH_GROUP => self.remove_stitch_group(params)?,
             STITCH_ZONES => {
                 self.stitch_zones(params)?;
+            }
+            STITCH_POUR_ISLANDS => {
+                self.stitch_pour_islands(params)?;
             }
             REPLACE_TRACK_PATH => {
                 self.replace_track_path(params)?;

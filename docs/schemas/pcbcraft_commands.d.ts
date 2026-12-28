@@ -5601,6 +5601,16 @@ export interface CommandSignatures {
     "by_layer": true;
     "line"?: never;
   }))): unknown;
+  "pcb.stitch_pour_islands"(options: {
+    "board": string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "group"?: string;
+    "layer"?: string;
+    "via_diameter_nm"?: number;
+    "via_drill_nm"?: number;
+    "zone": string;
+  }): unknown;
   "pcb.stitch_zones"(options: {
     "board": string;
     "dry_run"?: boolean;

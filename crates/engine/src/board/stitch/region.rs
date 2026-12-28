@@ -47,15 +47,15 @@ const MAX_GRID_POINTS: i64 = 1 << 20;
 const MAX_REGRESSION_ISOLATION_PASSES: usize = 64;
 
 /// Abort cooperative planning immediately once the host cancels this job.
-fn check_cancel(canceled: &AtomicBool) -> Result<(), CommandError> {
+pub(super) fn check_cancel(canceled: &AtomicBool) -> Result<(), CommandError> {
     if canceled.load(Ordering::Acquire) { Err(CommandError::Unavailable("Stitch planning canceled".into())) } else { Ok(()) }
 }
 
 /// Extracted boundary cache for one retained filled island.
-struct PreparedIsland<'a> {
-    region: &'a Regions,
-    bounds: [f64; 4],
-    boundaries: Option<Vec<Boundary>>,
+pub(super) struct PreparedIsland<'a> {
+    pub(super) region: &'a Regions,
+    pub(super) bounds: [f64; 4],
+    pub(super) boundaries: Option<Vec<Boundary>>,
 }
 
 /// Extracted retained copper for one addressed zone.
@@ -102,7 +102,7 @@ fn boundary_edge_distance(x: f64, y: f64, edge: Edge, end_nm: [f64; 2]) -> f64 {
 }
 
 /// True when the closed disk centered at `at` with `diameter_nm` lies wholly inside one retained island.
-fn island_covers_disk(island: &PreparedIsland<'_>, at: Point, diameter_nm: i64) -> Result<bool, CommandError> {
+pub(super) fn island_covers_disk(island: &PreparedIsland<'_>, at: Point, diameter_nm: i64) -> Result<bool, CommandError> {
     let (x, y, r) = (at.x_nm as f64, at.y_nm as f64, diameter_nm as f64 / 2.0);
     let [min_x, min_y, max_x, max_y] = island.bounds;
     if x - r < min_x - 1.0 || x + r > max_x + 1.0 || y - r < min_y - 1.0 || y + r > max_y + 1.0 {
@@ -209,12 +209,12 @@ async fn overlap_sites(zones: &[&ZoneFill], pitch_nm: i64, diameter_nm: i64, can
 }
 
 /// Read an optional positive integer parameter.
-fn optional(params: &Value, name: &str) -> Result<Option<i64>, CommandError> {
+pub(super) fn optional(params: &Value, name: &str) -> Result<Option<i64>, CommandError> {
     params.get(name).map(|value| value.as_i64().ok_or_else(|| CommandError::InvalidParams(format!("{name} must be an integer")))).transpose()
 }
 
 /// Findings that mean design checking could not verify the whole board.
-fn incomplete_verification_error(report: &Report) -> Option<CommandError> {
+pub(super) fn incomplete_verification_error(report: &Report) -> Option<CommandError> {
     let kind = report.counts.iter().find_map(|(&kind, &count)| (count > 0 && kind.is_incomplete()).then_some(kind))?;
     let reason = match kind {
         Kind::ZoneFillUnavailable => "zone fill is unavailable",
@@ -235,7 +235,7 @@ fn incomplete_verification_error(report: &Report) -> Option<CommandError> {
 
 /// Baseline DRC summary used to detect any new board-level finding introduced by stitching,
 /// even when the finding does not name a placed via UUID in `violation.items`.
-struct BaselineSummary {
+pub(super) struct BaselineSummary {
     counts: BTreeMap<Kind, usize>,
     unconnected_by_net: BTreeMap<Option<usize>, usize>,
     other_findings: BTreeMap<(Kind, Vec<String>), usize>,
@@ -244,7 +244,7 @@ struct BaselineSummary {
 impl BaselineSummary {
     /// Summarize a baseline DRC report by kind counts, per-net unconnected counts, and item-keyed
     /// counts for all other findings so later candidate reports can detect regressions.
-    fn from_report(report: &Report) -> Self {
+    pub(super) fn from_report(report: &Report) -> Self {
         let mut unconnected_by_net = BTreeMap::new();
         let mut other_findings = BTreeMap::new();
         for violation in &report.violations {
@@ -259,7 +259,7 @@ impl BaselineSummary {
     }
 
     /// Return the first DRC kind that regressed relative to the pre-stitch board, if any.
-    fn first_regression(&self, candidate: &Report) -> Option<Kind> {
+    pub(super) fn first_regression(&self, candidate: &Report) -> Option<Kind> {
         let mut candidate_unconnected: BTreeMap<Option<usize>, usize> = BTreeMap::new();
         let mut candidate_other: BTreeMap<(Kind, Vec<String>), usize> = BTreeMap::new();
         for violation in &candidate.violations {
@@ -300,11 +300,11 @@ struct PendingBrowserFill {
     response: Option<BrowserFillResult>,
 }
 
-type BrowserChannel = Arc<Mutex<Option<PendingBrowserFill>>>;
+pub(super) type BrowserChannel = Arc<Mutex<Option<PendingBrowserFill>>>;
 
 /// Obtain `(fill, diagnostics)` via an isolated browser worker or incremental, cancellable
 /// in-process fill computation.
-async fn compute_fill_and_diagnostics(
+pub(super) async fn compute_fill_and_diagnostics(
     snapshot: &Arc<Project>,
     target: BoardTarget,
     rules: Rules,
@@ -345,7 +345,7 @@ async fn compute_fill_and_diagnostics(
 }
 
 /// Run an incremental, cancellable `CheckJob` on an immutable snapshot with precomputed fill.
-async fn run_check_incremental(
+pub(super) async fn run_check_incremental(
     snapshot: Arc<Project>,
     target: BoardTarget,
     effective: crate::board::rules::Effective,
@@ -362,15 +362,16 @@ async fn run_check_incremental(
     job.take_report().ok_or_else(|| CommandError::Unavailable("Design check returned no report".into()))
 }
 
-/// Evaluate one trial set of stitching vias on a private project clone.
-async fn evaluate_candidate(
+/// Evaluate one trial set of stitching vias on a private project clone, returning the candidate
+/// project, its freshly computed fill, and its complete design-check report.
+pub(super) async fn evaluate_candidate_with_fill(
     project: &Project,
     target: BoardTarget,
     effective: &crate::board::rules::Effective,
     vias_to_add: &[Via],
     canceled: &AtomicBool,
     browser: Option<&BrowserChannel>,
-) -> Result<(Project, Report), CommandError> {
+) -> Result<(Project, Option<Arc<Fill>>, Report), CommandError> {
     yield_unit().await;
     check_cancel(canceled)?;
     let mut next = project.clone();
@@ -382,16 +383,29 @@ async fn evaluate_candidate(
     Arc::make_mut(&mut next.board).vias = vias;
     let next_arc = Arc::new(next);
     let (fill, problems) = compute_fill_and_diagnostics(&next_arc, target, effective.values, canceled, browser).await?;
-    let report = run_check_incremental(next_arc.clone(), target, effective.clone(), fill, problems, canceled).await?;
+    let report = run_check_incremental(next_arc.clone(), target, effective.clone(), fill.clone(), problems, canceled).await?;
     if let Some(error) = incomplete_verification_error(&report) {
         return Err(error);
     }
     let next = Arc::try_unwrap(next_arc).unwrap_or_else(|shared| (*shared).clone());
+    Ok((next, fill, report))
+}
+
+/// Evaluate one trial set of stitching vias on a private project clone.
+async fn evaluate_candidate(
+    project: &Project,
+    target: BoardTarget,
+    effective: &crate::board::rules::Effective,
+    vias_to_add: &[Via],
+    canceled: &AtomicBool,
+    browser: Option<&BrowserChannel>,
+) -> Result<(Project, Report), CommandError> {
+    let (next, _, report) = evaluate_candidate_with_fill(project, target, effective, vias_to_add, canceled, browser).await?;
     Ok((next, report))
 }
 
 /// Collect every placed via UUID named in any violation of `report`.
-fn flagged_vias(report: &Report, placed: &BTreeMap<Uuid, Via>) -> BTreeMap<Uuid, Kind> {
+pub(super) fn flagged_vias(report: &Report, placed: &BTreeMap<Uuid, Via>) -> BTreeMap<Uuid, Kind> {
     let mut flagged = BTreeMap::new();
     for violation in &report.violations {
         for item in &violation.items {
@@ -421,7 +435,7 @@ impl Session {
     }
 }
 
-type Prepared = Result<(Option<Project>, Value), CommandError>;
+pub(super) type Prepared = Result<(Option<Project>, Value), CommandError>;
 
 /// An unfinished request owns only an immutable source; cancellation stops kernel work and
 /// drops the private calculation without changing the open board.
@@ -445,6 +459,26 @@ impl Planner {
         let work_canceled = canceled.clone();
         let work_browser = browser.clone();
         Self { work: Box::pin(async move { prepare(project, target, &params, work_canceled, work_browser).await }), completed: 0, canceled, browser }
+    }
+
+    /// Plan targeted island-stitching vias for one selected pour using the same cooperative,
+    /// cancellable planner and optional isolated browser fill channel.
+    pub(crate) fn for_islands(
+        project: Arc<Project>,
+        target: BoardTarget,
+        params: Arc<Value>,
+        canceled: Arc<AtomicBool>,
+        use_browser_worker: bool,
+    ) -> Self {
+        let browser = use_browser_worker.then(|| Arc::new(Mutex::new(None)));
+        let work_canceled = canceled.clone();
+        let work_browser = browser.clone();
+        Self {
+            work: Box::pin(async move { super::islands::prepare(project, target, &params, work_canceled, work_browser).await }),
+            completed: 0,
+            canceled,
+            browser,
+        }
     }
 
     /// True while the planner is paused awaiting an isolated browser worker's fill response.

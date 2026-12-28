@@ -70,7 +70,9 @@ impl Session {
     }
 }
 
+pub(crate) mod islands;
 pub(crate) mod region;
+pub use islands::STITCH_POUR_ISLANDS;
 pub use region::{MAX_STITCH_PITCH_NM, STITCH_ZONES};
 
 #[cfg(test)]
