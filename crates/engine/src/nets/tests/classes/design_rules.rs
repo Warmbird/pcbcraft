@@ -103,9 +103,7 @@ fn combined_scope_intersects_live_classes_and_net_sets_without_relaxing_a_minimu
         let definition = json!({"name":kind,"kind":kind,"scope":selector,"value_nm":value_nm,"priority":0,"enabled":{"live":true,"full":true}});
         apply(&mut s, CREATE, json!({"definition":definition}));
     }
-    let query = |net: Uuid, kind: &str| {
-        json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"arc","at":{"x_nm":50,"y_nm":100},"kind":kind,"mode":"live"}})
-    };
+    let query = |net: Uuid, kind: &str| json!({"resolve":{"board":board,"net":net,"layer":layer,"object_kind":"arc","at":{"x_nm":50,"y_nm":100},"kind":kind,"mode":"live"}});
     for net in [a, b] {
         let bound = s.execute(INSPECT, &query(net, minimum)).unwrap();
         assert_eq!(bound["level"], "net");
