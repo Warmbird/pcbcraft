@@ -246,6 +246,53 @@ struct Captured {
     archive: Option<Archive>,
 }
 
+impl Captured {
+    /// Reuse the reviewed archive when present, otherwise pack this capture exactly once.
+    fn into_archive(self) -> Result<Archive, CommandError> {
+        match self.archive {
+            Some(archive) => Ok(archive),
+            None => Archive::with_manifest(&self.fabrication.files, &self.manifest).map_err(CommandError::Unavailable),
+        }
+    }
+}
+
+/// The values `format` accepts on `pcb.export_fabrication` and `pcb.export_assembly`.
+pub(crate) const ARCHIVE_FORMATS: [&str; 1] = ["zip"];
+
+/// The largest archive a `format: "zip"` reply returns, before base64. It is the size the
+/// commands that read a manufacturing `package` accept, so a headless session can pass a
+/// returned archive back to them (a live request is held to its smaller first frame), and its
+/// base64 text fits the live editor's reply frame, so both hosts refuse at the same size.
+pub const MAX_ARCHIVE_REPLY_BYTES: usize = review::connectivity::MAX_TRANSPORT_BYTES;
+
+/// True when the caller asked for the export as one archive with `format: "zip"`. Command
+/// validation has already refused every other `format` value.
+pub(crate) fn wants_archive(params: &Value) -> bool {
+    params.get("format").is_some()
+}
+
+/// Build the `format: "zip"` reply for `archive`: `file` holds the suggested `name`, the
+/// `base64` encoding, the archive `contents`, and the `size_bytes` and lowercase `sha256` of
+/// the decoded archive. An archive over `max_bytes` is refused as `cap_exceeded`, naming both
+/// sizes, and nothing is returned.
+pub(crate) fn archive_reply(name: String, archive: &Archive, max_bytes: usize) -> Result<Value, CommandError> {
+    use base64::Engine as _;
+    let bytes = archive.bytes();
+    if bytes.len() > max_bytes {
+        return Err(CommandError::CapExceeded(format!(
+            "{name} is {} bytes; a ZIP reply holds at most {max_bytes} bytes. Omit `format` to get the files as text, or select fewer outputs.",
+            bytes.len()
+        )));
+    }
+    Ok(json!({"file": {
+        "name": name,
+        "encoding": "base64",
+        "contents": base64::engine::general_purpose::STANDARD.encode(bytes),
+        "size_bytes": bytes.len(),
+        "sha256": format!("{:x}", Sha256::digest(bytes)),
+    }}))
+}
+
 /// The suggested archive name, using the same portable project-name rules as its members.
 pub fn archive_name(project: &str) -> String {
     format!("{}-fabrication.zip", file_part(project))
@@ -2167,13 +2214,7 @@ impl Session {
         if let Some(recipe) = requested_recipe(params)? {
             return self.generate_fabrication_recipe(params, recipe, false)?.into_archive().map_err(CommandError::Unavailable);
         }
-        let captured = self.fabrication(params, false)?;
-        match captured.archive {
-            Some(archive) => Ok(archive),
-            None => {
-                zip_with_manifest(&captured.fabrication.files, &captured.manifest).map(|bytes| Archive { bytes }).map_err(CommandError::Unavailable)
-            }
-        }
+        self.fabrication(params, false)?.into_archive()
     }
 
     /// Capture and run one saved output recipe for the addressed board without editing or pouring
@@ -2244,10 +2285,26 @@ impl Session {
         Ok(Captured { fabrication, manifest, archive })
     }
 
+    /// The name the desktop export suggests for this run's archive: the stem of the saved
+    /// recipe or inline configuration, else the project name.
+    pub fn fabrication_archive_name(&self, params: &Value) -> Result<String, CommandError> {
+        let project = self.open_project()?;
+        if let Some(recipe) = requested_recipe(params)? {
+            let saved = project.output_recipes().iter().find(|saved| saved.id == recipe);
+            return Ok(archive_name(saved.map_or(project.name.as_str(), |saved| saved.content.file_stem.as_str())));
+        }
+        let (_, content) = self.output_board(params)?;
+        Ok(archive_name(content.as_ref().map_or(project.name.as_str(), |content| content.file_stem.as_str())))
+    }
+
     /// Return file text, resolved origin, the drill chart, the drill census, the outline view and the same member
     /// records as the ZIP manifest. Saved recipe runs also return their captured run record.
-    /// `origin_check` compares the files with the placement file the current settings would give.
-    /// It never refuses the export and is no part of the files or their manifest.
+    /// With `format: "zip"`, return instead the archive [`Self::export_fabrication_archive`]
+    /// builds, as [`archive_reply`] describes it; an archive over [`MAX_ARCHIVE_REPLY_BYTES`]
+    /// is refused as `cap_exceeded`. A saved recipe's archive reply also holds `run`, the record
+    /// of the one capture that built that archive.
+    /// Both formats include `origin_check` against the placement file the current settings would
+    /// give. It never refuses the export and is no part of the files or their manifest.
     pub(crate) fn fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
         if let Some(recipe) = requested_recipe(params)? {
             let generated = self.generate_fabrication_recipe(params, recipe, true)?;
@@ -2256,6 +2313,14 @@ impl Session {
             let project = view.project();
             let saved = project.output_recipes().iter().find(|saved| saved.id == recipe);
             let origin_check = view.fabrication_origin_check(&record.manifest, saved, project.selected_variant(params)?);
+            if wants_archive(params) {
+                let run = json!(record);
+                let archive = generated.into_archive().map_err(CommandError::Unavailable)?;
+                let mut reply = archive_reply(self.fabrication_archive_name(params)?, &archive, MAX_ARCHIVE_REPLY_BYTES)?;
+                reply["run"] = run;
+                reply["origin_check"] = json!(origin_check);
+                return Ok(reply);
+            }
             let mut report = json!({
                 "files": generated.files(),
                 "origin": record.origin,
@@ -2271,9 +2336,15 @@ impl Session {
             }
             return Ok(report);
         }
-        let Captured { fabrication, manifest, .. } = self.fabrication(params, true)?;
+        let captured = self.fabrication(params, true)?;
         let (view, _) = self.output_board(params)?;
-        let origin_check = view.fabrication_origin_check(&manifest, None, view.project().selected_variant(params)?);
+        let origin_check = view.fabrication_origin_check(&captured.manifest, None, view.project().selected_variant(params)?);
+        if wants_archive(params) {
+            let mut reply = archive_reply(self.fabrication_archive_name(params)?, &captured.into_archive()?, MAX_ARCHIVE_REPLY_BYTES)?;
+            reply["origin_check"] = json!(origin_check);
+            return Ok(reply);
+        }
+        let Captured { fabrication, manifest, .. } = captured;
         let mut report = json!({
             "files": fabrication.files,
             "origin": fabrication.origin,
