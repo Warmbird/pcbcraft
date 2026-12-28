@@ -817,13 +817,9 @@ fn inherited_preference(
 
 /// Name only the bound that actually rejected the preference.
 fn rejected_by(preference: Property, below_minimum: bool) -> Vec<String> {
-    let (min, max) = match preference {
-        Property::PreferredTrackWidthNm => ("min_track_width_nm", "max_track_width_nm"),
-        Property::PreferredViaDiameterNm => ("min_via_diameter_nm", "max_via_diameter_nm"),
-        Property::PreferredViaDrillNm => ("min_via_drill_nm", "max_via_drill_nm"),
-        _ => unreachable!("not a sizing preference"),
-    };
-    vec![preference.as_str().into(), if below_minimum { min } else { max }.into()]
+    let bound = if below_minimum { "min_" } else { "max_" };
+    let name = preference.as_str();
+    vec![name.into(), name.replacen("preferred_", bound, 1)]
 }
 
 /// Resolve interval feasibility and preferred track width for one layer (or layerless board).

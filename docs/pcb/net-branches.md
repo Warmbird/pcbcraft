@@ -118,13 +118,16 @@ ladder: `Project < Board < NetClass < Net < Branch`.
   `conflicts`. Infeasible branches remain visible in `candidates` with their
   conflicts but are never selected automatically. Boards without a configured
   copper stackup report layer-independent bounds in `default_width` (omitted
-  when copper layers exist).
+  when copper layers exist). For equal bounds, specificity and then priority
+  choose the source. The lowest UUID represents any remaining tie, and
+  `rules.inspect` lists the tied contributors.
 - **Preferences.** A legal branch preference overrides inherited preferences.
   When a branch sets `current_a` or `min_width_nm` without `preferred_width_nm`,
   the resolver chooses `max(inherited_preferred, effective_layer_minimum)`,
-  subject to the effective ceiling. Unresolved ties retain their original
-  level, source IDs, revisions and values in `preference_conflicts` and in
-  `rules.inspect` contributors.
+  subject to the effective ceiling. Disagreeing or incompatible preferences
+  retain their source levels, IDs, revisions and values in `preference_conflicts`.
+  `rules.inspect` lists the related inputs, including the limits that rejected
+  a preference. A valid hard limit stays in force.
 - **Clearances remain net-scoped.** Branches never override clearances,
   including voltage, insulation, class pairs, local areas or keepouts.
 - **IPC-2221A derivation.** When `current_a` is set, minimum width per copper
@@ -145,16 +148,19 @@ ladder: `Project < Board < NetClass < Net < Branch`.
 - **Stale exclusions and fast path.** Membership and split history are
   rechecked before applying any branch; `needs_review` branches are excluded
   from automatic choices with warnings and reasons. Querying a saved pad
-  address still reports those reasons if it moved nets or lost its assignment.
-  Boards without branches
-  take the existing fast path (`fast_path: true`).
+  address or a point on that pad still reports those reasons if it moved nets
+  or lost its assignment. Boards without branches take the existing fast path
+  (`fast_path: true`).
 - **Contact-aware queries (`pcb.route_rules`).** Query by `at` (point),
   `pad` (`{footprint, pad}`), `copper` (track, arc or via UUID), or `branch`
   (branch UUID), with optional `layer`. At a shared pad, active candidates
   order by descending effective preferred width, descending minimum width,
   ascending name, then ascending UUID. When a point hits separate components
   on the same net, `ambiguous_contact` asks for a layer or copper UUID rather
-  than combining the hits. For `copper`, after snapshot indexing, work stays
+  than combining the hits. Contact follows a plated barrel even on layers
+  without a land. A verified direct net tie keeps the two nets separate, but
+  routing copper across both pads still reports a conflict.
+  For `copper`, after snapshot indexing, work stays
   local to the contacted net and component: unfinished compatible branches
   (members both on and off the component, with a track at least the candidate
   minimum width, or a via) outrank completed compatible branches; a track below
