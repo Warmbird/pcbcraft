@@ -89,6 +89,33 @@ fn place_package(session: &mut Session) {
     apply(session, INITIALIZE_UPDATE_BASELINE, json!({}));
 }
 
+/// Both dispatch paths resolve the pair exactly once and preserve the public edit for replay.
+#[test]
+fn swap_by_uuid_reports_the_original_addresses() {
+    use crate::{board::power::tests::command::drop_command::CommittedLog, identity::AddressMode};
+    for execute in [false, true] {
+        let mut session = session();
+        let handles = json!({"symbol":unit(&session,"a"),"with":unit(&session,"b"),"expected_revision":session.revision()});
+        let mut request = session.project().unwrap().editor_command_params(SWAP_UNITS, &handles).into_owned();
+        session.set_address_mode(AddressMode::UuidOnly);
+        let log = std::sync::Arc::new(CommittedLog::default());
+        session.observe_edits(Some(log.clone()));
+        for dry_run in [true, false] {
+            request["dry_run"] = json!(dry_run);
+            if execute {
+                let report = session.execute(SWAP_UNITS, &request).unwrap();
+                assert_eq!(report["unit_swap"]["units"][0]["symbol"], handles["symbol"]);
+            } else {
+                session.apply(SWAP_UNITS, &request).unwrap();
+            }
+            if dry_run {
+                assert!(log.0.lock().unwrap().is_empty());
+            }
+        }
+        assert_eq!(*log.0.lock().unwrap(), [(SWAP_UNITS.to_owned(), request)]);
+    }
+}
+
 /// Swapping moves the pin numbers behind both drawings and leaves wires, labels, poses and net
 /// identities alone. The dry run reports the same change without editing, one Undo restores the
 /// exact project, a saved swap reopens unchanged, and a second swap returns to the start.

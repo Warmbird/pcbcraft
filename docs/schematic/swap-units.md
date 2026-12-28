@@ -40,11 +40,12 @@ on it does not prevent a swap.
 
 | Parameter | Meaning |
 | --- | --- |
-| `symbol` | The first placed unit's symbol ID. |
-| `with` | The other unit's symbol ID, on any sheet. |
+| `symbol` | The first placed unit's symbol UUID from inspection. |
+| `with` | The other unit's symbol UUID, on any sheet. |
 | `dry_run` | Report the change without editing. |
 | `expected_revision` | The revision the request was made for. |
 
+Both inputs also accept deprecated `symbol-N` handles. The reply retains display handles.
 The reply's `unit_swap` has the `component` and `reference`; `units` with each `symbol`, its `sheet`,
 `from_unit` and `to_unit`; `pins` with each changed pin's `symbol`, `from`, `to`, `from_pads`,
 `to_pads` and `net`; and `shared_pins`. The pad lists are empty while the component has no

@@ -11738,7 +11738,6 @@
                 "part_instance": {
                   "anyOf": [
                     {
-                      "deprecated": true,
                       "type": "string"
                     },
                     {
@@ -44678,12 +44677,34 @@
             "type": "integer"
           },
           "symbol": {
-            "pattern": "^symbol-[1-9][0-9]*$",
-            "type": "string"
+            "anyOf": [
+              {
+                "pattern": "^symbol-[1-9][0-9]*$",
+                "type": "string"
+              },
+              {
+                "format": "uuid",
+                "maxLength": 36,
+                "minLength": 36,
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                "type": "string"
+              }
+            ]
           },
           "with": {
-            "pattern": "^symbol-[1-9][0-9]*$",
-            "type": "string"
+            "anyOf": [
+              {
+                "pattern": "^symbol-[1-9][0-9]*$",
+                "type": "string"
+              },
+              {
+                "format": "uuid",
+                "maxLength": 36,
+                "minLength": 36,
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                "type": "string"
+              }
+            ]
           }
         },
         "required": [

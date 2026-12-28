@@ -921,7 +921,7 @@ fn footprint_revision_batch_applies_all_or_nothing_in_one_undo_step() {
     connect_another_part(&mut session);
     let second = session.project().unwrap().components().last().unwrap().id();
     edit(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":second,"x_nm":5_000_000,"y_nm":0}));
-    let parts = [target["part_instance"].as_str().unwrap().to_owned(), second];
+    let parts = [session.project().unwrap().components().next().unwrap().id(), second];
     let batch = |session: &mut Session| {
         let updates: Vec<Value> = parts
             .iter()
@@ -949,6 +949,7 @@ fn footprint_revision_batch_applies_all_or_nothing_in_one_undo_step() {
 
     let mut repeated = params.clone();
     repeated["updates"][1] = params["updates"][0].clone();
+    repeated["updates"][1]["part_instance"] = target["part_instance"].clone();
     let error = session.execute(APPLY_FOOTPRINT_REVISIONS, &repeated).unwrap_err();
     assert!(error.to_string().starts_with(&format!("Update 2 ({}): this part instance is already listed", parts[0])), "{error}");
     assert_history_unchanged(&session, &before, before_history);
@@ -964,8 +965,10 @@ fn footprint_revision_batch_applies_all_or_nothing_in_one_undo_step() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
     assert_eq!(revisions(&session), [1, 1]);
 
-    // The native host's deferred path: prepare on a job, then commit one edit.
-    let params = batch(&mut session);
+    // The native host's deferred path also accepts UUIDs at nested instance positions.
+    let handles = batch(&mut session);
+    let params = before.editor_command_params(APPLY_FOOTPRINT_REVISIONS, &handles).into_owned();
+    assert_ne!(params["updates"][0]["part_instance"], handles["updates"][0]["part_instance"]);
     let mut job = session.prepare_footprint_revisions(APPLY_FOOTPRINT_REVISIONS, &params).unwrap();
     while !job.step(256) {}
     session.commit_footprint_revision(job.take_result().unwrap().unwrap()).unwrap();
@@ -1079,7 +1082,8 @@ fn footprint_revision_batch_names_the_update_a_relation_refusal_is_about() {
         let before_history = history(&session);
         for (updates, number) in [(both, 2), (vec![update(&mut session, &part)], 1)] {
             let params = json!({"board":target["board"],"expected_revision":session.revision(),"updates":updates});
-            let expected = format!("Update {number} ({part}): {message}");
+            let handle = before.components().next().unwrap().id();
+            let expected = format!("Update {number} ({handle}): {message}");
             let executed = session.execute(APPLY_FOOTPRINT_REVISIONS, &params).unwrap_err();
             let mut job = session.prepare_footprint_revisions(APPLY_FOOTPRINT_REVISIONS, &params).unwrap();
             while !job.step(1) {}
@@ -1123,7 +1127,8 @@ fn footprint_revision_batch_explains_the_pad_limits_like_the_single_update() {
         let params = json!({"board":target["board"],"expected_revision":session.revision(),"updates":[update]});
         let error = session.execute(APPLY_FOOTPRINT_REVISIONS, &params).unwrap_err();
         assert_eq!(error.code(), ErrorCode::InvalidParams);
-        assert_eq!(error.to_string(), format!("Update 1 ({part}): {reason}"));
+        let handle = before.components().next().unwrap().id();
+        assert_eq!(error.to_string(), format!("Update 1 ({handle}): {reason}"));
         assert_history_unchanged(&session, &before, before_history);
     }
 }
@@ -1166,8 +1171,8 @@ fn footprint_revision_batch_names_the_updates_an_affected_short_comes_from() {
     const GROW: i64 = 400_000;
     for (gap, together) in [(GROW * 3 / 4, true), (GROW / 4, false)] {
         let (mut session, _, target) = package_fixture(|pad| pad.width_nm += GROW, false, false);
-        let first = target["part_instance"].as_str().unwrap().to_owned();
         let project = session.snapshot().unwrap();
+        let first = project.components().next().unwrap().id();
         let placed = &project.board.footprints()[0];
         let definition = &project.board.definitions[&placed.key().unwrap()];
         let pad = |number: &str| definition.pads.iter().find(|pad| pad.number == number).unwrap().clone();

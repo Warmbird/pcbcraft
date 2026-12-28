@@ -91,10 +91,10 @@ and add two different files, so Git merges them. Two branches that reply to the 
 can still conflict in that comment's file. Deleting the last comment keeps ownership, so a
 comment that another branch adds is still there after a merge.
 
-The current `pcbcraft-project/91`, like `/80` through `/86`, has `"comments": true` in
+The current `pcbcraft-project/91`, like `/80` through `/87`, has `"comments": true` in
 `project.json` from its first saved comment on, also after the last one is deleted. The field is
 omitted while the project does not own the `comments` folder; `false` is refused, and so is the
-field in `/79` and earlier formats (`pcbcraft-project/87` through `/90` are reserved for other
+field in `/79` and earlier formats (`pcbcraft-project/88` through `/90` are reserved for other
 pending features and refused by this build).
 
 When merging an older `/79` with a newer format, Git can report a conflict in `project.json`. Keep the newer format and add `"comments": true`. Without it

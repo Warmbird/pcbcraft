@@ -11100,6 +11100,9 @@ impl Session {
         if id == schematic::replace_text::REPLACE_TEXT {
             return self.replace_text(params);
         }
+        if id == schematic::swap_units::SWAP_UNITS {
+            return self.swap_units(params);
+        }
         if id == part_instances::INSPECT_FIELDS {
             self.validate_project_command(id, params)?;
             return self.inspect_part_fields();
@@ -11216,9 +11219,6 @@ impl Session {
         }
         if id == COMPLETE_PACKAGES {
             return self.complete_packages(params);
-        }
-        if id == schematic::swap_units::SWAP_UNITS {
-            return self.swap_units(params);
         }
         if id == PREVIEW_ASSEMBLY_PROFILE {
             self.validate_project_command(id, params)?;

@@ -200,6 +200,9 @@ impl Session {
     pub(crate) fn swap_units(&mut self, params: &Value) -> Result<Value, CommandError> {
         self.authorize_command(SWAP_UNITS)?;
         self.refuse_stale(SWAP_UNITS, params)?;
+        let request = params;
+        let resolved = self.resolve_object_uuids(SWAP_UNITS, request)?;
+        let params = resolved.as_ref();
         self.validate_project_command(SWAP_UNITS, params)?;
         self.check_revision(params)?;
         let before = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
@@ -218,7 +221,7 @@ impl Session {
         let dry_run = params["dry_run"].as_bool() == Some(true);
         if !dry_run {
             self.publish(prepared);
-            self.report_committed(SWAP_UNITS, params);
+            self.report_committed(SWAP_UNITS, request);
         }
         let mut reply = json!({"revision": self.revision, "unit_swap": plan.report});
         if dry_run {

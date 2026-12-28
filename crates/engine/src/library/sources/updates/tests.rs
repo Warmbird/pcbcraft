@@ -336,8 +336,11 @@ fn prepared_adoption_rechecks_review_and_same_revision_snapshot_before_grant() {
     place(&mut session, &key);
     let base = session.snapshot().unwrap();
     let id = base.components().next().unwrap().id();
+    let uuid = instance_uuids(&base)[0];
     let mut params = json!({"instances":[id],"expected_revision":session.revision()});
     let reviewed = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    // A prepared live job can spend the same selection by UUID instead of display handle.
+    params["instances"] = json!([uuid]);
     params["preview"] = reviewed["preview"].clone();
     let cancel = AtomicBool::new(false);
     let stale_apply = session.prepare_library_adoption(APPLY_ADOPTION, params.clone()).unwrap().run(&cancel).ok().unwrap();

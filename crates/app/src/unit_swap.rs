@@ -85,7 +85,9 @@ impl PcbApp {
     pub(super) fn unit_swap_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
         let current = self.views.view(edit.source.view()).is_some_and(|view| view.control_input(&self.session) == Some(edit.source));
         if current && edit.preview.as_ref().is_none_or(|(with, _)| *with != edit.with) {
-            let answer = self.session.execute(SWAP_UNITS, &edit.request(true)).map(|reply| reply["unit_swap"].clone());
+            let request = edit.request(true);
+            let params = self.session.project().map_or(std::borrow::Cow::Borrowed(&request), |p| p.editor_command_params(SWAP_UNITS, &request));
+            let answer = self.session.execute(SWAP_UNITS, params.as_ref()).map(|reply| reply["unit_swap"].clone());
             edit.preview = Some((edit.with.clone(), answer.map_err(|error| error.to_string())));
         }
         let ready = current && matches!(&edit.preview, Some((_, Ok(_))));
@@ -127,7 +129,7 @@ impl PcbApp {
         // Another unit chosen in this same frame has no preview yet: show it first.
         let shown = edit.preview.as_ref().is_some_and(|(with, _)| *with == edit.with);
         if submit && ready && shown {
-            match self.session.apply(SWAP_UNITS, &edit.request(false)) {
+            match self.apply_editor_command(SWAP_UNITS, &edit.request(false)) {
                 Ok(_) => {
                     self.views.sync(&self.session);
                     self.message = None;

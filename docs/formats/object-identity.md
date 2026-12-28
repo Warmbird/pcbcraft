@@ -133,7 +133,7 @@ browser Download, or headless `file.save`) upgrades the file to
 `pcbcraft-project/91` and persists the IDs even if no edit was made. Subsequent
 opens of that saved project retain them. Every component and sheet schematic
 object record in `pcbcraft-project/91` carries a required `uuid` field; sheet
-format numbers do not change for them (`pcbcraft-project/87` through `/90` are
+format numbers do not change for them (`pcbcraft-project/88` through `/90` are
 reserved for other pending features and refused by this build). Older builds
 refuse `pcbcraft-project/91` cleanly with a newer-format message instead of
 failing on an unknown field.
