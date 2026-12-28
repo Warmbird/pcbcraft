@@ -195,7 +195,7 @@ impl pcbcraft_engine::edits::EditObserver for CommittedCommands {
 }
 
 /// Record editor-constructed commands sent through [`PcbApp::execute_editor_command`].
-pub(crate) fn record_executed_editor_commands(app: &mut PcbApp) -> Arc<std::sync::Mutex<Vec<(String, Value)>>> {
+pub(crate) fn record_executed_editor_commands(app: &mut PcbApp) -> crate::ExecutedCommandLog {
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     app.executed_editor_commands = Some(log.clone());
     log

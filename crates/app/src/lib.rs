@@ -610,6 +610,10 @@ impl Dialog {
 /// The frame-start snapshot [`PcbApp::frame_changed`] compares against.
 type FrameState = (u64, Preferences, std::mem::Discriminant<Dialog>, bool, Vec<(u64, u64, bool)>);
 
+/// Recorded editor-constructed commands and their serialized parameters, for tests.
+#[cfg(test)]
+pub(crate) type ExecutedCommandLog = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+
 /// The host owns the project session and independent library authoring documents, each with
 /// its own file/history lifecycle. Its schematic view holds
 /// navigation and unfinished input separately; split panes share the project authority.
@@ -743,7 +747,7 @@ pub struct PcbApp {
     startup_reports: Vec<String>,
     /// Executed editor commands recorded with their serialized parameters, for tests.
     #[cfg(test)]
-    executed_editor_commands: Option<Arc<std::sync::Mutex<Vec<(String, Value)>>>>,
+    executed_editor_commands: Option<ExecutedCommandLog>,
     /// Why the last command failed, until the next one runs.
     message: Option<String>,
     /// The revision an edit left a named net without any label or power symbol, and the
