@@ -834,7 +834,8 @@ fn persistent_track_assignments_attribute_isolated_and_conflicting_copper() {
 
     // 1. Isolated DXF copper antenna assigned to an active persistent net.
     let before = session.snapshot().unwrap();
-    let dxf = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n5\n21\n0\n0\nENDSEC\n0\nEOF\n";
+    let dxf =
+        "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n5\n21\n0\n0\nENDSEC\n0\nEOF\n";
     let reply = session
         .execute(
             "pcb.import_artwork",
@@ -878,7 +879,12 @@ fn persistent_track_assignments_attribute_isolated_and_conflicting_copper() {
     assert!(conflict_report.changes.is_empty(), "{conflict_report:?}");
     assert_eq!(
         conflict_report.physical_only,
-        [PhysicalOnlyCopper { side: RevisionSide::After, id: foreign_track_id, reason: PhysicalOnlyReason::ConflictingNetIntent, length_mm: Some(3.) }]
+        [PhysicalOnlyCopper {
+            side: RevisionSide::After,
+            id: foreign_track_id,
+            reason: PhysicalOnlyReason::ConflictingNetIntent,
+            length_mm: Some(3.)
+        }]
     );
 
     // 3. Unprojected persistent track UUID alone -> UnmatchedNet; touching net_b pad -> ConflictingNetIntent.
@@ -905,6 +911,11 @@ fn persistent_track_assignments_attribute_isolated_and_conflicting_copper() {
     assert!(touch_report.changes.is_empty(), "{touch_report:?}");
     assert_eq!(
         touch_report.physical_only,
-        [PhysicalOnlyCopper { side: RevisionSide::After, id: foreign_track_id, reason: PhysicalOnlyReason::ConflictingNetIntent, length_mm: Some(3.) }]
+        [PhysicalOnlyCopper {
+            side: RevisionSide::After,
+            id: foreign_track_id,
+            reason: PhysicalOnlyReason::ConflictingNetIntent,
+            length_mm: Some(3.)
+        }]
     );
 }
