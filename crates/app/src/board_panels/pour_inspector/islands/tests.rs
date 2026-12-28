@@ -2330,6 +2330,8 @@ fn one_click_stitch_disconnected_islands_in_pour_inspector() {
         h.state().views.active.board.pour_inspector.highlighted,
         Some(crate::board_panels::pour_inspector::PourKey { zone: top_zone, layer: front })
     );
+    h.get_by_label("Stitch disconnected islands").scroll_to_me();
+    h.run();
     h.get_by_label("Stitch disconnected islands").click();
     h.step();
     assert!(
