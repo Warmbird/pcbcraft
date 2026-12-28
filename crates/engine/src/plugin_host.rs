@@ -151,7 +151,8 @@ pub fn plugin_descriptors() -> Vec<Value> {
         json!({
             "id": INSPECT_COMMAND,
             "group": "plugin",
-            "description": "Read a plugin package manifest and compute its content approval hash without executing guest code.",
+            "title": "Inspect plugin",
+            "summary": "Read a plugin package manifest and compute its content approval hash without executing guest code.",
             "params": {
                 "type": "object",
                 "properties": {
@@ -177,7 +178,8 @@ pub fn plugin_descriptors() -> Vec<Value> {
         json!({
             "id": RUN_COMMAND,
             "group": "plugin",
-            "description": "Execute an inspected WebAssembly plugin entry against the open project in one validated transaction.",
+            "title": "Run plugin",
+            "summary": "Execute an inspected WebAssembly plugin entry against the open project in one validated transaction.",
             "params": {
                 "type": "object",
                 "required": ["path", "approval", "entry"],

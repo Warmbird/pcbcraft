@@ -48,12 +48,14 @@ fn command_search_lists_every_command_live_mcp_offers() {
     let Dialog::CommandSearch(search) = &h.state().dialog else { panic!("Ctrl+K opens command search") };
     let window = window_commands::window_catalog();
     let automation = crate::ui_automation::catalog();
-    let expected: Vec<&str> = pcbcraft_engine::catalog()
+    let mut expected: Vec<&str> = pcbcraft_engine::catalog()
         .iter()
         .map(|command| command.id)
         .filter(|id| !pcbcraft_engine::headless_only(id))
         .chain(window.iter().chain(&automation).filter_map(|command| command["id"].as_str()))
         .collect();
+    #[cfg(feature = "plugins")]
+    expected.extend([pcbcraft_engine::plugin_host::INSPECT_COMMAND, pcbcraft_engine::plugin_host::RUN_COMMAND]);
     assert_eq!(search.ids(), expected);
     assert!(field(&h).is_some());
 }
@@ -422,13 +424,15 @@ fn fit_and_search_stay_visible_at_narrow_widths() {
 fn command_search_matches_engine_ranking_and_eda_synonyms() {
     use pcbcraft_engine::command_search::search_descriptors;
 
-    let live_descriptors: Vec<serde_json::Value> = pcbcraft_engine::catalog()
+    let mut live_descriptors: Vec<serde_json::Value> = pcbcraft_engine::catalog()
         .iter()
         .filter(|command| !pcbcraft_engine::headless_only(command.id))
         .map(pcbcraft_engine::Command::to_json)
         .chain(window_commands::window_catalog())
         .chain(crate::ui_automation::catalog())
         .collect();
+    #[cfg(feature = "plugins")]
+    live_descriptors.extend(pcbcraft_engine::plugin_host::plugin_descriptors());
 
     let mut h = harness();
     resistor_at_origin(&mut h);

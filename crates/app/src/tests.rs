@@ -2673,11 +2673,19 @@ mod live_mcp {
         let listed_ids = compact.as_array().unwrap().iter().filter(|command| command.get("id").is_some()).count();
         let folded: u64 = compact.as_array().unwrap().iter().filter_map(|line| line["more"].as_u64()).sum();
         let live_engine = pcbcraft_engine::catalog().iter().filter(|command| !pcbcraft_engine::headless_only(command.id)).count();
-        let live = live_engine + window_commands::window_catalog().len() + crate::ui_automation::catalog().len();
+        #[cfg(feature = "plugins")]
+        let live_plugins = pcbcraft_engine::plugin_host::plugin_descriptors().len();
+        #[cfg(not(feature = "plugins"))]
+        let live_plugins = 0;
+        let live = live_engine + window_commands::window_catalog().len() + crate::ui_automation::catalog().len() + live_plugins;
         assert_eq!(listed_ids + usize::try_from(folded).unwrap(), live);
         let commands = payload(tool(&mut harness, connection, "list_commands", json!({})));
         let ids: Vec<&str> = commands.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
         assert_eq!(ids.len(), live);
+        #[cfg(feature = "plugins")]
+        for id in [pcbcraft_engine::plugin_host::INSPECT_COMMAND, pcbcraft_engine::plugin_host::RUN_COMMAND] {
+            assert!(ids.contains(&id), "{id}");
+        }
         assert!(!ids.contains(&pcbcraft_engine::kicad_import::IMPORT));
         assert!(!ids.contains(&pcbcraft_engine::easyeda_import::IMPORT));
         for id in [
