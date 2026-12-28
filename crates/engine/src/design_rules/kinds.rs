@@ -10,10 +10,12 @@ use serde_json::{Value, json};
 /// and net-class overrides that `rules.create` refuses, so they are not listed as rule kinds.
 pub fn catalogue() -> Value {
     let mut kinds: Vec<_> = RULE_KINDS.into_iter().map(dimension).collect();
-    kinds.push(json!({
-        "kind":"working_voltage", "owner":"electrical_intent", "targets":["net","net_class"],
-        "unit":"V", "authoring_command":intent::SET
-    }));
+    for (kind, unit) in [("working_voltage", "V"), ("maximum_continuous_current", "A"), ("allowed_temperature_rise", "K")] {
+        kinds.push(json!({
+            "kind":kind, "owner":"electrical_intent", "targets":["net","net_class"],
+            "unit":unit, "authoring_command":intent::SET
+        }));
+    }
     for kind in [intent::LengthKind::Minimum, intent::LengthKind::Maximum] {
         kinds.push(json!({
             "kind":kind, "owner":"electrical_intent", "targets":["net"],

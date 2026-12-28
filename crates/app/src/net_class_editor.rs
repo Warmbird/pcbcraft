@@ -127,6 +127,8 @@ enum Reference {
 /// Editable requirement text. The magnitude stays exact decimal text for the engine to check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct VoltageFields {
+    current: String,
+    rise: String,
     declared: bool,
     value: String,
     peak_ac: bool,
@@ -142,7 +144,6 @@ struct VoltageDraft {
     report: Value,
     /// Review status for working voltage alone, independent of unreviewed length limits.
     voltage_requirement: Value,
-    length_requirement: Value,
     lengths: [String; 2],
     original_lengths: [String; 2],
 }
@@ -447,21 +448,25 @@ impl Edit {
         let report = self.project.inspect_electrical_intent(&owner.target).map_err(|error| error.to_string())?;
         let voltage_requirement = self.project.inspect_working_voltage_requirement(&owner.target).map_err(|error| error.to_string())?;
         let saved = &report["intent"]["working_voltage"];
+        let quantity = |name: &str| report["intent"][name]["value"].as_str().unwrap_or_default().to_owned();
+        let current = quantity("maximum_continuous_current");
+        let rise = quantity("allowed_temperature_rise");
         let fields = if saved.is_null() {
-            VoltageFields { declared: false, value: String::new(), peak_ac: false, reference: Reference::Earth }
+            VoltageFields { current, rise, declared: false, value: String::new(), peak_ac: false, reference: Reference::Earth }
         } else {
             let reference = match saved["reference"]["address"]["net"].as_str() {
                 Some(net) => Reference::Net(Uuid::parse_str(net).map_err(|error| error.to_string())?),
                 None => Reference::Earth,
             };
             VoltageFields {
+                current,
+                rise,
                 declared: true,
                 value: saved["magnitude"]["value"].as_str().unwrap_or_default().to_owned(),
                 peak_ac: saved["basis"] == "peak_ac",
                 reference,
             }
         };
-        let length_requirement = self.project.inspect_length_requirement(&owner.target).map_err(|error| error.to_string())?;
         let lengths = LENGTH_KEYS.map(|key| report["intent"][key].as_i64().map(|nm| units::edit_label(nm, self.unit)).unwrap_or_default());
         self.voltage = Some(VoltageDraft {
             owner: index,
@@ -469,27 +474,35 @@ impl Edit {
             fields,
             report,
             voltage_requirement,
-            length_requirement,
             original_lengths: lengths.clone(),
             lengths,
         });
         self.error = None;
         Ok(())
     }
-    /// Build the `electrical_intent.set` payload for a `working_voltage`-only update. An
-    /// undeclared requirement clears working voltage while leaving any stored length limits and
-    /// their split-review baseline untouched.
+    /// Build the `electrical_intent.set` payload for a `working_voltage`-only update. Setting
+    /// `declared = false` clears only `working_voltage` while retaining nonblank current and rise
+    /// targets; clearing all voltage/sizing targets also requires blank current and
+    /// temperature-rise fields. Stored length limits and their split-review baseline stay
+    /// untouched because the caller sends `only: "working_voltage"`.
     fn voltage_intent(&self, draft: &VoltageDraft) -> Value {
         let fields = &draft.fields;
-        if fields.declared {
-            let reference = match fields.reference {
-                Reference::Earth => json!({"kind":"earth"}),
-                Reference::Net(net) => json!({"kind":"net","address":{"project":self.project.id(),"scope":self.scope,"net":net}}),
-            };
-            json!({"working_voltage":{"magnitude":{"value":fields.value.trim(),"unit":"V"},"basis":if fields.peak_ac { "peak_ac" } else { "dc" },"reference":reference}})
-        } else {
-            json!({"working_voltage": null})
+        let mut intent = json!({"working_voltage": null, "maximum_continuous_current": null, "allowed_temperature_rise": null});
+        for (key, text, unit) in [("maximum_continuous_current", &fields.current, "A"), ("allowed_temperature_rise", &fields.rise, "K")] {
+            if !text.trim().is_empty() {
+                intent[key] = json!({"value":text.trim(),"unit":unit});
+            }
         }
+        if !fields.declared {
+            return intent;
+        }
+        let reference = match fields.reference {
+            Reference::Earth => json!({"kind":"earth"}),
+            Reference::Net(net) => json!({"kind":"net","address":{"project":self.project.id(),"scope":self.scope,"net":net}}),
+        };
+        intent["working_voltage"] =
+            json!({"magnitude":{"value":fields.value.trim(),"unit":"V"},"basis":if fields.peak_ac { "peak_ac" } else { "dc" },"reference":reference});
+        intent
     }
     /// Use exact class UUIDs for selection and retain all sparse source integers in the draft.
     fn load_class(&mut self, id: Option<Uuid>) {
@@ -818,16 +831,67 @@ fn review_reason(reason: &str) -> &str {
     }
 }
 
-/// Whether every review reason in `requirement` is a split that kept the identities: saving the
-/// unchanged working voltage again then records its review and clears the flag.
-fn split_review(requirement: &Value) -> bool {
+/// Whether an active owner has a pending split review (`net_split` or `reference_split`) in
+/// `requirement`: saving the unchanged declaration again records that split review while leaving
+/// any non-split voltage-reference warning active. Historical owners can only be cleared.
+fn split_review(requirement: &Value, historical: bool) -> bool {
+    if historical {
+        return false;
+    }
     let reasons = requirement["reasons"].as_array();
-    reasons.is_some_and(|reasons| !reasons.is_empty() && reasons.iter().all(|reason| reason.as_str().is_some_and(|r| r.ends_with("_split"))))
+    reasons.is_some_and(|reasons| reasons.iter().any(|reason| reason.as_str().is_some_and(|r| r.ends_with("_split"))))
 }
 
-/// Author and inspect one working-voltage requirement through `electrical_intent`. The
-/// status rows repeat the shared inspection report: where the value came from, that nothing
-/// verifies it yet, and whether its owner or reference needs review. A retained reference
+/// Show the saved section's status, not a compliance verdict or another section's review.
+fn requirement_status(ui: &mut egui::Ui, draft: &VoltageDraft, lengths: bool, historical: bool, dirty: bool) {
+    form::section(ui, "Status", |ui| {
+        let length_requirement = &draft.report["length_requirement"];
+        let requirement = if lengths { length_requirement } else { &draft.voltage_requirement };
+        let source = match requirement["source"].as_str() {
+            Some("authored_on_net") => "Entered on this net",
+            Some("authored_on_net_class") => "Entered on this class",
+            _ => "Not declared",
+        };
+        properties::field(ui, "Source", |ui| ui.label(source).accessible_name(format!("Requirement source: {source}")));
+        if !requirement.is_null() {
+            let verification =
+                if lengths { "Unverified: run Design Check to compare the route" } else { "Unverified: no ERC, DRC or solver checks this value yet" };
+            properties::field(ui, "Checked", |ui| ui.label(shell::dim(verification)).accessible_name(format!("Verification: {verification}")));
+            if requirement["review"] == "current" {
+                properties::field(ui, "Review", |ui| ui.label("Current").accessible_name("Review: Current"));
+            } else {
+                form::conflict(ui, |ui| {
+                    ui.strong("Needs review");
+                    for reason in requirement["reasons"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        ui.label(if lengths && reason == "net_resolved" {
+                            "Resolving a split restored the original net identity. Re-declare the limits on that net if they still apply."
+                        } else {
+                            review_reason(reason)
+                        });
+                    }
+                    if !lengths {
+                        ui.label("The original declaration and reference are kept until you change them.");
+                    }
+                    if split_review(requirement, historical) {
+                        ui.label(if lengths {
+                            "Review both limits, then choose Save length limits to record the split review."
+                        } else {
+                            "After checking it, choose Save working voltage to record the split review."
+                        });
+                    }
+                });
+            }
+        }
+        if !lengths && length_requirement["review"] == "needs_review" && requirement["review"] != "needs_review" {
+            ui.label(shell::dim("Authored length limits on this net still need review; saving working voltage leaves them unchanged."));
+        }
+        if dirty {
+            ui.label(shell::dim(if lengths { "Unsaved length limits" } else { "Unsaved working voltage" }));
+        }
+    });
+}
+
+/// Author and inspect voltage, sizing and length through `electrical_intent`. A retained reference
 /// that is no longer current stays selectable so editing the value does not silently drop it.
 /// Returns whether the designer asked to revert this page's draft.
 fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mut Option<usize>, scope: &str) -> bool {
@@ -871,8 +935,6 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
         ui.label("Two-pad route, including swept arc centerlines and excluding via barrels. Leave a field blank to clear it.");
         if historical {
             ui.label("This former net can only be cleared.");
-        } else if split_review(&draft.length_requirement) {
-            ui.label("This net split. Review both limits before saving them again.");
         }
         for (index, label) in ["Minimum length", "Maximum length"].iter().enumerate() {
             ui.horizontal(|ui| {
@@ -887,6 +949,7 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
         if let Err(error) = draft.length_intent(edit.unit) {
             ui.label(shell::error(error));
         }
+        requirement_status(ui, draft, lengths, historical, dirty);
         return discard;
     }
     form::section(ui, "Requirement", |ui| {
@@ -954,39 +1017,25 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
             });
         });
     });
-    form::section(ui, "Status", |ui| {
-        let requirement = &draft.voltage_requirement;
-        let source = match requirement["source"].as_str() {
-            Some("authored_on_net") => "Entered on this net",
-            Some("authored_on_net_class") => "Entered on this class",
-            _ => "Not declared",
-        };
-        properties::field(ui, "Source", |ui| ui.label(source).accessible_name(format!("Requirement source: {source}")));
-        if !requirement.is_null() {
-            let verification = "Unverified: no ERC, DRC or solver checks this value yet";
-            properties::field(ui, "Checked", |ui| ui.label(shell::dim(verification)).accessible_name(format!("Verification: {verification}")));
-            let reasons: Vec<_> = requirement["reasons"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            if reasons.is_empty() {
-                properties::field(ui, "Review", |ui| ui.label("Current").accessible_name("Review: Current"));
-            } else {
-                form::conflict(ui, |ui| {
-                    ui.strong("Needs review");
-                    for reason in reasons {
-                        ui.label(review_reason(reason));
-                    }
-                    ui.label("The original declaration and reference are kept until you change them.");
-                    if split_review(requirement) {
-                        ui.label("After checking it, choose Save working voltage to record the review.");
-                    }
-                });
+    requirement_status(ui, draft, lengths, historical, dirty);
+    form::section(ui, "Current sizing targets", |ui| {
+        for (label, field, unit, id) in
+            [("Continuous current", &mut draft.fields.current, "A", "current"), ("Allowed rise", &mut draft.fields.rise, "K", "rise")]
+        {
+            properties::field(ui, label, |ui| {
+                let value = ui.add_enabled_ui(!historical, |ui| controls::text(ui, field).accessible_name(label)).inner;
+                automation::publish(ui, &value, format!("{scope}:{id}"));
+                ui.label(unit);
+            });
+        }
+        if historical && (!draft.fields.current.is_empty() || !draft.fields.rise.is_empty()) {
+            let clear = controls::button(ui, "Clear all electrical targets");
+            automation::publish(ui, &clear, format!("{scope}:clear_targets"));
+            if clear.clicked() {
+                draft.fields.declared = false;
+                draft.fields.current.clear();
+                draft.fields.rise.clear();
             }
-        }
-        let has_length_limits = !draft.report["intent"]["min_length_nm"].is_null() || !draft.report["intent"]["max_length_nm"].is_null();
-        if has_length_limits && draft.report["requirement"]["review"] == "needs_review" && requirement["review"] != "needs_review" {
-            ui.label(shell::dim("Authored length limits on this net still need review; saving working voltage leaves them unchanged."));
-        }
-        if dirty {
-            ui.label(shell::dim("Unsaved working voltage"));
         }
     });
     discard
@@ -1012,6 +1061,7 @@ pub(super) struct Actions {
     pick_owner: Option<usize>,
     pub(super) board_defaults: bool,
     net_color: Option<(BoardTarget, Uuid, String)>,
+    net_loop_override: Option<(BoardTarget, Uuid, crate::board_appearance::NetLoopOverride)>,
 }
 
 impl Edit {
@@ -1034,12 +1084,14 @@ impl Edit {
             Page::Classes => self.draft.as_ref().is_some_and(|d| d.valid(self.unit).is_ok()) && self.changed(),
             Page::Net => self.target.is_some() && self.changed(),
             Page::Lengths => self.voltage.as_ref().is_some_and(|draft| {
+                let historical = self.owners[draft.owner].historical;
                 self.owners[draft.owner].net.is_some()
-                    && (self.changed() || split_review(&draft.length_requirement))
+                    && (self.changed() || split_review(&draft.report["length_requirement"], historical))
                     && draft.length_intent(self.unit).is_ok()
             }),
             Page::Voltage => self.voltage.as_ref().is_some_and(|draft| {
-                let confirm = draft.fields.declared && split_review(&draft.voltage_requirement);
+                let historical = self.owners.get(draft.owner).is_some_and(|owner| owner.historical);
+                let confirm = split_review(&draft.voltage_requirement, historical);
                 (self.changed() || confirm) && (!draft.fields.declared || !draft.fields.value.trim().is_empty())
             }),
         }
@@ -1051,7 +1103,13 @@ impl Edit {
         self.project = project;
     }
     /// Render into the caller's scroll owner. A host with a board target can open its net palette.
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, current: bool, color_board: Option<BoardTarget>) -> Actions {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        current: bool,
+        color_board: Option<BoardTarget>,
+        appearance: &crate::board_appearance::Appearance,
+    ) -> Actions {
         let edit = self;
         let page = edit.page;
         let scope = format!("net_classes:{}", edit.source.view().0);
@@ -1063,6 +1121,7 @@ impl Edit {
         let mut new_class = false;
         let mut board_defaults = false;
         let mut net_color = None;
+        let mut net_loop_override = None;
         let discard;
         ui.add_enabled_ui(!dirty, |ui| {
             properties::named_tabs(
@@ -1149,6 +1208,10 @@ impl Edit {
                     if color.clicked() {
                         net_color = Some((board, net, label.to_owned()));
                     }
+                    let mut mode = appearance.net_loop_override(board, net);
+                    if crate::board_panels::net_loop_override_row(ui, &mut mode, &format!("{scope}:net:{net}:loop_removal")) {
+                        net_loop_override = Some((board, net, mode));
+                    }
                 }
                 let revert = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Revert assignment changes")).inner;
                 automation::publish(ui, &revert, format!("{scope}:net:revert"));
@@ -1197,7 +1260,7 @@ impl Edit {
             ui.label(shell::error(error));
         }
 
-        Actions { page, new_class, discard, pick_class, pick_net, pick_owner, board_defaults, net_color }
+        Actions { page, new_class, discard, pick_class, pick_net, pick_owner, board_defaults, net_color, net_loop_override }
     }
 }
 
@@ -1274,7 +1337,7 @@ impl PcbApp {
                 form::body(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("class_rule_body").auto_shrink([false, false]).show(ui, |ui| {
                         pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
-                        actions = Some(edit.show(ui, current, color_board));
+                        actions = Some(edit.show(ui, current, color_board, &self.board_appearance));
                     });
                 });
             });
@@ -1301,6 +1364,13 @@ impl PcbApp {
             if let Some((board, net, label)) = actions.net_color.take() {
                 self.begin_net_color_for(edit.source, board, net, label, None, Some(edit));
                 return;
+            }
+            if let Some((board, net, mode)) = actions.net_loop_override.take() {
+                edit.error = self.board_appearance.set_net_loop_override(board, net, mode).err();
+                if edit.error.is_none() {
+                    self.views.active.board.tracks.invalidate_preview_preparation();
+                }
+                self.repaint_editors(ctx);
             }
             self.apply_rule_actions(ctx, &mut edit, actions, action.primary);
         }
