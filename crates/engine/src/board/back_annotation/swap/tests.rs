@@ -1340,7 +1340,10 @@ fn swap_refuses_splitting_internal_jumper_across_different_nets() {
 fn swap_checks_and_discloses_jumper_connected_auxiliary_pads() {
     use crate::{
         ADD_TRACKS, INITIALIZE_BOARD_SETUP,
-        board::{pad_groups::Group, setup::LayerPurpose},
+        board::{
+            pad_groups::Group,
+            setup::{LayerPurpose, Side},
+        },
     };
     let setup_with_jumper = |jumper_pads: Vec<&str>| {
         let mut s = Session::default();
@@ -1381,7 +1384,7 @@ fn swap_checks_and_discloses_jumper_connected_auxiliary_pads() {
         let p = s.project().unwrap();
         let view = p.board_view(p.board_target().unwrap()).unwrap();
         let pad15 = view.footprints().find(|f| f.id == footprint).unwrap().pads.iter().find(|p| p.number == "15").unwrap().center;
-        let layer = view.setup().layers.iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id.clone();
+        let layer = p.board_setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
         run(
             &mut s,
             ADD_TRACKS,
