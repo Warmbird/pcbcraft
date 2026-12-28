@@ -196,12 +196,6 @@ impl Registry {
     /// as [`Self::record`] in O(log n) comparisons instead of a scan; callers that may hold an
     /// unvalidated, unsorted registry use [`Self::record`].
     pub(crate) fn canonical_record(&self, id: Uuid) -> Option<&Record> {
-        self.records.binary_search_by_key(&id, |record| record.id).ok().map(|index| &self.records[index])
-    }
-
-    /// Resolve an exact identity, including historical reservations, without promoting a net.
-    /// `records` is maintained in canonical UUID order, so lookup is O(log N).
-    pub fn record(&self, id: Uuid) -> Option<&Record> {
         self.records
             .binary_search_by(|record| {
                 #[cfg(test)]
@@ -210,6 +204,11 @@ impl Registry {
             })
             .ok()
             .map(|index| &self.records[index])
+    }
+
+    /// Resolve an exact identity, including historical reservations, without promoting a net.
+    pub fn record(&self, id: Uuid) -> Option<&Record> {
+        self.records.iter().find(|record| record.id == id)
     }
 }
 
