@@ -168,8 +168,11 @@ impl ScopedRule {
 
     /// Portable formats do not map layer, object-kind, region or class-pair selectors between projects.
     fn check_scope(&self) -> Result<(), String> {
-        if self.scope.layer.is_some() || self.scope.layer_group.is_some() {
-            return Err(format!("Portable rule sets cannot represent the layer selector in \"{}\".", self.name));
+        if self.scope.layer.is_some() {
+            return Err(format!("Portable rule sets cannot represent the `layer` selector in \"{}\".", self.name));
+        }
+        if self.scope.layer_group.is_some() {
+            return Err(format!("Portable rule sets cannot represent the `layer_group` selector in \"{}\".", self.name));
         }
         if self.scope.object_kinds.is_some() {
             return Err(format!("Portable rule sets cannot represent the object-kind selector in \"{}\".", self.name));
@@ -178,7 +181,7 @@ impl ScopedRule {
             return Err(format!("Portable rule sets cannot represent the region selector in \"{}\".", self.name));
         }
         if self.scope.class_pair.is_some() {
-            return Err(format!("Portable rule sets cannot represent the class pair in \"{}\".", self.name));
+            return Err(format!("Portable rule sets cannot represent the `class_pair` scope in \"{}\".", self.name));
         }
         Ok(())
     }
