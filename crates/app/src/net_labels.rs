@@ -362,7 +362,7 @@ pub(super) fn input(
             .find(|label| filters.allows_net_label(label.style) && bounds(project, ui.painter(), camera, rect, label).contains(p))
             .cloned()
     };
-    let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(&hit_at);
+    let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(hit_at);
     if secondary_click {
         let context_hit = if let Some(p) = routed { hit_at(p) } else { hit.clone() };
         ui.data_mut(|data| match &context_hit {
@@ -485,7 +485,7 @@ impl PcbApp {
                 self.dialog = Dialog::NetLabel(Box::new(edit));
             }
             Action::Move => {
-                self.placement_notice = None;
+                self.clear_active_placement_notice();
                 self.views.active.schematic.tool = Some(Tool::NetLabel { label, revision: source.revision, drag: None, orient_to_pin: false });
             }
             Action::Rotate => {

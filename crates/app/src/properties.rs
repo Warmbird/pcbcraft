@@ -575,7 +575,7 @@ impl PcbApp {
             }
         }
         if let Some(unit) = place_unit {
-            self.placement_notice = None;
+            self.clear_active_placement_notice();
             self.views.active.schematic.tool = Some(crate::schematic_canvas::Tool::PlaceSymbol {
                 definition: edit.definition.clone(),
                 unit,
@@ -743,7 +743,10 @@ impl PcbApp {
                         if crate::library_editors::placed::properties_button(ui, pcbcraft_engine::authoring::Kind::Symbol, &scope, refusal) {
                             library_action = Some(LibraryAction::EditLibrary);
                         }
-                        if pcbcraft_chrome::controls::named_button(ui, can_choose, "Edit symbol copy…", format!("{scope}:edit_copy"))
+                        if pcbcraft_chrome::controls::named_button(ui, can_choose, "Edit symbol in this project…", format!("{scope}:edit_copy"))
+                            .on_hover_text(
+                                "Copy this symbol for this part only. Apply to part instance in the Symbol Editor; libraries do not change.",
+                            )
                             .on_disabled_hover_text(pending)
                             .clicked()
                         {
@@ -756,7 +759,7 @@ impl PcbApp {
                             library_action = Some(LibraryAction::Sources);
                         }
                         ui.label(shell::dim(
-                            "Edit symbol copy starts an independent item. Placed parts take a newer library revision only through Libraries → Updates.",
+                            "Edit symbol in this project makes a Project-only copy. Placed parts take a newer library revision only through Libraries → Updates.",
                         ));
                     });
                 }
