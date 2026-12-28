@@ -961,6 +961,36 @@ fn contact_board(shape: crate::board::definition::PadShape, width: i64, height: 
     s
 }
 
+/// Tightening the minimum past the width of both lands must not hide the narrower bridge.
+/// Equal-width copper and a free stub facing the second pad are not connections with necks.
+#[test]
+fn narrow_bridge_survives_loss_of_both_terminal_lands() {
+    use crate::board::definition::PadShape;
+    for (pad_width, end_y, bridge) in [(140_000, 7 * MM, true), (100_000, 7 * MM, false), (140_000, 6 * MM, false)] {
+        let mut s = contact_board(PadShape::Rectangle, pad_width, MM, [[6 * MM, 5 * MM], [6 * MM, 7 * MM]]);
+        let top = copper_layers(&s)[0];
+        let points = [Point { x_nm: 6 * MM, y_nm: 5 * MM }, Point { x_nm: 6 * MM, y_nm: end_y }];
+        s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":100_000,"points":points,"expected_revision":s.revision()})).unwrap();
+        let board = s.project().unwrap().board_target().unwrap().board;
+        let revision = s.revision();
+        for limit in [130_000, 150_000, 100_000] {
+            let params = json!({"board":board,"min_connection_width_nm":limit});
+            let response = s.execute(CHECK_DESIGN, &params).unwrap();
+            let report = &response["design_check"];
+            let necks = findings(report, "connection_width");
+            assert_eq!(necks.len(), usize::from(bridge && limit > 100_000), "pad={pad_width}, end={end_y}, limit={limit}: {report:#}");
+            if let Some(neck) = necks.first() {
+                assert_eq!(neck["at"], json!({"x_nm":6 * MM,"y_nm":6 * MM}));
+                assert_eq!(neck["measure"], json!({"value":100_000,"limit":limit,"layer":top}));
+            }
+            let mut job = s.design_check_job(&params).unwrap();
+            while !job.step(1) {}
+            assert_eq!(&serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+            assert_eq!(s.revision(), revision);
+        }
+    }
+}
+
 #[test]
 fn direct_pad_contacts_use_the_combined_strip_width() {
     let s = contact_board(crate::board::definition::PadShape::Rectangle, MM, 80_000, [[5_500_000, 5_040_000], [5_500_000, 5_100_000]]);
@@ -1564,8 +1594,8 @@ fn free_ended_stubs_across_air_gaps_do_not_flag_connection_width() {
     }
 }
 
-/// Near-limit bridges anchored by circular vias (including a 1 nm shortfall) report one
-/// `connection_width` finding in both hosts and stay quiet at exact equality.
+/// Bridges as little as 1 nm narrower than their circular vias report one finding in both
+/// hosts even when the minimum exceeds the via diameter, and stay quiet at exact equality.
 #[test]
 fn near_limit_track_between_limit_width_vias_flags_connection_width() {
     for bridge_width in [149_000_i64, 149_999_i64] {
@@ -1588,7 +1618,7 @@ fn near_limit_track_between_limit_width_vias_flags_connection_width() {
             }),
         )
         .unwrap();
-        for (limit, count) in [(150_000, 1), (bridge_width, 0)] {
+        for (limit, count) in [(150_000, 1), (170_000, 1), (bridge_width, 0)] {
             let params = json!({"min_connection_width_nm":limit});
             let report = check(&s, params.clone());
             let found = findings(&report, "connection_width");

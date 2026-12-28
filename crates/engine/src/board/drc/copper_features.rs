@@ -12,7 +12,8 @@
 //!   parallel-sided runs, and sharp notch pinches can survive opening intact; also check local
 //!   constrictions between opposing boundary corners (including stepped edge endpoints),
 //!   opposing straight walls, and receding corners projected perpendicularly onto opposing
-//!   straight edge interiors.
+//!   straight edge interiors. A pad or via wider than the throat can anchor it even if the
+//!   rule opening removes the entire land.
 //! - An isolated copper island with no part as wide as the sliver limit, or a single-contact
 //!   protruding copper wedge/finger extending further than the sliver limit beyond the opened
 //!   body, is a copper sliver. Normal rectangular (90°), chamfered (135°) and 45° corners
@@ -555,7 +556,7 @@ async fn inspect_island(
         // edge endpoints) whose morphological regrowth spans across the throat cannot always be
         // separated by opening; inspect opposing boundary corners, opposing straight walls, and
         // receding corners opposite straight edge interiors directly while requiring continuous
-        // copper into legal shoulders at both ends.
+        // copper into legal shoulders or wider terminal lands at both ends.
         let ctx = StraightNeckContext { island, members, limit, layer, reported_regions: &reported_regions };
         straight_necks(&ctx, found, &mut markers).await;
     }
@@ -719,10 +720,8 @@ async fn grazing_throat(
     if -ctx.island.signed_point_margin_nm(mid).ok()?? + WIDTH_TOL_NM < width * 0.5 {
         return None;
     }
-    // Require a legal disk reachable through copper on each side of the chord.
     for dir in [[-axis[1], axis[0]], [axis[1], -axis[0]]] {
-        let probe = ShoulderProbe { end: mid, dir, axis, radius: limit * 0.5, travel: (limit - width) * 0.5 };
-        shoulders.connected_shoulder_fits(&probe).await?;
+        shoulders.require_shoulder(ctx, mid, dir, axis, width).await?;
     }
     Some(DirectThroat { width, mid, run: None })
 }
@@ -838,8 +837,8 @@ async fn collect_shoulder_centers(island: &Regions, boundaries: &[Boundary], lin
 /// interiors directly for sub-limit constrictions (including grazing joins, short bridges,
 /// sharp notch pinches bridged by morphological regrowth, stepped edge endpoints, and near-limit
 /// bridges below kernel tolerance). Each side must connect continuously through island copper to a
-/// legal shoulder disk on the outgoing side of the throat, rejecting dead-end stubs, air-gap
-/// jumps, and free tips. Candidate throats are published narrowest-first and coalesced when a
+/// legal shoulder disk or a wider pad/via on the outgoing side of the throat, rejecting dead-end
+/// stubs, air-gap jumps, and free tips. Candidate throats are published narrowest-first and coalesced when a
 /// continuous sub-limit copper segment connects them with no intervening legal shoulder.
 async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_>, markers: &mut Vec<[f64; 2]>) {
     yield_unit().await;
@@ -1027,10 +1026,8 @@ async fn validate_curved_throat(
     }
     let axis = sub(p2, p1).map(|v| v / width);
     let u = [-axis[1], axis[0]];
-    let radius = limit * 0.5;
     for dir in [[-u[0], -u[1]], u] {
-        let probe = ShoulderProbe { end: mid, dir, axis, radius, travel: radius - width * 0.5 };
-        shoulders.connected_shoulder_fits(&probe).await?;
+        shoulders.require_shoulder(ctx, mid, dir, axis, width).await?;
     }
     Some(DirectThroat { width, mid, run: None })
 }
@@ -1228,11 +1225,9 @@ async fn corner_edge_throat(
     if -ctx.island.signed_point_margin_nm(mid).ok()?? + WIDTH_TOL_NM < width * 0.5 {
         return None;
     }
-    let radius = limit * 0.5;
     let axis = [-u[1], u[0]];
     for dir in [[-u[0], -u[1]], u] {
-        let probe = ShoulderProbe { end: mid, dir, axis, radius, travel: radius - width * 0.5 };
-        shoulders.connected_shoulder_fits(&probe).await?;
+        shoulders.require_shoulder(ctx, mid, dir, axis, width).await?;
     }
     Some(DirectThroat { width, mid, run: None })
 }
@@ -1280,12 +1275,10 @@ async fn straight_throat(
     if -ctx.island.signed_point_margin_nm(mid).ok()?? + 1e-6 < width / 2.0 {
         return None;
     }
-    let radius = limit / 2.0;
     let axis = [-u[1], u[0]];
     let ends = [(point(lo, gap / 2.0), [-u[0], -u[1]]), (point(hi, gap / 2.0), u)];
     for (end, dir) in ends {
-        let probe = ShoulderProbe { end, dir, axis, radius, travel: radius - width / 2.0 };
-        shoulders.connected_shoulder_fits(&probe).await?;
+        shoulders.require_shoulder(ctx, end, dir, axis, width).await?;
     }
     Some(throat)
 }
@@ -1639,7 +1632,7 @@ fn push_edge_sublimit_intervals(p: [f64; 2], u: [f64; 2], len: f64, edge: GeomEd
     }
 }
 
-/// Lazy, island-local inputs shared by the three kinds of direct throat.
+/// Lazy, island-local inputs shared by direct throat checks.
 struct ShoulderSearch<'a> {
     island: &'a Regions,
     boundaries: &'a [Boundary],
@@ -1649,6 +1642,32 @@ struct ShoulderSearch<'a> {
 }
 
 impl ShoulderSearch<'_> {
+    /// A stricter rule can erase both terminal lands as well as the bridge. If no legal disk
+    /// fits, accept a pad or via whose own copper is wider than the throat at its anchor.
+    /// Opposite outgoing half-planes require distinct anchors; membership in the same cluster
+    /// alone is not enough to bridge a gap or cutout.
+    async fn require_shoulder(&mut self, ctx: &StraightNeckContext<'_>, end: [f64; 2], dir: [f64; 2], axis: [f64; 2], width: f64) -> Option<()> {
+        let radius = ctx.limit as f64 * 0.5;
+        let probe = ShoulderProbe { end, dir, axis, radius, travel: radius - width * 0.5 };
+        if self.connected_shoulder_fits(&probe).await.is_some() {
+            return Some(());
+        }
+        for member in ctx.members {
+            yield_unit().await;
+            let Some(anchor) = member.pad_or_via_anchor else { continue };
+            if dot(sub(anchor, end), dir) <= 1e-6 {
+                continue;
+            }
+            if member.region.signed_point_margin_nm(anchor).ok().flatten().is_some_and(|m| -2.0 * m > width + WIDTH_TOL_NM)
+                && segment_inside_island(self.island, self.boundaries, end, anchor).await
+            {
+                return Some(());
+            }
+        }
+        None
+    }
+
+    /// Search for a connected rule-radius disk, sharing the cached erosion across probes.
     async fn connected_shoulder_fits(&mut self, probe: &ShoulderProbe) -> Option<()> {
         let centers = match &self.centers {
             Some(centers) => centers,
