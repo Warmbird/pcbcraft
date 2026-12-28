@@ -5,15 +5,16 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
+    time::{Duration, Instant},
 };
 
 use pcbcraft_engine::{SessionScope, plugin_host::approval_hash};
 use serde_json::{Value, json};
 
-use crate::{Backend, Headless, Server, TimingSink, timing::CallRecord};
+use crate::{Backend, CallContext, Failure, Headless, Server, TimingSink, timing::CallRecord};
 
 fn fixture_dir(name: &str) -> PathBuf {
     std::env::var_os("PCBCRAFT_RUST_PROOF")
@@ -265,13 +266,69 @@ impl Write for SharedVecWriter {
     }
 }
 
+/// Wraps [`Headless`] to expose the active call's cancellation flag so backpressure tests can
+/// wait for cancellation without rendezvousing with a reader blocked on a full queue.
+struct FlagCapturingBackend {
+    inner: Headless,
+    active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+}
+
+impl Backend for FlagCapturingBackend {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        self.inner.call(method, params)
+    }
+    fn has_live_editor(&self) -> bool {
+        self.inner.has_live_editor()
+    }
+    fn scope(&self) -> Option<SessionScope> {
+        self.inner.scope()
+    }
+    fn admits_command(&self, id: &str) -> bool {
+        self.inner.admits_command(id)
+    }
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+    fn command_catalog(&mut self) -> Result<(Value, Value), Failure> {
+        self.inner.command_catalog()
+    }
+    fn catalog(&mut self) -> Result<Arc<crate::Catalog>, Failure> {
+        self.inner.catalog()
+    }
+    fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
+        self.inner.execute(request)
+    }
+    fn execute_with_context(&mut self, request: Value, context: &CallContext) -> Result<(Value, Vec<Value>), Failure> {
+        *self.active_cancel.lock().unwrap() = Some(Arc::clone(&context.cancelled));
+        self.inner.execute_with_context(request, context)
+    }
+    fn supports_execute_batch(&self) -> bool {
+        self.inner.supports_execute_batch()
+    }
+    fn execute_batch(&mut self, params: Value, cancelled: Arc<AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
+        self.inner.execute_batch(params, cancelled)
+    }
+    fn set_timing_enabled(&mut self, enabled: bool) {
+        self.inner.set_timing_enabled(enabled);
+    }
+    fn take_timing(&mut self) -> Option<crate::timing::PhaseDetails> {
+        self.inner.take_timing()
+    }
+    fn take_step_timings(&mut self) -> Vec<crate::timing::StepTiming> {
+        self.inner.take_step_timings()
+    }
+}
+
 // Rendezvous with the reader while the guest is blocked in its first progress callback.
-// A second send returns only after the preceding line has been handled by the reader.
+// For non-overload tests, a trailing empty send returns only after the preceding line has been
+// handled by the reader; for overload tests, wait on the active cancel flag instead of a reader
+// that is intentionally blocked in backpressure.
 struct CancelOnProgress {
     input: Option<mpsc::SyncSender<Vec<u8>>>,
     output: SharedVecWriter,
     frames: Vec<Vec<u8>>,
     overload: bool,
+    wait_cancel: Option<Arc<Mutex<Option<Arc<AtomicBool>>>>>,
 }
 
 impl Write for CancelOnProgress {
@@ -284,7 +341,16 @@ impl Write for CancelOnProgress {
             for frame in self.frames.drain(..) {
                 tx.send(frame).unwrap();
             }
-            assert_eq!(tx.send(Vec::new()).is_err(), self.overload);
+            if self.overload {
+                let flag = self.wait_cancel.as_ref().expect("overload test needs active cancel flag").lock().unwrap().clone().expect("active cancel");
+                let start = Instant::now();
+                while !flag.load(Ordering::Acquire) {
+                    assert!(start.elapsed() < Duration::from_secs(5), "backpressure did not cancel active plugin run");
+                    std::thread::yield_now();
+                }
+            } else {
+                tx.send(Vec::new()).unwrap();
+            }
         }
         Ok(())
     }
@@ -299,13 +365,25 @@ fn batched_run_honors_cancellation_behind_a_full_queue_and_fails_closed_on_overf
             "command":"plugin.run", "params":{"path":dir,"approval":approval,"entry":"rename-and-place"}
         }
     }}, {"jsonrpc":"2.0","id":18,"method":"ping"}]);
-    let cancel = r#"{"method":"notifications\/cancelled","params":{"requestId":17}}"#;
-    let mixed = format!(r#"[{cancel},{{"id":19,"method":"ping"}}]"#);
-    for (timed, notification) in [(false, cancel), (true, cancel), (false, mixed.as_str()), (true, mixed.as_str()), (false, "{}")] {
-        let overload = notification == "{}";
+    let cancel = r#"{"jsonrpc":"2.0","method":"notifications\/cancelled","params":{"requestId":17}}"#;
+    let mixed = format!(r#"[{cancel},{{"jsonrpc":"2.0","id":19,"method":"ping"}}]"#);
+    let overload_ping = r#"{"jsonrpc":"2.0","id":20,"method":"ping"}"#;
+    for (timed, notification) in [
+        (false, cancel),
+        (true, cancel),
+        (false, mixed.as_str()),
+        (true, mixed.as_str()),
+        (false, overload_ping),
+        (true, overload_ping),
+    ] {
+        let overload = notification == overload_ping;
         let is_batch = notification.starts_with('[');
         let temp = TempDir::new("batch");
-        let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit)));
+        let active_cancel = Arc::new(Mutex::new(None));
+        let mut server = Server::new(Box::new(FlagCapturingBackend {
+            inner: new_headless_with_project(SessionScope::Edit),
+            active_cancel: Arc::clone(&active_cancel),
+        }));
         if timed {
             server = server.with_timing(TimingSink::to_file(&temp.path().join("timing.jsonl")).unwrap());
         }
@@ -313,20 +391,23 @@ fn batched_run_honors_cancellation_behind_a_full_queue_and_fails_closed_on_overf
         let (tx, rx) = mpsc::sync_channel(0);
         let input = ChannelReader { rx, buf: format!("{batch}\n").into_bytes(), pos: 0 };
         let bytes = Arc::new(Mutex::new(Vec::new()));
-        let mut frames = vec![b"{\"method\":\"notifications/initialized\"}\n".to_vec(); if is_batch { 63 } else { 64 }];
+        let mut frames = vec![b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n".to_vec(); if is_batch { 3 } else { 4 }];
         frames.push(format!("{notification}\n").into_bytes());
-        let writer = CancelOnProgress { input: Some(tx), output: SharedVecWriter(Arc::clone(&bytes)), frames, overload };
-        let result = server.serve_cancellable(BufReader::new(input), writer, || {});
-        if overload {
-            assert!(result.unwrap_err().to_string().contains("queue full"));
-        } else {
-            result.unwrap();
-        }
+        let writer = CancelOnProgress {
+            input: Some(tx),
+            output: SharedVecWriter(Arc::clone(&bytes)),
+            frames,
+            overload,
+            wait_cancel: overload.then_some(active_cancel),
+        };
+        server.serve_cancellable(BufReader::new(input), writer, || {}).unwrap();
         let text = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
         let frames: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         assert_eq!(frames[0]["params"]["progressToken"], "batch");
         if is_batch {
             assert_eq!(frames.last().unwrap()[0]["id"], 19);
+        } else if overload {
+            assert_eq!(frames.last().unwrap()["id"], 20, "overflowing frame must still receive its ordered reply: {text}");
         }
         let replies = frames.iter().find(|frame| frame.is_array()).unwrap();
         assert_eq!(replies[0]["result"]["structuredContent"]["error"]["details"]["kind"], "cancelled", "{text}");
@@ -334,10 +415,120 @@ fn batched_run_honors_cancellation_behind_a_full_queue_and_fails_closed_on_overf
         let after = parse_text_result(&tool_call(&mut server, 2, "inspect_project", json!({})));
         assert_eq!(after["revision"], before["revision"]);
         assert_eq!(after["project"], before["project"]);
-        if is_batch {
-            // The original mixed batch must not leave a second cancellation behind.
+        if is_batch || overload {
+            // Neither a mixed batch nor backpressure overload may poison subsequent runs.
             parse_text_result(&server.handle(batch[0].clone()).unwrap()["result"]);
         }
+    }
+}
+
+#[test]
+fn plugin_run_backpressure_drains_over_64_pipelined_pings_and_accepts_later_run() {
+    let edit_dir = fixture_dir("two-edits");
+    let edit_approval =
+        approval_hash(&std::fs::read(edit_dir.join("manifest.json")).unwrap(), &std::fs::read(edit_dir.join("plugin.wasm")).unwrap());
+    let read_dir = fixture_dir("read-sheet");
+    let read_approval =
+        approval_hash(&std::fs::read(read_dir.join("manifest.json")).unwrap(), &std::fs::read(read_dir.join("plugin.wasm")).unwrap());
+    let first_run = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "tools/call",
+            "params": {
+                "_meta": {"progressToken": "bp"},
+                "name": "execute",
+                "arguments": {
+                    "command": "plugin.run",
+                    "params": {"path": edit_dir, "approval": edit_approval, "entry": "rename-and-place", "params": {}}
+                }
+            }
+        })
+    );
+    let later_run = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 171,
+            "method": "tools/call",
+            "params": {
+                "name": "execute",
+                "arguments": {
+                    "command": "plugin.run",
+                    "params": {"path": read_dir, "approval": read_approval, "entry": "inspect-sheet", "params": {}}
+                }
+            }
+        })
+    );
+    let ping_count = 70_u64;
+
+    struct FloodOnProgress {
+        input: Option<mpsc::Sender<Vec<u8>>>,
+        output: SharedVecWriter,
+        frames: Vec<Vec<u8>>,
+        active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    }
+
+    impl Write for FloodOnProgress {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if let Some(tx) = self.input.take() {
+                for frame in self.frames.drain(..) {
+                    tx.send(frame).unwrap();
+                }
+                drop(tx);
+                let flag = self.active_cancel.lock().unwrap().clone().expect("active cancel");
+                let start = Instant::now();
+                while !flag.load(Ordering::Acquire) {
+                    assert!(start.elapsed() < Duration::from_secs(5), "backpressure did not cancel active plugin run");
+                    std::thread::yield_now();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    for timed in [false, true] {
+        let temp = TempDir::new("plugin-backpressure");
+        let active_cancel = Arc::new(Mutex::new(None));
+        let mut server = Server::new(Box::new(FlagCapturingBackend {
+            inner: new_headless_with_project(SessionScope::Edit),
+            active_cancel: Arc::clone(&active_cancel),
+        }));
+        if timed {
+            server = server.with_timing(TimingSink::to_file(&temp.path().join("timing.jsonl")).unwrap());
+        }
+        let before = parse_text_result(&tool_call(&mut server, 1, "inspect_project", json!({})));
+        let (tx, rx) = mpsc::channel();
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let mut frames: Vec<Vec<u8>> =
+            (101..=100 + ping_count).map(|id| format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": "ping"})).into_bytes()).collect();
+        frames.push(later_run.as_bytes().to_vec());
+        let writer = FloodOnProgress { input: Some(tx), output: SharedVecWriter(Arc::clone(&bytes)), frames, active_cancel };
+        let input = ChannelReader { rx, buf: first_run.as_bytes().to_vec(), pos: 0 };
+        server.serve_cancellable(BufReader::new(input), writer, || {}).unwrap();
+
+        let text = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        let replies: Vec<Value> = text.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).filter(|f| f.get("id").is_some()).collect();
+        assert_eq!(replies.len(), (ping_count + 2) as usize, "timed={timed} replies={}", replies.len());
+        assert_eq!(replies[0]["id"], 17);
+        assert_eq!(replies[0]["result"]["isError"], true, "{}", replies[0]);
+        assert_eq!(replies[0]["result"]["structuredContent"]["error"]["details"]["kind"], "cancelled", "{}", replies[0]);
+        for offset in 0..ping_count {
+            assert_eq!(replies[(offset + 1) as usize]["id"], 101 + offset, "out-of-order ping at {offset}");
+        }
+        let last = replies.last().unwrap();
+        assert_eq!(last["id"], 171);
+        assert_ne!(last["result"]["isError"], true, "{last}");
+        let parsed = parse_text_result(&last["result"]);
+        assert_eq!(parsed["changed"], false);
+        let after = parse_text_result(&tool_call(&mut server, 2, "inspect_project", json!({})));
+        assert_eq!(after["revision"], before["revision"]);
+        assert_eq!(after["project"], before["project"]);
     }
 }
 
@@ -345,15 +536,15 @@ fn batched_run_honors_cancellation_behind_a_full_queue_and_fails_closed_on_overf
 fn queued_batch_of_257_requests_honors_cancellation_of_last_edit() {
     let dir = fixture_dir("two-edits");
     let approval = approval_hash(&std::fs::read(dir.join("manifest.json")).unwrap(), &std::fs::read(dir.join("plugin.wasm")).unwrap());
-    let edit = json!({"id":357,"method":"tools/call","params":{"name":"execute","arguments":{
+    let edit = json!({"jsonrpc":"2.0","id":357,"method":"tools/call","params":{"name":"execute","arguments":{
         "command":"plugin.run","params":{"path":dir,"approval":approval,"entry":"rename-and-place"}
     }}});
     let mut busy = edit.clone();
     busy["id"] = json!(17);
     busy["params"]["_meta"] = json!({"progressToken":"busy"});
-    let mut queued: Vec<_> = (101..357).map(|id| json!({"id":id,"method":"ping"})).collect();
+    let mut queued: Vec<_> = (101..357).map(|id| json!({"jsonrpc":"2.0","id":id,"method":"ping"})).collect();
     queued.push(edit.clone());
-    let cancels: Vec<_> = (101..=357).map(|id| json!({"method":"notifications/cancelled","params":{"requestId":id}})).collect();
+    let cancels: Vec<_> = (101..=357).map(|id| json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}})).collect();
     for timed in [false, true] {
         let temp = TempDir::new("pending");
         let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit)));
@@ -367,9 +558,9 @@ fn queued_batch_of_257_requests_honors_cancellation_of_last_edit() {
         let frames = vec![
             format!("{}\n", json!(queued)).into_bytes(),
             format!("{}\n", json!(cancels)).into_bytes(),
-            b"{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":17}}\n".to_vec(),
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":17}}\n".to_vec(),
         ];
-        let writer = CancelOnProgress { input: Some(tx), output: SharedVecWriter(Arc::clone(&bytes)), frames, overload: false };
+        let writer = CancelOnProgress { input: Some(tx), output: SharedVecWriter(Arc::clone(&bytes)), frames, overload: false, wait_cancel: None };
         server.serve_cancellable(BufReader::new(input), writer, || {}).unwrap();
         let text = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
         let responses: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
@@ -546,6 +737,7 @@ fn serve_cancellable_emits_progress_notifications_and_honors_cancelled_notificat
         output: SharedVecWriter(Arc::clone(&out_buf)),
         frames: vec![req_11.into_bytes(), cancel_11.into_bytes()],
         overload: false,
+        wait_cancel: None,
     };
 
     let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit)));

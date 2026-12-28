@@ -31,18 +31,21 @@ struct Requests {
 
 impl Requests {
     /// Inspect one decoded JSON-RPC frame (single message or bounded batch), registering
-    /// fresh cancellation flags for requests in this frame and applying any
+    /// fresh cancellation flags for requests in this frame and applying any JSON-RPC 2.0
     /// `notifications/cancelled` notices to matching live requests.
     ///
-    /// Returns `(only_cancellations, flags)`. When `only_cancellations` is `true`, the frame
-    /// consisted solely of valid `notifications/cancelled` notices and can bypass the queue.
-    fn register_frame(&mut self, text: &str) -> (bool, FrameFlags) {
+    /// Returns `(only_cancellations, flags, prior_live)`. When `only_cancellations` is `true`,
+    /// the frame consisted solely of valid JSON-RPC 2.0 `notifications/cancelled` notices and
+    /// can bypass the queue. `prior_live` is the count of live entries from earlier frames so
+    /// backpressure can cancel outstanding work without spuriously cancelling the pending frame.
+    fn register_frame(&mut self, text: &str) -> (bool, FrameFlags, usize) {
         self.live.retain(|(_, flag)| flag.strong_count() != 0);
+        let prior_live = self.live.len();
         let Ok(value) = serde_json::from_str::<Value>(text.trim()) else {
-            return (false, Vec::new());
+            return (false, Vec::new(), prior_live);
         };
         let messages = match &value {
-            Value::Array(batch) if batch.is_empty() || batch.len() > MAX_BATCH => return (false, Vec::new()),
+            Value::Array(batch) if batch.is_empty() || batch.len() > MAX_BATCH => return (false, Vec::new(), prior_live),
             Value::Array(batch) => batch.as_slice(),
             _ => std::slice::from_ref(&value),
         };
@@ -58,7 +61,7 @@ impl Requests {
         let mut only_cancellations = true;
         for msg in messages {
             if msg.get("id").is_none()
-                && msg.get("jsonrpc").is_none_or(|v| v == "2.0")
+                && msg.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
                 && msg.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
                 && let Some(id) = msg.get("params").and_then(|p| p.get("requestId"))
             {
@@ -74,25 +77,30 @@ impl Requests {
                 only_cancellations = false;
             }
         }
-        (only_cancellations, flags)
+        (only_cancellations, flags, prior_live)
     }
 
-    /// Cancel every active and queued request (used when the input queue overflows).
-    fn cancel_all(&mut self) {
+    fn live_len(&mut self) -> usize {
         self.live.retain(|(_, flag)| flag.strong_count() != 0);
-        for (_, flag) in &self.live {
+        self.live.len()
+    }
+
+    /// Cancel the first `count` live requests (active and already-queued work) before waiting
+    /// on a full input queue, since further cancellation notices cannot be read while blocked.
+    fn cancel_prior(&mut self, count: usize) {
+        for (_, flag) in self.live.iter().take(count) {
             if let Some(flag) = flag.upgrade() {
                 flag.store(true, Ordering::Release);
             }
         }
+        self.live.retain(|(_, flag)| flag.strong_count() != 0);
     }
-}
 
-/// Shared queue accounting between the reader thread and the dispatch loop.
-#[derive(Default)]
-struct QueueState {
-    queued_bytes: usize,
-    overloaded: bool,
+    /// Cancel every active and queued request.
+    fn cancel_all(&mut self) {
+        let len = self.live.len();
+        self.cancel_prior(len);
+    }
 }
 
 /// Operations serialized onto the scoped output writer thread so progress callbacks can
@@ -179,11 +187,11 @@ impl Server {
     ) -> io::Result<()> {
         let stop = Arc::new(AtomicBool::new(false));
         let reader_stop = Arc::clone(&stop);
-        let queue_state = Arc::new(Mutex::new(QueueState::default()));
-        let reader_state = Arc::clone(&queue_state);
-        // Up to 64 queued lines and 64 MiB payload. Never block behind ordinary frames: the next
-        // line may cancel the running guest or batch. On overflow fail the stream closed instead.
-        let (tx, rx) = mpsc::sync_channel::<FrameEnvelope>(64);
+        // Bound read-ahead to four queued frames (at most 4 * MAX_LINE = 64 MiB), including
+        // clients that pipeline large requests. Pure JSON-RPC 2.0 cancellation notices bypass
+        // the queue; if another frame arrives while all four slots are full, cancel outstanding
+        // work before blocking for space so accepted frames still get ordered replies.
+        let (tx, rx) = mpsc::sync_channel::<FrameEnvelope>(4);
         let reader = std::thread::Builder::new().name("mcp-stdin-reader".into()).spawn(move || {
             let mut requests = Requests::default();
             while !reader_stop.load(Ordering::Acquire) {
@@ -196,35 +204,36 @@ impl Server {
                         let read_done = Instant::now();
                         let started = CallStart { instant: timed.started_at, wall: timed.started_wall };
                         let read_ns = duration_ns(read_done.saturating_duration_since(timed.started_at));
-                        let flags = if let Frame::Message(ref bytes) = timed.frame
+                        let (flags, prior_live) = if let Frame::Message(ref bytes) = timed.frame
                             && let Ok(text) = std::str::from_utf8(bytes)
                         {
-                            let (only_cancellations, flags) = requests.register_frame(text);
+                            let (only_cancellations, flags, prior_live) = requests.register_frame(text);
                             if only_cancellations {
                                 continue;
                             }
-                            flags
+                            (flags, prior_live)
                         } else {
-                            Vec::new()
+                            (Vec::new(), requests.live_len())
                         };
-                        let mut state = reader_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let size = timed.payload_bytes.min(MAX_LINE);
-                        if state.queued_bytes + size <= 4 * MAX_LINE {
-                            match tx.try_send(Ok((timed.frame, started, read_done, read_ns, timed.payload_bytes, flags))) {
-                                Ok(()) => {
-                                    state.queued_bytes += size;
-                                    continue;
+                        match tx.try_send(Ok((timed.frame, started, read_done, read_ns, timed.payload_bytes, flags))) {
+                            Ok(()) => {}
+                            Err(mpsc::TrySendError::Disconnected(_)) => break,
+                            Err(mpsc::TrySendError::Full(pending)) => {
+                                // Backpressure would hide subsequent cancellations from every
+                                // active or queued batch/plugin run. Fail closed before blocking,
+                                // while retaining the pending frame for ordered replies.
+                                requests.cancel_prior(prior_live);
+                                if tx.send(pending).is_err() {
+                                    break;
                                 }
-                                Err(mpsc::TrySendError::Disconnected(_)) => break,
-                                Err(mpsc::TrySendError::Full(_)) => {}
                             }
                         }
-                        state.overloaded = true;
-                        requests.cancel_all();
-                        break;
                     }
                     Err(error) => {
-                        let _ = tx.send(Err(error));
+                        if let Err(mpsc::TrySendError::Full(err_item)) = tx.try_send(Err(error)) {
+                            requests.cancel_all();
+                            let _ = tx.send(err_item);
+                        }
                         break;
                     }
                 }
@@ -260,14 +269,6 @@ impl Server {
                     }
                 };
                 let queue_wait_ns = duration_ns(Instant::now().saturating_duration_since(read_done));
-                {
-                    let mut state = queue_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if state.overloaded {
-                        loop_result = Err(io::Error::other("MCP input queue full; cancelling stream"));
-                        break;
-                    }
-                    state.queued_bytes -= payload_bytes.min(MAX_LINE);
-                }
                 let result = self.handle_cancellable_frame(frame, started, read_ns, queue_wait_ns, payload_bytes, flags, &shared_out);
                 if let Err(error) = result {
                     loop_result = Err(error);
@@ -289,10 +290,6 @@ impl Server {
                 let _ = reader.join();
             }
             return Err(err);
-        }
-        if queue_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).overloaded {
-            let _ = reader.join();
-            return Err(io::Error::other("MCP input queue full; cancelling stream"));
         }
         reader.join().map_err(|_| io::Error::other("MCP input reader panicked"))?;
         Ok(())
@@ -496,21 +493,21 @@ mod tests {
     #[test]
     fn decoded_notifications_reach_live_requests_without_consuming_mixed_batches() {
         let mut requests = Requests::default();
-        let (only_cancel, active) = requests.register_frame(r#"{"jsonrpc":"2.0","id":17,"method":"ping"}"#);
+        let (only_cancel, active, _) = requests.register_frame(r#"{"jsonrpc":"2.0","id":17,"method":"ping"}"#);
         assert!(!only_cancel);
         assert_eq!(active.len(), 1);
-        let (only_cancel_queued, queued) = requests.register_frame(r#"{"jsonrpc":"2.0","id":18,"method":"ping"}"#);
+        let (only_cancel_queued, queued, _) = requests.register_frame(r#"{"jsonrpc":"2.0","id":18,"method":"ping"}"#);
         assert!(!only_cancel_queued);
         assert_eq!(queued.len(), 1);
 
-        let mixed = r#"[{"method":"ping","id":1},{"method":"notifications\/cancelled","params":{"requestId":17}}]"#;
-        let (only_cancel_mixed, mixed_flags) = requests.register_frame(mixed);
+        let mixed = r#"[{"jsonrpc":"2.0","method":"ping","id":1},{"jsonrpc":"2.0","method":"notifications\/cancelled","params":{"requestId":17}}]"#;
+        let (only_cancel_mixed, mixed_flags, _) = requests.register_frame(mixed);
         assert!(!only_cancel_mixed);
         assert_eq!(mixed_flags.len(), 1);
         assert!(active[0].1.load(Ordering::Acquire));
 
-        let (only_cancel_escaped, escaped_flags) =
-            requests.register_frame(r#"[{"method":"notifications/\u0063ancelled","params":{"requestId":18}}]"#);
+        let (only_cancel_escaped, escaped_flags, _) =
+            requests.register_frame(r#"[{"jsonrpc":"2.0","method":"notifications/\u0063ancelled","params":{"requestId":18}}]"#);
         assert!(only_cancel_escaped);
         assert!(escaped_flags.is_empty());
         assert!(queued[0].1.load(Ordering::Acquire));
@@ -519,10 +516,14 @@ mod tests {
     #[test]
     fn cancellation_distinguishes_numeric_and_string_ids_and_ignores_non_2_0_and_completed() {
         let mut requests = Requests::default();
-        let (_, flags) = requests.register_frame(r#"[{"jsonrpc":"2.0","id":7,"method":"ping"},{"jsonrpc":"2.0","id":"7","method":"ping"}]"#);
-        // Non-2.0 cancellation notices are ignored.
+        let (_, flags, _) = requests.register_frame(r#"[{"jsonrpc":"2.0","id":7,"method":"ping"},{"jsonrpc":"2.0","id":"7","method":"ping"}]"#);
+        // Versionless and non-2.0 cancellation notices are ignored.
+        let missing_version = json!({"method": "notifications/cancelled", "params": {"requestId": 7}}).to_string();
+        let (only_cancel, _, _) = requests.register_frame(&missing_version);
+        assert!(!only_cancel);
+        assert!(!flags[0].1.load(Ordering::Acquire));
         let bad = json!({"jsonrpc": "1.0", "method": "notifications/cancelled", "params": {"requestId": 7}}).to_string();
-        let (only_cancel, _) = requests.register_frame(&bad);
+        let (only_cancel, _, _) = requests.register_frame(&bad);
         assert!(!only_cancel);
         assert!(!flags[0].1.load(Ordering::Acquire));
         // String "7" does not match numeric 7.
@@ -541,7 +542,7 @@ mod tests {
             assert!(requests.register_frame(&late).0);
         }
         assert!(requests.live.is_empty());
-        let (_, fresh) = requests.register_frame(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#);
+        let (_, fresh, _) = requests.register_frame(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#);
         assert!(!fresh[0].1.load(Ordering::Acquire));
     }
 }
