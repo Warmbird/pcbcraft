@@ -12,12 +12,14 @@
 //! The fourth reports nets with input pins but no driver ([`undriven_input::check`]), and the fifth
 //! nets whose drivers conflict ([`multiply_driven::check`]). The sixth checks per-net pin-type and
 //! hierarchical-interface conflicts ([`Project::check_pin_conflicts`]). The seventh compares part
-//! voltage ratings with declared net voltages ([`voltage_rating::check`]), the eighth compares
-//! the signed DC potentials of polarized capacitor terminals ([`capacitor_polarity`]), the ninth
-//! reports duplicate and unannotated reference designators ([`references::check`]), the tenth
-//! checks multi-unit consistency ([`multi_unit::check`]), the eleventh checks unit placement
-//! ([`unit_placement::check`]), and the twelfth checks parameter field value types and unresolved
-//! title block references ([`parameter_checks::check`]).
+//! voltage ratings with declared net voltages ([`voltage_rating::check`]). The eighth compares
+//! the signed DC potentials of polarized capacitor terminals ([`capacitor_polarity`]).
+//! The ninth reports nets that carry more than one authored name ([`multiple_net_names::check`]).
+//! The tenth checks open-collector or open-emitter nets without a pull resistor ([`missing_pull::check`]).
+//! The eleventh reports duplicate and unannotated reference designators ([`references::check`]),
+//! the twelfth checks multi-unit consistency ([`multi_unit::check`]), the thirteenth checks unit
+//! placement ([`unit_placement::check`]), and the fourteenth checks parameter field value types
+//! and unresolved title block references ([`parameter_checks::check`]).
 //! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
 //! `schematic.check_no_connects` ignores waivers and still reports them.
 
@@ -42,9 +44,12 @@ mod budget;
 pub mod capacitor_polarity;
 pub mod conflict_table;
 pub mod hierarchy_pairing;
+pub mod missing_pull;
+pub mod multiple_net_names;
 pub mod multiply_driven;
 mod net_pins;
 pub mod pin_conflict;
+pub mod power_tree;
 pub mod undriven_input;
 pub mod voltage_rating;
 pub mod waivers;
@@ -104,6 +109,8 @@ impl Rule {
             Kind::PinConflict => RuleResult::PinConflictCheck(project.screen_pin_conflicts(revision, &ConflictTable::defaults(), screen)),
             Kind::VoltageRating => RuleResult::VoltageRating(voltage_rating::screen(project, revision, screen)),
             Kind::CapacitorPolarity => capacitor_polarity::evaluate(project, revision, screen),
+            Kind::MultipleNetNames => RuleResult::MultipleNetNamesCheck(multiple_net_names::screen(project, revision, screen)),
+            Kind::MissingPull => RuleResult::MissingPullCheck(missing_pull::screen(project, revision, screen)),
             Kind::ReferenceDesignators => RuleResult::ReferenceDesignators(references::check(project, revision, scope, screen, batch).await),
             Kind::MultiUnitConsistency => RuleResult::MultiUnitConsistency(multi_unit::check(project, revision, scope, screen, batch).await),
             Kind::UnitPlacement => RuleResult::UnitPlacement(unit_placement::check(project, revision, scope, screen, batch).await),
@@ -121,6 +128,8 @@ enum Kind {
     PinConflict,
     VoltageRating,
     CapacitorPolarity,
+    MultipleNetNames,
+    MissingPull,
     ReferenceDesignators,
     MultiUnitConsistency,
     UnitPlacement,
@@ -208,6 +217,12 @@ pub const VOLTAGE_RATING: Rule = Rule { id: "voltage_rating", title: "Voltage ra
 /// Polarized capacitors with their positive terminal at the lower DC potential.
 pub const CAPACITOR_POLARITY: Rule = Rule { id: capacitor_polarity::RULE_ID, title: "Capacitor polarity", kind: Kind::CapacitorPolarity };
 
+/// Report nets that carry more than one authored name, once per resolved net.
+pub const MULTIPLE_NET_NAMES: Rule = Rule { id: multiple_net_names::RULE_ID, title: "Nets with several names", kind: Kind::MultipleNetNames };
+
+/// Warn once per resolved net with open-collector or open-emitter pins and no pull resistor.
+pub const MISSING_PULL: Rule = Rule { id: missing_pull::RULE_ID, title: "Missing pull resistors", kind: Kind::MissingPull };
+
 /// The registry, in evaluation and report order. Later rules append here.
 static RULES: &[Rule] = &[
     NO_CONNECT,
@@ -218,6 +233,8 @@ static RULES: &[Rule] = &[
     PIN_CONFLICT,
     VOLTAGE_RATING,
     CAPACITOR_POLARITY,
+    MULTIPLE_NET_NAMES,
+    MISSING_PULL,
     REFERENCE_DESIGNATORS,
     MULTI_UNIT_CONSISTENCY,
     UNIT_PLACEMENT,
@@ -249,6 +266,10 @@ pub enum RuleResult {
     VoltageRating(voltage_rating::Report),
     /// Reversed polarized capacitors, and polarized parts that could not be checked.
     CapacitorPolarity(capacitor_polarity::Report),
+    /// Nets that carry more than one authored name.
+    MultipleNetNamesCheck(multiple_net_names::Report),
+    /// Open-collector and open-emitter nets without a pull resistor.
+    MissingPullCheck(missing_pull::Report),
     /// Duplicate and unannotated references.
     ReferenceDesignators(references::Report),
     /// Multi-unit part, value, footprint and shared-pin consistency findings.
@@ -271,6 +292,8 @@ impl RuleResult {
             Self::PinConflictCheck(report) => report.total_findings,
             Self::VoltageRating(report) => report.total_findings,
             Self::CapacitorPolarity(report) => report.total_findings,
+            Self::MultipleNetNamesCheck(report) => report.total_findings,
+            Self::MissingPullCheck(report) => report.total_findings,
             Self::ReferenceDesignators(report) => report.total_findings,
             Self::MultiUnitConsistency(report) => report.total_findings,
             Self::UnitPlacement(report) => report.total_findings,
@@ -290,6 +313,8 @@ impl RuleResult {
             Self::PinConflictCheck(report) => report.error_count,
             Self::VoltageRating(report) => report.total_errors,
             Self::CapacitorPolarity(report) => report.total_findings,
+            Self::MultipleNetNamesCheck(report) => report.total_errors,
+            Self::MissingPullCheck(_) => 0,
             Self::ReferenceDesignators(report) => report.total_findings,
             Self::MultiUnitConsistency(report) => report.total_findings,
             Self::UnitPlacement(report) => report.total_errors,
@@ -308,6 +333,8 @@ impl RuleResult {
             Self::PinConflictCheck(report) => report.truncated,
             Self::VoltageRating(report) => report.truncated,
             Self::CapacitorPolarity(report) => report.truncated,
+            Self::MultipleNetNamesCheck(report) => report.truncated,
+            Self::MissingPullCheck(report) => report.truncated,
             Self::ReferenceDesignators(report) => report.truncated,
             Self::MultiUnitConsistency(report) => report.truncated,
             Self::UnitPlacement(report) => report.truncated,
@@ -363,6 +390,14 @@ impl RuleResult {
         }
     }
 
+    /// Return the missing-pull report for this rule only.
+    pub fn missing_pull(&self) -> Option<&missing_pull::Report> {
+        match self {
+            Self::MissingPullCheck(report) => Some(report),
+            _ => None,
+        }
+    }
+
     /// Return the pin-conflict report for this rule only.
     pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
         match self {
@@ -375,6 +410,14 @@ impl RuleResult {
     pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
         match self {
             Self::VoltageRating(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the multiple-net-names report, when it is that rule's result.
+    pub fn multiple_net_names(&self) -> Option<&multiple_net_names::Report> {
+        match self {
+            Self::MultipleNetNamesCheck(report) => Some(report),
             _ => None,
         }
     }
@@ -486,6 +529,11 @@ impl Report {
         self.rules.iter().find_map(|run| run.result.undriven_input())
     }
 
+    /// The missing-pull rule's report, if present in this run.
+    pub fn missing_pull(&self) -> Option<&missing_pull::Report> {
+        self.rules.iter().find_map(|run| run.result.missing_pull())
+    }
+
     /// The pin-conflict rule's report.
     pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
         self.rules.iter().find_map(|run| run.result.pin_conflict())
@@ -502,6 +550,11 @@ impl Report {
     /// The voltage rating rule's report, which the schematic findings list navigates.
     pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
         self.rules.iter().find_map(|run| run.result.voltage_rating())
+    }
+
+    /// The multiple-net-names rule's report, which the schematic findings list navigates.
+    pub fn multiple_net_names(&self) -> Option<&multiple_net_names::Report> {
+        self.rules.iter().find_map(|run| run.result.multiple_net_names())
     }
 
     /// The reference designator rule's report, which the schematic findings list navigates.

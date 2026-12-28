@@ -113,6 +113,8 @@ pub(super) fn fit(report: &mut Report, limit: usize) {
                 trim(&mut r.not_checked, &mut excess, &mut r.truncated);
                 trim(&mut r.findings, &mut excess, &mut r.truncated);
             }
+            RuleResult::MultipleNetNamesCheck(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),
+            RuleResult::MissingPullCheck(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),
             RuleResult::ReferenceDesignators(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),
             RuleResult::MultiUnitConsistency(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),
             RuleResult::UnitPlacement(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),

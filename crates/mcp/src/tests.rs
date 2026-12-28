@@ -610,10 +610,12 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(ran["erc_report"]["rules"][5]["rule"], "pin_conflict");
     assert_eq!(ran["erc_report"]["rules"][6]["rule"], "voltage_rating");
     assert_eq!(ran["erc_report"]["rules"][7]["rule"], "capacitor_polarity");
-    assert_eq!(ran["erc_report"]["rules"][8]["rule"], "reference_designators");
-    assert_eq!(ran["erc_report"]["rules"][9]["rule"], "multi_unit_consistency");
-    assert_eq!(ran["erc_report"]["rules"][10]["rule"], "unit_placement");
-    assert_eq!(ran["erc_report"]["rules"][11]["rule"], "parameters");
+    assert_eq!(ran["erc_report"]["rules"][8]["rule"], "multiple_net_names");
+    assert_eq!(ran["erc_report"]["rules"][9]["rule"], "missing_pull");
+    assert_eq!(ran["erc_report"]["rules"][10]["rule"], "reference_designators");
+    assert_eq!(ran["erc_report"]["rules"][11]["rule"], "multi_unit_consistency");
+    assert_eq!(ran["erc_report"]["rules"][12]["rule"], "unit_placement");
+    assert_eq!(ran["erc_report"]["rules"][13]["rule"], "parameters");
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
     assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
 }
@@ -654,6 +656,181 @@ fn erc_commands_report_hierarchy_pairing_findings_through_mcp() {
     assert_eq!(finding["name"], "EN");
     assert_eq!(finding["child"]["sheet"]["path"], "Power");
     assert!(finding.get("parent").is_none());
+}
+
+/// `schematic.power_tree` returns deterministic byte-identical JSON through MCP matching
+/// `Project::power_tree`, without mutating authored state or undo history.
+#[test]
+fn power_tree_command_returns_deterministic_read_only_json_through_mcp() {
+    use pcbcraft_engine::{
+        CONNECT_PINS,
+        authoring::{Item, Kind, Primitive, publishing::new_library},
+        erc::power_tree,
+        library::{
+            parts::{Package, Reference},
+            sources,
+        },
+        net_labels, nets,
+        part_authoring::Record as Draft,
+        part_instances::PLACE_PART,
+        schematic::{ElectricalType, Point},
+    };
+    use std::collections::BTreeMap;
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": false})).unwrap();
+    let lib = "mcp-power-tree";
+    let mut docs = sources::Documents::from([("library.json".into(), new_library(lib, "MCP power tree", "MIT OR Apache-2.0").unwrap())]);
+    let mut fp = Item::new(Kind::Footprint).unwrap();
+    fp.id = "fp".into();
+    if let Some(Primitive::Pad { mut pad }) = fp.objects.get(&2).cloned() {
+        pad.number = "3".into();
+        pad.center = Point { x_nm: 1_500_000, y_nm: 0 };
+        fp.objects.insert(3, Primitive::Pad { pad });
+    }
+    let prep = s.execute(sources::PREPARE_PUBLICATION, &json!({"item": fp, "documents": &docs})).unwrap();
+    docs.extend(serde_json::from_value::<sources::Documents>(prep["documents"].clone()).unwrap());
+
+    type McpPinSpec<'a> = (&'a str, &'a str, ElectricalType, Option<(&'a str, &'a str)>);
+    let register = |s: &mut Session, docs: &mut sources::Documents, id: &str, pins: &[McpPinSpec<'_>]| {
+        let mut sym = Item::new(Kind::Symbol).unwrap();
+        sym.id = id.into();
+        sym.name = id.into();
+        sym.objects.clear();
+        for (idx, (num, name, et, _)) in pins.iter().enumerate() {
+            sym.objects.insert(
+                (idx + 1) as u64,
+                Primitive::Pin {
+                    number: (*num).into(),
+                    name: Some((*name).into()),
+                    electrical_type: *et,
+                    alternates: Vec::new(),
+                    at: Point { x_nm: 0, y_nm: (idx as i64) * 2_540_000 },
+                    appearance: None,
+                },
+            );
+        }
+        let prep = s.execute(sources::PREPARE_PUBLICATION, &json!({"item": sym, "documents": &*docs})).unwrap();
+        docs.extend(serde_json::from_value::<sources::Documents>(prep["documents"].clone()).unwrap());
+        s.execute(sources::LOAD, &json!({"source": lib, "documents": &*docs})).unwrap();
+        let mut draft = Draft::new_part(Reference { library: lib.into(), id: id.into(), revision: 1 }).unwrap();
+        let Draft::Part(part) = &mut draft else { panic!("expected generic part draft") };
+        part.id = id.into();
+        part.name = id.into();
+        let mut mapping = BTreeMap::new();
+        let mut mapped_pads = std::collections::BTreeSet::new();
+        for (idx, (num, _, _, range)) in pins.iter().enumerate() {
+            if let Some((min, max)) = range {
+                part.set_supply_range(num, min, max).unwrap();
+            }
+            let pad = (idx + 1).to_string();
+            mapped_pads.insert(pad.clone());
+            mapping.insert((*num).into(), vec![pad]);
+        }
+        let unconnected_pads = ["1", "2", "3"].into_iter().filter(|pad| !mapped_pads.contains(*pad)).map(str::to_owned).collect();
+        part.packages.insert(
+            "pkg".into(),
+            Package {
+                model: None,
+                name: "Pkg".into(),
+                footprint: Reference { library: lib.into(), id: "fp".into(), revision: 1 },
+                mapping,
+                unconnected_pads,
+            },
+        );
+        let prep = s.execute(sources::PREPARE_PART_PUBLICATION, &json!({"record": draft, "documents": &*docs})).unwrap();
+        docs.extend(serde_json::from_value::<sources::Documents>(prep["documents"].clone()).unwrap());
+        s.execute(sources::LOAD, &json!({"source": lib, "documents": &*docs})).unwrap();
+    };
+
+    register(&mut s, &mut docs, "src", &[("1", "OUT", ElectricalType::PowerOut, None)]);
+    register(&mut s, &mut docs, "buck", &[("1", "IN", ElectricalType::PowerIn, Some(("6 V", "36 V"))), ("2", "OUT", ElectricalType::PowerOut, None)]);
+    register(&mut s, &mut docs, "ld", &[("1", "IN", ElectricalType::PowerIn, Some(("4.5 V", "5.5 V")))]);
+
+    let sheet = s.project().unwrap().sheet_target();
+    let place = |s: &mut Session, id: &str, x_nm: i64| -> String {
+        let resolved = s.execute(sources::RESOLVE_PART, &json!({"library": lib, "definition": id, "definition_revision": 1})).unwrap();
+        let rev = s.revision();
+        s.apply(
+            PLACE_PART,
+            &json!({"library": lib, "definition": id, "definition_revision": 1, "definition_digest": resolved["digest"], "sheet": sheet.id(), "x_nm": x_nm, "y_nm": 0, "expected_revision": rev}),
+        )
+        .unwrap();
+        s.project().unwrap().symbols().last().unwrap().id()
+    };
+    let j1 = place(&mut s, "src", 0);
+    let u1 = place(&mut s, "buck", 25_400_000);
+    let u2 = place(&mut s, "ld", 50_800_000);
+    let rev = s.revision();
+    s.apply(
+        CONNECT_PINS,
+        &json!({"sheet": sheet.id(), "from": {"symbol": j1, "terminal": "1"}, "to": {"symbol": u1, "terminal": "1"}, "expected_revision": rev}),
+    )
+    .unwrap();
+    let rev = s.revision();
+    s.apply(
+        CONNECT_PINS,
+        &json!({"sheet": sheet.id(), "from": {"symbol": u1, "terminal": "2"}, "to": {"symbol": u2, "terminal": "1"}, "expected_revision": rev}),
+    )
+    .unwrap();
+
+    for (sym_id, pin, label, volts) in [(&j1, "1", "+24V", "24"), (&u1, "2", "+5V", "5")] {
+        let pt = {
+            let p = s.project().unwrap();
+            let sym = p.symbols().iter().find(|sym| sym.id() == *sym_id).unwrap();
+            sym.pins()[sym.definition.pin_index(pin).unwrap()]
+        };
+        let rev = s.revision();
+        s.apply(
+            net_labels::ADD,
+            &json!({"sheet": sheet.id(), "name": label, "style": "global", "x_nm": pt.x_nm, "y_nm": pt.y_nm, "expected_revision": rev}),
+        )
+        .unwrap();
+        let rev = s.revision();
+        s.apply(nets::PROMOTE, &json!({"sheet": sheet.id(), "anchor": {"symbol": sym_id, "terminal": pin}, "expected_revision": rev})).unwrap();
+        let (project_id, scope, net_id) = {
+            let p = s.project().unwrap();
+            let tree = p.power_tree(s.revision()).unwrap();
+            let rail = tree.rails.iter().find(|r| r.name == label).unwrap();
+            (p.id(), p.net_scope(), rail.net_id.unwrap())
+        };
+        let rev = s.revision();
+        s.apply(
+            nets::intent::SET,
+            &json!({
+                "version": 1,
+                "target": {"kind": "net", "address": {"project": project_id, "scope": scope, "net": net_id}},
+                "intent": {"working_voltage": {"magnitude": {"value": volts, "unit": "V"}, "basis": "dc", "reference": {"kind": "earth"}}},
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    }
+
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let call = |s: &mut Session| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command": power_tree::POWER_TREE, "params": {}, "inspect": false})).unwrap()
+    };
+    let first = call(&mut s);
+    let second = call(&mut s);
+    assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    let direct = s.project().unwrap().power_tree(revision).unwrap();
+    assert_eq!(first["power_tree"], serde_json::to_value(direct).unwrap());
+    assert_eq!(
+        first["power_tree"]["summary"],
+        json!({
+            "rails": 2,
+            "converters": 1,
+            "loads": 1,
+            "sources": 1,
+            "reference_nets": 0,
+            "unresolved": 0,
+            "voltage_warnings": 0
+        })
+    );
 }
 
 /// Replacing the open project over MCP via `project.new` or `project.import_kicad_schematic`
@@ -1741,6 +1918,7 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         "library.check_land_pattern_deviation",
         "library.generate_land_pattern_footprint",
         "library.generate_symbol_from_pin_table",
+        "library.land_pattern_presets",
         pcbcraft_engine::library::sources::lifecycle::LOOKUP,
         "library.list_sources",
         "library.load_source",
@@ -1750,6 +1928,7 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         "library.prepare_part_publication",
         "library.prepare_publication",
         "library.preview_adoption",
+        "library.preview_bsdl",
         "library.preview_footprint_revision",
         "library.preview_pin_remap",
         "library.preview_pin_table",
@@ -7205,6 +7384,25 @@ fn land_pattern_footprint_generation_is_shared_by_headless_read_only_and_live_mc
     assert_eq!(live_reply, reply);
     assert_eq!(editor.0.inspect(), before);
 
+    // Presets list and generate identically on every route.
+    let list = json!({"command": sources::LAND_PATTERN_PRESETS, "params": {}, "inspect": false});
+    let preset = json!({"id": "chip-resistor-1608", "density": "b", "fabrication_tolerance_nm": 100_000, "placement_tolerance_nm": 50_000});
+    let from_preset = json!({
+        "command": sources::GENERATE_LAND_PATTERN_FOOTPRINT,
+        "params": {"preset": preset, "footprint": {"id": "r-0603-preset", "name": "R 0603 preset"}},
+        "inspect": false
+    });
+    for request in [&list, &from_preset] {
+        let reply = call(&mut headless_server, "execute", request.clone());
+        assert_ne!(reply["isError"], true, "{reply}");
+        let reader_reply = call(&mut reader_server, "execute", request.clone());
+        assert_ne!(reader_reply["isError"], true, "{reader_reply}");
+        assert_eq!(body(&reader_reply), body(&reply));
+        let live_reply = call_editor(&mut editor, &json!({"method": "engine.execute", "params": request})).unwrap();
+        assert_eq!(live_reply, body(&reply));
+    }
+    assert_eq!(editor.0.inspect(), before);
+
     // A gull-wing request without its body length is refused.
     let mut missing = params.clone();
     missing["footprint"].as_object_mut().unwrap().remove("body_length");
@@ -8050,7 +8248,7 @@ fn erc_reference_designators_rule_is_shared_with_mcp() {
         crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":{},"inspect":false})).unwrap()
     };
     let ran = call(&mut s, erc::RUN);
-    let rule = &ran["erc_report"]["rules"][8];
+    let rule = &ran["erc_report"]["rules"][10];
     assert_eq!(rule["rule"], erc::REFERENCE_DESIGNATORS.id);
     assert_eq!(rule["total_findings"], 1);
     let finding = &rule["result"]["reference_designators"]["findings"][0];
@@ -8065,7 +8263,7 @@ fn erc_reference_designators_rule_is_shared_with_mcp() {
     s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":symbol_id,"reference":"R1","value":"R","expected_revision":s.revision()})).unwrap();
     assert_eq!(call(&mut s, erc::REPORT)["status"], "stale");
     let rerun = call(&mut s, erc::RUN);
-    assert_eq!(rerun["erc_report"]["rules"][8]["total_findings"], 0);
+    assert_eq!(rerun["erc_report"]["rules"][10]["total_findings"], 0);
 }
 
 #[test]
@@ -8103,7 +8301,7 @@ fn erc_channel_appearance_is_shared_with_mcp() {
     assert_eq!(reported, ran);
     assert_eq!(ro_ran["erc_report"], ran["erc_report"]);
     assert_eq!(ran["revision"], revision);
-    let at = &ran["erc_report"]["rules"][8]["result"]["reference_designators"]["findings"][0]["appearances"][0];
+    let at = &ran["erc_report"]["rules"][10]["result"]["reference_designators"]["findings"][0]["appearances"][0];
     assert_eq!(at["occurrence"], occurrence.to_string());
     assert_eq!(at["part"], part);
     assert_eq!(at["symbol"], project.symbols()[0].id());
@@ -8116,7 +8314,7 @@ fn erc_channel_appearance_is_shared_with_mcp() {
     );
     assert_ne!(waived["isError"], true, "{waived}");
     let after_waive = body(&call(&mut server, "execute", json!({"command":erc::RUN,"params":{},"inspect":false})));
-    assert_eq!(after_waive["erc_report"]["rules"][8]["total_findings"], 0);
+    assert_eq!(after_waive["erc_report"]["rules"][10]["total_findings"], 0);
     assert_eq!(after_waive["erc_report"]["waived"][0]["id"]["key"], finding_key);
 
     let after_waive_rev = after_waive["revision"].as_u64().unwrap();
@@ -8127,9 +8325,9 @@ fn erc_channel_appearance_is_shared_with_mcp() {
     );
     assert_ne!(removed["isError"], true, "{removed}");
     let after_remove = body(&call(&mut server, "execute", json!({"command":erc::RUN,"params":{},"inspect":false})));
-    assert_eq!(after_remove["erc_report"]["rules"][8]["total_findings"], 1);
+    assert_eq!(after_remove["erc_report"]["rules"][10]["total_findings"], 1);
     assert_eq!(
-        after_remove["erc_report"]["rules"][8]["result"]["reference_designators"]["findings"][0]["appearances"][0]["occurrence"],
+        after_remove["erc_report"]["rules"][10]["result"]["reference_designators"]["findings"][0]["appearances"][0]["occurrence"],
         occurrence.to_string()
     );
 
@@ -8137,7 +8335,7 @@ fn erc_channel_appearance_is_shared_with_mcp() {
     let renamed = call(&mut server, "execute", json!({"command":"project.rename","params":{"name":"Native scope"},"inspect":false}));
     assert_ne!(renamed["isError"], true, "{renamed}");
     let native = body(&call(&mut server, "execute", json!({"command":erc::RUN,"params":{},"inspect":false})));
-    assert_eq!(native["erc_report"]["rules"][8]["total_findings"], 0);
+    assert_eq!(native["erc_report"]["rules"][10]["total_findings"], 0);
 }
 
 /// MCP receives multi-unit consistency findings through the shared ERC run/report commands,
@@ -8179,7 +8377,7 @@ fn erc_multi_unit_consistency_rule_is_shared_with_mcp() {
         crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":{},"inspect":false})).unwrap()
     };
     let ran = call(&mut s, erc::RUN);
-    let rule = &ran["erc_report"]["rules"][9];
+    let rule = &ran["erc_report"]["rules"][11];
     assert_eq!(rule["rule"], erc::MULTI_UNIT_CONSISTENCY.id);
     assert_eq!(rule["total_findings"], 1);
     let finding = &rule["result"]["multi_unit_consistency"]["findings"][0];
@@ -8209,7 +8407,7 @@ fn erc_multi_unit_consistency_rule_is_shared_with_mcp() {
     *entry = serde_json::to_vec(&root).unwrap();
     s.open_snapshot(decode_documents(&documents).unwrap());
     let ran = call(&mut s, erc::RUN);
-    let findings = &ran["erc_report"]["rules"][9]["result"]["multi_unit_consistency"]["findings"];
+    let findings = &ran["erc_report"]["rules"][11]["result"]["multi_unit_consistency"]["findings"];
     assert_eq!(findings.as_array().unwrap().len(), 2);
     let mismatch = &findings[0];
     assert_eq!(mismatch["rule"], erc::multi_unit::UNIT_PART_MISMATCH);
