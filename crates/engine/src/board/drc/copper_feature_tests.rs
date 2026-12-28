@@ -784,6 +784,60 @@ fn limit_width_shoulders_still_anchor_a_narrow_connection() {
     }
 }
 
+/// The same 100 µm bridge between 140 µm lobes must survive tightening the rule past
+/// both lobes, whether the finished copper comes from one pour or three track strokes.
+#[test]
+fn narrow_bridge_survives_loss_of_pour_and_track_shoulders() {
+    for poured in [true, false] {
+        let (mut s, target) = board_with_net();
+        let top = copper_layers(&s)[0];
+        let zone = if poured {
+            let outline = [
+                [5 * MM, 5_005_000],
+                [6 * MM, 5_005_000],
+                [6 * MM, 5_025_000],
+                [7 * MM, 5_025_000],
+                [7 * MM, 5_005_000],
+                [8 * MM, 5_005_000],
+                [8 * MM, 5_145_000],
+                [7 * MM, 5_145_000],
+                [7 * MM, 5_125_000],
+                [6 * MM, 5_125_000],
+                [6 * MM, 5_145_000],
+                [5 * MM, 5_145_000],
+            ];
+            let options = Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() };
+            Some(add_zone(&mut s, top, &target, &outline, &[], options))
+        } else {
+            for (x, width) in [(5, 140_000), (6, 100_000), (7, 140_000)] {
+                let points = [x, x + 1].map(|mm| Point { x_nm: mm * MM, y_nm: 5_075_000 });
+                s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":width,"points":points,"expected_revision":s.revision()})).unwrap();
+            }
+            None
+        };
+        let board = s.project().unwrap().board_target().unwrap().board;
+        let revision = s.revision();
+        for limit in [130_000, 150_000, 100_000] {
+            let params = json!({"board":board,"min_connection_width_nm":limit});
+            let response = s.execute(CHECK_DESIGN, &params).unwrap();
+            let report = &response["design_check"];
+            let necks = findings(report, "connection_width");
+            assert_eq!(necks.len(), usize::from(limit > 100_000), "poured={poured}, limit={limit}: {report:#}");
+            if let Some(neck) = necks.first() {
+                assert_eq!(neck["at"], json!({"x_nm":6_500_000,"y_nm":5_075_000}));
+                assert_eq!(neck["measure"], json!({"value":100_000,"limit":limit,"layer":top}));
+                if let Some(id) = &zone {
+                    assert_eq!(neck["items"], json!([id]));
+                }
+            }
+            let mut job = s.design_check_job(&params).unwrap();
+            while !job.step(1) {}
+            assert_eq!(&serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+            assert_eq!(s.revision(), revision);
+        }
+    }
+}
+
 #[test]
 fn offset_neck_uses_the_only_fitting_center_on_each_shoulder() {
     let (mut s, target) = board_with_net();

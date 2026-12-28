@@ -12,8 +12,8 @@
 //!   parallel-sided runs, and sharp notch pinches can survive opening intact; also check local
 //!   constrictions between opposing boundary corners (including stepped edge endpoints),
 //!   opposing straight walls, and receding corners projected perpendicularly onto opposing
-//!   straight edge interiors. A pad or via wider than the throat can anchor it even if the
-//!   rule opening removes the entire land.
+//!   straight edge interiors. Wider copper on both sides can anchor a throat even if the
+//!   rule opening removes the entire island.
 //! - An isolated copper island with no part as wide as the sliver limit, or a single-contact
 //!   protruding copper wedge/finger extending further than the sliver limit beyond the opened
 //!   body, is a copper sliver. Normal rectangular (90°), chamfered (135°) and 45° corners
@@ -556,7 +556,7 @@ async fn inspect_island(
         // edge endpoints) whose morphological regrowth spans across the throat cannot always be
         // separated by opening; inspect opposing boundary corners, opposing straight walls, and
         // receding corners opposite straight edge interiors directly while requiring continuous
-        // copper into legal shoulders or wider terminal lands at both ends.
+        // copper into wider shoulders at both ends.
         let ctx = StraightNeckContext { island, members, limit, layer, reported_regions: &reported_regions };
         straight_necks(&ctx, found, &mut markers).await;
     }
@@ -837,8 +837,8 @@ async fn collect_shoulder_centers(island: &Regions, boundaries: &[Boundary], lin
 /// interiors directly for sub-limit constrictions (including grazing joins, short bridges,
 /// sharp notch pinches bridged by morphological regrowth, stepped edge endpoints, and near-limit
 /// bridges below kernel tolerance). Each side must connect continuously through island copper to a
-/// legal shoulder disk or a wider pad/via on the outgoing side of the throat, rejecting dead-end
-/// stubs, air-gap jumps, and free tips. Candidate throats are published narrowest-first and coalesced when a
+/// disk wider than the throat on the outgoing side, rejecting dead-end stubs, air-gap jumps,
+/// and free tips. Candidate throats are published narrowest-first and coalesced when a
 /// continuous sub-limit copper segment connects them with no intervening legal shoulder.
 async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_>, markers: &mut Vec<[f64; 2]>) {
     yield_unit().await;
@@ -1642,29 +1642,24 @@ struct ShoulderSearch<'a> {
 }
 
 impl ShoulderSearch<'_> {
-    /// A stricter rule can erase both terminal lands as well as the bridge. If no legal disk
-    /// fits, accept a pad or via whose own copper is wider than the throat at its anchor.
-    /// Opposite outgoing half-planes require distinct anchors; membership in the same cluster
-    /// alone is not enough to bridge a gap or cutout.
+    /// A stricter rule can erase the shoulders as well as the bridge. Look for widening in
+    /// the finished island, independent of whether a pad, track or pour formed the shoulder.
     async fn require_shoulder(&mut self, ctx: &StraightNeckContext<'_>, end: [f64; 2], dir: [f64; 2], axis: [f64; 2], width: f64) -> Option<()> {
         let radius = ctx.limit as f64 * 0.5;
         let probe = ShoulderProbe { end, dir, axis, radius, travel: radius - width * 0.5 };
         if self.connected_shoulder_fits(&probe).await.is_some() {
             return Some(());
         }
-        for member in ctx.members {
-            yield_unit().await;
-            let Some(anchor) = member.pad_or_via_anchor else { continue };
-            if dot(sub(anchor, end), dir) <= 1e-6 {
-                continue;
-            }
-            if member.region.signed_point_margin_nm(anchor).ok().flatten().is_some_and(|m| -2.0 * m > width + WIDTH_TOL_NM)
-                && segment_inside_island(self.island, self.boundaries, end, anchor).await
-            {
-                return Some(());
-            }
+        // Require a strict increase even after the disk tests' 1e-6 nm clearance slack.
+        // The smaller probe must not reuse (or replace) the rule-radius erosion used for
+        // coalescing. A forward, visible center is still required on each side.
+        let travel = WIDTH_TOL_NM * 0.5 + 2e-6;
+        let wider = ShoulderProbe { radius: width * 0.5 + travel, travel, ..probe };
+        if sample_connected_shoulder(self.island, self.boundaries, &[], &wider).await.is_some() {
+            return Some(());
         }
-        None
+        let (core, erosion) = legal_disk_center_core(self.island, wider.radius).await?;
+        wider.search_core(self.island, self.boundaries, &core, erosion).await
     }
 
     /// Search for a connected rule-radius disk, sharing the cached erosion across probes.
@@ -1677,23 +1672,29 @@ impl ShoulderSearch<'_> {
             return Some(());
         }
 
-        // A tapered terminal lobe can fit a legal disk between the probe planes, with
-        // neither parallel sides nor an arc center. Search each outgoing core component
-        // separately: sites in different components need not form pairs or triples.
         let (core, erosion) = cached_center_core(self.island, probe.radius, &mut self.eroded_core).await?;
-        let required = probe.radius - 1e-6;
-        let delta = (required - *erosion as f64).max(0.0);
-        let domain = WitnessDomain::Shoulder { probe, boundaries: self.boundaries };
+        probe.search_core(self.island, self.boundaries, core, *erosion).await
+    }
+}
+
+impl ShoulderProbe {
+    /// A tapered terminal lobe can fit a disk between the probe planes, with neither
+    /// parallel sides nor an arc center. Search each outgoing core component separately:
+    /// sites in different components need not form pairs or triples.
+    async fn search_core(&self, island: &Regions, boundaries: &[Boundary], core: &Regions, erosion: i64) -> Option<()> {
+        let required = self.radius - 1e-6;
+        let delta = (required - erosion as f64).max(0.0);
+        let domain = WitnessDomain::Shoulder { probe: self, boundaries };
         yield_unit().await;
         for part in core.islands() {
             yield_unit().await;
             let Some([x0, y0, x1, y1]) = part.bounds_nm() else { continue };
-            let far = [if probe.dir[0] > 0.0 { x1 } else { x0 }, if probe.dir[1] > 0.0 { y1 } else { y0 }];
+            let far = [if self.dir[0] > 0.0 { x1 } else { x0 }, if self.dir[1] > 0.0 { y1 } else { y0 }];
             if !domain.contains(far) {
                 continue;
             }
             let max_core_r = (x1 - x0).min(y1 - y0) * 0.5;
-            if medial_axis_witness_in_domain(self.island, &part, required, delta, max_core_r, domain).await == Some(true) {
+            if medial_axis_witness_in_domain(island, &part, required, delta, max_core_r, domain).await == Some(true) {
                 return Some(());
             }
         }

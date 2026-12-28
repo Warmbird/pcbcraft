@@ -82,7 +82,9 @@ marks the narrowest spot. Equality passes.
   inspects the united copper on every copper layer (pads, tracks, arcs, vias, net-tie
   artwork and retained filled zones) for narrow copper bridges: pour necks pinched
   between clearances or cutouts, and narrow pad-to-pour connections including thermal
-  spokes and grazing pad/track touches.
+  spokes and grazing pad/track touches. The copper on either side of a neck need not
+  meet the minimum itself. For example, a 0.100 mm bridge between two 0.140 mm
+  sections still counts as a neck under a 0.150 mm rule.
 - **Minimum copper sliver** (`min_copper_sliver_nm`, finding `copper_sliver`) flags
   narrow isolated copper strips and sharp protruding copper wedges on copper layers.
   Normal 90° and 45° corners do not trigger it, and solder-mask slivers are not
