@@ -370,7 +370,6 @@ fn generate_candidates(
 
     let mut push = |p: Point| -> bool {
         if out.len() >= MAX_RAW_CANDIDATES_PER_DEST {
-            truncated = true;
             return false;
         }
         if seen.insert((p.x_nm, p.y_nm)) {
@@ -380,23 +379,26 @@ fn generate_candidates(
     };
 
     // Tier 0: preferred anchors (overlap center, verified patch witness, destination centerline/anchor).
-    let _ = push(Point { x_nm: cx, y_nm: cy });
+    if !push(Point { x_nm: cx, y_nm: cy }) {
+        return (out, true);
+    }
     if let Some(w) = src_witness
         && (x0..=x1).contains(&w.x_nm)
         && (y0..=y1).contains(&w.y_nm)
+        && !push(w)
     {
-        let _ = push(w);
+        return (out, true);
     }
     match dst {
         Destination::PourIsland { witness: Some(w), .. } => {
-            if (x0..=x1).contains(&w.x_nm) && (y0..=y1).contains(&w.y_nm) {
-                let _ = push(*w);
+            if (x0..=x1).contains(&w.x_nm) && (y0..=y1).contains(&w.y_nm) && !push(*w) {
+                return (out, true);
             }
         }
         Destination::PourIsland { witness: None, .. } => {}
         Destination::CopperItem { contour, anchor, .. } => {
-            if (x0..=x1).contains(&anchor.x_nm) && (y0..=y1).contains(&anchor.y_nm) {
-                let _ = push(*anchor);
+            if (x0..=x1).contains(&anchor.x_nm) && (y0..=y1).contains(&anchor.y_nm) && !push(*anchor) {
+                return (out, true);
             }
             if let Some([a, b]) = contour.track_centerline() {
                 // Sample midpoint first, then binary subdivisions along the segment.
@@ -824,7 +826,7 @@ pub(super) async fn prepare(
     // Prebuild fast keepout & hole checks for candidate prefiltering.
     let keepouts = CopperKeepouts::forbidding(view, &[Restriction::Vias])
         .map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?;
-    let drilled_holes = drc::holes::drilled_holes(view);
+    let drilled_holes = drc::drilled_holes(view);
     let mut occupied: BTreeSet<(i64, i64)> = project.board.vias.iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();
     let hole_to_hole_limit = effective.hole_spacing.hole_to_hole_nm.unwrap_or(0);
 
@@ -919,10 +921,10 @@ pub(super) async fn prepare(
                 let drill_contour = Contour::capsule(at, at, drill_nm as f64 / 2.0);
                 let hits_hole = drilled_holes
                     .iter()
-                    .any(|(_, hole)| drc::holes::violates(drill_contour.gap(hole), hole_to_hole_limit))
+                    .any(|(_, hole)| drc::violates_drill_spacing(drill_contour.gap(hole), hole_to_hole_limit))
                     || accepted_vias.iter().any(|existing| {
                         let existing_drill = Contour::capsule(existing.at, existing.at, existing.drill_nm as f64 / 2.0);
-                        drc::holes::violates(drill_contour.gap(&existing_drill), hole_to_hole_limit)
+                        drc::violates_drill_spacing(drill_contour.gap(&existing_drill), hole_to_hole_limit)
                     });
                 if hits_hole {
                     saw_prefilter_block.get_or_insert_with(|| "hole_to_hole".to_owned());
