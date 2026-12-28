@@ -266,11 +266,13 @@ impl Write for SharedVecWriter {
     }
 }
 
+type CancelSlot = Arc<Mutex<Option<Arc<AtomicBool>>>>;
+
 /// Wraps [`Headless`] to expose the active call's cancellation flag so backpressure tests can
 /// wait for cancellation without rendezvousing with a reader blocked on a full queue.
 struct FlagCapturingBackend {
     inner: Headless,
-    active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    active_cancel: CancelSlot,
 }
 
 impl Backend for FlagCapturingBackend {
@@ -328,7 +330,7 @@ struct CancelOnProgress {
     output: SharedVecWriter,
     frames: Vec<Vec<u8>>,
     overload: bool,
-    wait_cancel: Option<Arc<Mutex<Option<Arc<AtomicBool>>>>>,
+    wait_cancel: Option<CancelSlot>,
 }
 
 impl Write for CancelOnProgress {
@@ -467,7 +469,7 @@ fn plugin_run_backpressure_drains_over_64_pipelined_pings_and_accepts_later_run(
         input: Option<mpsc::Sender<Vec<u8>>>,
         output: SharedVecWriter,
         frames: Vec<Vec<u8>>,
-        active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+        active_cancel: CancelSlot,
     }
 
     impl Write for FloodOnProgress {

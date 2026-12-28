@@ -221,11 +221,23 @@ fn non_jsonrpc_2_0_cancellation_is_ignored_and_batch_commits() {
         time::Duration,
     };
 
+    struct BatchGate {
+        started: mpsc::Sender<()>,
+        read_done: mpsc::Receiver<()>,
+        expect_cancelled: bool,
+    }
+
+    struct StagedChunk {
+        done: Option<mpsc::Sender<()>>,
+        wait_start: Option<mpsc::Receiver<()>>,
+        body: Vec<u8>,
+    }
+
     /// Wraps a real [`crate::Headless`] backend and synchronizes each batch with the reader so
     /// absent/wrong-version notices are observed before commit and a valid 2.0 notice cancels.
     struct SyncBatchBackend {
         inner: crate::Headless,
-        gates: VecDeque<(mpsc::Sender<()>, mpsc::Receiver<()>, bool)>,
+        gates: VecDeque<BatchGate>,
     }
 
     impl Backend for SyncBatchBackend {
@@ -239,10 +251,10 @@ fn non_jsonrpc_2_0_cancellation_is_ignored_and_batch_commits() {
             true
         }
         fn execute_batch(&mut self, params: Value, flag: Arc<AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
-            let (started, read_done, expect_cancelled) = self.gates.pop_front().expect("unexpected batch call");
-            started.send(()).unwrap();
-            read_done.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert_eq!(flag.load(Ordering::Acquire), expect_cancelled, "unexpected cancellation flag state");
+            let gate = self.gates.pop_front().expect("unexpected batch call");
+            gate.started.send(()).unwrap();
+            gate.read_done.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(flag.load(Ordering::Acquire), gate.expect_cancelled, "unexpected cancellation flag state");
             self.inner.execute_batch(params, flag)
         }
     }
@@ -251,7 +263,7 @@ fn non_jsonrpc_2_0_cancellation_is_ignored_and_batch_commits() {
     /// waiting on `wait_start` before releasing the next chunk.
     struct StagedReader {
         current: Cursor<Vec<u8>>,
-        pending: VecDeque<(Option<mpsc::Sender<()>>, Option<mpsc::Receiver<()>>, Vec<u8>)>,
+        pending: VecDeque<StagedChunk>,
         final_done: Option<mpsc::Sender<()>>,
     }
 
@@ -262,19 +274,19 @@ fn non_jsonrpc_2_0_cancellation_is_ignored_and_batch_commits() {
                 if n > 0 {
                     return Ok(n);
                 }
-                let Some((done, wait_start, next)) = self.pending.pop_front() else {
+                let Some(chunk) = self.pending.pop_front() else {
                     if let Some(done) = self.final_done.take() {
                         let _ = done.send(());
                     }
                     return Ok(0);
                 };
-                if let Some(done) = done {
+                if let Some(done) = chunk.done {
                     let _ = done.send(());
                 }
-                if let Some(wait) = wait_start {
+                if let Some(wait) = chunk.wait_start {
                     wait.recv_timeout(Duration::from_secs(5)).unwrap();
                 }
-                self.current = Cursor::new(next);
+                self.current = Cursor::new(chunk.body);
             }
         }
     }
@@ -286,7 +298,10 @@ fn non_jsonrpc_2_0_cancellation_is_ignored_and_batch_commits() {
     let (done1_tx, done1_rx) = mpsc::channel();
     let (start2_tx, start2_rx) = mpsc::channel();
     let (done2_tx, done2_rx) = mpsc::channel();
-    let gates = VecDeque::from([(start1_tx, done1_rx, false), (start2_tx, done2_rx, true)]);
+    let gates = VecDeque::from([
+        BatchGate { started: start1_tx, read_done: done1_rx, expect_cancelled: false },
+        BatchGate { started: start2_tx, read_done: done2_rx, expect_cancelled: true },
+    ]);
     let mut s = Server::new(Box::new(SyncBatchBackend { inner: crate::Headless::with_project(project), gates }));
     let batch_1 = json!({
         "jsonrpc": "2.0",
@@ -311,8 +326,16 @@ fn non_jsonrpc_2_0_cancellation_is_ignored_and_batch_commits() {
     let input = StagedReader {
         current: Cursor::new(format!("{batch_1}\n").into_bytes()),
         pending: VecDeque::from([
-            (None, Some(start1_rx), format!("{missing_version_1}\n{wrong_version_1}\n{inspect_1}\n{batch_2}\n").into_bytes()),
-            (Some(done1_tx), Some(start2_rx), format!("{missing_version_2}\n{wrong_version_2}\n{valid_cancel_2}\n{inspect_2}\n").into_bytes()),
+            StagedChunk {
+                done: None,
+                wait_start: Some(start1_rx),
+                body: format!("{missing_version_1}\n{wrong_version_1}\n{inspect_1}\n{batch_2}\n").into_bytes(),
+            },
+            StagedChunk {
+                done: Some(done1_tx),
+                wait_start: Some(start2_rx),
+                body: format!("{missing_version_2}\n{wrong_version_2}\n{valid_cancel_2}\n{inspect_2}\n").into_bytes(),
+            },
         ]),
         final_done: Some(done2_tx),
     };
