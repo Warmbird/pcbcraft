@@ -99,10 +99,7 @@ fn analyze_components(
         .iter()
         .enumerate()
         .map(|(node, member)| {
-            let assigned_via = node
-                .checked_sub(via_start)
-                .and_then(|i| items.vias.get(i))
-                .is_some_and(|via| via.net_assignment.is_some());
+            let assigned_via = node.checked_sub(via_start).and_then(|i| items.vias.get(i)).is_some_and(|via| via.net_assignment.is_some());
             nets[node].is_none() && (member.is_some() || node < lands.len() || assigned_via)
         })
         .collect();
@@ -162,17 +159,9 @@ fn analyze_components(
 
 /// True when `report` contains a physical `Short` involving `zone_net` or when any copper
 /// component touching `zone_net` has conflicting/unknown membership.
-fn net_is_shorted(
-    view: BoardView<'_>,
-    zone_net: Uuid,
-    report: &Report,
-    groups: &BTreeMap<IslandComponent, ComponentInfo>,
-) -> bool {
+fn net_is_shorted(view: BoardView<'_>, zone_net: Uuid, report: &Report, groups: &BTreeMap<IslandComponent, ComponentInfo>) -> bool {
     let persistent = fill::persistent_memberships(view).unwrap_or_default();
-    let net_indices: BTreeSet<usize> = persistent
-        .iter()
-        .filter_map(|(&idx, &mapped)| (mapped == Some(zone_net)).then_some(idx))
-        .collect();
+    let net_indices: BTreeSet<usize> = persistent.iter().filter_map(|(&idx, &mapped)| (mapped == Some(zone_net)).then_some(idx)).collect();
     if report.violations.iter().any(|v| v.kind == Kind::Short && v.nets.iter().any(|n| net_indices.contains(&n.net))) {
         return true;
     }
@@ -256,17 +245,8 @@ struct TargetPatch<'a> {
 
 /// One physically reachable same-net destination on another copper layer.
 enum Destination<'a> {
-    PourIsland {
-        layer: Uuid,
-        prepared: PreparedIsland<'a>,
-        witness: Option<Point>,
-    },
-    CopperItem {
-        layer: Uuid,
-        contour: &'a Contour,
-        bounds: [f64; 4],
-        anchor: Point,
-    },
+    PourIsland { layer: Uuid, prepared: PreparedIsland<'a>, witness: Option<Point> },
+    CopperItem { layer: Uuid, contour: &'a Contour, bounds: [f64; 4], anchor: Point },
 }
 
 impl Destination<'_> {
@@ -307,11 +287,7 @@ fn witness_reaches_original_reference(
         return Ok(false);
     };
     for (i_idx, island) in zone.islands.iter().enumerate() {
-        let inside = island
-            .region
-            .contains([witness.x_nm, witness.y_nm])
-            .map_err(|e| CommandError::Unavailable(e.to_string()))?
-            == Some(true);
+        let inside = island.region.contains([witness.x_nm, witness.y_nm]).map_err(|e| CommandError::Unavailable(e.to_string()))? == Some(true);
         if !inside {
             continue;
         }
@@ -340,14 +316,10 @@ fn overlap_box(src_bounds: [f64; 4], dst: &Destination<'_>, diameter_nm: i64) ->
         Destination::PourIsland { .. } => (radius, -radius),
         Destination::CopperItem { .. } => (radius, radius / 2),
     };
-    let x0 = ((src_bounds[0].ceil() as i64).saturating_add(inset_src))
-        .max((dst_bounds[0].floor() as i64).saturating_sub(expand_dst));
-    let y0 = ((src_bounds[1].ceil() as i64).saturating_add(inset_src))
-        .max((dst_bounds[1].floor() as i64).saturating_sub(expand_dst));
-    let x1 = ((src_bounds[2].floor() as i64).saturating_sub(inset_src))
-        .min((dst_bounds[2].ceil() as i64).saturating_add(expand_dst));
-    let y1 = ((src_bounds[3].floor() as i64).saturating_sub(inset_src))
-        .min((dst_bounds[3].ceil() as i64).saturating_add(expand_dst));
+    let x0 = ((src_bounds[0].ceil() as i64).saturating_add(inset_src)).max((dst_bounds[0].floor() as i64).saturating_sub(expand_dst));
+    let y0 = ((src_bounds[1].ceil() as i64).saturating_add(inset_src)).max((dst_bounds[1].floor() as i64).saturating_sub(expand_dst));
+    let x1 = ((src_bounds[2].floor() as i64).saturating_sub(inset_src)).min((dst_bounds[2].ceil() as i64).saturating_add(expand_dst));
+    let y1 = ((src_bounds[3].floor() as i64).saturating_sub(inset_src)).min((dst_bounds[3].ceil() as i64).saturating_add(expand_dst));
     (x0 <= x1 && y0 <= y1).then_some([x0, y0, x1, y1])
 }
 
@@ -355,12 +327,7 @@ fn overlap_box(src_bounds: [f64; 4], dst: &Destination<'_>, diameter_nm: i64) ->
 /// reachable destination, prioritizing well-centered sites and expanding coarse-to-fine.
 /// Returns `(candidates, truncated)` where `truncated` is true if the overlap could hold more
 /// distinct positions than the deterministic search cap generated.
-fn generate_candidates(
-    src_bounds: [f64; 4],
-    src_witness: Option<Point>,
-    dst: &Destination<'_>,
-    diameter_nm: i64,
-) -> (Vec<Point>, bool) {
+fn generate_candidates(src_bounds: [f64; 4], src_witness: Option<Point>, dst: &Destination<'_>, diameter_nm: i64) -> (Vec<Point>, bool) {
     let Some([x0, y0, x1, y1]) = overlap_box(src_bounds, dst, diameter_nm) else {
         return (Vec::new(), false);
     };
@@ -577,9 +544,7 @@ impl Session {
         let mut job = self.synchronous_island_stitch_job(params)?;
         while !job.step(128) {}
         let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Island stitch planning returned no candidate".into()))?;
-        self.commit_copper_edit_with_report(prepared)?
-            .1
-            .ok_or_else(|| CommandError::Unavailable("Island stitch planning returned no report".into()))
+        self.commit_copper_edit_with_report(prepared)?.1.ok_or_else(|| CommandError::Unavailable("Island stitch planning returned no report".into()))
     }
 }
 
@@ -597,12 +562,7 @@ pub(super) async fn prepare(
     let caller_group = optional_uuid(params, "group")?;
     let dry_run = params["dry_run"].as_bool().unwrap_or(false);
 
-    let zone = project
-        .board
-        .zones
-        .iter()
-        .find(|z| z.id == zone_id)
-        .ok_or_else(|| CommandError::NotFound(format!("unknown zone {zone_id}")))?;
+    let zone = project.board.zones.iter().find(|z| z.id == zone_id).ok_or_else(|| CommandError::NotFound(format!("unknown zone {zone_id}")))?;
     if let Some(layer) = requested_layer
         && !zone.layers.contains(&layer)
     {
@@ -611,18 +571,14 @@ pub(super) async fn prepare(
     if let Some(group) = caller_group
         && project.board.vias.iter().any(|via| via.stitch_group == Some(group))
     {
-        return Err(CommandError::InvalidParams(format!(
-            "stitch group {group} is already used by existing vias; choose a fresh group UUID"
-        )));
+        return Err(CommandError::InvalidParams(format!("stitch group {group} is already used by existing vias; choose a fresh group UUID")));
     }
 
     let net = zone.net;
     let address = NetAddress { project: project.id, scope: project.net_scope(), net };
     let net_state = project.via_net_state(address);
     if net_state != "active" {
-        return Err(CommandError::InvalidParams(format!(
-            "the zone's net is {net_state}; resolve it before stitching disconnected islands"
-        )));
+        return Err(CommandError::InvalidParams(format!("the zone's net is {net_state}; resolve it before stitching disconnected islands")));
     }
 
     let view = project.board_view(target).ok_or_else(|| CommandError::NotFound("board is unavailable".into()))?;
@@ -700,11 +656,8 @@ pub(super) async fn prepare(
         .unwrap_or_default();
 
     // Collect intrinsic net indices for keepout pad-net exceptions and fast foreign-obstacle ranking.
-    let mut zone_intrinsic_nets: BTreeSet<usize> = fill::persistent_memberships(view)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(idx, mapped)| (mapped == Some(net)).then_some(idx))
-        .collect();
+    let mut zone_intrinsic_nets: BTreeSet<usize> =
+        fill::persistent_memberships(view).unwrap_or_default().into_iter().filter_map(|(idx, mapped)| (mapped == Some(net)).then_some(idx)).collect();
     if let Some(&idx) = project.board_intent_memberships().ids.get(&net) {
         zone_intrinsic_nets.insert(idx);
     }
@@ -751,10 +704,8 @@ pub(super) async fn prepare(
                 continue;
             }
             let island = &zone_fill.islands[i_idx];
-            let prepared = island
-                .region
-                .bounds_nm()
-                .map(|b| PreparedIsland { region: &island.region, bounds: b, boundaries: island.region.boundaries().ok() });
+            let prepared =
+                island.region.bounds_nm().map(|b| PreparedIsland { region: &island.region, bounds: b, boundaries: island.region.boundaries().ok() });
             let initial_reason = if shorted {
                 Some("net_shorted".to_owned())
             } else if conn.status == IslandStatus::Unknown {
@@ -768,14 +719,7 @@ pub(super) async fn prepare(
             } else {
                 None
             };
-            patches.push(TargetPatch {
-                layer,
-                status: conn.status,
-                witness,
-                prepared,
-                repaired_by: None,
-                failure_reason: initial_reason,
-            });
+            patches.push(TargetPatch { layer, status: conn.status, witness, prepared, repaired_by: None, failure_reason: initial_reason });
         }
     }
 
@@ -929,9 +873,7 @@ pub(super) async fn prepare(
                 }
                 // Check drill overlap against existing holes and already-accepted vias.
                 let drill_contour = Contour::capsule(at, at, drill_nm as f64 / 2.0);
-                let hits_hole = drilled_holes
-                    .iter()
-                    .any(|(_, hole)| drc::violates_drill_spacing(drill_contour.gap(hole), hole_to_hole_limit))
+                let hits_hole = drilled_holes.iter().any(|(_, hole)| drc::violates_drill_spacing(drill_contour.gap(hole), hole_to_hole_limit))
                     || accepted_vias.iter().any(|existing| {
                         let existing_drill = Contour::capsule(existing.at, existing.at, existing.drill_nm as f64 / 2.0);
                         drc::violates_drill_spacing(drill_contour.gap(&existing_drill), hole_to_hole_limit)
@@ -1179,15 +1121,9 @@ pub(super) async fn prepare(
         })
         .collect();
 
-    let already_connected_json: Vec<Value> = already_connected_entries
-        .iter()
-        .map(|(layer, at)| json!({"layer": layer, "at": at}))
-        .collect();
+    let already_connected_json: Vec<Value> = already_connected_entries.iter().map(|(layer, at)| json!({"layer": layer, "at": at})).collect();
 
-    let skipped_json: Vec<Value> = skipped_entries
-        .iter()
-        .map(|(layer, at, reason)| json!({"layer": layer, "at": at, "reason": reason}))
-        .collect();
+    let skipped_json: Vec<Value> = skipped_entries.iter().map(|(layer, at, reason)| json!({"layer": layer, "at": at, "reason": reason})).collect();
 
     let still_disconnected_json: Vec<Value> = patches
         .iter()

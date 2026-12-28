@@ -2336,14 +2336,7 @@ fn one_click_stitch_disconnected_islands_in_pour_inspector() {
     assert_eq!(h.state().session.revision(), rev_before, "already-connected pour must be a clean no-op");
     assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().vias().len(), vias_before);
     assert!(
-        h.state()
-            .views
-            .active
-            .board
-            .pour_inspector
-            .stitch_feedback
-            .as_ref()
-            .is_some_and(|f| !f.is_error && f.message.contains("already connected")),
+        h.state().views.active.board.pour_inspector.stitch_feedback.as_ref().is_some_and(|f| !f.is_error && f.message.contains("already connected")),
         "expected already-connected feedback, got {:?}",
         h.state().views.active.board.pour_inspector.stitch_feedback
     );

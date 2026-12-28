@@ -11,9 +11,7 @@ use crate::board::{
 use crate::persistence::{decode_documents, encode_documents};
 
 fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<Point> {
-    [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-        .map(|[x, y]| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 })
-        .to_vec()
+    [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|[x, y]| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 }).to_vec()
 }
 
 fn mm(x: i64, y: i64) -> Point {
@@ -28,7 +26,11 @@ fn two_layer_board() -> (Session, Uuid, Uuid, Value, Value) {
     s.apply("project.new", &json!({"create_board": true})).unwrap();
     s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": s.revision()})).unwrap();
     for (x, y) in [(3, 10), (26, 10), (3, 17), (26, 17)] {
-        s.apply("schematic.place_symbol", &json!({"definition": "resistor", "x_nm": x * 1_000_000, "y_nm": y * 1_000_000, "expected_revision": s.revision()})).unwrap();
+        s.apply(
+            "schematic.place_symbol",
+            &json!({"definition": "resistor", "x_nm": x * 1_000_000, "y_nm": y * 1_000_000, "expected_revision": s.revision()}),
+        )
+        .unwrap();
         let sym = s.project().unwrap().symbols().last().unwrap().id();
         s.apply(
             crate::PLACE_FOOTPRINT,
@@ -37,8 +39,16 @@ fn two_layer_board() -> (Session, Uuid, Uuid, Value, Value) {
         .unwrap();
     }
     let syms: Vec<_> = s.project().unwrap().symbols().iter().map(|sym| sym.id()).collect();
-    s.apply("schematic.connect_pins", &json!({"from": {"symbol": syms[0], "terminal": "1"}, "to": {"symbol": syms[1], "terminal": "1"}, "expected_revision": s.revision()})).unwrap();
-    s.apply("schematic.connect_pins", &json!({"from": {"symbol": syms[2], "terminal": "1"}, "to": {"symbol": syms[3], "terminal": "1"}, "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        "schematic.connect_pins",
+        &json!({"from": {"symbol": syms[0], "terminal": "1"}, "to": {"symbol": syms[1], "terminal": "1"}, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        "schematic.connect_pins",
+        &json!({"from": {"symbol": syms[2], "terminal": "1"}, "to": {"symbol": syms[3], "terminal": "1"}, "expected_revision": s.revision()}),
+    )
+    .unwrap();
     s.apply(crate::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision": s.revision()})).unwrap();
 
     let layers = view(&s).layers();
@@ -55,8 +65,10 @@ fn two_layer_board() -> (Session, Uuid, Uuid, Value, Value) {
 
 fn route_pad_via(s: &mut Session, board: Uuid, layer: Uuid, pad: Point, via_y_mm: i64) -> Point {
     let via_at = Point { x_nm: pad.x_nm, y_nm: via_y_mm * 1_000_000 };
-    s.apply(ADD_TRACKS, &json!({"board": board, "layer": layer, "width_nm": 250_000, "points": [pad, via_at], "expected_revision": s.revision()})).unwrap();
-    s.apply(ADD_VIA, &json!({"board": board, "at": via_at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_TRACKS, &json!({"board": board, "layer": layer, "width_nm": 250_000, "points": [pad, via_at], "expected_revision": s.revision()}))
+        .unwrap();
+    s.apply(ADD_VIA, &json!({"board": board, "at": via_at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()}))
+        .unwrap();
     via_at
 }
 
@@ -213,7 +225,11 @@ fn same_zone_multilayer_and_non_zone_track_overlap() {
     let board2 = view(&s2).target.board;
     let r1_p1 = view(&s2).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
     let via_at = route_pad_via(&mut s2, board2, front2, r1_p1, 6);
-    s2.apply(ADD_TRACKS, &json!({"board": board2, "layer": back2, "width_nm": 1_000_000, "points": [via_at, mm(20, 6)], "expected_revision": s2.revision()})).unwrap();
+    s2.apply(
+        ADD_TRACKS,
+        &json!({"board": board2, "layer": back2, "width_nm": 1_000_000, "points": [via_at, mm(20, 6)], "expected_revision": s2.revision()}),
+    )
+    .unwrap();
     let r3_p1 = view(&s2).footprints().nth(2).unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
     route_barrier(&mut s2, board2, front2, r3_p1, 12);
     s2.apply(
@@ -244,17 +260,41 @@ fn two_patches_sharing_component_use_single_via() {
     // Connect middle and right patches together to R2:1 (Net A) via a back-layer bridge so they
     // form one shared Split component (disconnected from R1:1's reference component).
     let r2_pad1 = view(&s).footprints().nth(1).unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
-    s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 250_000, "points": [r2_pad1, mm(19, 12)], "expected_revision": s.revision()})).unwrap();
-    s.apply(ADD_VIA, &json!({"board": board, "at": mm(19, 12), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
-    s.apply(ADD_TRACKS, &json!({"board": board, "layer": back, "width_nm": 250_000, "points": [mm(19, 12), mm(13, 12)], "expected_revision": s.revision()})).unwrap();
-    s.apply(ADD_VIA, &json!({"board": board, "at": mm(13, 12), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        ADD_TRACKS,
+        &json!({"board": board, "layer": front, "width_nm": 250_000, "points": [r2_pad1, mm(19, 12)], "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        ADD_VIA,
+        &json!({"board": board, "at": mm(19, 12), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        ADD_TRACKS,
+        &json!({"board": board, "layer": back, "width_nm": 250_000, "points": [mm(19, 12), mm(13, 12)], "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        ADD_VIA,
+        &json!({"board": board, "at": mm(13, 12), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
 
     let opts = Options { min_island_area_nm2: 0, ..Options::default() };
-    s.apply(ADD_ZONE, &json!({"board": board, "layer": front, "target": net_a, "points": rect(1, 2, 22, 14), "options": opts, "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        ADD_ZONE,
+        &json!({"board": board, "layer": front, "target": net_a, "points": rect(1, 2, 22, 14), "options": opts, "expected_revision": s.revision()}),
+    )
+    .unwrap();
     let top_zone = view(&s).zones()[0].id;
     let net = view(&s).zones()[0].net;
     // Bottom connected zone covers only y=2..9 so it overlaps both middle and right patches without touching the bridge at y=12.
-    s.apply(ADD_ZONE, &json!({"board": board, "layer": back, "net": net, "points": rect(1, 2, 22, 9), "options": opts, "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        ADD_ZONE,
+        &json!({"board": board, "layer": back, "net": net, "points": rect(1, 2, 22, 9), "options": opts, "expected_revision": s.revision()}),
+    )
+    .unwrap();
     s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
 
     let res = stitch_islands(&mut s, top_zone, json!({"layer": front})).unwrap();
@@ -273,11 +313,19 @@ fn isolated_destination_is_not_repaired() {
     route_barrier(&mut s, board, front, r3_pad1, 12);
 
     let opts = Options { min_island_area_nm2: 0, ..Options::default() };
-    s.apply(ADD_ZONE, &json!({"board": board, "layer": front, "target": net_a, "points": rect(1, 2, 22, 14), "options": opts, "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        ADD_ZONE,
+        &json!({"board": board, "layer": front, "target": net_a, "points": rect(1, 2, 22, 14), "options": opts, "expected_revision": s.revision()}),
+    )
+    .unwrap();
     let top_zone = view(&s).zones()[0].id;
     let net = view(&s).zones()[0].net;
     // Bottom zone ONLY under the right floating island [14, 2]..[22, 14] — itself an orphan with no connection to R1:1.
-    s.apply(ADD_ZONE, &json!({"board": board, "layer": back, "net": net, "points": rect(14, 2, 22, 14), "options": opts, "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        ADD_ZONE,
+        &json!({"board": board, "layer": back, "net": net, "points": rect(14, 2, 22, 14), "options": opts, "expected_revision": s.revision()}),
+    )
+    .unwrap();
     s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
 
     let rev = s.revision();
@@ -303,11 +351,23 @@ fn blocked_first_choice_void_foreign_obstacle_and_partial_success() {
     s.apply(ADD_TRACKS, &json!({"board": board, "layer": front, "width_nm": 500_000, "points": [mm(10, 19), mm(18, 19), mm(18, 1)], "expected_revision": s.revision()})).unwrap();
 
     // Foreign-net obstacle on BACK layer right through the center of the middle patch (x=14, y=2..14).
-    s.apply(ADD_VIA, &json!({"board": board, "at": mm(14, 19), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
-    s.apply(ADD_TRACKS, &json!({"board": board, "layer": back, "width_nm": 1_000_000, "points": [mm(14, 19), mm(14, 2)], "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        ADD_VIA,
+        &json!({"board": board, "at": mm(14, 19), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        ADD_TRACKS,
+        &json!({"board": board, "layer": back, "width_nm": 1_000_000, "points": [mm(14, 19), mm(14, 2)], "expected_revision": s.revision()}),
+    )
+    .unwrap();
 
     let opts = Options { min_island_area_nm2: 0, ..Options::default() };
-    s.apply(ADD_ZONE, &json!({"board": board, "layer": front, "target": net_a, "points": rect(1, 2, 24, 14), "options": opts, "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        ADD_ZONE,
+        &json!({"board": board, "layer": front, "target": net_a, "points": rect(1, 2, 24, 14), "options": opts, "expected_revision": s.revision()}),
+    )
+    .unwrap();
     let top_zone = view(&s).zones()[0].id;
     let net = view(&s).zones()[0].net;
 

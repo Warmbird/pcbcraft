@@ -1232,14 +1232,7 @@ pub(in crate::board) async fn compute_incremental(view: BoardView<'_>, canceled:
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
     let root = |node: usize| geometry.items[node].island;
     let objects = obstacles(view, &geometry)?;
-    let mut fill = Fill {
-        board: view.target,
-        zones: Vec::new(),
-        problems: Vec::new(),
-        copper,
-        members,
-        island_components: Vec::new(),
-    };
+    let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members, island_components: Vec::new() };
     if view.zones().is_empty() {
         join_contacts_incremental(&geometry.members, root, &mut fill, canceled).await?;
         return Ok(Arc::new(fill));

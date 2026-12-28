@@ -1611,11 +1611,28 @@ fn stitch_pour_islands_cases(coverage: &mut Coverage) {
     let a = seed(&mut s, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}))["project"]["schematic"]["symbols"][0]["id"].clone();
     let b = seed(&mut s, "schematic.place_resistor", json!({"x_nm":10_000_000,"y_nm":0}))["project"]["schematic"]["symbols"][1]["id"].clone();
     let c = seed(&mut s, "schematic.place_resistor", json!({"x_nm":0,"y_nm":10_000_000}))["project"]["schematic"]["symbols"][2]["id"].clone();
-    let d = seed(&mut s, "schematic.place_resistor", json!({"x_nm":10_000_000,"y_nm":10_000_000}))["project"]["schematic"]["symbols"][3]["id"].clone();
-    seed(&mut s, "pcb.place_footprint", json!({"symbol":a,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":3_000_000,"y_nm":10_000_000}));
-    seed(&mut s, "pcb.place_footprint", json!({"symbol":b,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":26_000_000,"y_nm":10_000_000}));
-    seed(&mut s, "pcb.place_footprint", json!({"symbol":c,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":3_000_000,"y_nm":17_000_000}));
-    seed(&mut s, "pcb.place_footprint", json!({"symbol":d,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":26_000_000,"y_nm":17_000_000}));
+    let d =
+        seed(&mut s, "schematic.place_resistor", json!({"x_nm":10_000_000,"y_nm":10_000_000}))["project"]["schematic"]["symbols"][3]["id"].clone();
+    seed(
+        &mut s,
+        "pcb.place_footprint",
+        json!({"symbol":a,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":3_000_000,"y_nm":10_000_000}),
+    );
+    seed(
+        &mut s,
+        "pcb.place_footprint",
+        json!({"symbol":b,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":26_000_000,"y_nm":10_000_000}),
+    );
+    seed(
+        &mut s,
+        "pcb.place_footprint",
+        json!({"symbol":c,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":3_000_000,"y_nm":17_000_000}),
+    );
+    seed(
+        &mut s,
+        "pcb.place_footprint",
+        json!({"symbol":d,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":26_000_000,"y_nm":17_000_000}),
+    );
     seed(&mut s, "schematic.connect_pins", json!({"from":{"symbol":a,"terminal":"1"},"to":{"symbol":b,"terminal":"1"}}));
     seed(&mut s, "schematic.connect_pins", json!({"from":{"symbol":c,"terminal":"1"},"to":{"symbol":d,"terminal":"1"}}));
     seed(&mut s, "pcb.initialize_update_baseline", json!({}));

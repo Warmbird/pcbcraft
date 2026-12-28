@@ -405,11 +405,7 @@ impl State {
             let live_authority = target
                 .and_then(|t| session.project()?.board_view(t))
                 .and_then(|v| v.completed_zone_fill_identity())
-                .map(|(identity, _)| FillAuthority {
-                    opening: session.history_root_revision(),
-                    revision: session.revision(),
-                    identity,
-                });
+                .map(|(identity, _)| FillAuthority { opening: session.history_root_revision(), revision: session.revision(), identity });
             let current = active.source.is_current(session)
                 && Some(active.source.target()) == target
                 && active.authority.as_ref().is_none_or(|a| live_authority.as_ref() == Some(a));

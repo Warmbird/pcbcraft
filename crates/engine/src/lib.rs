@@ -8733,7 +8733,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 summary: "Via drill; defaults to the net class or board preferred via drill",
                 kind: ParamKind::ViaDrill,
             },
-            Param { name: "dry_run", required: false, summary: "Report the planned repairs without changing revision or history", kind: ParamKind::Flag },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Report the planned repairs without changing revision or history",
+                kind: ParamKind::Flag,
+            },
         ],
     },
     Command {
