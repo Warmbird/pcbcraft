@@ -2220,15 +2220,16 @@ async fn uf_find(parent: &mut [usize], mut i: usize) -> usize {
     i
 }
 
-/// Exact minimum width for simple convex single-item primitives (circles, vias, obrounds,
-/// straight tracks, non-self-overlapping arcs, rectangles). Returns `None` for shaped/compound
-/// lands so they always go through the exact planar inspector.
+/// Minimum width for simple single-item primitives (circles, vias, obrounds, straight
+/// tracks, short arcs, rectangles). Other shapes need the exact planar inspector.
 fn simple_convex_min_width(contour: &Contour) -> Option<f64> {
     if contour.resolved_regions().is_some() {
         return None;
     }
     if let Some(arc) = contour.arc_geometry() {
-        return (arc.radius() > arc.half_width()).then_some(2.0 * arc.half_width());
+        // Beyond half a turn the round caps can meet across the unswept gap, forming
+        // a neck narrower than the stroke even when the inner radius is positive.
+        return (arc.radius() > arc.half_width() && arc.sweep() <= std::f64::consts::PI).then_some(2.0 * arc.half_width());
     }
     let (core, radius) = contour.rounded_core()?;
     match core.len() {

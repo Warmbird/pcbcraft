@@ -2353,6 +2353,57 @@ fn long_arc_cut_pour_with_internally_tangent_limit_disk_passes_and_flags_above()
     }
 }
 
+/// A near-full arc joins its own round caps across the missing sector. The cap centers
+/// are 240 µm apart, so their common chord is 2 × sqrt(130² − 120²) = 100 µm long.
+#[test]
+fn overlapping_arc_caps_form_one_connection_width_neck() {
+    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+
+    let start = Point { x_nm: 8_197_000, y_nm: 7_120_000 };
+    let end = Point { x_nm: 8_197_000, y_nm: 6_880_000 };
+    let split = Point { x_nm: 5_797_000, y_nm: 7 * MM };
+    for (direction, points) in [
+        (Direction::Clockwise, vec![start, end]),
+        (Direction::Clockwise, vec![start, split, end]),
+        (Direction::Counterclockwise, vec![end, start]),
+        (Direction::Counterclockwise, vec![start, end]),
+    ] {
+        let (mut s, _) = board_with_net();
+        let top = copper_layers(&s)[0];
+        let board = view(&s).target.board;
+        let arcs: Vec<_> = points
+            .windows(2)
+            .enumerate()
+            .map(|(i, pair)| ArcTrack {
+                id: Uuid::from_u128(0xa11c_0001 + i as u128),
+                layer: top,
+                width_nm: 260_000,
+                center: Point { x_nm: 7 * MM, y_nm: 7 * MM },
+                start: pair[0],
+                end: pair[1],
+                direction,
+            })
+            .collect();
+        s.apply(SET_ARCS, &json!({"board":board,"expected_revision":s.revision(),"arcs":arcs})).unwrap();
+        let short = direction == Direction::Counterclockwise && points[0] == start;
+        for limit in [150_000, 100_001, 100_000] {
+            let params = json!({"min_connection_width_nm":limit});
+            let report = check(&s, params.clone());
+            let found = findings(&report, "connection_width");
+            let expected = usize::from(!short && limit > 100_000);
+            assert_eq!(found.len(), expected, "{arcs:?}, limit={limit}: {report:#}");
+            if let Some(v) = found.first() {
+                assert_eq!(v["items"], json!(arcs.iter().map(|arc| arc.id).collect::<Vec<_>>()));
+                assert_eq!(v["measure"], json!({"value":100_000,"limit":limit,"layer":top}));
+                assert_eq!(v["at"], json!({"x_nm":8_197_000,"y_nm":7 * MM}));
+            }
+            let mut job = s.design_check_job(&params).unwrap();
+            while !job.step(1) {}
+            assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+        }
+    }
+}
+
 /// Two opposing round clearance tips cutting into a retained pour form a smooth 100 µm
 /// arc-to-arc neck that opening regrows across. Direct curved-throat detection must report
 /// one `connection_width` finding at (7, 7) mm under 150 µm, stay quiet at 100 µm equality
