@@ -713,7 +713,8 @@ fn placement_commands_report_original_uuid_requests() {
         let symbol_uuid = s.inspect()["project"]["sheets"][0]["symbols"][0]["uuid"].clone();
         let log = Arc::new(CommittedLog::default());
         s.observe_edits(Some(log.clone()));
-        let req = json!({"symbol":symbol_uuid,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":s.revision()});
+        let req =
+            json!({"symbol":symbol_uuid,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":s.revision()});
         dispatch(&mut s, mode, PLACE_FOOTPRINT, &req);
         assert_eq!(*log.0.lock().unwrap(), [(PLACE_FOOTPRINT.to_owned(), req)]);
 
