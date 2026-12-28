@@ -2291,7 +2291,7 @@ impl Session {
             (capture.target(), ReportMode::Recipe { capture: Box::new(capture), variant })
         } else {
             let (target, content) = self.fabrication_request(params)?;
-            (target, ReportMode::Direct { content, selected_outputs: has_selection(params), pour_missing: read_only, variant })
+            (target, ReportMode::Direct { content: content.map(Box::new), selected_outputs: has_selection(params), pour_missing: read_only, variant })
         };
         let preflight = self.lifecycle_job(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         Ok(ReportJob { preflight, mode, archive_name, generated: None })
@@ -2363,7 +2363,7 @@ fn capture_fabrication(
 }
 
 enum ReportMode {
-    Direct { content: Option<Content>, selected_outputs: bool, pour_missing: bool, variant: Option<Uuid> },
+    Direct { content: Option<Box<Content>>, selected_outputs: bool, pour_missing: bool, variant: Option<Uuid> },
     Recipe { capture: Box<CapturedRun>, variant: Option<Uuid> },
 }
 
@@ -2402,7 +2402,7 @@ impl ReportJob {
                         let variant = variant.and_then(|id| source.snapshot.assembly_variants().iter().find(|build| build.id == id));
                         source.snapshot.board_view(source.target()).ok_or_else(|| CommandError::Unavailable("board unavailable".into())).and_then(
                             |board| {
-                                capture_fabrication(board, content.as_ref(), *selected_outputs, *pour_missing, variant).map(|captured| {
+                                capture_fabrication(board, content.as_deref(), *selected_outputs, *pour_missing, variant).map(|captured| {
                                     ReportOutput::Direct {
                                         fabrication: Box::new(captured.fabrication),
                                         manifest: captured.manifest,
