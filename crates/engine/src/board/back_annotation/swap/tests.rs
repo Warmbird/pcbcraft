@@ -179,6 +179,10 @@ fn assert_browser_matches_native(browser: &Arc<Project>, native: &Arc<Project>) 
     assert_eq!(browser.has_sheet_occurrences(), native.has_sheet_occurrences());
     assert_eq!(browser.numeric_id_high_water, native.numeric_id_high_water);
     assert_eq!(browser.net_registry, native.net_registry);
+    assert_eq!(browser.review_comments, native.review_comments);
+    assert_eq!(browser.simulation_setups, native.simulation_setups);
+    assert_eq!(browser.erc_waivers, native.erc_waivers);
+    assert_eq!(browser.decoupling, native.decoupling);
     let browser_baseline = browser.board.baseline.as_deref().unwrap();
     let native_baseline = native.board.baseline.as_deref().unwrap();
     assert!(!browser_baseline.source.capture_id.is_nil());
@@ -1691,8 +1695,13 @@ fn pin_and_gate_swaps_follow_comments_probes_waivers_and_decoupling_in_native_an
         let part = project.symbols()[0].component_id();
         let capacitor = project.symbols().last().unwrap().component_id();
         let sheet = project.sheet_target().id();
-        let board = base_params["board"].clone();
-        run(&mut native, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
+        if is_pin {
+            // Leave just one input open so ERC can waive it and the other input keeps its net.
+            let open = Terminal::parse(&json!({"symbol":sym_a,"terminal":"3"})).unwrap();
+            let wire = project.wires().iter().find(|wire| wire.endpoints().contains(&WireEndpoint::Terminal(open))).unwrap().id();
+            run(&mut native, DELETE_ITEMS, json!({"items":{"symbols":[],"wires":[wire]}}));
+        }
+        run(&mut native, INITIALIZE_UPDATE_BASELINE, json!({"board":base_params["board"]}));
 
         let comment_pin = if is_pin { "2" } else { "1" };
         let waiver_pin = if is_pin { "3" } else { "6" };
@@ -1701,11 +1710,12 @@ fn pin_and_gate_swaps_follow_comments_probes_waivers_and_decoupling_in_native_an
             crate::review_comments::ADD,
             json!({"object":{"pin":{"symbol":sym_a,"terminal":comment_pin}},"text":"Check pin","author":"Ada"}),
         );
-        let comment_id: Uuid = serde_json::from_value(comment["comment"]["id"].clone()).unwrap();
+        let comment_id: Uuid = serde_json::from_value(comment["comment"].clone()).unwrap();
 
         let pin = |symbol: &str, number: &str| json!({"symbol":symbol,"number":number});
         let configuration = json!({"probes":[
             {"anchor":{"Pin":pin(&sym_a, "2")},"reading":{"PinCurrent":pin(&sym_a, "2")}},
+            {"anchor":{"Symbol":sym_a},"reading":{"VoltageAt":{"Pin":pin(&sym_a, "3")}}},
             {"anchor":{"Pin":pin(&sym_b, "5")},"reading":{"Differential":[{"Pin":pin(&sym_a, "1")},{"Pin":pin(&sym_a, "13")}]}}
         ]});
         run(&mut native, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet,"configuration":configuration}));
@@ -1715,9 +1725,9 @@ fn pin_and_gate_swaps_follow_comments_probes_waivers_and_decoupling_in_native_an
 
         let base = native.snapshot().unwrap();
         let mut browser = Session::default();
-        browser.open_snapshot(base);
+        browser.open_snapshot(base.clone());
 
-        let params = if is_pin { pin_swap_params(base_params.clone()) } else { base_params.clone() };
+        let params = if is_pin { pin_swap_params(base_params) } else { base_params };
         let native_report = run(&mut native, PREVIEW_SWAP, params.clone());
         native.apply(APPLY_SWAP, &approval(&native_report)).unwrap();
 
@@ -1727,6 +1737,7 @@ fn pin_and_gate_swaps_follow_comments_probes_waivers_and_decoupling_in_native_an
         let request = (1..256).find_map(|_| job.capture_browser_request(32).unwrap()).unwrap();
         let response = worker::execute(&request).unwrap();
         let browser_report = browser.install_terminal_swap_preview(finish_browser(job, &response)).unwrap();
+        assert_eq!(browser_report["back_annotation_preview"]["changes"], native_report["back_annotation_preview"]["changes"]);
         browser.apply(APPLY_SWAP, &approval(&browser_report)).unwrap();
 
         let native_after = native.snapshot().unwrap();
@@ -1745,20 +1756,30 @@ fn pin_and_gate_swaps_follow_comments_probes_waivers_and_decoupling_in_native_an
         let expected_probes = if is_pin {
             json!([
                 {"anchor":{"Pin":pin(&sym_a, "3")},"reading":{"PinCurrent":pin(&sym_a, "3")}},
+                {"anchor":{"Symbol":sym_a},"reading":{"VoltageAt":{"Pin":pin(&sym_a, "2")}}},
                 {"anchor":{"Pin":pin(&sym_b, "5")},"reading":{"Differential":[{"Pin":pin(&sym_a, "1")},{"Pin":pin(&sym_a, "13")}]}}
             ])
         } else {
             json!([
                 {"anchor":{"Pin":pin(&sym_a, "5")},"reading":{"PinCurrent":pin(&sym_a, "5")}},
+                {"anchor":{"Symbol":sym_a},"reading":{"VoltageAt":{"Pin":pin(&sym_a, "6")}}},
                 {"anchor":{"Pin":pin(&sym_b, "2")},"reading":{"Differential":[{"Pin":pin(&sym_a, "4")},{"Pin":pin(&sym_a, "13")}]}}
             ])
         };
         assert_eq!(probes, expected_probes);
         let expected_waiver = if is_pin { key("2") } else { key("3") };
-        let waived: Vec<_> = native_after.erc_waivers.iter().map(|w| w.finding.key.clone()).collect();
-        assert_eq!(waived, [expected_waiver]);
+        assert_eq!(native_after.erc_waivers.len(), 1);
+        assert_eq!(native_after.erc_waivers[0].finding.key, expected_waiver);
+        native.apply(crate::erc::RUN, &json!({})).unwrap();
+        let (report, _) = native.erc_report().unwrap();
+        assert!(report.stale_waivers.is_empty());
+        assert_eq!(report.waived[0].id.key, expected_waiver);
         let expected_tie = if is_pin { ["1", "13", "3"] } else { ["13", "4", "5"] };
         assert_eq!(native_after.decoupling.ties[0].pins, expected_tie);
+        let docs = encode_documents(native_after).unwrap();
+        assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
+        run(&mut native, "edit.undo", json!({}));
+        assert_same_content(&base, &native.snapshot().unwrap());
     }
 }
 
@@ -1774,23 +1795,20 @@ fn swap_refuses_simulation_setup_exceeding_size_limit() {
     run(&mut s, PLACE_UNIT, json!({"component":part,"unit":"d","x_nm":20*GRID_NM,"y_nm":0}));
     run(&mut s, INITIALIZE_UPDATE_BASELINE, json!({"board":params["board"]}));
 
-    let probe = json!({"anchor":{"Pin":{"symbol":sym_a,"number":"1"}},"reading":{"PinCurrent":{"symbol":sym_a,"number":"1"}}});
-    let mut probes = Vec::new();
-    let mut cfg = crate::simulation_setup::Configuration::default();
-    loop {
-        let mut next = cfg.clone();
-        next.probes.push(serde_json::from_value(probe.clone()).unwrap());
-        if serde_json::to_vec(&next).unwrap().len() > 64 * 1024 {
-            break;
-        }
-        cfg = next;
-        probes.push(probe.clone());
-    }
-    assert!(serde_json::to_vec(&cfg).unwrap().len() + probes.len() * 2 > 64 * 1024);
-    run(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet,"configuration":{"probes":probes}}));
+    // Fill exactly the available space. Rebinding 1 to 10 grows the leader by one byte.
+    let mut cfg: crate::simulation_setup::Configuration = serde_json::from_value(json!({"probes":[
+        {"anchor":{"Pin":{"symbol":sym_a,"number":"1"}},"reading":{"Expression":""}}
+    ]}))
+    .unwrap();
+    let remaining = 64 * 1024 - serde_json::to_vec(&cfg).unwrap().len();
+    cfg.probes[0].reading = crate::simulation_setup::Reading::Expression("x".repeat(remaining));
+    run(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet,"configuration":cfg}));
+    let before = s.snapshot().unwrap();
 
     params["to"] = json!("d");
     params["expected_revision"] = json!(s.revision());
     let error = s.execute(PREVIEW_SWAP, &params).unwrap_err();
     assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("64 KiB")), "{error}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert!(s.swap_plan.is_none());
 }

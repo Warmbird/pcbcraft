@@ -54,7 +54,6 @@ struct Checked {
 #[serde(deny_unknown_fields)]
 struct Patch {
     component: u64,
-    no_connects: Option<Vec<crate::no_connect::Intent>>,
     adopt_no_connect_metadata: bool,
     adopt_watermark: bool,
     sheets: Vec<SheetPatch>,
@@ -388,7 +387,7 @@ impl TerminalSwapJob {
             }
             Arc::make_mut(&mut Arc::make_mut(&mut next).board).baseline = Some(Arc::new(baseline));
             let plan = CachedSwap { source, token, next, highest };
-            Ok(PreparedTerminalSwap { plan, request, report, pins: BTreeMap::new(), terminals: BTreeMap::new() })
+            Ok(PreparedTerminalSwap { plan, request, report, remap: SwapRemap::default() })
         }));
         Ok(())
     }
@@ -440,7 +439,7 @@ fn check(request: Request) -> Result<Checked, Refusal> {
         .and_then(|id| id.strip_prefix("component-"))
         .and_then(|id| id.parse().ok())
         .ok_or_else(|| Refusal::Invalid("Missing swap result component".into()))?;
-    let patch = Patch::between(&snapshot, &preview.plan.next, part, preview.pins, preview.terminals).map_err(Refusal::Invalid)?;
+    let patch = Patch::between(&snapshot, &preview.plan.next, part, preview.remap).map_err(Refusal::Invalid)?;
     Ok(Checked { patch, highest: preview.plan.highest, report: preview.report })
 }
 
@@ -577,13 +576,8 @@ impl BaselinePatch {
 }
 
 impl Patch {
-    fn between(
-        source: &Project,
-        candidate: &Project,
-        component: u64,
-        pins: BTreeMap<String, String>,
-        terminals: BTreeMap<Terminal, Terminal>,
-    ) -> Result<Self, String> {
+    /// Send changed drawings and the compact permutation for records anchored to their pins.
+    fn between(source: &Project, candidate: &Project, component: u64, remap: SwapRemap) -> Result<Self, String> {
         let mut sheets = Vec::new();
         for (before, after) in source.sheets.iter().zip(candidate.sheets.iter()) {
             let units = before
@@ -619,17 +613,17 @@ impl Patch {
         let adopt_watermark = adopt_no_connect_metadata || candidate.components.values().any(|part| !part.metadata.is_empty());
         Ok(Self {
             component,
-            no_connects: crate::no_connect::write_intents(&candidate.components.get(&component).ok_or("Missing swap component")?.no_connects),
             adopt_no_connect_metadata,
             adopt_watermark,
             sheets,
             registry_anchors,
             baseline,
-            pins,
-            terminals: terminals.into_iter().map(|(from, to)| (from.inspect(), to.inspect())).collect(),
+            pins: remap.pins,
+            terminals: remap.terminals.into_iter().map(|(from, to)| (from.inspect(), to.inspect())).collect(),
         })
     }
 
+    /// Reconstruct the checked edit on the original snapshot, keeping host-only model data.
     fn apply(self, source: &Project, highest: u64) -> Result<(Arc<Project>, Baseline), String> {
         let mut next = source.clone();
         // Remove both old role indices before installing the replacements (the keys are swapped).
@@ -674,20 +668,13 @@ impl Patch {
                 map.insert((self.component, new), ordinal);
             }
         }
-        let part = Arc::make_mut(&mut next.components).get_mut(&self.component).ok_or("Missing swap component")?;
-        let part_id = part.id();
-        part.no_connects = self.no_connects.map(crate::no_connect::read_intents).transpose()?.unwrap_or_default();
         let mut terminals = BTreeMap::new();
         for (from, to) in self.terminals {
             let from = Terminal::parse(&from).ok_or("Bad swap terminal")?;
             let to = Terminal::parse(&to).ok_or("Bad swap terminal")?;
             terminals.insert(from, to);
         }
-        crate::review_comments::follow_terminals(&mut next.review_comments, &terminals);
-        crate::simulation_setup::follow_terminals(&mut next.simulation_setups, &terminals);
-        crate::no_connect::follow_open_pins(&mut next.erc_waivers, &part_id, &self.pins);
-        crate::decoupling::follow_pins(&mut next.decoupling, self.component, &self.pins);
-        next.validate_simulation_setups()?;
+        SwapRemap { pins: self.pins, terminals }.follow(&mut next, self.component)?;
         next.named_graph = Arc::default();
         if !self.registry_anchors.is_empty() {
             let mut registry = (*source.net_registry).clone();

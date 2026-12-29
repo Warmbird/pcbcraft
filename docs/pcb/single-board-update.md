@@ -441,6 +441,9 @@ terminals fixed. A pin swap exchanges logical pin roles at fixed drawing slots
 so existing schematic wire paths and symbol geometry stay unchanged. The
 terminal-to-pad map and footprint geometry don't change. Existing
 net IDs and their class assignments follow the exchanged connections.
+Pin comments, simulation probes, no-connect marks, open-pin ERC waivers and
+capacitor ties follow the drawn pin. Preview refuses a swap if longer pin
+numbers would push a sheet's saved simulation setup over 64 KiB.
 
 `pcb.apply_terminal_swap` takes the same explicit board, the report's
 `plan_token`, and its revision as `expected_revision`. `pcb.cancel_terminal_swap`

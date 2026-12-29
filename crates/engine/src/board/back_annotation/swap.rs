@@ -63,9 +63,7 @@ pub struct PreparedTerminalSwap {
     request: Arc<()>,
     report: Value,
     #[cfg(any(test, target_arch = "wasm32"))]
-    pins: BTreeMap<String, String>,
-    #[cfg(any(test, target_arch = "wasm32"))]
-    terminals: BTreeMap<Terminal, Terminal>,
+    remap: SwapRemap,
 }
 
 type Candidate = Pin<Box<dyn Future<Output = Result<PreparedTerminalSwap, CommandError>> + Send>>;
@@ -75,6 +73,29 @@ struct SchematicSwap<'a> {
     component: u64,
     exchange: Exchange<'a>,
     units: Option<(&'a str, &'a str)>,
+}
+
+/// Component pin numbers and placed drawing terminals have different owners. Keep both
+/// permutations so the browser host can replay the same edit without copying whole collections.
+#[derive(Default)]
+struct SwapRemap {
+    pins: BTreeMap<String, String>,
+    terminals: BTreeMap<Terminal, Terminal>,
+}
+
+impl SwapRemap {
+    /// Follow the drawn pins in the private candidate, then recheck setup sizes: a longer
+    /// terminal number can put a sheet's previously valid probes over the storage limit.
+    fn follow(&self, next: &mut Project, component: u64) -> Result<(), String> {
+        let part = Arc::make_mut(&mut next.components).get_mut(&component).ok_or("Missing swap component")?;
+        part.no_connects =
+            std::mem::take(&mut part.no_connects).into_iter().map(|(pin, ty)| (self.pins.get(&pin).cloned().unwrap_or(pin), ty)).collect();
+        crate::no_connect::follow_open_pins(&mut next.erc_waivers, &part.id(), &self.pins);
+        crate::decoupling::follow_pins(&mut next.decoupling, component, &self.pins);
+        crate::review_comments::follow_terminals(&mut next.review_comments, &self.terminals);
+        crate::simulation_setup::follow_terminals(&mut next.simulation_setups, &self.terminals);
+        next.validate_simulation_setups()
+    }
 }
 
 struct SwapPreconditions<'a> {
@@ -356,8 +377,8 @@ impl TerminalSwapJob {
             return Err(CommandError::Unavailable("resolve pending forward board changes before proposing a swap".into()));
         }
         yield_unit().await;
-        #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(unused_variables))]
-        let (next, pins, terminals) = swap.schematic_candidate(snapshot)?;
+        let (mut next, remap) = swap.schematic_candidate(snapshot)?;
+        remap.follow(&mut next, component).map_err(CommandError::InvalidParams)?;
         yield_unit().await;
         // The shared detached preparation finalizes board relation references after the
         // explicit anchor continuation. No review here can accept a staged loss or remap.
@@ -466,9 +487,7 @@ impl TerminalSwapJob {
             request,
             report,
             #[cfg(any(test, target_arch = "wasm32"))]
-            pins,
-            #[cfg(any(test, target_arch = "wasm32"))]
-            terminals,
+            remap,
         })
     }
 }
@@ -525,7 +544,7 @@ impl Session {
 impl SchematicSwap<'_> {
     /// Keep placement IDs and geometry; retarget explicit wire ends to the new logical roles.
     /// Reset graph caches before the caller validates the result against the physical proposal.
-    fn schematic_candidate(&self, project: &Project) -> Result<(Project, BTreeMap<String, String>, BTreeMap<Terminal, Terminal>), CommandError> {
+    fn schematic_candidate(&self, project: &Project) -> Result<(Project, SwapRemap), CommandError> {
         let mut next = project.clone();
         let mut gate_ordinals = [None; 2];
         let mut terminals = BTreeMap::new();
@@ -651,26 +670,8 @@ impl SchematicSwap<'_> {
             units.insert((self.component, b.to_owned()), old_a);
         }
         next.named_graph = Arc::default();
-        let mut part_id = None;
-        if let Some(part) = Arc::make_mut(&mut next.components).get_mut(&self.component) {
-            part_id = Some(part.id());
-            part.no_connects = std::mem::take(&mut part.no_connects)
-                .into_iter()
-                .map(|(pin, ty)| {
-                    let pin = self.exchange.get(pin.as_str()).copied().unwrap_or(pin.as_str()).to_owned();
-                    (pin, ty)
-                })
-                .collect();
-        }
-        let pins: BTreeMap<String, String> = self.exchange.iter().map(|(&from, &to)| (from.to_owned(), to.to_owned())).collect();
-        crate::review_comments::follow_terminals(&mut next.review_comments, &terminals);
-        crate::simulation_setup::follow_terminals(&mut next.simulation_setups, &terminals);
-        if let Some(part_id) = part_id {
-            crate::no_connect::follow_open_pins(&mut next.erc_waivers, &part_id, &pins);
-        }
-        crate::decoupling::follow_pins(&mut next.decoupling, self.component, &pins);
-        next.validate_simulation_setups().map_err(CommandError::InvalidParams)?;
-        Ok((next, pins, terminals))
+        let pins = self.exchange.iter().map(|(&from, &to)| (from.to_owned(), to.to_owned())).collect();
+        Ok((next, SwapRemap { pins, terminals }))
     }
 }
 
