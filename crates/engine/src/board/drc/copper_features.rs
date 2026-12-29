@@ -954,7 +954,7 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, boundaries: Vec<Boundary>
     }
     for elbow in ctx.elbows {
         yield_unit().await;
-        bends.runs.push(Some((2.0 * elbow.radius, elbow.turn)));
+        bends.runs.push(Some(BendRun { width: 2.0 * elbow.radius, edge: elbow.turn, physical: false }));
     }
     let mut recovered = recover_bent_necks(ctx, bends.openings, found, markers).await;
     let mut coalesced = Vec::with_capacity(markers.len());
@@ -1056,11 +1056,20 @@ async fn validate_curved_throat(
     Some(DirectThroat { width, mid, run: None })
 }
 
+#[derive(Clone, Copy)]
+struct BendRun {
+    width: f64,
+    edge: GeomEdge,
+    /// True for a physical parallel-wall or concentric-wall centerline; false for a
+    /// synthetic elbow connector used only for tracing connectivity around a corner.
+    physical: bool,
+}
+
 #[derive(Default)]
 struct BendSearch {
     openings: BTreeMap<i64, Vec<[f64; 2]>>,
-    // Parallel wall runs first, then concentric turns. Start tracing only at turns.
-    runs: Vec<Option<(f64, GeomEdge)>>,
+    // Parallel wall runs first, then concentric and elbow turns. Start tracing only at turns.
+    runs: Vec<Option<BendRun>>,
 }
 
 /// Outward unit tangent at one end of a centerline.
@@ -1075,10 +1084,12 @@ fn run_end(run: GeomEdge, at_end: bool) -> ([f64; 2], [f64; 2]) {
 /// Follow equal-width, tangent wall pairs on the original island instead. Validate
 /// the whole swept disk against the other boundaries (including holes), not just
 /// the joints. A previously measured run needs no second marker around the turn.
+/// Synthetic elbow connectors carry connectivity only; markers and attribution
+/// always come from a validated physical straight or concentric wall-pair run.
 async fn trace_bent_necks(
     ctx: &StraightNeckContext<'_>,
     shoulders: &mut ShoulderSearch<'_>,
-    mut runs: Vec<Option<(f64, GeomEdge)>>,
+    mut runs: Vec<Option<BendRun>>,
     recovered: &[Regions],
     found: &mut CopperPass<'_>,
     coalesced: &mut Vec<[f64; 2]>,
@@ -1086,21 +1097,21 @@ async fn trace_bent_necks(
     const EPS: f64 = 1e-4; // nm, for shared endpoints and widths after analytic union
     'seed: while let Some(seed) = runs.pop() {
         yield_unit().await;
-        let Some((width, turn @ GeomEdge::Arc { .. })) = seed else { continue };
-        let mut ends = [run_end(turn, false), run_end(turn, true)];
+        let Some(turn @ BendRun { width, edge: GeomEdge::Arc { .. }, .. }) = seed else { continue };
+        let mut ends = [run_end(turn.edge, false), run_end(turn.edge, true)];
         let mut path = vec![turn];
         for (end, dir) in &mut ends {
             'extend: loop {
                 for slot in &mut runs {
                     yield_unit().await;
-                    let Some((gap, run)) = *slot else { continue };
-                    if (gap - width).abs() > EPS {
+                    let Some(run) = *slot else { continue };
+                    if (run.width - width).abs() > EPS {
                         continue;
                     }
                     for side in [false, true] {
-                        let (p, outward) = run_end(run, side);
+                        let (p, outward) = run_end(run.edge, side);
                         if dist(*end, p) <= EPS && dot(*dir, outward) < -1.0 + 1e-9 {
-                            (*end, *dir) = run_end(run, !side);
+                            (*end, *dir) = run_end(run.edge, !side);
                             path.push(run);
                             *slot = None;
                             continue 'extend;
@@ -1113,9 +1124,10 @@ async fn trace_bent_necks(
         if dist(ends[0].0, ends[1].0) <= EPS {
             continue; // closed ring, not two ends
         }
+        let mut chosen: Option<(f64, [f64; 2])> = None;
         for run in path {
             yield_unit().await;
-            let mid = run.sample(0.5);
+            let mid = run.edge.sample(0.5);
             if ctx.island.signed_point_margin_nm(mid).ok().flatten().is_none_or(|m| -m + EPS < width * 0.5)
                 || is_duplicate_neck(None, mid, &[], recovered).await
                 || is_duplicate_neck(None, mid, &[], ctx.reported_regions).await
@@ -1124,7 +1136,7 @@ async fn trace_bent_necks(
             }
             for &marker in coalesced.iter() {
                 yield_unit().await;
-                if edge_pair_closest(run, GeomEdge::Line(marker, marker)).0 <= CONTACT_TOL_NM {
+                if edge_pair_closest(run.edge, GeomEdge::Line(marker, marker)).0 <= CONTACT_TOL_NM {
                     continue 'seed;
                 }
             }
@@ -1133,13 +1145,28 @@ async fn trace_bent_necks(
                     yield_unit().await;
                     for wall in GeomEdge::from_boundary_loop(edges) {
                         yield_unit().await;
-                        if edge_pair_closest(run, wall).0 + EPS < width * 0.5 {
+                        if edge_pair_closest(run.edge, wall).0 + EPS < width * 0.5 {
                             continue 'seed;
                         }
                     }
                 }
             }
+            if run.physical {
+                let len = run.edge.length();
+                let better = match chosen {
+                    None => true,
+                    Some((best_len, best_mid)) => {
+                        len > best_len + EPS
+                            || ((len - best_len).abs() <= EPS
+                                && (f64_order_key(mid[0]), f64_order_key(mid[1])) < (f64_order_key(best_mid[0]), f64_order_key(best_mid[1])))
+                    }
+                };
+                if better {
+                    chosen = Some((len, mid));
+                }
+            }
         }
+        let Some((_, mid)) = chosen else { continue };
         for (end, dir) in ends {
             // A marker on an adjoining step may not be on the traced centerline. Compare
             // from the ends, since a chord from the turn can cut straight across air.
@@ -1153,7 +1180,6 @@ async fn trace_bent_necks(
                 continue 'seed;
             }
         }
-        let mid = turn.sample(0.5);
         coalesced.push(mid);
         let items = items_at(mid, ctx.members).await;
         publish(found, width_finding(Kind::ConnectionWidth, ctx.layer, width, ctx.limit, point_round(mid), items)).await;
@@ -1247,7 +1273,7 @@ async fn arc_arc_throat(
                                 let center = a.center;
                                 let point = |t: f64| [center[0] + radius * t.cos(), center[1] + radius * t.sin()];
                                 let run = GeomEdge::Arc { center, radius, start_angle: lo, sweep: hi - lo, start: point(lo), end: point(hi) };
-                                bends.runs.push(Some((width, run)));
+                                bends.runs.push(Some(BendRun { width, edge: run, physical: true }));
                             }
                         }
                     }
@@ -1459,7 +1485,7 @@ async fn straight_throat(
         return None;
     }
     if hi - lo > 1e-4 {
-        bends.runs.push(Some((width, GeomEdge::Line(point(lo, gap / 2.0), point(hi, gap / 2.0)))));
+        bends.runs.push(Some(BendRun { width, edge: GeomEdge::Line(point(lo, gap / 2.0), point(hi, gap / 2.0)), physical: true }));
     }
     for &marker in markers {
         yield_unit().await;
@@ -2568,6 +2594,10 @@ struct Elbow {
     radius: f64,
     turn: GeomEdge,
     pocket: [f64; 4],
+    /// Outward half-planes `(unit_normal, max_dot)` of the triangle `(cap, start, end)`.
+    /// For any turn angle strictly in `(0, pi)`, every erosion core of radius `> radius`
+    /// caused solely by the elbow lies inside this triangle.
+    planes: [([f64; 2], f64); 3],
 }
 
 async fn equal_width_elbows(boundaries: &[Boundary], limit: i64) -> Vec<Elbow> {
@@ -2625,21 +2655,31 @@ async fn equal_width_elbows(boundaries: &[Boundary], limit: i64) -> Vec<Elbow> {
                 let pair = (prev, next);
                 prev = next;
                 let (GeomEdge::Line(a, center), GeomEdge::Line(_, b)) = pair else { continue };
-                let normal = |v: [f64; 2]| [-v[1] / hypot(v), v[0] / hypot(v)];
-                let from = normal(sub(b, center));
-                let to = normal(sub(center, a));
-                let cos = dot(from, to);
-                let sweep = cross(from, to).atan2(cos);
-                if !(sweep > 1e-9 && cos >= -1e-9) {
+                let in_vec = sub(center, a);
+                let out_vec = sub(b, center);
+                let in_len = hypot(in_vec);
+                let out_len = hypot(out_vec);
+                if in_len <= 1e-9 || out_len <= 1e-9 {
                     continue;
                 }
+                let from = [-out_vec[1] / out_len, out_vec[0] / out_len];
+                let to = [-in_vec[1] / in_len, in_vec[0] / in_len];
+                let cos = dot(from, to);
+                let sin = cross(from, to);
+                let bisector = [from[0] + to[0], from[1] + to[1]];
+                let bisector_len = hypot(bisector);
+                if !(sin > 1e-9 && bisector_len > 1e-9) {
+                    continue;
+                }
+                let sweep = sin.atan2(cos);
+                let toward_corner = [-bisector[0] / bisector_len, -bisector[1] / bisector_len];
                 for &ArcEdge { center: cap, radius, start_angle, sweep: angle } in &caps {
                     yield_unit().await;
                     // Both supporting lines must be exactly r from the cap center.
                     // Match the entire outside turn, not an unrelated nearby pad.
                     let delta = sub(cap, center);
-                    if (angle - sweep).abs() > 1e-9
-                        || dist(from, [start_angle.cos(), start_angle.sin()]) > 1e-9
+                    if (angle - sweep).abs() > 1e-6
+                        || dist(from, [start_angle.cos(), start_angle.sin()]) > 1e-6
                         || (dot(delta, from) - radius).abs() > 1e-4
                         || (dot(delta, to) - radius).abs() > 1e-4
                     {
@@ -2654,7 +2694,8 @@ async fn equal_width_elbows(boundaries: &[Boundary], limit: i64) -> Vec<Elbow> {
                         cap[0].max(start[0]).max(end[0]),
                         cap[1].max(start[1]).max(end[1]),
                     ];
-                    elbows.push(Elbow { radius, turn, pocket });
+                    let planes = [(from, dot(cap, from)), (to, dot(cap, to)), (toward_corner, dot(start, toward_corner))];
+                    elbows.push(Elbow { radius, turn, pocket, planes });
                     break;
                 }
             }
@@ -2663,8 +2704,37 @@ async fn equal_width_elbows(boundaries: &[Boundary], limit: i64) -> Vec<Elbow> {
     elbows
 }
 
+/// Whether `part` lies completely inside the convex triangle `(cap, start, end)` of `elbow`.
+async fn region_in_elbow_triangle(part: &Regions, elbow: &Elbow) -> bool {
+    yield_unit().await;
+    let Ok(boundaries) = part.boundaries() else { return false };
+    let mut inside = !boundaries.is_empty();
+    'check: for boundary in &boundaries {
+        yield_unit().await;
+        for edge in GeomEdge::from_boundary_loop(&boundary.outer) {
+            yield_unit().await;
+            let start = edge.start();
+            for &(n, limit) in &elbow.planes {
+                if dot(start, n) > limit + 1e-4 {
+                    inside = false;
+                    break 'check;
+                }
+                if let GeomEdge::Arc { center, radius, start_angle, sweep, .. } = edge
+                    && arc_accepts(n, start_angle, sweep)
+                    && dot(center, n) + radius > limit + 1e-4
+                {
+                    inside = false;
+                    break 'check;
+                }
+            }
+        }
+    }
+    release_boundaries(boundaries).await;
+    inside
+}
+
 /// Above the track half-width a miter can leave a small isolated erosion
-/// core between the two projections and the cap center. Discard only such
+/// core inside the triangle `(cap, start, end)` of the elbow. Discard only such
 /// cores before dilation; a component extending into a land stays intact.
 async fn without_elbow_cores(core: Regions, erosion: i64, elbows: &[Elbow]) -> Option<Regions> {
     if elbows.is_empty() || core.is_empty() {
@@ -2676,7 +2746,11 @@ async fn without_elbow_cores(core: Regions, erosion: i64, elbows: &[Elbow]) -> O
         if let Some([x0, y0, x1, y1]) = part.unrounded_bounds_nm() {
             for elbow in elbows {
                 yield_unit().await;
-                if erosion as f64 > elbow.radius && point_in_bounds([x0, y0], elbow.pocket, 1e-4) && point_in_bounds([x1, y1], elbow.pocket, 1e-4) {
+                if erosion as f64 > elbow.radius
+                    && point_in_bounds([x0, y0], elbow.pocket, 1e-4)
+                    && point_in_bounds([x1, y1], elbow.pocket, 1e-4)
+                    && region_in_elbow_triangle(&part, elbow).await
+                {
                     continue 'part;
                 }
             }

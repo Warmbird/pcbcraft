@@ -1094,36 +1094,85 @@ fn bent_bridge_survives_loss_of_both_terminal_lands() {
 }
 
 /// Elbows alone are not lands, even when a rule-radius disk fits at both
-/// bends. Actual wider ends still anchor one bridge across both bends.
+/// bends (including acute inside angles > 90° turns). Actual wider ends still
+/// anchor one bridge across both bends, with the marker on a true narrow run
+/// rather than inside a widened elbow bulge.
 #[test]
 fn copper_features_equal_width_elbows_do_not_anchor_necks() {
-    for route in [[[5, 5], [7, 5], [9, 7], [11, 7]], [[5, 5], [9, 5], [9, 7], [5, 7]]] {
+    let on_narrow_run = |route: [[i64; 2]; 4], inset: f64, at: &serde_json::Value| -> bool {
+        let p = [at["x_nm"].as_i64().unwrap() as f64, at["y_nm"].as_i64().unwrap() as f64];
+        (0..3).any(|k| {
+            let a = [route[k][0] as f64 * MM as f64, route[k][1] as f64 * MM as f64];
+            let b = [route[k + 1][0] as f64 * MM as f64, route[k + 1][1] as f64 * MM as f64];
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let len = d[0].hypot(d[1]);
+            let u = [d[0] / len, d[1] / len];
+            let rel = [p[0] - a[0], p[1] - a[1]];
+            let along = rel[0] * u[0] + rel[1] * u[1];
+            let perp = (u[0] * rel[1] - u[1] * rel[0]).abs();
+            let lo = if k == 0 { 0.0 } else { inset };
+            let hi = if k == 2 { len } else { len - inset };
+            perp <= 1.0 && along >= lo - 1.0 && along <= hi + 1.0
+        })
+    };
+
+    for (route, ext0, ext3, inset) in [
+        ([[5, 5], [7, 5], [9, 7], [11, 7]], [-1, 0], [1, 0], 20_710.0),
+        ([[5, 5], [9, 5], [9, 7], [5, 7]], [-1, 0], [-1, 0], 50_000.0),
+        ([[7, 3], [5, 5], [9, 5], [7, 7]], [1, -1], [-1, 1], 120_710.0),
+    ] {
         for land in [None, Some(100_001), Some(140_000)] {
             let (mut s, _) = board_with_net();
             let top = copper_layers(&s)[0];
+            let board = view(&s).target.board;
             let points = route.map(|[x, y]| Point { x_nm: x * MM, y_nm: y * MM });
             s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":100_000,"points":points,"expected_revision":s.revision()})).unwrap();
             if let Some(width) = land {
-                for (i, dx) in [(0, -MM), (3, if route[3][0] == 5 { -MM } else { MM })] {
+                for (i, [dx, dy]) in [(0, ext0), (3, ext3)] {
                     let end = points[i];
-                    let extension = [end, Point { x_nm: end.x_nm + dx, ..end }];
+                    let extension = [end, Point { x_nm: end.x_nm + dx * MM, y_nm: end.y_nm + dy * MM }];
                     s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":width,"points":extension,"expected_revision":s.revision()})).unwrap();
                 }
             }
-            for limit in [150_000, 110_000, 102_000, 100_000] {
-                let params = json!({"min_connection_width_nm":limit});
-                let report = check(&s, params.clone());
-                let necks = findings(&report, "connection_width");
+            let revision = s.revision();
+            for limit in [150_000, 140_000, 110_000, 102_000, 100_000] {
+                let params = json!({"board":board,"min_connection_width_nm":limit});
+                let response = s.execute(CHECK_DESIGN, &params).unwrap();
+                let report = &response["design_check"];
+                let necks = findings(report, "connection_width");
                 let expected = usize::from(land.is_some() && limit > 100_000);
                 assert_eq!(necks.len(), expected, "route={route:?}, land={land:?}, limit={limit}: {report:#}");
                 if let Some(neck) = necks.first() {
                     assert_eq!(neck["measure"], json!({"value":100_000,"limit":limit,"layer":top}));
+                    assert!(
+                        on_narrow_run(route, inset, &neck["at"]),
+                        "marker must sit on a true narrow run, not an elbow bulge (route={route:?}, land={land:?}, limit={limit}): {neck:#}"
+                    );
+                    assert!(!neck["items"].as_array().unwrap().is_empty(), "{neck:#}");
                 }
                 let mut job = s.design_check_job(&params).unwrap();
                 while !job.step(1) {}
-                assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+                assert_eq!(&serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+                assert_eq!(s.revision(), revision);
             }
         }
+    }
+
+    // A single wider end on the 135° route is still a free stub, not a bridge anchored by the elbows.
+    let (mut s, _) = board_with_net();
+    let top = copper_layers(&s)[0];
+    let board = view(&s).target.board;
+    let route = [[7, 3], [5, 5], [9, 5], [7, 7]].map(|[x, y]| Point { x_nm: x * MM, y_nm: y * MM });
+    s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":100_000,"points":route,"expected_revision":s.revision()})).unwrap();
+    let one_land = [route[0], Point { x_nm: 8 * MM, y_nm: 2 * MM }];
+    s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":140_000,"points":one_land,"expected_revision":s.revision()})).unwrap();
+    for limit in [150_000, 110_000] {
+        let params = json!({"board":board,"min_connection_width_nm":limit});
+        let report = &s.execute(CHECK_DESIGN, &params).unwrap()["design_check"];
+        assert!(findings(report, "connection_width").is_empty(), "single-ended 135° stub at limit={limit}: {report:#}");
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(&serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
     }
 }
 
