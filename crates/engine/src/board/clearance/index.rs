@@ -97,6 +97,51 @@ impl Tree {
     }
 }
 
+/// Block size for cooperative incremental spatial indexing. Each block is built in one
+/// bounded work unit between cancellation checks and yields.
+pub(in crate::board) const BLOCKED_TREE_BLOCK_SIZE: usize = 128;
+
+/// Cooperative, cancellable spatial index built in fixed-size blocks so large inputs never
+/// run an uninterruptible whole-index sort inside a single poll.
+pub(in crate::board) struct BlockedTree {
+    blocks: Vec<Tree>,
+}
+
+impl BlockedTree {
+    /// Build from `items` in bounded [`BLOCKED_TREE_BLOCK_SIZE`] chunks, checking `canceled`
+    /// and yielding after every block so even a `step(1)` budget can cancel during construction.
+    pub(in crate::board) async fn build_incremental<T>(
+        items: &[T],
+        mut bounds_of: impl FnMut(&T) -> [f64; 4],
+        canceled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Self, String> {
+        let mut blocks = Vec::with_capacity(items.len().div_ceil(BLOCKED_TREE_BLOCK_SIZE));
+        for chunk in items.chunks(BLOCKED_TREE_BLOCK_SIZE) {
+            if canceled.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("Spatial index build canceled.".to_owned());
+            }
+            let bounds: Vec<[f64; 4]> = chunk.iter().map(&mut bounds_of).collect();
+            blocks.push(Tree::new(bounds));
+            crate::board::work::yield_unit().await;
+        }
+        Ok(Self { blocks })
+    }
+
+    /// Return source indices in ascending order while charging every visited block and node
+    /// (including rejected nodes) to the cooperative planner.
+    pub(in crate::board) async fn candidates_incremental(&self, bounds: [f64; 4], clearance: f64, batch: &mut RouteBatch) -> BTreeSet<usize> {
+        let mut ids = BTreeSet::new();
+        for (block_idx, tree) in self.blocks.iter().enumerate() {
+            let base = block_idx * BLOCKED_TREE_BLOCK_SIZE;
+            tree.visit(bounds, clearance, batch, |local| {
+                ids.insert(base + local);
+            })
+            .await;
+        }
+        ids
+    }
+}
+
 /// Single-layer copper has one layer-local tree. Spanning copper is stored once, avoiding a
 /// 64-fold duplication of through vias; callers still filter its exact physical membership.
 pub(super) struct Index {
