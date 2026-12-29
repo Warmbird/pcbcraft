@@ -546,6 +546,7 @@ impl PcbApp {
     /// Polling never waits on a worker, and a source change invalidates other views' pending edits.
     pub(crate) fn poll_copper_preparations(&mut self, ctx: &egui::Context) {
         let mut changed = false;
+        let mut stitch_settled = false;
         let mut zone_menu = None;
         let blocked = self.close_allowed
             || !matches!(self.dialog, crate::Dialog::None)
@@ -764,6 +765,7 @@ impl PcbApp {
             {
                 ctx.request_repaint();
             }
+            let was_stitch_busy = view.board.pour_inspector.stitch_busy();
             if blocked || !view.board.pour_inspector.open {
                 view.board.pour_inspector.cancel_and_drain_stitch();
             } else if let Some((pour_key, report)) = view.board.pour_inspector.poll_stitch(&self.session, target) {
@@ -813,9 +815,13 @@ impl PcbApp {
                     }
                 }
                 ctx.request_repaint();
+                stitch_settled = true;
             }
             if view.board.pour_inspector.stitch_busy() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            } else if was_stitch_busy {
+                ctx.request_repaint();
+                stitch_settled = true;
             }
         }
         if let Some((source, params, choices, canvas)) = zone_menu {
@@ -825,6 +831,8 @@ impl PcbApp {
         }
         if changed {
             self.views.sync(&self.session);
+            self.repaint_editors(ctx);
+        } else if stitch_settled {
             self.repaint_editors(ctx);
         }
     }

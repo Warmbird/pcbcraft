@@ -2544,3 +2544,254 @@ fn f7_closing_pour_inspector_mid_job_retires_to_idle_without_mutation() {
     assert!(!h.state().views.active.board.pour_inspector.stitch_busy(), "canceled job must retire to idle while closed");
     assert_eq!(h.state().session.revision(), rev_before, "canceled job must not mutate session");
 }
+
+/// 21. F1: Transitioning `stitch_busy` from true to false during `poll_copper_preparations`
+///     (retiring a user-canceled worker, immediate stale-target cancellation, or blocked drain)
+///     must schedule an immediate repaint so Pour Inspector never remains stuck showing
+///     "Stitching disconnected islands…" / "Cancel stitch" until unrelated input arrives.
+#[test]
+fn f1_canceled_and_stale_stitch_draining_to_idle_requests_immediate_repaint() {
+    let mut h = crate::tests::board_fill::board();
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run();
+
+    let (front, back, front_zone, back_zone) = {
+        let p = h.state().session.project().unwrap();
+        let b = p.board_target().unwrap();
+        let v = p.board_view(b).unwrap();
+        let front = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+        let back = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Back)).unwrap().id;
+        let z = v.zones()[0].clone();
+        let rev = h.state().session.revision();
+        h.state_mut()
+            .session
+            .apply(
+                ADD_ZONE,
+                &json!({
+                    "board": b.board,
+                    "layer": back,
+                    "net": z.net,
+                    "points": rect_mm(3, 6, -3, 5),
+                    "options": Options { connection: Connection::Solid, min_island_area_nm2: 0, ..Options::default() },
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+        h.state_mut().session.execute(REFILL_ZONES, &json!({"board": b.board})).unwrap();
+        let view = h.state().session.project().unwrap().board_view(b).unwrap();
+        let back_zones: Vec<_> = view.zones().iter().filter(|zone| zone.layers.contains(&back)).collect();
+        assert_eq!(back_zones.len(), 1);
+        assert_ne!(back_zones[0].id, z.id);
+        (front, back, z.id, back_zones[0].id)
+    };
+    let key_front = crate::board_panels::pour_inspector::PourKey { zone: front_zone, layer: front };
+    let key_back = crate::board_panels::pour_inspector::PourKey { zone: back_zone, layer: back };
+
+    h.state_mut().views.active.board.pour_inspector.set_open(true);
+    h.state_mut().views.active.board.pour_inspector.highlighted = Some(key_back);
+    h.run();
+    let rev_before = h.state().session.revision();
+
+    // Case A: Retiring user-canceled worker drains to idle after the frame painted busy UI.
+    h.state_mut().start_stitch_selected_pour(key_back);
+    h.state_mut().views.active.board.pour_inspector.cancel_stitch();
+    h.state_mut().views.active.board.pour_inspector.set_stitch_feedback("Island stitching canceled.".into(), false);
+    assert!(h.state().views.active.board.pour_inspector.stitch_busy(), "retiring worker must keep stitch_busy true until polled");
+    h.step();
+    assert!(!h.state().views.active.board.pour_inspector.stitch_busy(), "retiring worker must drain to idle");
+    assert!(h.query_by_label("Cancel stitch").is_some(), "this frame painted busy before poll drained the worker");
+    assert!(h.query_by_label("Island stitching canceled.").is_none());
+    assert_eq!(
+        h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        std::time::Duration::ZERO,
+        "busy-to-idle cancel drain must request an immediate repaint"
+    );
+    assert!(h.ctx.has_requested_repaint());
+    h.step();
+    assert!(h.query_by_label("Cancel stitch").is_none(), "immediate repaint must clear Cancel stitch");
+    assert!(h.query_by_label("Stitch disconnected islands").is_some(), "immediate repaint must restore Stitch button");
+    assert!(h.query_by_label("Island stitching canceled.").is_some(), "immediate repaint must display cancellation feedback");
+    assert_eq!(h.state().session.revision(), rev_before);
+
+    // Case B: Immediate stale-target cancellation in poll_stitch drains to idle and repaints.
+    h.run();
+    h.state_mut().start_stitch_selected_pour(key_back);
+    assert!(h.state().views.active.board.pour_inspector.stitch_busy());
+    h.state_mut().views.active.board.pour_inspector.highlighted = Some(key_front);
+    h.step();
+    assert!(!h.state().views.active.board.pour_inspector.stitch_busy(), "stale selection must cancel and drain to idle");
+    assert!(h.query_by_label("Cancel stitch").is_some(), "this frame painted busy before poll detected stale target");
+    assert_eq!(
+        h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        std::time::Duration::ZERO,
+        "stale-target cancellation drain must request an immediate repaint"
+    );
+    assert!(h.ctx.has_requested_repaint());
+    h.step();
+    assert!(h.query_by_label("Cancel stitch").is_none());
+    assert!(h.query_by_label("Stitch disconnected islands").is_some());
+    assert!(
+        h.query_by_label("Island stitching canceled because the selection, board or fill changed.").is_some(),
+        "stale cancellation feedback must be visible on the repainted frame"
+    );
+    assert_eq!(h.state().session.revision(), rev_before);
+}
+
+/// 22. F2: Submitting a replacement stitch job while a prior job is retiring keeps the newer
+///     generation's tracking state, reports the replacement's stage via `progress_for`, delivers
+///     the replacement completion instead of dropping it, and continues enforcing stale-target
+///     cancellation on the replacement after the predecessor retires.
+#[test]
+fn f2_superseded_stitch_retires_old_generation_without_dropping_replacement() {
+    let mut h = crate::tests::board_fill::board();
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run();
+
+    let target = h.state().session.project().unwrap().board_target().unwrap();
+    let (front, back, front_zone, back_zone) = {
+        let v = h.state().session.project().unwrap().board_view(target).unwrap();
+        let front = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+        let back = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Back)).unwrap().id;
+        let z = v.zones()[0].clone();
+        let rev = h.state().session.revision();
+        h.state_mut()
+            .session
+            .apply(
+                ADD_ZONE,
+                &json!({
+                    "board": target.board,
+                    "layer": back,
+                    "net": z.net,
+                    "points": rect_mm(3, 6, -3, 5),
+                    "options": Options { connection: Connection::Solid, min_island_area_nm2: 0, ..Options::default() },
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+        h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target.board})).unwrap();
+        let view = h.state().session.project().unwrap().board_view(target).unwrap();
+        let back_zones: Vec<_> = view.zones().iter().filter(|zone| zone.layers.contains(&back)).collect();
+        assert_eq!(back_zones.len(), 1);
+        assert_ne!(back_zones[0].id, z.id);
+        (front, back, z.id, back_zones[0].id)
+    };
+    let key_front = crate::board_panels::pour_inspector::PourKey { zone: front_zone, layer: front };
+    let key_back = crate::board_panels::pour_inspector::PourKey { zone: back_zone, layer: back };
+
+    h.state_mut().views.active.board.pour_inspector.set_open(true);
+    h.state_mut().views.active.board.pour_inspector.highlighted = Some(key_front);
+    h.run();
+
+    let authority = h.state().views.active.board.pour_inspector.current_authority().cloned();
+    assert!(authority.is_some());
+    let rev = h.state().session.revision();
+    let vias_before = h.state().session.project().unwrap().board_view(target).unwrap().vias().len();
+
+    // Start predecessor job (gen 1) with a distinct progress stage ("Preparing copper edit"),
+    // then supersede it with the real island stitch job (gen 2, "Stitching disconnected islands")
+    // while gen 1 is still active in the queue.
+    let old_job = h
+        .state()
+        .session
+        .prepare_copper_edit(
+            ADD_VIA,
+            &json!({
+                "board": target.board,
+                "at": {"x_nm": 4_500_000, "y_nm": 1_000_000},
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let replacement_job = h
+        .state()
+        .session
+        .prepare_copper_edit(
+            pcbcraft_engine::STITCH_POUR_ISLANDS,
+            &json!({
+                "board": target.board,
+                "zone": key_back.zone,
+                "layer": key_back.layer,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+
+    let inspector = &mut h.state_mut().views.active.board.pour_inspector;
+    inspector.start_stitch(key_front, old_job, authority.clone());
+    assert_eq!(inspector.stitch_stage(), Some("Preparing copper edit"));
+
+    inspector.highlighted = Some(key_back);
+    inspector.start_stitch(key_back, replacement_job, authority.clone());
+    assert_eq!(
+        inspector.stitch_stage(),
+        Some("Stitching disconnected islands"),
+        "progress must come from the active replacement generation, not the canceled predecessor"
+    );
+
+    // First poll retires gen 1 and promotes gen 2; gen 2's active tracking must remain intact.
+    let first = {
+        let app = h.state_mut();
+        app.views.active.board.pour_inspector.poll_stitch(&app.session, Some(target))
+    };
+    assert!(first.is_none(), "retiring predecessor completion must not be returned");
+    assert!(h.state().views.active.board.pour_inspector.stitch_busy(), "replacement must remain active after predecessor retires");
+    assert_eq!(h.state().views.active.board.pour_inspector.stitch_stage(), Some("Stitching disconnected islands"));
+
+    // Subsequent polls must deliver gen 2's completion rather than dropping it.
+    let mut delivered = None;
+    for _ in 0..400 {
+        let app = h.state_mut();
+        if let Some(done) = app.views.active.board.pour_inspector.poll_stitch(&app.session, Some(target)) {
+            delivered = Some(done);
+            break;
+        }
+    }
+    let (delivered_key, report) = delivered.expect("replacement stitch completion must be delivered");
+    assert_eq!(delivered_key, key_back);
+    assert!(!h.state().views.active.board.pour_inspector.stitch_busy());
+    let prepared = report.unwrap().unwrap().unwrap();
+    let (_, value) = h.state_mut().session.commit_copper_edit_with_report(prepared).unwrap();
+    let value = value.expect("stitch report");
+    assert_eq!(value["stitch_islands"]["placed"].as_u64(), Some(1));
+    assert_eq!(h.state().session.project().unwrap().board_view(target).unwrap().vias().len(), vias_before + 1);
+
+    // Also verify that stale-target detection still catches a replacement after predecessor retirement.
+    h.run();
+    let rev2 = h.state().session.revision();
+    let auth2 = h.state().views.active.board.pour_inspector.current_authority().cloned();
+    let old_job2 = h
+        .state()
+        .session
+        .prepare_copper_edit(
+            pcbcraft_engine::STITCH_POUR_ISLANDS,
+            &json!({"board": target.board, "zone": key_front.zone, "layer": key_front.layer, "expected_revision": rev2}),
+        )
+        .unwrap();
+    let repl_job2 = h
+        .state()
+        .session
+        .prepare_copper_edit(
+            pcbcraft_engine::STITCH_POUR_ISLANDS,
+            &json!({"board": target.board, "zone": key_back.zone, "layer": key_back.layer, "expected_revision": rev2}),
+        )
+        .unwrap();
+    {
+        let app = h.state_mut();
+        app.views.active.board.pour_inspector.highlighted = Some(key_back);
+        app.views.active.board.pour_inspector.start_stitch(key_front, old_job2, auth2.clone());
+        app.views.active.board.pour_inspector.start_stitch(key_back, repl_job2, auth2);
+        // Retire old_job2; repl_job2 starts running.
+        assert!(app.views.active.board.pour_inspector.poll_stitch(&app.session, Some(target)).is_none());
+        assert!(app.views.active.board.pour_inspector.stitch_busy());
+        // Now make repl_job2 stale by changing the highlighted pour.
+        app.views.active.board.pour_inspector.highlighted = Some(key_front);
+        assert!(app.views.active.board.pour_inspector.poll_stitch(&app.session, Some(target)).is_none());
+        assert!(!app.views.active.board.pour_inspector.stitch_busy(), "stale replacement must cancel and drain");
+        assert!(
+            app.views.active.board.pour_inspector.stitch_feedback.as_ref().is_some_and(|f| f.message.contains("selection, board or fill changed")),
+            "stale replacement must record cancellation feedback"
+        );
+    }
+}

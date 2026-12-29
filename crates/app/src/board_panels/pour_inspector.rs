@@ -391,6 +391,11 @@ impl State {
         self.stitch_active.is_some() || self.stitch_queue.busy()
     }
 
+    /// Current stage label for the active one-click stitch generation, ignoring any retiring predecessor.
+    pub(crate) fn stitch_stage(&self) -> Option<&'static str> {
+        self.stitch_active.as_ref().and_then(|active| self.stitch_queue.progress_for(active.generation)).map(|p| p.stage)
+    }
+
     /// Submit a prepared one-click island stitch job bound to the current fill authority.
     pub(crate) fn start_stitch(&mut self, pour: PourKey, job: CopperEditJob, authority: Option<FillAuthority>) {
         self.stitch_generation = self.stitch_generation.wrapping_add(1);
@@ -455,13 +460,24 @@ impl State {
                 && active.authority.as_ref().is_none_or(|a| live_authority.as_ref() == Some(a));
             if !current {
                 self.cancel_and_drain_stitch();
-                self.set_stitch_feedback("Island stitching canceled because the selection, board or fill changed.".into(), false);
+                self.stitch_feedback = Some(StitchFeedback {
+                    message: "Island stitching canceled because the selection, board or fill changed.".into(),
+                    is_error: false,
+                    target: self.highlighted,
+                    opening: Some(session.history_root_revision()),
+                    revision: Some(session.revision()),
+                    remaining: Vec::new(),
+                });
                 return None;
             }
         }
         let completion = self.stitch_queue.poll()?;
+        let active = self.stitch_active.as_ref()?;
+        if completion.id != active.generation {
+            return None;
+        }
         let active = self.stitch_active.take()?;
-        if completion.id != active.generation || !completion.source.is_current(session) {
+        if !completion.source.is_current(session) {
             return None;
         }
         Some((active.pour, completion.report))
@@ -1351,11 +1367,7 @@ impl State {
 
                         if self.stitch_busy() {
                             ui.add_space(2.0);
-                            let stage = self
-                                .stitch_queue
-                                .progress()
-                                .map(|p| p.stage)
-                                .unwrap_or("Stitching disconnected islands");
+                            let stage = self.stitch_stage().unwrap_or("Stitching disconnected islands");
                             ui.label(shell::dim(format!("{stage}…")));
                         } else if let Some(feedback) = &self.stitch_feedback {
                             ui.add_space(2.0);
