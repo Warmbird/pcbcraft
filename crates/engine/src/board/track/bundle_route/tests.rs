@@ -578,6 +578,32 @@ fn retained_pitch_does_not_hide_an_under_requested_gap_outside_the_area() {
     }
 }
 
+#[test]
+fn zero_clearance_rule_area_still_rejects_crossing_fans() {
+    let mut f = fixture(2, 2 * MM, p(30 * MM, 5 * MM));
+    // The starts are farther apart than the lanes, so the planner tries the diagonal first.
+    // Stagger the second pad onto that diagonal. Only the straight-first fan clears it, and
+    // even that fan's parallel diagonals are closer than the requested 0.9 mm run gap.
+    let second = &f.starts[1]["footprint"];
+    apply(&mut f.s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":second,"x_nm":7*MM,"y_nm":7*MM,"rotation":0}));
+    let board = view(&f.s).target.board;
+    let area = json!({"id":Uuid::from_u128(43),"name":"Zero","layers":[f.layers[0]],"containment":"entire",
+        "outline":{"min":p(0,0),"max":p(35*MM,15*MM)},"clearance_nm":0});
+    apply(&mut f.s, crate::SET_RULES, json!({"board":board,"rules":crate::board::rules::Values::default(),"rule_areas":[area]}));
+    let query = f.s.clearance_query_with_rules(view(&f.s).target, &json!({})).unwrap();
+    let lane = |y| vec![PadContour::capsule(p(10 * MM, y), p(20 * MM, y), 100_000.)];
+    for (pitch, conflict) in [(199_999, true), (200_000, true), (200_001, false)] {
+        let copper = [lane(8 * MM), lane(8 * MM + pitch)];
+        assert_eq!(first_conflict(&copper, |_, _| 200_000, Some((&query, f.layers[0]))).is_some(), conflict);
+    }
+    let mut params = request(&f, &[p(10 * MM, 8_550_000), p(20 * MM, 8_550_000)]);
+    params["gap_nm"] = json!(900_000);
+    let reply = route(&mut f.s, params).unwrap();
+    let first: Vec<Point> = serde_json::from_value(reply["route_bundle"]["nets"][0]["points"].clone()).unwrap();
+    assert_eq!(first[1], p(7 * MM, 5 * MM), "the diagonal must start at the late fan corner: {first:?}");
+    assert_clean(&f.s);
+}
+
 /// Collapsing a tiny join between fan arcs leaves the straight parallel section unchanged.
 #[test]
 fn rounding_only_fans_preserves_the_parallel_length() {

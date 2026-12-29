@@ -413,7 +413,7 @@ fn routing_layers_schematic_only_logical_intent_survives_save_board_update_mappi
 
     // Names are limited to 64 characters, not bytes, as in the published schema.
     let named = |length: usize| json!({"project":project,"kind":"net_class","owner":class_id,"logical_layers":["層".repeat(length)]});
-    assert!(edit(&mut s, layers::SET, named(65)).is_err());
+    assert!(matches!(edit(&mut s, layers::SET, named(65)), Err(CommandError::InvalidParams(_))));
     edit(&mut s, layers::SET, named(64)).unwrap();
     let long = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(encode_documents(decode_documents(&long).unwrap()).unwrap(), long);
@@ -497,6 +497,18 @@ fn routing_layers_schematic_only_logical_intent_survives_save_board_update_mappi
     let net_src = mapped["sources"].as_array().unwrap().iter().find(|src| src["kind"] == "net").unwrap();
     assert_eq!(net_src["mapped"], true);
     assert_eq!(net_src["logical_layers"], json!(["inner_1", "outer"]));
+
+    // Overlength raw input (64 characters plus whitespace) must fail before mutating a mapped policy.
+    let padded = format!("{} ", "x".repeat(64));
+    let before_invalid = (s.revision(), s.undo.len(), s.redo.len());
+    let before_snapshot = s.snapshot().unwrap();
+    assert!(matches!(
+        edit(&mut s, layers::SET, json!({"project":project,"kind":"net_class","owner":class_id,"logical_layers":[padded]})),
+        Err(CommandError::InvalidParams(_))
+    ));
+    assert_eq!((s.revision(), s.undo.len(), s.redo.len()), before_invalid);
+    assert!(Arc::ptr_eq(&before_snapshot, &s.snapshot().unwrap()));
+    assert_eq!(s.execute(layers::INSPECT, &board_query).unwrap(), mapped);
 
     // Undo reverts mapping back to explicitly unmapped logical intent.
     s.apply("edit.undo", &Value::Null).unwrap();
@@ -799,7 +811,9 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
         let expected = match owner {
             "design_rule" => json!(CREATE),
             "matching_group" => json!(crate::board::matching_groups::CREATE),
-            "electrical_intent" if kind == "working_voltage" => json!(crate::nets::intent::SET),
+            "electrical_intent" if matches!(kind, "working_voltage" | "maximum_continuous_current" | "allowed_temperature_rise") => {
+                json!(crate::nets::intent::SET)
+            }
             "routing_policy" if kind == "allowed_vias" => json!(layers::SET_VIAS),
             "routing_policy" if kind == "allowed_layers" => json!(layers::SET),
             "electrical_intent" | "routing_policy" | "pair_class" => Value::Null,
@@ -808,6 +822,15 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
         assert_eq!(row.get("authoring_command"), Some(&expected));
         if owner == "design_rule" {
             assert_eq!(row["targets"], json!(["project", "board", "net_class", "net"]));
+        } else if owner == "electrical_intent" && !expected.is_null() {
+            assert_eq!(row["targets"], json!(["net", "net_class"]));
+            let unit = match kind {
+                "working_voltage" => "V",
+                "maximum_continuous_current" => "A",
+                "allowed_temperature_rise" => "K",
+                _ => panic!("unexpected authored electrical_intent kind {kind}"),
+            };
+            assert_eq!(row["unit"], unit);
         }
         if let Some(command) = expected.as_str() {
             assert!(crate::command(command).is_some());
@@ -822,7 +845,8 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
     }
     for (owner, kinds) in [
         ("matching_group", &["tolerance", "max_pair_skew_nm"][..]),
-        ("electrical_intent", &["working_voltage", "impedance_target", "impedance_tolerance", "max_length_nm", "max_delay_ps"]),
+        ("electrical_intent", &["working_voltage", "maximum_continuous_current", "allowed_temperature_rise"]),
+        ("electrical_intent", &["impedance_target", "impedance_tolerance", "max_length_nm", "max_delay_ps"]),
         ("routing_policy", &["allowed_layers", "allowed_vias", "reference_net"]),
         ("pair_class", &["pair_gap_nm", "pair_width_nm", "max_uncoupled_length_nm", "max_skew_nm"]),
     ] {

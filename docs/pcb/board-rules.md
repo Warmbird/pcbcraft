@@ -189,6 +189,12 @@ as for `pcb.set_rules`. Saved defaults still require feasible dimensions. Direct
 recognized hard-limit fields; unknown keys are refused.
 The older explicit-clearance query API follows the same resolver.
 
+Pass a complete `fabrication_profile` document to `pcb.check_design` to raise the minimum
+copper spacing, track width, copper-to-edge clearance, via land diameter and annular ring
+for that check only. The stricter value wins. For each minimum the profile raises, `sources`
+gives the profile ID, revision and entry. Nothing is saved. To check the profile alone,
+without the board rules, use [`pcb.check_capability`](../manufacturing/fabrication-profile-check.md).
+
 Omitting dimensions from `pcb.add_tracks` or `pcb.add_via` uses the corresponding
 board preferences, including layer-change vias, unless the starting contact has
 applicable class preferences. The GUI initializes its sizes from those same
@@ -227,9 +233,15 @@ For example, set 100000 nm in a BGA field on a board with a 300000 nm
 minimum. A pair with only one member inside still needs 300000 nm or its
 stricter class or class-pair minimum. An explicit pad minimum still applies
 on either side. Pour cuts are conservative: an area can enlarge a cut but
-cannot shrink the inherited cut. An explicit diagnostic clearance ignores
-areas below the requested minimum without changing the saved rules.
-Of overlapping areas the largest clearance wins, then the lowest UUID.
+cannot shrink the inherited cut. Of overlapping areas the largest clearance
+wins, then the lowest UUID.
+
+For one design check, an explicit clearance or a fabrication profile's copper
+spacing excludes areas below that minimum without changing the saved rules.
+If no qualifying area remains, the inherited rules apply. For example, a
+200000 nm profile minimum excludes a 100000 nm area on a 300000 nm board.
+The check then uses 300000 nm and keeps the board as the source. A 500000 nm
+profile minimum raises the board limit and names the profile as the source.
 These areas are not footprint keepouts or placement groups.
 
 To inspect a point, send `pcb.route_rules` with `at` and a copper `layer` UUID.

@@ -393,7 +393,7 @@ impl Overlay<'_> {
             .into_iter()
             .map(|(id, item, gap)| {
                 let required = policy_query.obstacle_clearance(&connected, item);
-                let required = policy_query.geometry.resolve_area(contour, layers, item, required).clearance_nm;
+                let required = policy_query.spacing_to_object(required, contour, layers, item);
                 let gap = contour.clearance_gap(&item.contour, gap, required as f64);
                 // Compare only candidate route islands. Source ordinals can change and a
                 // newly contacted unassigned pad must remain an independent obstacle.

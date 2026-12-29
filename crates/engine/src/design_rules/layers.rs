@@ -167,7 +167,11 @@ pub(crate) fn parse_logical_layers(value: &Value) -> Option<Vec<String>> {
     }
     let mut names = Vec::with_capacity(values.len());
     for entry in values {
-        let name = entry.as_str()?.trim();
+        let raw = entry.as_str()?;
+        if raw.chars().nth(64).is_some() {
+            return None;
+        }
+        let name = raw.trim();
         if !valid_logical_name(name) {
             return None;
         }

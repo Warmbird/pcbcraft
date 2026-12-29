@@ -105,7 +105,10 @@
         "silkscreen_clearance",
         "parallel_run",
         "parallel_run_unavailable",
-        "decoupling_distance"
+        "decoupling_distance",
+        "matching_group_length",
+        "matching_group_pair_skew",
+        "matching_group_unchecked"
       ]
     },
     "finding": {
@@ -327,7 +330,7 @@
           "properties": {
             "kind": {"const": "clearance"},
             "rule_id": {"const": "clearance_nm"},
-            "rule_source": {"enum": ["sources", "class_rules", "pad"]},
+            "rule_source": {"enum": ["sources", "class_rules", "pad", "rule_areas"]},
             "measure": {"$ref": "#/$defs/length"},
             "rule_index": false
           },
@@ -337,7 +340,7 @@
           "properties": {
             "kind": {"const": "clearance"},
             "rule_id": {"const": "clearance_nm"},
-            "rule_source": {"const": "zone_region"},
+            "rule_source": {"enum": ["zone_region", "rule_areas"]},
             "measure": false,
             "rule_index": false
           }
@@ -510,6 +513,35 @@
             "rule_index": false
           },
           "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "matching_group_length"},
+            "rule_id": {"const": "tolerance"},
+            "rule_source": {"const": "matching_groups"},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "matching_group_pair_skew"},
+            "rule_id": {"const": "max_pair_skew_nm"},
+            "rule_source": {"const": "matching_groups"},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "matching_group_unchecked"},
+            "rule_id": {"const": "matching_group_measurement"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
         }
       ]
     },
@@ -550,6 +582,25 @@
           "properties": {"kind": {"const": "board"}, "rule": {"type": "string", "format": "uuid"}},
           "additionalProperties": false,
           "required": ["kind", "rule"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "fabrication_profile"},
+            "profile": {"type": "string", "format": "uuid"},
+            "revision": {"type": "integer", "minimum": 1},
+            "entry": {
+              "enum": [
+                "copper.min_copper_spacing_nm",
+                "copper.min_trace_width_nm",
+                "copper.copper_to_edge_clearance_nm",
+                "holes.min_via_land_diameter_nm",
+                "holes.min_annular_ring_nm"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": ["kind", "profile", "revision", "entry"]
         }
       ]
     },
@@ -659,6 +710,24 @@
       "additionalProperties": false,
       "required": ["classes", "layers", "gap_nm", "length_nm"]
     },
+    "rule_area": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string", "format": "uuid"},
+        "name": {"type": "string"},
+        "outline": {
+          "type": "object",
+          "properties": {"min": {"$ref": "#/$defs/point"}, "max": {"$ref": "#/$defs/point"}},
+          "additionalProperties": false,
+          "required": ["min", "max"]
+        },
+        "layers": {"type": "array", "items": {"type": "string", "format": "uuid"}, "minItems": 1, "maxItems": 64, "uniqueItems": true},
+        "containment": {"enum": ["center", "entire"]},
+        "clearance_nm": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": false,
+      "required": ["id", "name", "outline", "layers", "containment", "clearance_nm"]
+    },
     "report": {
       "type": "object",
       "properties": {
@@ -671,6 +740,7 @@
           "required": ["objects", "policies"]
         },
         "parallel_runs": {"type": "array", "items": {"$ref": "#/$defs/run"}, "maxItems": 64},
+        "rule_areas": {"type": "array", "items": {"$ref": "#/$defs/rule_area"}, "maxItems": 64},
         "hole_spacing": {
           "type": "object",
           "properties": {"hole_to_hole_nm": {"type": "integer", "minimum": 0}, "hole_to_copper_nm": {"type": "integer", "minimum": 0}},
@@ -724,7 +794,10 @@
             "silkscreen_clearance": {"type": "integer", "minimum": 0},
             "parallel_run": {"type": "integer", "minimum": 0},
             "parallel_run_unavailable": {"type": "integer", "minimum": 0},
-            "decoupling_distance": {"type": "integer", "minimum": 0}
+            "decoupling_distance": {"type": "integer", "minimum": 0},
+            "matching_group_length": {"type": "integer", "minimum": 0},
+            "matching_group_pair_skew": {"type": "integer", "minimum": 0},
+            "matching_group_unchecked": {"type": "integer", "minimum": 0}
           },
           "additionalProperties": false
         },
