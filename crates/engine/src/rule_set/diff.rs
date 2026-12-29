@@ -8,7 +8,7 @@
 
 use super::{ClassRules, RuleSet, ScopedRule, merge::Section};
 use crate::{
-    board::rules::{Field, HOLE_FIELDS, MASK_FIELDS, ParallelRun},
+    board::rules::{COPPER_FEATURE_FIELDS, Field, HOLE_FIELDS, MASK_FIELDS, ParallelRun},
     design_rules::Scope,
     net_classes::Property,
 };
@@ -328,6 +328,12 @@ fn diff_board(before: &RuleSet, after: &RuleSet, class_map: &ClassMap) -> Option
             let (b_mask, a_mask) = (before_board.solder_mask.unwrap_or_default(), after_board.solder_mask.unwrap_or_default());
             for field in MASK_FIELDS {
                 if let Some(diff) = diff_optional(field, b_mask.get(field), a_mask.get(field)) {
+                    fields.push(diff);
+                }
+            }
+            let (b_copper, a_copper) = (before_board.copper_features.unwrap_or_default(), after_board.copper_features.unwrap_or_default());
+            for field in COPPER_FEATURE_FIELDS {
+                if let Some(diff) = diff_optional(field, b_copper.get(field), a_copper.get(field)) {
                     fields.push(diff);
                 }
             }

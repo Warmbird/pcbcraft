@@ -1093,6 +1093,73 @@ fn bent_bridge_survives_loss_of_both_terminal_lands() {
     }
 }
 
+/// Elbows alone are not lands, even when a rule-radius disk fits at both
+/// bends. Actual wider ends still anchor one bridge across both bends.
+#[test]
+fn copper_features_equal_width_elbows_do_not_anchor_necks() {
+    for route in [[[5, 5], [7, 5], [9, 7], [11, 7]], [[5, 5], [9, 5], [9, 7], [5, 7]]] {
+        for land in [None, Some(100_001), Some(140_000)] {
+            let (mut s, _) = board_with_net();
+            let top = copper_layers(&s)[0];
+            let points = route.map(|[x, y]| Point { x_nm: x * MM, y_nm: y * MM });
+            s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":100_000,"points":points,"expected_revision":s.revision()})).unwrap();
+            if let Some(width) = land {
+                for (i, dx) in [(0, -MM), (3, if route[3][0] == 5 { -MM } else { MM })] {
+                    let end = points[i];
+                    let extension = [end, Point { x_nm: end.x_nm + dx, ..end }];
+                    s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":width,"points":extension,"expected_revision":s.revision()})).unwrap();
+                }
+            }
+            for limit in [150_000, 110_000, 102_000, 100_000] {
+                let params = json!({"min_connection_width_nm":limit});
+                let report = check(&s, params.clone());
+                let necks = findings(&report, "connection_width");
+                let expected = usize::from(land.is_some() && limit > 100_000);
+                assert_eq!(necks.len(), expected, "route={route:?}, land={land:?}, limit={limit}: {report:#}");
+                if let Some(neck) = necks.first() {
+                    assert_eq!(neck["measure"], json!({"value":100_000,"limit":limit,"layer":top}));
+                }
+                let mut job = s.design_check_job(&params).unwrap();
+                while !job.step(1) {}
+                assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+            }
+        }
+    }
+}
+
+#[test]
+fn copper_features_stepped_u_bridge_reports_only_the_narrowest_run() {
+    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+
+    let (mut s, _) = board_with_net();
+    let top = copper_layers(&s)[0];
+    let board = view(&s).target.board;
+    for (y, start, end, width) in [(5, 5, 6, 100_001), (5, 6, 7, 99_000), (5, 7, 9, 100_000), (7, 9, 6, 100_000), (7, 6, 5, 100_001)] {
+        let points = [start, end].map(|x| Point { x_nm: x * MM, y_nm: y * MM });
+        s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":width,"points":points,"expected_revision":s.revision()})).unwrap();
+    }
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xa11c_0003),
+        layer: top,
+        width_nm: 100_000,
+        center: Point { x_nm: 9 * MM, y_nm: 6 * MM },
+        start: Point { x_nm: 9 * MM, y_nm: 5 * MM },
+        end: Point { x_nm: 9 * MM, y_nm: 7 * MM },
+        direction: Direction::Clockwise,
+    };
+    s.apply(SET_ARCS, &json!({"board":board,"expected_revision":s.revision(),"arcs":[arc]})).unwrap();
+    let params = json!({"board":board,"min_connection_width_nm":150_000});
+    let report = check(&s, params.clone());
+    let necks = findings(&report, "connection_width");
+    assert_eq!(necks.len(), 1, "{report:#}");
+    assert_eq!(necks[0]["measure"], json!({"value":99_000,"limit":150_000,"layer":top}));
+    assert_eq!(necks[0]["at"]["y_nm"], 5 * MM);
+    assert!((6 * MM..7 * MM).contains(&necks[0]["at"]["x_nm"].as_i64().unwrap()));
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(1) {}
+    assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+}
+
 /// No whole-nanometre erosion can separate the bridge from lands just 1 nm wider.
 /// Turning the bridge back on itself must not change the straight-track result.
 #[test]

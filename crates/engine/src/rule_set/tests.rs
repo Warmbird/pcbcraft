@@ -954,6 +954,26 @@ fn diff_of_identical_and_reexported_documents_is_empty() {
     );
 }
 
+#[test]
+fn diff_copper_features_added_changed_and_removed() {
+    let mut session = source();
+    let unset = export(&mut session);
+    let mut initial = unset.clone();
+    initial["board"]["copper_features"] = json!({"min_connection_width_nm":150_000,"min_copper_sliver_nm":100_000});
+    let mut updated = initial.clone();
+    updated["board"]["copper_features"] = json!({"min_connection_width_nm":160_000,"min_copper_sliver_nm":110_000});
+    for (before, after, change) in [(&unset, &initial, "added"), (&initial, &updated, "changed"), (&updated, &unset, "removed")] {
+        let reply = session.execute(DIFF, &json!({"before":before,"after":after})).unwrap();
+        assert_eq!(reply["summary"], json!({"added":0,"changed":1,"removed":0}));
+        let board = &reply["entries"][0];
+        assert_eq!(board["section"], "board");
+        let expected = ["min_connection_width_nm", "min_copper_sliver_nm"].map(|field| {
+            json!({"field":field, "change":change, "before":before["board"]["copper_features"][field], "after":after["board"]["copper_features"][field]})
+        });
+        assert_eq!(board["fields"], json!(expected));
+    }
+}
+
 /// Every modified board section, net class, and scoped design rule appears exactly once in
 /// `entries`, even when multiple fields change on the same record, alongside added and removed
 /// records across /1, /2 and /3 formats.

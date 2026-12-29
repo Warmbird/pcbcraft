@@ -439,20 +439,31 @@ async fn inspect_island(
     let mut conn_primary_empty = false;
     let mut conn_primary_large_diff = false;
     let mut conn_fallback_non_empty = false;
+    let mut boundaries = Vec::new();
+    let mut elbows = Vec::new();
+    if let Some(limit) = conn {
+        yield_unit().await;
+        boundaries = island.boundaries().unwrap_or_default();
+        elbows = equal_width_elbows(&boundaries, limit).await;
+    }
 
     // Run primary and standard recovery openings first. Suppress duplicates locally,
     // not across the island: another bridge on the same island may need a smaller probe.
-    let probes = [(conn, false), (sliver.filter(|_| sliver != conn), false), (conn, true)];
-    for (limit, recover_contacts) in probes {
+    // Only the connection check discounts elbow cores. Do not change the material
+    // used for slivers when the two rule limits happen to coincide.
+    let shared = sliver == conn && elbows.is_empty();
+    let probes = [(conn, false, true), (sliver.filter(|_| !shared), false, false), (conn, true, true)];
+    for (limit, recover_contacts, connection) in probes {
         let Some(limit) = limit else { continue };
         yield_unit().await;
         let primary_radius = opening_radius(limit);
         let radius = if recover_contacts { primary_radius - OPENING_RETRY_STEP_NM.min(primary_radius / 2) } else { primary_radius };
-        let Some(mut result) = open_and_diff(island, radius, OPENING_RETRIES).await else {
+        let exclude = if connection { elbows.as_slice() } else { &[] };
+        let Some(mut result) = open_and_diff(island, radius, OPENING_RETRIES, exclude).await else {
             continue;
         };
         let opened = &result.opened;
-        if conn == Some(limit) {
+        if connection {
             if !recover_contacts {
                 conn_primary_empty = opened.is_empty();
             } else {
@@ -487,7 +498,7 @@ async fn inspect_island(
                 }
             }
         }
-        if !recover_contacts && sliver == Some(limit) {
+        if !recover_contacts && (!connection || shared) {
             let isolated = opened.is_empty();
             let targets = isolated.then_some(island).into_iter().chain(result.diff.iter().map(|d| &d.component));
             for target in targets {
@@ -525,7 +536,7 @@ async fn inspect_island(
                 }
                 prev = radius;
                 yield_unit().await;
-                let Some(mut result) = open_and_diff(island, radius, 0).await else {
+                let Some(mut result) = open_and_diff(island, radius, 0, &elbows).await else {
                     continue;
                 };
                 let opened = &result.opened;
@@ -558,8 +569,8 @@ async fn inspect_island(
         // separated by opening; inspect opposing boundary corners, opposing straight walls, and
         // receding corners opposite straight edge interiors directly while requiring continuous
         // copper into wider shoulders at both ends.
-        let ctx = StraightNeckContext { island, members, limit, layer, reported_regions: &reported_regions };
-        straight_necks(&ctx, found, &mut markers).await;
+        let ctx = StraightNeckContext { island, members, limit, layer, reported_regions: &reported_regions, elbows: &elbows };
+        straight_necks(&ctx, boundaries, found, &mut markers).await;
     }
 
     while reported_regions.pop().is_some() {
@@ -751,6 +762,7 @@ struct StraightNeckContext<'a> {
     limit: i64,
     layer: &'a Layer,
     reported_regions: &'a [Regions],
+    elbows: &'a [Elbow],
 }
 
 struct ShoulderProbe {
@@ -841,9 +853,7 @@ async fn collect_shoulder_centers(island: &Regions, boundaries: &[Boundary], lin
 /// disk wider than the throat on the outgoing side, rejecting dead-end stubs, air-gap jumps,
 /// and free tips. Candidate throats are published narrowest-first and coalesced when a
 /// continuous sub-limit copper segment connects them with no intervening legal shoulder.
-async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_>, markers: &mut Vec<[f64; 2]>) {
-    yield_unit().await;
-    let Ok(boundaries) = ctx.island.boundaries() else { return };
+async fn straight_necks(ctx: &StraightNeckContext<'_>, boundaries: Vec<Boundary>, found: &mut CopperPass<'_>, markers: &mut Vec<[f64; 2]>) {
     let mut lines = Vec::new();
     let mut arcs = Vec::new();
     let mut all_corners = Vec::new();
@@ -942,6 +952,10 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
             }
         }
     }
+    for elbow in ctx.elbows {
+        yield_unit().await;
+        bends.runs.push(Some((2.0 * elbow.radius, elbow.turn)));
+    }
     let mut recovered = recover_bent_necks(ctx, bends.openings, found, markers).await;
     let mut coalesced = Vec::with_capacity(markers.len());
     for &marker in markers.iter() {
@@ -979,7 +993,7 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
         coalesced.push(throat.mid);
         publish(found, width_finding(Kind::ConnectionWidth, ctx.layer, throat.width, ctx.limit, point_round(throat.mid), items)).await;
     }
-    trace_bent_necks(ctx, &mut shoulders, bends.runs, &recovered, found, markers).await;
+    trace_bent_necks(ctx, &mut shoulders, bends.runs, &recovered, found, &mut coalesced).await;
     while recovered.pop().is_some() {
         yield_unit().await;
     }
@@ -1067,7 +1081,7 @@ async fn trace_bent_necks(
     mut runs: Vec<Option<(f64, GeomEdge)>>,
     recovered: &[Regions],
     found: &mut CopperPass<'_>,
-    markers: &mut Vec<[f64; 2]>,
+    coalesced: &mut Vec<[f64; 2]>,
 ) {
     const EPS: f64 = 1e-4; // nm, for shared endpoints and widths after analytic union
     'seed: while let Some(seed) = runs.pop() {
@@ -1108,7 +1122,7 @@ async fn trace_bent_necks(
             {
                 continue 'seed;
             }
-            for &marker in markers.iter() {
+            for &marker in coalesced.iter() {
                 yield_unit().await;
                 if edge_pair_closest(run, GeomEdge::Line(marker, marker)).0 <= CONTACT_TOL_NM {
                     continue 'seed;
@@ -1127,12 +1141,20 @@ async fn trace_bent_necks(
             }
         }
         for (end, dir) in ends {
+            // A marker on an adjoining step may not be on the traced centerline. Compare
+            // from the ends, since a chord from the turn can cut straight across air.
+            for &marker in coalesced.iter() {
+                yield_unit().await;
+                if same_sublimit_constriction(ctx, shoulders.boundaries, &mut shoulders.eroded_core, end, marker).await {
+                    continue 'seed;
+                }
+            }
             if shoulders.require_shoulder(ctx, end, dir, [-dir[1], dir[0]], width).await.is_none() {
                 continue 'seed;
             }
         }
         let mid = turn.sample(0.5);
-        markers.push(mid);
+        coalesced.push(mid);
         let items = items_at(mid, ctx.members).await;
         publish(found, width_finding(Kind::ConnectionWidth, ctx.layer, width, ctx.limit, point_round(mid), items)).await;
     }
@@ -1151,7 +1173,7 @@ async fn recover_bent_necks(
     let mut recovered = Vec::new();
     while let Some((radius, mids)) = bends.pop_first() {
         yield_unit().await;
-        let Some(mut result) = open_and_diff(ctx.island, radius, 0).await else { continue };
+        let Some(mut result) = open_and_diff(ctx.island, radius, 0, ctx.elbows).await else { continue };
         for d in result.diff {
             yield_unit().await;
             let candidate = d.component;
@@ -1821,6 +1843,19 @@ impl ShoulderSearch<'_> {
     /// A stricter rule can erase the shoulders as well as the bridge. Look for widening in
     /// the finished island, independent of whether a pad, track or pour formed the shoulder.
     async fn require_shoulder(&mut self, ctx: &StraightNeckContext<'_>, end: [f64; 2], dir: [f64; 2], axis: [f64; 2], width: f64) -> Option<()> {
+        // A round cap opposite a single inside corner joins two runs of the
+        // same width. Trace through it instead of ending the bridge here.
+        for elbow in ctx.elbows {
+            yield_unit().await;
+            if (width - 2.0 * elbow.radius).abs() <= 1e-4 {
+                for side in [false, true] {
+                    let (joint, outward) = run_end(elbow.turn, side);
+                    if dist(end, joint) <= 1e-4 && dot(dir, outward) < -1.0 + 1e-9 {
+                        return None;
+                    }
+                }
+            }
+        }
         let radius = ctx.limit as f64 * 0.5;
         let probe = ShoulderProbe { end, dir, axis, radius, travel: radius - width * 0.5 };
         if self.connected_shoulder_fits(&probe).await.is_some() {
@@ -1854,6 +1889,38 @@ impl ShoulderSearch<'_> {
 }
 
 impl ShoulderProbe {
+    /// A sightline through a narrower step does not make the land beyond it a
+    /// shoulder of this run. Where a wall comes within half the throat width of
+    /// the sightline, check the whole transverse section: an off-axis sightline
+    /// can graze one wall without the copper itself narrowing.
+    async fn connected(&self, island: &Regions, boundaries: &[Boundary], p: [f64; 2], q: [f64; 2]) -> bool {
+        if !segment_inside_island(island, boundaries, p, q).await {
+            return false;
+        }
+        let width = 2.0 * (self.radius - self.travel);
+        let reverse = self.axis.map(|v| -v);
+        for boundary in boundaries {
+            yield_unit().await;
+            for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
+                yield_unit().await;
+                for edge in GeomEdge::from_boundary_loop(edges) {
+                    yield_unit().await;
+                    let (gap, at, _) = edge_pair_closest(GeomEdge::Line(p, q), edge);
+                    if 2.0 * gap + WIDTH_TOL_NM >= width {
+                        continue;
+                    }
+                    if let Some(left) = ray_first_hit(boundaries, at, self.axis).await
+                        && let Some(right) = ray_first_hit(boundaries, at, reverse).await
+                        && left + right + WIDTH_TOL_NM < width
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// A tapered terminal lobe can fit a disk between the probe planes, with neither
     /// parallel sides nor an arc center. Search each outgoing core component separately:
     /// sites in different components need not form pairs or triples.
@@ -1896,12 +1963,12 @@ async fn sample_connected_shoulder(
         if s <= 1e-6 {
             continue;
         }
-        if segment_inside_island(island, boundaries, probe.end, center).await {
+        if probe.connected(island, boundaries, probe.end, center).await {
             return Some(center);
         }
         if s_hit.is_none_or(|h| s < h - 1e-6) {
             let wp = [probe.end[0] + probe.dir[0] * s, probe.end[1] + probe.dir[1] * s];
-            if segment_inside_island(island, boundaries, probe.end, wp).await && segment_inside_island(island, boundaries, wp, center).await {
+            if probe.connected(island, boundaries, probe.end, wp).await && probe.connected(island, boundaries, wp, center).await {
                 return Some(center);
             }
         }
@@ -1909,7 +1976,7 @@ async fn sample_connected_shoulder(
             && h > 1e-6
         {
             let wp = [probe.end[0] + probe.dir[0] * (h * 0.5), probe.end[1] + probe.dir[1] * (h * 0.5)];
-            if segment_inside_island(island, boundaries, probe.end, wp).await && segment_inside_island(island, boundaries, wp, center).await {
+            if probe.connected(island, boundaries, probe.end, wp).await && probe.connected(island, boundaries, wp, center).await {
                 return Some(center);
             }
         }
@@ -1921,7 +1988,7 @@ async fn sample_connected_shoulder(
             let p = [probe.end[0] + probe.dir[0] * s, probe.end[1] + probe.dir[1] * s];
             yield_unit().await;
             if island.signed_point_margin_nm(p).ok().flatten().is_some_and(|m| -m + 1e-6 >= probe.radius)
-                && segment_inside_island(island, boundaries, probe.end, p).await
+                && probe.connected(island, boundaries, probe.end, p).await
             {
                 return Some(p);
             }
@@ -1949,7 +2016,7 @@ async fn shoulder_fits_on_plane(island: &Regions, boundaries: &[Boundary], probe
     for t in [0.0, -travel, travel] {
         yield_unit().await;
         if let Some(p) = candidate(t)
-            && segment_inside_island(island, boundaries, end, p).await
+            && probe.connected(island, boundaries, end, p).await
         {
             return Some(p);
         }
@@ -1963,7 +2030,7 @@ async fn shoulder_fits_on_plane(island: &Regions, boundaries: &[Boundary], probe
                 for t in disk_tangencies(edge, origin, axis, radius) {
                     yield_unit().await;
                     if let Some(p) = candidate(t)
-                        && segment_inside_island(island, boundaries, end, p).await
+                        && probe.connected(island, boundaries, end, p).await
                     {
                         return Some(p);
                     }
@@ -2493,6 +2560,136 @@ fn contour_to_region(contour: &Contour) -> Option<Regions> {
     (!region.is_empty()).then_some(region)
 }
 
+/// At a miter the two parallel wall pairs end at the projections of a
+/// single reflex vertex. The outside wall is a circular cap of radius r
+/// about the intersection of the two track axes. The r-radius arc about
+/// the *inside* vertex connects the two centerlines tangentially.
+struct Elbow {
+    radius: f64,
+    turn: GeomEdge,
+    pocket: [f64; 4],
+}
+
+async fn equal_width_elbows(boundaries: &[Boundary], limit: i64) -> Vec<Elbow> {
+    let mut caps: Vec<ArcEdge> = Vec::new();
+    for boundary in boundaries {
+        yield_unit().await;
+        for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
+            yield_unit().await;
+            // Boolean union may split the outside cap, including at the loop seam.
+            let first = caps.len();
+            let joins = |a: ArcEdge, b: ArcEdge| {
+                dist(a.center, b.center) <= 1e-4
+                    && (a.radius - b.radius).abs() <= 1e-4
+                    && (a.start_angle + a.sweep - b.start_angle).sin().abs() < 1e-9
+                    && (a.start_angle + a.sweep - b.start_angle).cos() > 0.0
+            };
+            for edge in GeomEdge::from_boundary_loop(edges) {
+                yield_unit().await;
+                if let GeomEdge::Arc { center, radius, start_angle, sweep, .. } = edge
+                    && sweep > 0.0
+                    && 2.0 * radius + WIDTH_TOL_NM < limit as f64
+                {
+                    let cap = ArcEdge { center, radius, start_angle, sweep };
+                    if let Some(last) = caps[first..].last_mut()
+                        && joins(*last, cap)
+                    {
+                        last.sweep += sweep;
+                    } else {
+                        caps.push(cap);
+                    }
+                }
+            }
+            if caps.len() > first + 1
+                && joins(caps[caps.len() - 1], caps[first])
+                && let Some(last) = caps.pop()
+            {
+                caps[first].start_angle = last.start_angle;
+                caps[first].sweep += last.sweep;
+            }
+        }
+    }
+    let mut elbows = Vec::new();
+    if caps.is_empty() {
+        return elbows;
+    }
+    for boundary in boundaries {
+        yield_unit().await;
+        for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
+            yield_unit().await;
+            let mut iter = GeomEdge::from_boundary_loop(edges);
+            let Some(first) = iter.next() else { continue };
+            let mut prev = first;
+            for next in iter.chain(std::iter::once(first)) {
+                yield_unit().await;
+                let pair = (prev, next);
+                prev = next;
+                let (GeomEdge::Line(a, center), GeomEdge::Line(_, b)) = pair else { continue };
+                let normal = |v: [f64; 2]| [-v[1] / hypot(v), v[0] / hypot(v)];
+                let from = normal(sub(b, center));
+                let to = normal(sub(center, a));
+                let cos = dot(from, to);
+                let sweep = cross(from, to).atan2(cos);
+                if !(sweep > 1e-9 && cos >= -1e-9) {
+                    continue;
+                }
+                for &ArcEdge { center: cap, radius, start_angle, sweep: angle } in &caps {
+                    yield_unit().await;
+                    // Both supporting lines must be exactly r from the cap center.
+                    // Match the entire outside turn, not an unrelated nearby pad.
+                    let delta = sub(cap, center);
+                    if (angle - sweep).abs() > 1e-9
+                        || dist(from, [start_angle.cos(), start_angle.sin()]) > 1e-9
+                        || (dot(delta, from) - radius).abs() > 1e-4
+                        || (dot(delta, to) - radius).abs() > 1e-4
+                    {
+                        continue;
+                    }
+                    let project = |n: [f64; 2]| [center[0] + radius * n[0], center[1] + radius * n[1]];
+                    let (start, end) = (project(from), project(to));
+                    let turn = GeomEdge::Arc { center, radius, start_angle: from[1].atan2(from[0]), sweep, start, end };
+                    let pocket = [
+                        cap[0].min(start[0]).min(end[0]),
+                        cap[1].min(start[1]).min(end[1]),
+                        cap[0].max(start[0]).max(end[0]),
+                        cap[1].max(start[1]).max(end[1]),
+                    ];
+                    elbows.push(Elbow { radius, turn, pocket });
+                    break;
+                }
+            }
+        }
+    }
+    elbows
+}
+
+/// Above the track half-width a miter can leave a small isolated erosion
+/// core between the two projections and the cap center. Discard only such
+/// cores before dilation; a component extending into a land stays intact.
+async fn without_elbow_cores(core: Regions, erosion: i64, elbows: &[Elbow]) -> Option<Regions> {
+    if elbows.is_empty() || core.is_empty() {
+        return Some(core);
+    }
+    let mut retained = Vec::new();
+    'part: for part in core.islands() {
+        yield_unit().await;
+        if let Some([x0, y0, x1, y1]) = part.unrounded_bounds_nm() {
+            for elbow in elbows {
+                yield_unit().await;
+                if erosion as f64 > elbow.radius && point_in_bounds([x0, y0], elbow.pocket, 1e-4) && point_in_bounds([x1, y1], elbow.pocket, 1e-4) {
+                    continue 'part;
+                }
+            }
+        }
+        retained.push(part);
+    }
+    if retained.len() == core.region_count() {
+        return Some(core);
+    }
+    yield_unit().await;
+    Regions::union_all(&retained).ok()
+}
+
 /// Generate candidates conservatively: even a one-nanometre shortfall must lose its core.
 /// Equality can disappear too; only the measured width decides whether to report it.
 fn opening_radius(limit_nm: i64) -> i64 {
@@ -2500,7 +2697,7 @@ fn opening_radius(limit_nm: i64) -> i64 {
 }
 
 /// Morphologically open `island` at `radius` and compute its difference `island \ opened`.
-async fn open_and_diff(island: &Regions, radius: i64, retries: i64) -> Option<OpenedIsland> {
+async fn open_and_diff(island: &Regions, radius: i64, retries: i64, elbows: &[Elbow]) -> Option<OpenedIsland> {
     if radius <= 0 {
         return None;
     }
@@ -2512,6 +2709,7 @@ async fn open_and_diff(island: &Regions, radius: i64, retries: i64) -> Option<Op
         }
         yield_unit().await;
         let Ok(core) = island.offset_line_arc(-r) else { continue };
+        let Some(core) = without_elbow_cores(core, r, elbows).await else { continue };
         if core.is_empty() {
             opened = Some(Regions::default());
             break;
@@ -3154,7 +3352,7 @@ impl WitnessDomain<'_> {
 
     async fn visible(self, island: &Regions, pt: [f64; 2]) -> bool {
         match self {
-            Self::Shoulder { probe, boundaries } => segment_inside_island(island, boundaries, probe.end, pt).await,
+            Self::Shoulder { probe, boundaries } => probe.connected(island, boundaries, probe.end, pt).await,
             Self::Anywhere | Self::Strip(_) => true,
         }
     }
@@ -4332,14 +4530,27 @@ fn concentric_arc_overlap(s1: f64, w1: f64, s2: f64, w2: f64) -> Option<(f64, f6
     };
     let (a0, a1) = norm(s1, w1);
     let (b0, b1) = norm(s2, w2);
+    // The first image can touch at one endpoint while another overlaps across zero.
+    let mut best = None;
     for shift in [-TAU, 0.0, TAU] {
         let lo = a0.max(b0 + shift);
         let hi = a1.min(b1 + shift);
-        if hi >= lo {
-            return Some((lo, hi));
+        if hi >= lo && best.is_none_or(|(start, end)| hi - lo > end - start) {
+            best = Some((lo, hi));
         }
     }
-    None
+    best
+}
+
+#[test]
+fn concentric_arc_overlap_prefers_a_run_to_a_touch() {
+    use std::f64::consts::PI;
+    for (a, b, start) in [((1.5 * PI, PI), (0.0, 1.5 * PI), TAU), ((0.0, 1.5 * PI), (1.5 * PI, PI), 0.0)] {
+        let (lo, hi) = concentric_arc_overlap(a.0, a.1, b.0, b.1).unwrap();
+        assert!((lo - start).abs() < 1e-12 && (hi - lo - 0.5 * PI).abs() < 1e-12);
+    }
+    assert_eq!(concentric_arc_overlap(0.0, PI, PI, 0.5 * PI), Some((PI, PI)));
+    assert_eq!(concentric_arc_overlap(0.0, 0.5 * PI, PI, 0.5 * PI), None);
 }
 
 fn point_to_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
@@ -4468,6 +4679,35 @@ mod medial_solver_tests {
 
     fn has_candidate(candidates: &[([f64; 2], f64)], expected_pt: [f64; 2], expected_r: f64) -> bool {
         candidates.iter().any(|&(pt, r)| dist(pt, expected_pt) <= 1e-3 && (r - expected_r).abs() <= 1e-3)
+    }
+
+    #[test]
+    fn copper_features_shoulder_cannot_look_through_a_narrower_step() {
+        let points = [
+            [-100_000, -50_000],
+            [0, -50_000],
+            [0, -49_500],
+            [1_000_000, -49_500],
+            [1_000_000, -80_000],
+            [2_000_000, -80_000],
+            [2_000_000, 80_000],
+            [1_000_000, 80_000],
+            [1_000_000, 49_500],
+            [0, 49_500],
+            [0, 50_000],
+            [-100_000, 50_000],
+        ];
+        let island = Regions::polygon(&points).unwrap();
+        let boundaries = island.boundaries().unwrap();
+        let probe = ShoulderProbe { end: [-50_000.0, 0.0], dir: [1.0, 0.0], axis: [0.0, 1.0], radius: 75_000.0, travel: 25_000.0 };
+        let mut test = std::pin::pin!(async {
+            let mut shoulders = ShoulderSearch { island: &island, boundaries: &boundaries, lines: &[], centers: None, eroded_core: None };
+            assert!(shoulders.connected_shoulder_fits(&probe).await.is_none());
+            let step = ShoulderProbe { travel: 25_500.0, ..probe };
+            assert!(shoulders.connected_shoulder_fits(&step).await.is_some());
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        while test.as_mut().poll(&mut cx).is_pending() {}
     }
 
     #[test]
