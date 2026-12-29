@@ -1387,7 +1387,7 @@ impl State {
                             for (idx, patch) in feedback.remaining.iter().enumerate() {
                                 let loc = patch
                                     .at
-                                    .map(|pt| format!(" at ({}, {})", units::format(pt.x_nm, unit), units::format(pt.y_nm, unit)))
+                                    .map(|pt| format!(" at ({}, {})", units::label(pt.x_nm, unit), units::label(pt.y_nm, unit)))
                                     .unwrap_or_default();
                                 let label = format!("• {}{loc}: {}", patch.layer_name, patch.reason);
                                 let resp = ui.label(shell::dim(&label));
