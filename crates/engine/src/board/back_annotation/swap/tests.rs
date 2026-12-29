@@ -1693,6 +1693,7 @@ fn pin_and_gate_swaps_follow_comments_probes_waivers_and_decoupling_in_native_an
         let sym_a = project.symbols()[0].id();
         let sym_b = project.symbols()[1].id();
         let part = project.symbols()[0].component_id();
+        let cap_symbol = project.symbols().last().unwrap().id();
         let capacitor = project.symbols().last().unwrap().component_id();
         let sheet = project.sheet_target().id();
         if is_pin {
@@ -1701,6 +1702,12 @@ fn pin_and_gate_swaps_follow_comments_probes_waivers_and_decoupling_in_native_an
             let wire = project.wires().iter().find(|wire| wire.endpoints().contains(&WireEndpoint::Terminal(open))).unwrap().id();
             run(&mut native, DELETE_ITEMS, json!({"items":{"symbols":[],"wires":[wire]}}));
         }
+        run(&mut native, CONNECT_PINS, json!({"from":{"symbol":sym_a,"terminal":"2"},"to":{"symbol":cap_symbol,"terminal":"1"}}));
+        run(
+            &mut native,
+            PLACE_FOOTPRINT,
+            json!({"board":base_params["board"],"symbol":cap_symbol,"definition":"capacitor-0402","mapping":{"1":"1","2":"2"},"x_nm":90_000_000,"y_nm":0}),
+        );
         run(&mut native, INITIALIZE_UPDATE_BASELINE, json!({"board":base_params["board"]}));
 
         let comment_pin = if is_pin { "2" } else { "1" };
@@ -1776,6 +1783,10 @@ fn pin_and_gate_swaps_follow_comments_probes_waivers_and_decoupling_in_native_an
         assert_eq!(report.waived[0].id.key, expected_waiver);
         let expected_tie = if is_pin { ["1", "13", "3"] } else { ["13", "4", "5"] };
         assert_eq!(native_after.decoupling.ties[0].pins, expected_tie);
+        let inspection = run(&mut native, crate::decoupling::INSPECT, json!({}));
+        let tie = &inspection["decoupling"]["ties"][0];
+        assert_eq!(tie["state"], "measured", "{tie}");
+        assert_eq!(tie["pin_pad"]["pin"], if is_pin { "3" } else { "5" });
         let docs = encode_documents(native_after).unwrap();
         assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
         run(&mut native, "edit.undo", json!({}));
