@@ -4186,8 +4186,260 @@ async fn isolated_below_limit(island: &Regions, limit_nm: i64) -> Option<bool> {
     isolated_fallback_below_limit(island, required).await
 }
 
-/// Search for a medial core, suspending before each kernel invocation.
+#[derive(Clone, Copy)]
+struct SliverSection {
+    width: f64,
+    len: f64,
+    mid: [f64; 2],
+    at: Point,
+}
+
+impl SliverSection {
+    fn better_than(self, best: Self) -> bool {
+        const WIDTH_TIE_NM: f64 = 0.05;
+        const LEN_TIE_NM: f64 = 1e-4;
+        if self.width + WIDTH_TIE_NM < best.width {
+            return true;
+        }
+        if self.width > best.width + WIDTH_TIE_NM {
+            return false;
+        }
+        if self.len > best.len + LEN_TIE_NM {
+            return true;
+        }
+        if self.len + LEN_TIE_NM < best.len {
+            return false;
+        }
+        (f64_order_key(self.mid[0]), f64_order_key(self.mid[1])) < (f64_order_key(best.mid[0]), f64_order_key(best.mid[1]))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SliverContext<'a> {
+    parent: &'a Regions,
+    target: &'a Regions,
+    opened: Option<&'a Regions>,
+    limit_nm: i64,
+}
+
+/// Validate a physical cross-section between opposing copper walls `p1` and `p2` against
+/// the finished copper `parent` and `target`.
+async fn validate_sliver_section(ctx: SliverContext<'_>, p1: [f64; 2], p2: [f64; 2], gap_width: f64, run_len: f64) -> Option<SliverSection> {
+    if gap_width <= WIDTH_TOL_NM || gap_width + WIDTH_TOL_NM >= ctx.limit_nm as f64 {
+        return None;
+    }
+    let mid = [(p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5];
+    let at = point_round(mid);
+    let marker = [at.x_nm as f64, at.y_nm as f64];
+    for copper in [ctx.target, ctx.parent] {
+        yield_unit().await;
+        if copper.signed_point_margin_nm(marker).ok().flatten()? >= 0.0 {
+            return None;
+        }
+    }
+    if let Some(opened) = ctx.opened {
+        yield_unit().await;
+        if opened.signed_point_margin_nm(marker).ok().flatten().is_some_and(|m| m < -CONTACT_TOL_NM) {
+            return None;
+        }
+        yield_unit().await;
+        if ctx.target.signed_point_margin_nm(mid).ok().flatten()? >= 0.0 {
+            return None;
+        }
+        // Ignore pairs that use the artificial opening seam rather than physical copper walls.
+        for pt in [p1, p2] {
+            yield_unit().await;
+            if ctx.parent.signed_point_margin_nm(pt).ok().flatten()?.abs() > 1.0 {
+                return None;
+            }
+        }
+    }
+    yield_unit().await;
+    let clearance = -ctx.parent.signed_point_margin_nm(mid).ok().flatten()?;
+    let actual_width = 2.0 * clearance;
+    if actual_width <= WIDTH_TOL_NM || actual_width + WIDTH_TOL_NM >= ctx.limit_nm as f64 {
+        return None;
+    }
+    // Require the full inscribed disk between the opposed walls to fit in finished copper
+    // so short end-wall overlaps and corner truncations are skipped.
+    if clearance + 0.05 < gap_width * 0.5 {
+        return None;
+    }
+    Some(SliverSection { width: actual_width, len: run_len, mid, at })
+}
+
+/// Find the narrowest validated physical cross-section between opposed parallel lines or
+/// concentric arcs on `target` (breaking ties toward longer runs and deterministic coordinates).
+async fn sliver_wall_section(ctx: SliverContext<'_>) -> Option<(f64, Point)> {
+    yield_unit().await;
+    let boundaries = ctx.target.boundaries().ok()?;
+    let mut lines: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    let mut arcs: Vec<ArcEdge> = Vec::new();
+    let arc_joins = |a: ArcEdge, b: ArcEdge| {
+        a.sweep.signum() == b.sweep.signum()
+            && (a.sweep + b.sweep).abs() <= TAU + 1e-9
+            && dist(a.center, b.center) <= 1e-4
+            && (a.radius - b.radius).abs() <= 1e-4
+            && (a.start_angle + a.sweep - b.start_angle).sin().abs() < 1e-9
+            && (a.start_angle + a.sweep - b.start_angle).cos() > 0.0
+    };
+    for boundary in &boundaries {
+        yield_unit().await;
+        for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
+            yield_unit().await;
+            let mut loop_lines: Vec<([f64; 2], [f64; 2])> = Vec::new();
+            let first_arc = arcs.len();
+            for edge in GeomEdge::from_boundary_loop(edges) {
+                yield_unit().await;
+                match edge {
+                    GeomEdge::Line(a, b) if dist(a, b) > 1e-9 => {
+                        if let Some(last_line) = loop_lines.last_mut()
+                            && collinear_continue(*last_line, (a, b))
+                        {
+                            last_line.1 = b;
+                        } else {
+                            loop_lines.push((a, b));
+                        }
+                    }
+                    GeomEdge::Arc { center, radius, start_angle, sweep, .. } if radius > 1e-9 && sweep.abs() > 1e-9 => {
+                        let arc = ArcEdge { center, radius, start_angle, sweep };
+                        if let Some(last) = arcs[first_arc..].last_mut()
+                            && arc_joins(*last, arc)
+                        {
+                            last.sweep += sweep;
+                        } else {
+                            arcs.push(arc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(loop_lines.as_slice(), [first, .., last] if collinear_continue(*last, *first))
+                && let Some(tail) = loop_lines.pop()
+                && let Some(first) = loop_lines.first_mut()
+            {
+                first.0 = tail.0;
+            }
+            if arcs.len() > first_arc + 1
+                && arc_joins(arcs[arcs.len() - 1], arcs[first_arc])
+                && let Some(last) = arcs.pop()
+            {
+                arcs[first_arc].start_angle = last.start_angle;
+                arcs[first_arc].sweep += last.sweep;
+            }
+            for seg in loop_lines {
+                yield_unit().await;
+                lines.push(seg);
+            }
+        }
+    }
+    release_boundaries(boundaries).await;
+
+    let mut best: Option<SliverSection> = None;
+    for i in 0..lines.len() {
+        yield_unit().await;
+        let (a, b) = lines[i];
+        let ab = sub(b, a);
+        let len = hypot(ab);
+        if len <= 1e-9 {
+            continue;
+        }
+        let u = [ab[0] / len, ab[1] / len];
+        for &(c, d) in &lines[i + 1..] {
+            yield_unit().await;
+            let cd = sub(d, c);
+            let cd_len = hypot(cd);
+            let sin_theta = if cd_len > 1e-9 { cross(ab, cd).abs() / (len * cd_len) } else { f64::INFINITY };
+            if cd_len <= 1e-9 || dot(ab, cd) >= 0.0 || sin_theta > 1e-6 {
+                continue;
+            }
+            let lo = dot(sub(d, a), u).max(0.0);
+            let hi = dot(sub(c, a), u).min(len);
+            let run_len = hi - lo;
+            if run_len <= 1e-4 || run_len * sin_theta > 0.05 {
+                continue;
+            }
+            let t_mid = (lo + hi) * 0.5;
+            let p1 = [a[0] + u[0] * t_mid, a[1] + u[1] * t_mid];
+            let p2 = point_to_segment(p1, c, d);
+            let delta = sub(p2, p1);
+            let gap_width = hypot(delta);
+            if cross(u, delta) <= WIDTH_TOL_NM || dot(u, delta).abs() > gap_width * sin_theta + 0.5 {
+                continue;
+            }
+            if best.is_some_and(|b| gap_width > b.width + 0.05) {
+                continue;
+            }
+            if let Some(section) = validate_sliver_section(ctx, p1, p2, gap_width, run_len).await
+                && best.is_none_or(|b| section.better_than(b))
+            {
+                best = Some(section);
+            }
+        }
+    }
+
+    for i in 0..arcs.len() {
+        yield_unit().await;
+        let a = arcs[i];
+        for &b in &arcs[i + 1..] {
+            yield_unit().await;
+            if dist(a.center, b.center) > 1e-6 {
+                continue;
+            }
+            let Some((lo, hi)) = concentric_arc_overlap(a.start_angle, a.sweep, b.start_angle, b.sweep) else {
+                continue;
+            };
+            let span = hi - lo;
+            if span <= 1e-9 {
+                continue;
+            }
+            let run_len = span * 0.5 * (a.radius + b.radius);
+            if run_len <= 1e-4 {
+                continue;
+            }
+            let mid_angle = (lo + hi) * 0.5;
+            let dir = [mid_angle.cos(), mid_angle.sin()];
+            let p1 = [a.center[0] + dir[0] * a.radius, a.center[1] + dir[1] * a.radius];
+            let p2 = [b.center[0] + dir[0] * b.radius, b.center[1] + dir[1] * b.radius];
+            let gap_width = dist(p1, p2);
+            if gap_width <= WIDTH_TOL_NM || best.is_some_and(|b| gap_width > b.width + 0.05) {
+                continue;
+            }
+            let axis = sub(p2, p1).map(|v| v / gap_width);
+            let n1 = [-dir[0] * a.sweep.signum(), -dir[1] * a.sweep.signum()];
+            let n2 = [-dir[0] * b.sweep.signum(), -dir[1] * b.sweep.signum()];
+            if dot(n1, axis) <= 1.0 - 1e-6 || dot(n2, axis) >= -1.0 + 1e-6 {
+                continue;
+            }
+            if let Some(section) = validate_sliver_section(ctx, p1, p2, gap_width, run_len).await
+                && best.is_none_or(|b| section.better_than(b))
+            {
+                best = Some(section);
+            }
+        }
+    }
+
+    while arcs.pop().is_some() {
+        yield_unit().await;
+    }
+    while lines.pop().is_some() {
+        yield_unit().await;
+    }
+    best.map(|s| (s.width, s.at))
+}
+
+/// Separate the whole-target below-limit decision from width measurement and marker placement.
+/// For strips with opposing physical copper walls (straight or concentric), prefer the
+/// narrowest validated cross-section instead of the widest surviving elbow disk; fall back
+/// to the medial core search for tapered or non-parallel shapes (such as sharp wedges).
 async fn measure_sliver(parent: &Regions, target: &Regions, opened: Option<&Regions>, limit_nm: i64) -> Option<(f64, Point)> {
+    if !isolated_below_limit(target, limit_nm).await? {
+        return None;
+    }
+    if let Some(measured) = sliver_wall_section(SliverContext { parent, target, opened, limit_nm }).await {
+        return Some(measured);
+    }
+
     let mut lo = 0;
     let mut hi = opening_radius(limit_nm);
     let mut best_core = None;
@@ -4228,9 +4480,6 @@ async fn measure_sliver(parent: &Regions, target: &Regions, opened: Option<&Regi
     }
     let (width_nm, at) = sample?;
     if width_nm + WIDTH_TOL_NM >= limit_nm as f64 {
-        return None;
-    }
-    if !isolated_below_limit(target, limit_nm).await? {
         return None;
     }
     // Ensure protruding slivers report a point strictly inside `target` (outside `opened`).

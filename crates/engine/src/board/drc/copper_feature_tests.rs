@@ -1455,7 +1455,9 @@ fn isolated_track_sliver_matches_command_and_budget_one_job() {
 }
 
 /// The four elbows survive erosion after the straight sections disappear. Their
-/// combined centre is in air, not a valid location for the sliver.
+/// combined centre is in air, and the surviving elbow cores are wider (>0.093 mm)
+/// than the 0.080 mm arms. The finding must still report the true 0.080 mm arm width
+/// and place Locate on an actual narrow arm outside the widened corners.
 #[test]
 fn open_square_sliver_marks_copper_after_erosion_splits() {
     let (mut s, _) = board_with_net();
@@ -1467,21 +1469,61 @@ fn open_square_sliver_marks_copper_after_erosion_splits() {
     let strips = findings(&report, "copper_sliver");
     assert_eq!(strips.len(), 1, "{report:#}");
     let strip = strips[0];
-    let x = strip["at"]["x_nm"].as_i64().unwrap();
-    let y = strip["at"]["y_nm"].as_i64().unwrap();
-    assert!((1..100_000).contains(&strip["measure"]["value"].as_i64().unwrap()), "{strip}");
-    assert!(
-        points.windows(2).any(|pair| {
-            let (a, b) = (pair[0], pair[1]);
-            let dx = x - x.clamp(a.x_nm.min(b.x_nm), a.x_nm.max(b.x_nm));
-            let dy = y - y.clamp(a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm));
-            dx * dx + dy * dy < 40_000_i64.pow(2)
-        }),
-        "{strip}"
-    );
+    assert_eq!(strip["measure"], json!({"value":80_000,"limit":100_000,"layer":top}), "{strip}");
+    assert_eq!(strip["message"], "Copper sliver width 0.080 mm on Top is below the 0.100 mm rule", "{strip}");
+    assert!(!strip["items"].as_array().unwrap().is_empty(), "{strip}");
+    let x = strip["at"]["x_nm"].as_i64().unwrap() as f64;
+    let y = strip["at"]["y_nm"].as_i64().unwrap() as f64;
+    // Each 90° corner widens within 40,000 nm of the vertex; require the marker on an arm centerline outside those corners.
+    let on_narrow_arm = points.windows(2).enumerate().any(|(k, pair)| {
+        let a = [pair[0].x_nm as f64, pair[0].y_nm as f64];
+        let b = [pair[1].x_nm as f64, pair[1].y_nm as f64];
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let len = d[0].hypot(d[1]);
+        let u = [d[0] / len, d[1] / len];
+        let rel = [x - a[0], y - a[1]];
+        let along = rel[0] * u[0] + rel[1] * u[1];
+        let perp = (u[0] * rel[1] - u[1] * rel[0]).abs();
+        let lo = if k == 0 { 0.0 } else { 40_000.0 };
+        let hi = if k + 2 == points.len() { len } else { len - 40_000.0 };
+        perp <= 1.0 && along >= lo + 1.0 && along <= hi - 1.0
+    });
+    assert!(on_narrow_arm, "marker must sit on a narrow arm outside the widened elbows: {strip}");
     let mut job = s.design_check_job(&params).unwrap();
     while !job.step(1) {}
     assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    assert!(findings(&check(&s, json!({"min_copper_sliver_nm":80_000})), "copper_sliver").is_empty());
+}
+
+/// An isolated uniform circular-arc strip reports its exact radial width on the arc
+/// centerline rather than an approximation from eroded cores, and passes at equality.
+#[test]
+fn isolated_arc_sliver_measures_true_width() {
+    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+
+    let (mut s, _) = board_with_net();
+    let top = copper_layers(&s)[0];
+    let board = view(&s).target.board;
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xa11c_0004),
+        layer: top,
+        width_nm: 80_000,
+        center: Point { x_nm: 7 * MM, y_nm: 7 * MM },
+        start: Point { x_nm: 7 * MM, y_nm: 6 * MM },
+        end: Point { x_nm: 7 * MM, y_nm: 8 * MM },
+        direction: Direction::Clockwise,
+    };
+    s.apply(SET_ARCS, &json!({"board":board,"expected_revision":s.revision(),"arcs":[arc]})).unwrap();
+    let params = json!({"min_copper_sliver_nm":100_000});
+    let report = check(&s, params.clone());
+    let strips = findings(&report, "copper_sliver");
+    assert_eq!(strips.len(), 1, "{report:#}");
+    assert_eq!(strips[0]["measure"], json!({"value":80_000,"limit":100_000,"layer":top}), "{report:#}");
+    assert_eq!(strips[0]["at"], json!({"x_nm":8 * MM,"y_nm":7 * MM}), "{report:#}");
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(1) {}
+    assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    assert!(findings(&check(&s, json!({"min_copper_sliver_nm":80_000})), "copper_sliver").is_empty());
 }
 
 /// A 320-member strip would exceed MAX_CURSOR_LEN if the UUIDs went on the wire.
