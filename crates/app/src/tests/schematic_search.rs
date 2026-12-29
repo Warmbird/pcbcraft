@@ -1265,10 +1265,10 @@ fn search_jump_and_live_reveal_clear_selected_bus_and_inspection() {
     };
 
     let seed_bus_and_inspection = |h: &mut Harness<'_, PcbApp>| {
-        h.state_mut().views.active.schematic.selected_bus = Some(bus_item);
+        h.state_mut().views.active.schematic.selection = bus_item.selection();
         h.state_mut().select_inspection(view_id, vec![pin_source], "add").unwrap();
         h.run();
-        assert_eq!(h.state().views.active.schematic.selected_bus, Some(bus_item));
+        assert_eq!(h.state().views.active.schematic.selected_bus(), Some(bus_item));
         assert_eq!(h.state().views.active.inspection, vec![pin_source]);
     };
 
@@ -1285,7 +1285,7 @@ fn search_jump_and_live_reveal_clear_selected_bus_and_inspection() {
     let reveal_object = json!({"view":view_id.0.to_string(),"uuid":symbol_uuid,"expected_revision":revision.to_string()});
     live(h.state_mut(), "view.reveal_schematic_object", reveal_object).unwrap();
     h.run();
-    assert!(h.state().views.active.schematic.selected_bus.is_none());
+    assert!(h.state().views.active.schematic.selection.bus_entries.is_empty());
     assert!(h.state().views.active.inspection.is_empty());
     assert_eq!(h.state().views.active.schematic.selection.symbols, BTreeSet::from([target_symbol.id.clone()]));
     let inspected = inspect_editor(h.state_mut());
@@ -1309,7 +1309,7 @@ fn search_jump_and_live_reveal_clear_selected_bus_and_inspection() {
     )
     .unwrap();
     h.run();
-    assert!(h.state().views.active.schematic.selected_bus.is_none());
+    assert!(h.state().views.active.schematic.selection.bus_entries.is_empty());
     assert!(h.state().views.active.inspection.is_empty());
     assert_eq!(h.state().views.active.schematic.selection.texts, BTreeSet::from([note_id]));
     let inspected = inspect_editor(h.state_mut());
@@ -1326,7 +1326,7 @@ fn search_jump_and_live_reveal_clear_selected_bus_and_inspection() {
     h.key_press(Key::Enter);
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
-    assert!(h.state().views.active.schematic.selected_bus.is_none());
+    assert!(h.state().views.active.schematic.selection.bus_entries.is_empty());
     assert!(h.state().views.active.inspection.is_empty());
     assert_eq!(h.state().views.active.schematic.selection.symbols, BTreeSet::from([target_symbol.id.clone()]));
     let inspected = inspect_editor(h.state_mut());

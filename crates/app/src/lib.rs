@@ -2608,7 +2608,7 @@ impl PcbApp {
         view.inspection.clear();
         view.schematic.selected_leg = None;
         view.schematic.selected_hierarchy = None;
-        view.schematic.selected_bus = None;
+        // Replacing the whole selection also drops buses and bus entries.
         match target {
             Target::Symbol(id) => view.schematic.selection = Selection::one_symbol(id.clone()),
             Target::NetLabel(id) => view.schematic.selection = Selection { net_labels: [id.clone()].into(), ..Selection::default() },
