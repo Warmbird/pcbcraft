@@ -254,6 +254,8 @@ impl std::fmt::Debug for Cache {
     }
 }
 
+type StitchResult = Result<Option<Result<PreparedCopperEdit, CommandError>>, String>;
+
 /// In-flight one-click island stitch job bound to one board, revision, and fill authority.
 struct ActiveStitch {
     generation: u64,
@@ -441,22 +443,19 @@ impl State {
 
     /// Poll the in-flight one-click island stitch job, canceling immediately if the board,
     /// revision, or fill authority changed so stale work never commits.
-    pub(crate) fn poll_stitch(
-        &mut self,
-        session: &Session,
-        target: Option<BoardTarget>,
-    ) -> Option<(PourKey, Result<Option<Result<PreparedCopperEdit, CommandError>>, String>)> {
+    pub(crate) fn poll_stitch(&mut self, session: &Session, target: Option<BoardTarget>) -> Option<(PourKey, StitchResult)> {
         if let Some(active) = &self.stitch_active {
             let live_authority = target
                 .and_then(|t| session.project()?.board_view(t))
                 .and_then(|v| v.completed_zone_fill_identity())
                 .map(|(identity, _)| FillAuthority { opening: session.history_root_revision(), revision: session.revision(), identity });
             let current = active.source.is_current(session)
+                && self.highlighted == Some(active.pour)
                 && Some(active.source.target()) == target
                 && active.authority.as_ref().is_none_or(|a| live_authority.as_ref() == Some(a));
             if !current {
                 self.cancel_and_drain_stitch();
-                self.set_stitch_feedback("Island stitching canceled because the board or fill changed.".into(), false);
+                self.set_stitch_feedback("Island stitching canceled because the selection, board or fill changed.".into(), false);
                 return None;
             }
         }

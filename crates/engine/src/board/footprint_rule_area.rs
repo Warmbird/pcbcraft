@@ -438,8 +438,34 @@ impl CopperKeepouts {
     where
         'area: 'probe,
     {
-        let bounds = self.0.first().map(|_| contour.bounds());
-        self.0.iter().filter_map(move |area| {
+        Self::matching_areas(&self.0, contour, layers, restriction, nets, exclude_owner)
+    }
+
+    /// A via search can miss every area. Charge misses as well as intersections.
+    pub(super) async fn blocks_via(&self, contour: &super::geometry::Contour, layers: &[uuid::Uuid], nets: &[usize]) -> Result<bool, String> {
+        for chunk in self.0.chunks(16) {
+            if let Some(hit) = Self::matching_areas(chunk, contour, layers, Restriction::Vias, nets, None).next() {
+                hit?;
+                return Ok(true);
+            }
+            super::work::yield_unit().await;
+        }
+        Ok(false)
+    }
+
+    fn matching_areas<'area, 'probe>(
+        areas: &'area [CopperKeepout],
+        contour: &'probe super::geometry::Contour,
+        layers: &'probe [uuid::Uuid],
+        restriction: Restriction,
+        nets: &'probe [usize],
+        exclude_owner: Option<&'probe str>,
+    ) -> impl Iterator<Item = Result<Hit<'area>, String>> + 'probe
+    where
+        'area: 'probe,
+    {
+        let bounds = areas.first().map(|_| contour.bounds());
+        areas.iter().filter_map(move |area| {
             let [sx, sy, ex, ey] = bounds?;
             let [ax, ay, bx, by] = area.bounds;
             if ex < ax

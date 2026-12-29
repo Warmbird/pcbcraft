@@ -967,10 +967,12 @@ pub(super) async fn prepare(
         .map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?;
     let hole_tree = Tree::new(drilled_holes.iter().map(|(_, contour, _)| contour.bounds()).collect());
     let mut occupied: BTreeSet<(i64, i64)> = BTreeSet::new();
+    let mut existing_groups = BTreeSet::new();
     for chunk in project.board.vias.chunks(64) {
         check_cancel(&canceled)?;
         for via in chunk {
             occupied.insert((via.at.x_nm, via.at.y_nm));
+            existing_groups.extend(via.stitch_group);
         }
         yield_unit().await;
     }
@@ -981,7 +983,6 @@ pub(super) async fn prepare(
     let stitch_group = match caller_group {
         Some(group) => group,
         None => {
-            let existing_groups: BTreeSet<Uuid> = project.board.vias.iter().filter_map(|v| v.stitch_group).collect();
             let mut chosen = None;
             for _ in 0..MAX_FRESH_GROUP_ATTEMPTS {
                 check_cancel(&canceled)?;
@@ -996,7 +997,9 @@ pub(super) async fn prepare(
                 None => {
                     let seed = zone_id.as_u128() ^ 0x5354_4954_4348_5F47_524F_5550_0000_0001u128;
                     let mut fallback = None;
+                    let mut batch = RouteBatch::default();
                     for step in 0..=(existing_groups.len() as u128 + 1) {
+                        batch.visit().await;
                         let raw = seed.wrapping_add(step);
                         if raw == 0 {
                             continue;
@@ -1055,12 +1058,11 @@ pub(super) async fn prepare(
         let mut raw_candidates: Vec<RankedCandidate> = Vec::new();
         let any_dest_on_other_layer = dest_layers.iter().any(|&l| l != src_layer);
         let mut any_overlap_box = false;
-        let mut any_contact_site_seen = false;
         let mut any_inconclusive_sampling = false;
         let mut search_truncated = false;
         let mut source_covers_cache: BTreeMap<(i64, i64), bool> = BTreeMap::new();
         let mut permanently_rejected_sites: BTreeSet<(i64, i64)> = BTreeSet::new();
-        let mut accepted_sites: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+        let mut accepted_sites = BTreeSet::new();
         let mut prefilter_evals: usize = 0;
         let mut saw_prefilter_block: Option<String> = None;
 
@@ -1116,20 +1118,7 @@ pub(super) async fn prepare(
                 prefilter_evals += 1;
                 tested_for_dst += 1;
                 let key = (at.x_nm, at.y_nm);
-                if permanently_rejected_sites.contains(&key) {
-                    continue;
-                }
-                if let Some(&existing_idx) = accepted_sites.get(&key) {
-                    any_contact_site_seen = true;
-                    // Keep the best destination priority / distance if a higher-priority destination also reaches this site.
-                    let dx = (at.x_nm - cx) as i128;
-                    let dy = (at.y_nm - cy) as i128;
-                    let dist_sq = dx * dx + dy * dy;
-                    let existing = &mut raw_candidates[existing_idx];
-                    if (dst.kind_priority(), dist_sq) < (existing.kind, existing.dist_sq) {
-                        existing.kind = dst.kind_priority();
-                        existing.dist_sq = dist_sq;
-                    }
+                if permanently_rejected_sites.contains(&key) || accepted_sites.contains(&key) {
                     continue;
                 }
                 let Some(src_prepared) = patches[patch_idx].prepared.as_ref() else {
@@ -1152,7 +1141,6 @@ pub(super) async fn prepare(
                     // mark `key` rejected so other reference destinations at the same XY still test it.
                     continue;
                 }
-                any_contact_site_seen = true;
                 if occupied.contains(&key) {
                     permanently_rejected_sites.insert(key);
                     saw_prefilter_block.get_or_insert_with(|| "occupied".to_owned());
@@ -1189,14 +1177,11 @@ pub(super) async fn prepare(
                 }
                 // Check footprint via keepouts on the full through-via span.
                 let via_contour = Contour::capsule(at, at, diameter_nm as f64 / 2.0);
-                let mut hits_keepout = false;
-                if let Some(hit) = keepouts.matches(&via_contour, &copper_stack, Restriction::Vias, &zone_intrinsic_vec, None).next() {
-                    match hit {
-                        Ok(_) => hits_keepout = true,
-                        Err(msg) => return Err(CommandError::Unavailable(format!("cannot verify stitching vias: {msg}"))),
-                    }
-                }
-                if hits_keepout {
+                if keepouts
+                    .blocks_via(&via_contour, &copper_stack, &zone_intrinsic_vec)
+                    .await
+                    .map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?
+                {
                     permanently_rejected_sites.insert(key);
                     saw_prefilter_block.get_or_insert_with(|| "rule_area".to_owned());
                     record_skip(src_layer, at, "rule_area".to_owned());
@@ -1238,8 +1223,7 @@ pub(super) async fn prepare(
                 }
                 let dx = (at.x_nm - cx) as i128;
                 let dy = (at.y_nm - cy) as i128;
-                let idx = raw_candidates.len();
-                accepted_sites.insert(key, idx);
+                accepted_sites.insert(key);
                 raw_candidates.push(RankedCandidate {
                     tight: u8::from(tight),
                     kind: dst.kind_priority(),
@@ -1258,14 +1242,10 @@ pub(super) async fn prepare(
                 "no_other_layer_copper".to_owned()
             } else if !any_overlap_box {
                 "no_reachable_overlap".to_owned()
-            } else if search_truncated || (!any_contact_site_seen && any_inconclusive_sampling) {
-                "bounded_search_exhausted".to_owned()
-            } else if let Some(block) = saw_prefilter_block {
-                block
-            } else if any_inconclusive_sampling {
+            } else if search_truncated || any_inconclusive_sampling {
                 "bounded_search_exhausted".to_owned()
             } else {
-                "no_reachable_overlap".to_owned()
+                saw_prefilter_block.unwrap_or_else(|| "no_reachable_overlap".to_owned())
             };
             patches[patch_idx].failure_reason = Some(reason);
             continue;

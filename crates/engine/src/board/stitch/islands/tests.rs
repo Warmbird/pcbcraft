@@ -2,10 +2,7 @@ use super::*;
 use crate::board::{
     fill::{REFILL_ZONES, UNFILL_ZONES, compute, worker},
     setup::LayerPurpose,
-    track::{
-        ADD_TRACKS, ADD_VIA,
-        tests::{copper_layers, view},
-    },
+    track::{ADD_TRACKS, ADD_VIA, tests::view},
     zones::{ADD_ZONE, Options},
 };
 use crate::persistence::{decode_documents, encode_documents};
@@ -57,14 +54,14 @@ fn board_with_layers(count: usize) -> (Session, Uuid, Uuid, Value, Value) {
 
     let layers = view(&s).layers();
     let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
-    let copper = copper_layers(&s);
+    let copper = track::copper_stack(s.project().unwrap());
     assert_eq!(copper.len(), count);
     s.apply(crate::ADD_DRAWING, &json!({"layer": outline, "points": rect(0, 0, 30, 20), "closed": true, "expected_revision": s.revision()})).unwrap();
 
     let fps: Vec<_> = view(&s).footprints().map(|f| f.id.clone()).collect();
     let net_a = view(&s).net_class_target_for_copper(&format!("{}:1", fps[0])).unwrap().unwrap();
     let net_b = view(&s).net_class_target_for_copper(&format!("{}:1", fps[2])).unwrap().unwrap();
-    (s, copper[0], copper[1], json!(net_a), json!(net_b))
+    (s, copper[0], copper[count - 1], json!(net_a), json!(net_b))
 }
 
 fn route_pad_via(s: &mut Session, board: Uuid, layer: Uuid, pad: Point, via_y_mm: i64) -> Point {
@@ -553,7 +550,7 @@ fn f1_annular_contact_rejects_destination_wholly_inside_drill() {
 fn f2_first_destination_cutout_does_not_poison_second_solid_reference_layer() {
     for cutout_layer in [1, 2] {
         let (mut s, front, _, net_a, _) = board_with_layers(4);
-        let copper = copper_layers(&s);
+        let copper = track::copper_stack(s.project().unwrap());
         let board = view(&s).target.board;
         let pad = view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
         route_pad_via(&mut s, board, front, pad, 6);
