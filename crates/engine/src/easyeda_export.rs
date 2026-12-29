@@ -6,7 +6,7 @@
 //! yields the same bytes, and nothing here changes project state.
 //!
 //! Every sheet becomes an `SCH_PAGE` document. Each distinct placed symbol (library symbol,
-//! unit, quarter turns and mirror) becomes one `SYMBOL` document with its `DEVICE`, already
+//! unit, quarter turns, mirror and pin slots) becomes one `SYMBOL` document with its `DEVICE`, already
 //! drawn in the pose it is placed in, so no EasyEDA rotation or mirror convention is relied on.
 //! Net labels become shared net-port symbols carrying a `Global Net Name`.
 //!
@@ -148,7 +148,7 @@ fn contact_refusals(sheet: &Project, name: &str) -> Vec<String> {
             if power != Some(index) && !touched.contains(&(at.x_nm, at.y_nm)) {
                 continue;
             }
-            let offset = posed(symbol, pin.offset);
+            let offset = posed(symbol, symbol.drawing_slot(pin).offset);
             let sum = |position: i64, offset: i64, origin: i64| unit_steps(position - origin) + unit_steps(offset);
             if sum(symbol.position.x_nm, offset.x_nm, origin[0]) != unit_steps(at.x_nm - origin[0])
                 || sum(symbol.position.y_nm, offset.y_nm, origin[1]) != unit_steps(at.y_nm - origin[1])
@@ -220,7 +220,7 @@ fn placed(sheet: &Project) -> Option<Placed<'_>> {
         sheet.net_labels().iter().map(|label| (sheet.resolved_net_name(&label.name).into_owned(), key(label.at))).collect();
     for symbol in sheet.symbols() {
         for pin in symbol.unit_definition().pins() {
-            let offset = posed(symbol, pin.offset);
+            let offset = posed(symbol, symbol.drawing_slot(pin).offset);
             let at = (
                 unit_steps(symbol.position.x_nm - origin[0]) + unit_steps(offset.x_nm),
                 unit_steps(symbol.position.y_nm - origin[1]) + unit_steps(offset.y_nm),
@@ -431,7 +431,7 @@ fn coincident_pin_refusals(sheet: &Project, name: &str) -> Vec<String> {
     let mut at: PinsByPosition = BTreeMap::new();
     for symbol in sheet.symbols() {
         for pin in symbol.unit_definition().pins() {
-            let offset = posed(symbol, pin.offset);
+            let offset = posed(symbol, symbol.drawing_slot(pin).offset);
             let key = (
                 unit_steps(symbol.position.x_nm - origin[0]) + unit_steps(offset.x_nm),
                 unit_steps(symbol.position.y_nm - origin[1]) + unit_steps(offset.y_nm),
@@ -504,6 +504,9 @@ struct SymbolKey {
     mirrored: bool,
 }
 
+/// Pin swaps change the drawing even when the library identity and pose match.
+type DrawingKey<'a> = (SymbolKey, &'a BTreeMap<String, String>);
+
 /// A library symbol document waiting to be written, with its placed instance's drawing source.
 struct SymbolDoc<'a> {
     uuid: String,
@@ -551,14 +554,13 @@ pub fn export_schematic(project: &Project, title: &str) -> Result<Exported, Expo
         return Err(ExportError::Refused(refusals));
     }
     let mut report = Report::default();
-    let mut symbols: BTreeMap<SymbolKey, SymbolDoc<'_>> = BTreeMap::new();
+    let mut symbols: BTreeMap<DrawingKey<'_>, SymbolDoc<'_>> = BTreeMap::new();
     for (sheet, _) in &sheets {
         for symbol in sheet.symbols() {
-            let key = symbol_key(symbol);
-            symbols.entry(key.clone()).or_insert_with(|| SymbolDoc {
-                uuid: uid(&format!("symbol:{key:?}")),
-                device: uid(&format!("device:{key:?}")),
-                placement: symbol,
+            symbols.entry(symbol_key(symbol)).or_insert_with_key(|(pose, slots)| {
+                // Keep the original document IDs for placements without swaps.
+                let seed = if slots.is_empty() { format!("{pose:?}") } else { format!("{pose:?}:{slots:?}") };
+                SymbolDoc { uuid: uid(&format!("symbol:{seed}")), device: uid(&format!("device:{seed}")), placement: symbol }
             });
         }
     }
@@ -581,16 +583,17 @@ pub fn export_schematic(project: &Project, title: &str) -> Result<Exported, Expo
     Ok(Exported { epru: rows.text, report })
 }
 
-/// The library identity and pose that decide one exported symbol document.
-fn symbol_key(symbol: &SymbolPlacement) -> SymbolKey {
-    SymbolKey {
+/// The library identity, pose and terminal permutation that decide one exported symbol document.
+fn symbol_key(symbol: &SymbolPlacement) -> DrawingKey<'_> {
+    let pose = SymbolKey {
         library: symbol.definition.library.clone(),
         id: symbol.definition.id.clone(),
         revision: symbol.definition.revision,
         unit: symbol.unit_definition().unit_id().to_owned(),
         turns: symbol.turns(),
         mirrored: symbol.is_mirrored(),
-    }
+    };
+    (pose, symbol.pin_slots())
 }
 
 /// A point of a symbol drawing in the placed pose, relative to the symbol anchor.
@@ -639,7 +642,7 @@ fn write_page(
     name: &str,
     index: usize,
     schematic: &str,
-    symbols: &BTreeMap<SymbolKey, SymbolDoc<'_>>,
+    symbols: &BTreeMap<DrawingKey<'_>, SymbolDoc<'_>>,
     (net_port, net_device): (&str, &str),
 ) {
     let page = sheet.page().map(|page| page.corners());
@@ -941,7 +944,8 @@ fn write_symbol(rows: &mut Rows, report: &mut Report, doc: &SymbolDoc<'_>) {
         rows.row(kind, &e(&mut n), body);
     }
     for pin in unit.pins() {
-        if let Some(look) = &pin.appearance {
+        let slot = symbol.drawing_slot(pin);
+        if let Some(look) = &slot.appearance {
             if look.show_name || look.show_number {
                 report.note("visible pin names and numbers of integrated pin appearances (pin text is written hidden)");
             }
@@ -955,8 +959,8 @@ fn write_symbol(rows: &mut Rows, report: &mut Report, doc: &SymbolDoc<'_>) {
         ) {
             report.note("pin electrical types without an EasyEDA equivalent (tri-state, open collector and emitter are written as BI; passive, power and no-connect as Undefined)");
         }
-        let at = posed(symbol, pin.offset);
-        let (rotation, length) = pin
+        let at = posed(symbol, slot.offset);
+        let (rotation, length) = slot
             .appearance
             .as_ref()
             .map_or((0, 0.0), |look| (pin_rotation(look.orientation, symbol.turns(), symbol.is_mirrored()), units(look.length_nm)));

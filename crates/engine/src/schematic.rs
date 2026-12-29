@@ -584,6 +584,13 @@ impl SymbolPlacement {
         self.pin_slots.get(number).map(String::as_str).unwrap_or(number)
     }
 
+    /// Drawing geometry for a logical pin on this unit. Its name, number and type stay logical.
+    pub(crate) fn drawing_slot<'a>(&'a self, pin: &'a PinDefinition) -> &'a PinDefinition {
+        let Some(number) = self.pin_slots.get(&pin.number) else { return pin };
+        let unit = self.unit_definition();
+        unit.pin_index(number).map(|index| &unit.pins[index]).unwrap_or(pin)
+    }
+
     /// Preview an explicitly selected unit, refusing an identity absent from the definition.
     pub fn preview_unit(definition: Arc<SymbolDefinition>, unit: &str, turns: u8, field_layout: fields::Layouts) -> Option<Self> {
         let unit_index = definition.units.iter().position(|drawing| drawing.unit_id() == unit)?;
@@ -613,7 +620,7 @@ impl SymbolPlacement {
             .iter()
             .cloned()
             .chain(unit.pins.iter().flat_map(|pin| {
-                let slot = unit.pin_index(self.slot_pin(&pin.number)).map(|index| &unit.pins[index]).unwrap_or(pin);
+                let slot = self.drawing_slot(pin);
                 let name = if choices.is_some() { crate::pin_functions::effective(choices, pin).0 } else { pin.name.as_deref() };
                 slot.appearance.as_ref().map(|a| a.graphics(slot.offset, &pin.number, name)).unwrap_or_default().into_iter().map(Shape::Graphic)
             }))
@@ -674,7 +681,7 @@ impl SymbolPlacement {
         unit.pins
             .iter()
             .map(|pin| {
-                let slot = unit.pin_index(self.slot_pin(&pin.number)).map(|index| &unit.pins[index]).unwrap_or(pin);
+                let slot = self.drawing_slot(pin);
                 let (x, y) = place(slot.offset.x_nm, slot.offset.y_nm, turns, mirrored);
                 Point { x_nm: x_nm + x, y_nm: y_nm + y }
             })

@@ -292,11 +292,7 @@ impl Connectivity {
             let unit = symbol.unit_definition();
             for (pin, def) in symbol.terminals().into_iter().zip(unit.pins()) {
                 let end = WireEndpoint::Terminal(pin);
-                let slot = if symbol.pin_slots.is_empty() {
-                    def
-                } else {
-                    unit.pin_index(symbol.slot_pin(&def.number)).map(|index| &unit.pins()[index]).unwrap_or(def)
-                };
+                let slot = symbol.drawing_slot(def);
                 let key = (slot.offset.x_nm, slot.offset.y_nm);
                 if let Some(first) = by_point.insert(key, end) {
                     adjacency.entry(first).or_default().push(end);

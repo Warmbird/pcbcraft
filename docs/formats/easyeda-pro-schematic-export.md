@@ -120,8 +120,9 @@ export reports an error and leaves the complete file in place.
 
 - One `SCH` document and one `SCH_PAGE` per sheet, in project order, at 0.01 inch units with
   the origin at the sheet's bottom-left corner.
-- One `SYMBOL` plus `DEVICE` per distinct library symbol, unit, quarter turns and mirror. The
-  drawing is baked into the placed pose, so components are written with rotation 0 and no mirror
+- One `SYMBOL` plus `DEVICE` per distinct library symbol, unit, quarter turns, mirror and pin-slot
+  assignment. After a board pin swap, each logical pin keeps its number, name and electrical type
+  at its assigned drawing slot. The drawing includes the placed pose, so components have rotation 0 and no mirror
   and no EasyEDA rotation convention is relied on for symbols. Pins carry name, number and
   type (`IN`, `OUT`, `BI`, `Undefined`).
 - `COMPONENT` rows with `Symbol`, `Device`, `Designator`, `Name` attributes; wires as a `WIRE`

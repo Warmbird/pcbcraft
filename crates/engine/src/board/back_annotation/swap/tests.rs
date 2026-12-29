@@ -806,6 +806,91 @@ fn pin_swap_exchanges_pad_peers_without_moving_the_gate() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap()[&sheet_path], before_docs[&sheet_path]);
 }
 
+/// A Project-only variant cannot strand a placed pin swap outside its declared groups.
+#[test]
+fn pin_swap_local_symbol_variant_must_keep_active_group() {
+    use crate::library::sources::{APPLY_LOCAL_SYMBOL, PREVIEW_LOCAL_SYMBOL};
+
+    let (mut s, params) = fixture(true, true);
+    let report = run(&mut s, PREVIEW_SWAP, pin_swap_params(params));
+    s.apply(APPLY_SWAP, &approval(&report)).unwrap();
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let history = (s.undo.len(), s.redo.len());
+    let placement = &before.symbols()[0];
+    let mut draft = crate::authoring::Item::from_symbol(&placement.definition).unwrap();
+    draft.name = "Custom quad amplifier".into();
+    let compatible = json!({"instances":[placement.component_id()],"item":draft,"expected_revision":revision});
+    let mut incompatible = compatible.clone();
+    // Retain the gate group and replace only the active pin group with a different legal pair.
+    incompatible["item"]["swap_groups"]["pins"] = json!([["5", "6"]]);
+    for command in [PREVIEW_LOCAL_SYMBOL, APPLY_LOCAL_SYMBOL] {
+        let error = s.execute(command, &incompatible).unwrap_err();
+        assert!(matches!(&error, CommandError::InvalidParams(reason) if reason.contains("active pin swaps")), "{error}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!(s.revision(), revision);
+        assert_eq!((s.undo.len(), s.redo.len()), history);
+    }
+    s.execute(PREVIEW_LOCAL_SYMBOL, &compatible).unwrap();
+    s.execute(APPLY_LOCAL_SYMBOL, &compatible).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.symbols()[0].definition.name, "Custom quad amplifier");
+    assert_eq!(reopened.symbols()[0].pin_slots(), placement.pin_slots());
+    assert_eq!(reopened.symbols()[0].pins(), placement.pins());
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+}
+
+/// A wired swap and an untouched copy of the same unit need distinct EasyEDA drawings.
+#[test]
+fn pin_swap_easyeda_keeps_logical_numbers_on_wired_slots() {
+    let mut symbol = quad_symbol();
+    symbol["units"][0]["pins"][1]["appearance"] = input_lead();
+    let (mut s, params) = fixture_with_symbol(&symbol, false, false, false);
+    let project = s.project().unwrap();
+    let sheet = project.sheet_target().id();
+    let first = project.symbols()[0].id();
+    let digest = crate::library::sources::symbol_digest(&project.symbols()[0].definition).unwrap();
+    let wires = project.wires().iter().map(|wire| wire.id()).collect::<Vec<_>>();
+    run(&mut s, DELETE_ITEMS, json!({"items":{"symbols":[],"wires":wires}}));
+    run(&mut s, crate::sheets::page::SET_PAGE, json!({"sheet":sheet,"paper":"a4","orientation":"landscape","at":{"x_nm":0,"y_nm":0}}));
+    run(&mut s, crate::DRAW_WIRE, json!({"sheet":sheet,"from":{"symbol":first,"terminal":"2"},"to":{"x_nm":-5*GRID_NM,"y_nm":0},"bends":[]}));
+    run(&mut s, INITIALIZE_UPDATE_BASELINE, json!({"board":params["board"]}));
+    let report = run(&mut s, PREVIEW_SWAP, pin_swap_params(params));
+    s.apply(APPLY_SWAP, &approval(&report)).unwrap();
+    run(
+        &mut s,
+        PLACE_SYMBOL,
+        json!({"library":"swap-tests","definition":"quad-amp","definition_revision":1,"definition_digest":digest,"x_nm":10*GRID_NM,"y_nm":0}),
+    );
+    let exported = crate::easyeda_export::export_schematic(s.project().unwrap(), "Swapped").unwrap();
+    let docs = pcbcraft_easyeda::read_epru(&exported.epru).unwrap().documents;
+    let page = docs.iter().find(|doc| doc.doc_type == "SCH_PAGE").unwrap();
+    let components = page.rows.iter().filter(|row| row.kind == "COMPONENT" && row.body["partId"] == "Synthetic quad amplifier.1").collect::<Vec<_>>();
+    assert_eq!(components.len(), 2);
+    let attr = |index: usize, key: &str| {
+        &page.rows.iter().find(|row| row.body["parentId"] == components[index].id && row.body["key"] == key).unwrap().body["value"]
+    };
+    assert_ne!(attr(0, "Symbol"), attr(1, "Symbol"));
+    assert_ne!(attr(0, "Device"), attr(1, "Device"));
+    for (index, wired_number, other_number) in [(0, "3", "2"), (1, "2", "3")] {
+        let drawing = docs.iter().find(|doc| doc.doc_type == "SYMBOL" && attr(index, "Symbol").as_str() == Some(doc.uuid.as_str())).unwrap();
+        let pin = |number: &str| {
+            let number_row = drawing.rows.iter().find(|r| r.body["key"] == "Pin Number" && r.body["value"] == number).unwrap();
+            &drawing.rows.iter().find(|r| r.kind == "PIN" && number_row.body["parentId"] == r.id).unwrap().body
+        };
+        let lead = pin(wired_number);
+        assert_eq!(lead["x"], -5.0);
+        assert_eq!(lead["y"], 0.0);
+        assert_eq!(lead["length"], 5.0);
+        assert_eq!(pin(other_number)["y"], 5.0);
+        assert_eq!(pin(other_number)["length"], 0.0);
+    }
+    let wire = page.rows.iter().find(|row| row.kind == "LINE").unwrap();
+    assert_eq!(wire.body["startX"], components[0].body["x"].as_f64().unwrap() - 5.0);
+    assert_eq!(wire.body["startY"], components[0].body["y"]);
+}
+
 /// Previewing a swap between one marked and one unmarked unwired member reports before/after
 /// no-connect intent; cancellation leaves intent unchanged, Apply moves it, and Undo restores it.
 #[test]

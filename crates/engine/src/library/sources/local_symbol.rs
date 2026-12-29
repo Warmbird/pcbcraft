@@ -186,6 +186,14 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
                         .iter()
                         .position(|unit| unit.unit_id() == placement.unit_id())
                         .ok_or_else(|| CommandError::InvalidParams("A placed unit is missing from the symbol variant.".into()))?;
+                    for (logical, slot) in placement.pin_slots() {
+                        derived.check_pin_swap(logical, slot).map_err(|reason| {
+                            CommandError::InvalidParams(format!(
+                                "{}: {reason}. Keep the active pin swaps in the variant's swap groups or reverse them first.",
+                                placement.id()
+                            ))
+                        })?;
+                    }
                     placement.definition = derived.clone();
                     placement.unit_index = unit_index;
                 }
