@@ -14,7 +14,7 @@
 //!   opposing straight walls, and receding corners projected perpendicularly onto opposing
 //!   straight edge interiors. Wider copper on both sides can anchor a throat even if the
 //!   rule opening removes the entire island. For a constant-width bend, reopen just above
-//!   its width to follow the connected bridge around the turn to both wider ends.
+//!   its width, or trace tangent centerlines when no integer opening separates the ends.
 //! - An isolated copper island with no part as wide as the sliver limit, or a single-contact
 //!   protruding copper wedge/finger extending further than the sliver limit beyond the opened
 //!   body, is a copper sliver. Normal rectangular (90°), chamfered (135°) and 45° corners
@@ -898,13 +898,14 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
     }
     let mut shoulders = ShoulderSearch { island: ctx.island, boundaries: &boundaries, lines: &lines, centers: None, eroded_core: None };
     let mut candidates: BinaryHeap<DirectThroat> = BinaryHeap::new();
+    let mut bends = BendSearch::default();
     grazing_necks(ctx, &mut shoulders, &all_corners, markers, &mut candidates).await;
     for i in 0..lines.len() {
         yield_unit().await;
         let (a, b) = lines[i];
         for &(c, d) in &lines[i + 1..] {
             yield_unit().await;
-            if let Some(throat) = straight_throat(ctx, &mut shoulders, (a, b), (c, d), markers).await {
+            if let Some(throat) = straight_throat(ctx, &mut shoulders, (a, b), (c, d), markers, &mut bends).await {
                 candidates.push(throat);
             }
         }
@@ -925,7 +926,6 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
             }
         }
     }
-    let mut bends = BTreeMap::new();
     for i in 0..arcs.len() {
         yield_unit().await;
         let arc = arcs[i];
@@ -942,7 +942,7 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
             }
         }
     }
-    let mut recovered = recover_bent_necks(ctx, bends, found, markers).await;
+    let mut recovered = recover_bent_necks(ctx, bends.openings, found, markers).await;
     let mut coalesced = Vec::with_capacity(markers.len());
     for &marker in markers.iter() {
         yield_unit().await;
@@ -979,6 +979,7 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut CopperPass<'_
         coalesced.push(throat.mid);
         publish(found, width_finding(Kind::ConnectionWidth, ctx.layer, throat.width, ctx.limit, point_round(throat.mid), items)).await;
     }
+    trace_bent_necks(ctx, &mut shoulders, bends.runs, &recovered, found, markers).await;
     while recovered.pop().is_some() {
         yield_unit().await;
     }
@@ -1041,6 +1042,102 @@ async fn validate_curved_throat(
     Some(DirectThroat { width, mid, run: None })
 }
 
+#[derive(Default)]
+struct BendSearch {
+    openings: BTreeMap<i64, Vec<[f64; 2]>>,
+    // Parallel wall runs first, then concentric turns. Start tracing only at turns.
+    runs: Vec<Option<(f64, GeomEdge)>>,
+}
+
+/// Outward unit tangent at one end of a centerline.
+fn run_end(run: GeomEdge, at_end: bool) -> ([f64; 2], [f64; 2]) {
+    let tangent = run.tangent(at_end);
+    let length = hypot(tangent);
+    let sign = if at_end { 1.0 } else { -1.0 };
+    (if at_end { run.end() } else { run.start() }, tangent.map(|v| sign * v / length))
+}
+
+/// An integer opening above a 100000 nm bend also erases 100001 nm shoulders.
+/// Follow equal-width, tangent wall pairs on the original island instead. Validate
+/// the whole swept disk against the other boundaries (including holes), not just
+/// the joints. A previously measured run needs no second marker around the turn.
+async fn trace_bent_necks(
+    ctx: &StraightNeckContext<'_>,
+    shoulders: &mut ShoulderSearch<'_>,
+    mut runs: Vec<Option<(f64, GeomEdge)>>,
+    recovered: &[Regions],
+    found: &mut CopperPass<'_>,
+    markers: &mut Vec<[f64; 2]>,
+) {
+    const EPS: f64 = 1e-4; // nm, for shared endpoints and widths after analytic union
+    'seed: while let Some(seed) = runs.pop() {
+        yield_unit().await;
+        let Some((width, turn @ GeomEdge::Arc { .. })) = seed else { continue };
+        let mut ends = [run_end(turn, false), run_end(turn, true)];
+        let mut path = vec![turn];
+        for (end, dir) in &mut ends {
+            'extend: loop {
+                for slot in &mut runs {
+                    yield_unit().await;
+                    let Some((gap, run)) = *slot else { continue };
+                    if (gap - width).abs() > EPS {
+                        continue;
+                    }
+                    for side in [false, true] {
+                        let (p, outward) = run_end(run, side);
+                        if dist(*end, p) <= EPS && dot(*dir, outward) < -1.0 + 1e-9 {
+                            (*end, *dir) = run_end(run, !side);
+                            path.push(run);
+                            *slot = None;
+                            continue 'extend;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        if dist(ends[0].0, ends[1].0) <= EPS {
+            continue; // closed ring, not two ends
+        }
+        for run in path {
+            yield_unit().await;
+            let mid = run.sample(0.5);
+            if ctx.island.signed_point_margin_nm(mid).ok().flatten().is_none_or(|m| -m + EPS < width * 0.5)
+                || is_duplicate_neck(None, mid, &[], recovered).await
+                || is_duplicate_neck(None, mid, &[], ctx.reported_regions).await
+            {
+                continue 'seed;
+            }
+            for &marker in markers.iter() {
+                yield_unit().await;
+                if edge_pair_closest(run, GeomEdge::Line(marker, marker)).0 <= CONTACT_TOL_NM {
+                    continue 'seed;
+                }
+            }
+            for boundary in shoulders.boundaries {
+                for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
+                    yield_unit().await;
+                    for wall in GeomEdge::from_boundary_loop(edges) {
+                        yield_unit().await;
+                        if edge_pair_closest(run, wall).0 + EPS < width * 0.5 {
+                            continue 'seed;
+                        }
+                    }
+                }
+            }
+        }
+        for (end, dir) in ends {
+            if shoulders.require_shoulder(ctx, end, dir, [-dir[1], dir[0]], width).await.is_none() {
+                continue 'seed;
+            }
+        }
+        let mid = turn.sample(0.5);
+        markers.push(mid);
+        let items = items_at(mid, ctx.members).await;
+        publish(found, width_finding(Kind::ConnectionWidth, ctx.layer, width, ctx.limit, point_round(mid), items)).await;
+    }
+}
+
 /// A tangent bend need not have a sightline to either land. Open once per distinct
 /// bend radius threshold, just above the measured half-width. The lost component
 /// must contain the bend and have two contacts with surviving wider copper. Keep
@@ -1094,7 +1191,7 @@ async fn arc_arc_throat(
     a: ArcEdge,
     b: ArcEdge,
     markers: &[[f64; 2]],
-    bends: &mut BTreeMap<i64, Vec<[f64; 2]>>,
+    bends: &mut BendSearch,
 ) -> Option<DirectThroat> {
     // Two convex arcs facing across copper can only form a local maximum, never a neck.
     if a.sweep > 0.0 && b.sweep > 0.0 {
@@ -1104,7 +1201,8 @@ async fn arc_arc_throat(
     let center_dist = hypot(delta);
     let mut best: Option<(f64, [f64; 2], [f64; 2])> = None;
     if center_dist <= 1e-6 {
-        if let Some(mid_angle) = concentric_arc_overlap_midpoint(a.start_angle, a.sweep, b.start_angle, b.sweep) {
+        if let Some((lo, hi)) = concentric_arc_overlap(a.start_angle, a.sweep, b.start_angle, b.sweep) {
+            let mid_angle = (lo + hi) * 0.5;
             let dir = [mid_angle.cos(), mid_angle.sin()];
             let p1 = [a.center[0] + dir[0] * a.radius, a.center[1] + dir[1] * a.radius];
             let p2 = [b.center[0] + dir[0] * b.radius, b.center[1] + dir[1] * b.radius];
@@ -1115,11 +1213,20 @@ async fn arc_arc_throat(
                 let n2 = [-dir[0] * b.sweep.signum(), -dir[1] * b.sweep.signum()];
                 if dot(n1, axis) > 1.0 - 1e-6 && dot(n2, axis) < -1.0 + 1e-6 {
                     let mid = [(p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5];
-                    let radius = opening_radius(width.round() as i64);
-                    if radius < opening_radius(ctx.limit) {
+                    if width + WIDTH_TOL_NM < ctx.limit as f64 {
                         yield_unit().await;
                         if -ctx.island.signed_point_margin_nm(mid).ok()?? + WIDTH_TOL_NM >= width * 0.5 {
-                            bends.entry(radius).or_default().push(mid);
+                            let probe = opening_radius(width.round() as i64);
+                            if probe < opening_radius(ctx.limit) {
+                                bends.openings.entry(probe).or_default().push(mid);
+                            }
+                            if hi - lo > 1e-9 {
+                                let radius = (a.radius + b.radius) * 0.5;
+                                let center = a.center;
+                                let point = |t: f64| [center[0] + radius * t.cos(), center[1] + radius * t.sin()];
+                                let run = GeomEdge::Arc { center, radius, start_angle: lo, sweep: hi - lo, start: point(lo), end: point(hi) };
+                                bends.runs.push(Some((width, run)));
+                            }
                         }
                     }
                     best = Some((width, p1, p2));
@@ -1303,6 +1410,7 @@ async fn straight_throat(
     (a, b): ([f64; 2], [f64; 2]),
     (c, d): ([f64; 2], [f64; 2]),
     markers: &[[f64; 2]],
+    bends: &mut BendSearch,
 ) -> Option<DirectThroat> {
     let limit = ctx.limit as f64;
     let ab = sub(b, a);
@@ -1324,6 +1432,13 @@ async fn straight_throat(
     let point = |along: f64, across: f64| [a[0] + u[0] * along - u[1] * across, a[1] + u[1] * along + u[0] * across];
     let mid = point((lo + hi) / 2.0, gap / 2.0);
     let throat = DirectThroat { width, mid, run: Some((a, u, lo, hi)) };
+    yield_unit().await;
+    if -ctx.island.signed_point_margin_nm(mid).ok()?? + 1e-6 < width / 2.0 {
+        return None;
+    }
+    if hi - lo > 1e-4 {
+        bends.runs.push(Some((width, GeomEdge::Line(point(lo, gap / 2.0), point(hi, gap / 2.0)))));
+    }
     for &marker in markers {
         yield_unit().await;
         if throat.contains_marker(marker) {
@@ -1335,10 +1450,6 @@ async fn straight_throat(
         if region.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM) {
             return None;
         }
-    }
-    yield_unit().await;
-    if -ctx.island.signed_point_margin_nm(mid).ok()?? + 1e-6 < width / 2.0 {
-        return None;
     }
     let axis = [-u[1], u[0]];
     let ends = [(point(lo, gap / 2.0), [-u[0], -u[1]]), (point(hi, gap / 2.0), u)];
@@ -4205,6 +4316,10 @@ fn arc_arc_closest(first: ArcTuple, second: ArcTuple) -> (f64, [f64; 2], [f64; 2
 }
 
 fn concentric_arc_overlap_midpoint(s1: f64, w1: f64, s2: f64, w2: f64) -> Option<f64> {
+    concentric_arc_overlap(s1, w1, s2, w2).map(|(lo, hi)| (lo + hi) * 0.5)
+}
+
+fn concentric_arc_overlap(s1: f64, w1: f64, s2: f64, w2: f64) -> Option<(f64, f64)> {
     // Normalize each arc to [lo, hi] in [0, 2*TAU) with positive span.
     let norm = |s: f64, w: f64| -> (f64, f64) {
         if w >= 0.0 {
@@ -4221,7 +4336,7 @@ fn concentric_arc_overlap_midpoint(s1: f64, w1: f64, s2: f64, w2: f64) -> Option
         let lo = a0.max(b0 + shift);
         let hi = a1.min(b1 + shift);
         if hi >= lo {
-            return Some(0.5 * (lo + hi));
+            return Some((lo, hi));
         }
     }
     None

@@ -1093,6 +1093,63 @@ fn bent_bridge_survives_loss_of_both_terminal_lands() {
     }
 }
 
+/// No whole-nanometre erosion can separate the bridge from lands just 1 nm wider.
+/// Turning the bridge back on itself must not change the straight-track result.
+#[test]
+fn one_nm_wider_track_shoulders_survive_a_turn() {
+    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+
+    for (bent, land, return_x, bridge) in
+        [(false, 100_001, 9 * MM, true), (true, 100_001, 9 * MM, true), (true, 100_001, 8 * MM, false), (true, 100_000, 9 * MM, false)]
+    {
+        let (mut s, _) = board_with_net();
+        let top = copper_layers(&s)[0];
+        let board = view(&s).target.board;
+        let mut track = |y_nm, start, end, width| {
+            let points = [start, end].map(|x_nm| Point { x_nm, y_nm });
+            s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":width,"points":points,"expected_revision":s.revision()})).unwrap();
+        };
+        track(5 * MM, 5 * MM, 6 * MM, land);
+        track(5 * MM, 6 * MM, 9 * MM, 100_000);
+        if bent {
+            track(7 * MM, 5 * MM, 6 * MM, land);
+            track(7 * MM, 6 * MM, return_x, 100_000);
+            let arc = ArcTrack {
+                id: Uuid::from_u128(0xa11c_0002),
+                layer: top,
+                width_nm: 100_000,
+                center: Point { x_nm: 9 * MM, y_nm: 6 * MM },
+                start: Point { x_nm: 9 * MM, y_nm: 5 * MM },
+                end: Point { x_nm: 9 * MM, y_nm: 7 * MM },
+                direction: Direction::Clockwise,
+            };
+            s.apply(SET_ARCS, &json!({"board":board,"expected_revision":s.revision(),"arcs":[arc]})).unwrap();
+        } else {
+            track(5 * MM, 9 * MM, 10 * MM, land);
+        }
+        let revision = s.revision();
+        for limit in [150_000, 100_001, 100_000] {
+            let params = json!({"board":board,"min_connection_width_nm":limit});
+            let response = s.execute(CHECK_DESIGN, &params).unwrap();
+            let report = &response["design_check"];
+            let necks = findings(report, "connection_width");
+            assert_eq!(necks.len(), usize::from(bridge && limit > 100_000), "bent={bent}, land={land}, return={return_x}, limit={limit}: {report:#}");
+            if let Some(neck) = necks.first() {
+                assert_eq!(neck["measure"], json!({"value":100_000,"limit":limit,"layer":top}));
+                let x = neck["at"]["x_nm"].as_i64().unwrap();
+                let y = neck["at"]["y_nm"].as_i64().unwrap();
+                let on_run = (6 * MM..=9 * MM).contains(&x) && (y == 5 * MM || (bent && y == 7 * MM));
+                let on_arc = bent && x >= 9 * MM && ((x - 9 * MM) as f64).hypot((y - 6 * MM) as f64).round() as i64 == MM;
+                assert!(on_run || on_arc, "{neck:#}");
+            }
+            let mut job = s.design_check_job(&params).unwrap();
+            while !job.step(1) {}
+            assert_eq!(&serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+            assert_eq!(s.revision(), revision);
+        }
+    }
+}
+
 #[test]
 fn direct_pad_contacts_use_the_combined_strip_width() {
     let s = contact_board(crate::board::definition::PadShape::Rectangle, MM, 80_000, [[5_500_000, 5_040_000], [5_500_000, 5_100_000]]);
