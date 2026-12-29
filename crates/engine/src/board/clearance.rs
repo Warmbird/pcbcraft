@@ -1068,6 +1068,22 @@ thread_local! {
     pub(in crate::board) static FORBID_SYNCHRONOUS_GEOMETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+pub(in crate::board) struct ForbidSyncGeometryGuard(bool);
+
+#[cfg(test)]
+impl Drop for ForbidSyncGeometryGuard {
+    fn drop(&mut self) {
+        FORBID_SYNCHRONOUS_GEOMETRY.set(self.0);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::board) fn forbid_synchronous_geometry_for_tests() -> ForbidSyncGeometryGuard {
+    let prev = FORBID_SYNCHRONOUS_GEOMETRY.replace(true);
+    ForbidSyncGeometryGuard(prev)
+}
+
 impl BoardGeometry {
     /// Publish a lazily built immutable index without making another query wait for a builder.
     /// Concurrent first queries may duplicate a bounded build; subsequent queries share one tree.

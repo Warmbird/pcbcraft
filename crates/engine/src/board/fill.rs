@@ -436,7 +436,7 @@ pub(crate) fn canonical_island_point(region: &Regions) -> Option<Point> {
                     }
                 }
                 candidates.sort_unstable();
-                candidates.dedup_by_key(|&(_, y, x)| (y, x));
+                candidates.dedup_by_key(|(_, y, x)| (*y, *x));
                 for (_, y, x) in candidates {
                     if inside([x, y]) {
                         return Some(Point { x_nm: x, y_nm: y });
