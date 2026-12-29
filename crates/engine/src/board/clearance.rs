@@ -1149,24 +1149,11 @@ impl BoardGeometry {
         canceled: &std::sync::atomic::AtomicBool,
     ) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
         let check_cancel = || {
-            if canceled.load(std::sync::atomic::Ordering::Acquire) {
-                Err("Copper preparation canceled.".to_owned())
-            } else {
-                Ok(())
-            }
+            if canceled.load(std::sync::atomic::Ordering::Acquire) { Err("Copper preparation canceled.".to_owned()) } else { Ok(()) }
         };
         check_cancel()?;
         view.require_post_machining_support()?;
-        let mut projection = super::view::ProjectionIndex::default();
-        let mut lands = Vec::new();
-        let total_footprints = view.project().board.footprints.len();
-        let mut next = 0usize;
-        while next < total_footprints {
-            check_cancel()?;
-            lands.extend(lands_from_footprints(view.footprints_batch(&mut projection, next, 32)));
-            next = next.saturating_add(32);
-            super::work::yield_unit().await;
-        }
+        let lands = super::track::lands_incremental(view, canceled).await?;
         for chunk in lands.chunks(64) {
             check_cancel()?;
             chunk.iter().try_for_each(Land::validate_material)?;
@@ -1634,6 +1621,17 @@ impl BoardGeometry {
     /// order, from the shared lazily built index. Callers apply their own exact predicate.
     pub(super) fn candidates_near(&self, bounds: [f64; 4], clearance_nm: f64, layers: &[Uuid]) -> Vec<usize> {
         self.index().candidates(bounds, clearance_nm, layers)
+    }
+
+    /// Cooperative broad phase for a through-via site, including rejected index nodes.
+    pub(super) async fn candidates_near_incremental(
+        &self,
+        bounds: [f64; 4],
+        clearance_nm: f64,
+        layers: &[Uuid],
+        batch: &mut RouteBatch,
+    ) -> BTreeSet<usize> {
+        self.index().route_candidates(bounds, clearance_nm, layers, batch, &self.items).await
     }
 
     /// Inspect only the local mechanical neighbors of an already resolved copper contour.

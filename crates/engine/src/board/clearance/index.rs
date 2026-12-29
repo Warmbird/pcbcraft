@@ -42,6 +42,16 @@ impl Tree {
         }
     }
 
+    /// Keep source ordering while charging even rejected nodes to the cooperative planner.
+    pub(in crate::board) async fn candidates_incremental(&self, bounds: [f64; 4], clearance: f64, batch: &mut RouteBatch) -> BTreeSet<usize> {
+        let mut ids = BTreeSet::new();
+        self.visit(bounds, clearance, batch, |id| {
+            ids.insert(id);
+        })
+        .await;
+        ids
+    }
+
     /// Traverse the same packed tree, yielding on visited nodes (including rejected nodes),
     /// not just on hits. A match and its callback count as part of the same unit.
     async fn visit(&self, bounds: [f64; 4], clearance: f64, batch: &mut RouteBatch, mut hit: impl FnMut(usize)) {

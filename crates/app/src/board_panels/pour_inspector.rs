@@ -436,14 +436,7 @@ impl State {
         revision: u64,
         remaining: Vec<StitchRemainingPatch>,
     ) {
-        self.stitch_feedback = Some(StitchFeedback {
-            message,
-            is_error: false,
-            target,
-            opening: Some(opening),
-            revision: Some(revision),
-            remaining,
-        });
+        self.stitch_feedback = Some(StitchFeedback { message, is_error: false, target, opening: Some(opening), revision: Some(revision), remaining });
     }
 
     /// Poll the in-flight one-click island stitch job, canceling immediately if the board,
@@ -475,12 +468,6 @@ impl State {
         Some((active.pour, completion.report))
     }
 
-    /// Format a concise user-facing summary from a `pcb.stitch_pour_islands` report object.
-    pub(crate) fn format_stitch_report(report: &Value) -> (String, usize) {
-        let (msg, placed, _) = Self::format_stitch_report_with_details(report, &BTreeMap::new());
-        (msg, placed)
-    }
-
     /// Format a user-facing summary and per-patch remaining details from a `pcb.stitch_pour_islands` report.
     pub(crate) fn format_stitch_report_with_details(
         report: &Value,
@@ -497,12 +484,9 @@ impl State {
             .map(|entry| {
                 let layer = entry["layer"].as_str().and_then(|s| Uuid::parse_str(s).ok()).unwrap_or(Uuid::nil());
                 let layer_name = layer_names.get(&layer).cloned().unwrap_or_else(|| layer.to_string());
-                let at = entry["at"].as_object().and_then(|obj| {
-                    Some(pcbcraft_engine::schematic::Point {
-                        x_nm: obj.get("x_nm")?.as_i64()?,
-                        y_nm: obj.get("y_nm")?.as_i64()?,
-                    })
-                });
+                let at = entry["at"]
+                    .as_object()
+                    .and_then(|obj| Some(pcbcraft_engine::schematic::Point { x_nm: obj.get("x_nm")?.as_i64()?, y_nm: obj.get("y_nm")?.as_i64()? }));
                 let reason = entry["reason"].as_str().unwrap_or("no_legal_site").to_owned();
                 StitchRemainingPatch { zone, layer, layer_name, at, reason }
             })
@@ -513,10 +497,7 @@ impl State {
             if remaining.is_empty() {
                 format!("Placed {placed} stitching {via_noun} ({repaired} {patch_noun} repaired).")
             } else if remaining.len() == 1 {
-                format!(
-                    "Placed {placed} stitching {via_noun} ({repaired} repaired, 1 still disconnected: {}).",
-                    remaining[0].reason
-                )
+                format!("Placed {placed} stitching {via_noun} ({repaired} repaired, 1 still disconnected: {}).", remaining[0].reason)
             } else {
                 format!("Placed {placed} stitching {via_noun} ({repaired} repaired, {} still disconnected).", remaining.len())
             }
@@ -1390,7 +1371,7 @@ impl State {
                                     .map(|pt| format!(" at ({}, {})", units::label(pt.x_nm, unit), units::label(pt.y_nm, unit)))
                                     .unwrap_or_default();
                                 let label = format!("• {}{loc}: {}", patch.layer_name, patch.reason);
-                                let resp = ui.label(shell::dim(&label));
+                                let resp = ui.label(shell::dim(&label)).on_hover_text(format!("Pour {} · layer {}", patch.zone, patch.layer));
                                 pcbcraft_chrome::automation::publish(ui, &resp, format!("{scope}:stitch_remaining:{idx}"));
                             }
                         }

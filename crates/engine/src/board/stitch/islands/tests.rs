@@ -22,9 +22,13 @@ fn mm(x: i64, y: i64) -> Point {
 /// and two on Net B (R3:1 - R4:1). R1 is at (3, 10) mm, R2 at (26, 10) mm, R3 at (3, 17) mm, R4 at (26, 17) mm.
 /// Returns `(session, front_layer, back_layer, net_a_target, net_b_target)`.
 fn two_layer_board() -> (Session, Uuid, Uuid, Value, Value) {
+    board_with_layers(2)
+}
+
+fn board_with_layers(count: usize) -> (Session, Uuid, Uuid, Value, Value) {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board": true})).unwrap();
-    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": count, "expected_revision": s.revision()})).unwrap();
     for (x, y) in [(3, 10), (26, 10), (3, 17), (26, 17)] {
         s.apply(
             "schematic.place_symbol",
@@ -54,7 +58,7 @@ fn two_layer_board() -> (Session, Uuid, Uuid, Value, Value) {
     let layers = view(&s).layers();
     let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
     let copper = copper_layers(&s);
-    assert_eq!(copper.len(), 2);
+    assert_eq!(copper.len(), count);
     s.apply(crate::ADD_DRAWING, &json!({"layer": outline, "points": rect(0, 0, 30, 20), "closed": true, "expected_revision": s.revision()})).unwrap();
 
     let fps: Vec<_> = view(&s).footprints().map(|f| f.id.clone()).collect();
@@ -125,17 +129,15 @@ fn stitch_islands(s: &mut Session, zone: Uuid, extra: Value) -> Result<Value, Co
     s.execute(STITCH_POUR_ISLANDS, &params)
 }
 
-type DrcFingerprints = BTreeMap<(String, String, Option<i64>, Option<i64>), usize>;
+type DrcFingerprints = BTreeMap<String, usize>;
 
 fn drc_fingerprints(s: &Session) -> DrcFingerprints {
     let report = s.check_design(&json!({"board": view(s).target.board})).unwrap();
     let mut counts = BTreeMap::new();
-    for v in report["violations"].as_array().unwrap() {
-        let kind = v["kind"].as_str().unwrap_or_default().to_owned();
-        let message = v["message"].as_str().unwrap_or_default().to_owned();
-        let x = v["at"]["x_nm"].as_i64();
-        let y = v["at"]["y_nm"].as_i64();
-        *counts.entry((kind, message, x, y)).or_insert(0) += 1;
+    let violations = report["violations"].as_array().unwrap();
+    assert_eq!(report["total"], violations.len(), "test requires complete DRC output");
+    for v in violations {
+        *counts.entry(v.to_string()).or_insert(0) += 1;
     }
     counts
 }
@@ -143,10 +145,7 @@ fn drc_fingerprints(s: &Session) -> DrcFingerprints {
 fn assert_no_new_drc_findings(before: &DrcFingerprints, after: &DrcFingerprints) {
     for (key, &after_count) in after {
         let before_count = before.get(key).copied().unwrap_or(0);
-        assert!(
-            after_count <= before_count,
-            "new or regressed DRC finding {key:?}: before={before_count}, after={after_count}"
-        );
+        assert!(after_count <= before_count, "new or regressed DRC finding {key:?}: before={before_count}, after={after_count}");
     }
 }
 
@@ -154,7 +153,7 @@ fn reference_terminals_for_zone(s: &Session, zone_id: Uuid, layer: Uuid) -> (Uui
     let bv = view(s);
     let fill = compute(bv).unwrap();
     let lands = crate::board::track::lands(bv);
-    let (groups, refs) = analyze_components(bv, &fill, &lands);
+    let (groups, refs) = finish(analyze_components_incremental(bv, &fill, &lands, &AtomicBool::new(false))).unwrap();
     let (z_idx, z_fill) = fill.zones.iter().enumerate().find(|(_, z)| z.id == zone_id && z.layer == layer).unwrap();
     let ref_comp = refs[&z_fill.net];
     let terminals = groups[&ref_comp].pads.clone();
@@ -168,16 +167,27 @@ fn reference_terminals_for_zone(s: &Session, zone_id: Uuid, layer: Uuid) -> (Uui
     (z_fill.net, terminals, disconnected_witnesses)
 }
 
-fn assert_witnesses_reach_terminals(s: &Session, zone_id: Uuid, zone_net: Uuid, layer: Uuid, witnesses: &[Point], orig_terminals: &BTreeSet<Terminal>) {
+fn assert_witnesses_reach_terminals(
+    s: &Session,
+    zone_id: Uuid,
+    zone_net: Uuid,
+    layer: Uuid,
+    witnesses: &[Point],
+    orig_terminals: &BTreeSet<Terminal>,
+) {
     let bv = view(s);
     let fill = compute(bv).unwrap();
-    let lands = crate::board::track::lands(bv);
-    let (groups, _) = analyze_components(bv, &fill, &lands);
+    let (zi, zone) = fill.zones.iter().enumerate().find(|(_, z)| z.id == zone_id && z.layer == layer).unwrap();
+    assert_eq!(zone.net, zone_net);
+    // Independent of the planner's proof: look up each original pad address in the
+    // refilled copper partition and compare only within that fresh partition.
     for &w in witnesses {
-        assert!(
-            witness_reaches_original_reference(&fill, &groups, zone_id, zone_net, layer, w, orig_terminals).unwrap(),
-            "witness {w:?} must survive refill and physically join original reference terminals"
-        );
+        let ii = zone.islands.iter().position(|i| i.region.contains([w.x_nm, w.y_nm]).unwrap() == Some(true)).expect("old patch must survive");
+        let conn = fill.island_connectivity(zi, ii).unwrap();
+        assert_eq!(conn.status, IslandStatus::Connected);
+        for terminal in orig_terminals {
+            assert_eq!(conn.component, IslandComponent::Copper(fill.copper.pads[terminal]), "witness {w:?} lost {terminal:?}");
+        }
     }
 }
 
@@ -500,6 +510,16 @@ fn stale_canceled_browser_parity_unfilled_and_group_checks() {
     assert!(matches!(reuse_err, CommandError::InvalidParams(_)), "expected InvalidParams on reused group, got {reuse_err:?}");
 }
 
+fn finish<T>(future: impl Future<Output = T>) -> T {
+    let mut work = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(output) = work.as_mut().poll(&mut cx) {
+            return output;
+        }
+    }
+}
+
 /// 7. F1: A small destination copper item wholly inside the proposed via's drill has zero
 ///    annular contact and must NOT be treated as a legal repair site.
 #[test]
@@ -508,73 +528,56 @@ fn f1_annular_contact_rejects_destination_wholly_inside_drill() {
     let at = mm(10, 10);
     // 0.20 mm diameter destination pad centered at (10, 10) vs 0.60 mm via with 0.30 mm drill.
     let small_pad = Contour::capsule(at, at, 100_000.0);
-    let dst_small = Destination::CopperItem {
-        layer,
-        contour: &small_pad,
-        bounds: small_pad.bounds(),
-        anchor: at,
-        copper: std::sync::OnceLock::new(),
-    };
+    let dst_small =
+        Destination::CopperItem { layer, contour: &small_pad, bounds: small_pad.bounds(), anchor: at, copper: std::sync::OnceLock::new() };
     let hole_tree = Tree::new(Vec::new());
     assert!(
-        !destination_contacts_via(&dst_small, at, 600_000, 300_000, &[], &hole_tree, &[]).unwrap(),
+        !finish(destination_contacts_via(&dst_small, at, 600_000, 300_000, &[], &hole_tree, &[])).unwrap(),
         "destination wholly inside the 0.30 mm drill must not pass annular contact"
     );
 
     // Shifting the via by 0.20 mm puts the pad into the annular ring (r in [0.15, 0.30] mm).
     let shifted = Point { x_nm: at.x_nm + 200_000, y_nm: at.y_nm };
     assert!(
-        destination_contacts_via(&dst_small, shifted, 600_000, 300_000, &[], &hole_tree, &[]).unwrap(),
+        finish(destination_contacts_via(&dst_small, shifted, 600_000, 300_000, &[], &hole_tree, &[])).unwrap(),
         "shifted via overlapping the pad in its annular ring must pass annular contact"
     );
+    let holes = [(String::new(), Contour::capsule(at, at, 125_000.0), Some(vec![layer]))];
+    let tree = Tree::new(vec![holes[0].1.bounds()]);
+    assert!(!finish(destination_contacts_via(&dst_small, shifted, 600_000, 300_000, &holes, &tree, &[])).unwrap());
 }
 
 /// 8. F2: A cutout in one reference layer must not poison the same XY coordinate for another
 ///    solid reference layer over a tight via-sized patch.
 #[test]
 fn f2_first_destination_cutout_does_not_poison_second_solid_reference_layer() {
-    let mut s = Session::default();
-    s.apply("project.new", &json!({"create_board": true})).unwrap();
-    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "expected_revision": s.revision()})).unwrap();
-    for (x, y) in [(3, 10), (26, 10), (3, 17), (26, 17)] {
-        s.apply("schematic.place_symbol", &json!({"definition": "resistor", "x_nm": x * 1_000_000, "y_nm": y * 1_000_000, "expected_revision": s.revision()})).unwrap();
-        let sym = s.project().unwrap().symbols().last().unwrap().id();
-        s.apply(crate::PLACE_FOOTPRINT, &json!({"symbol": sym, "definition": "resistor-0402", "mapping": {"1": "1", "2": "2"}, "x_nm": x * 1_000_000, "y_nm": y * 1_000_000, "expected_revision": s.revision()})).unwrap();
+    for cutout_layer in [1, 2] {
+        let (mut s, front, _, net_a, _) = board_with_layers(4);
+        let copper = copper_layers(&s);
+        let board = view(&s).target.board;
+        let pad = view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
+        route_pad_via(&mut s, board, front, pad, 6);
+        let opts = Options { min_island_area_nm2: 0, ..Options::default() };
+        // Exactly one possible center. The void covers half the source so the two
+        // pours still intersect, but the first destination cannot cover a full disk.
+        let source =
+            rect(-3, -3, 3, 3).into_iter().map(|p| Point { x_nm: 14_000_000 + p.x_nm / 10, y_nm: 8_000_000 + p.y_nm / 10 }).collect::<Vec<_>>();
+        s.apply(
+            ADD_ZONE,
+            &json!({"board": board, "layer": front, "target": net_a, "points": source, "options": opts, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+        let zone = view(&s).zones()[0].id;
+        let net = view(&s).zones()[0].net;
+        for (i, layer) in copper.iter().enumerate().take(3).skip(1) {
+            let holes = if i == cutout_layer { vec![rect(14, 6, 15, 10)] } else { vec![] };
+            s.apply(ADD_ZONE, &json!({"board": board, "layer": layer, "net": net, "points": rect(1, 2, 16, 14), "holes": holes, "options": opts, "expected_revision": s.revision()})).unwrap();
+        }
+        s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
+        let res = stitch_islands(&mut s, zone, json!({"layer": front, "via_diameter_nm": 600_000, "via_drill_nm": 300_000})).unwrap();
+        assert_eq!(res["stitch_islands"]["placed"], 1, "{res:#}");
+        assert_eq!(res["stitch_islands"]["vias"][0]["at"], json!(mm(14, 8)));
     }
-    let syms: Vec<_> = s.project().unwrap().symbols().iter().map(|sym| sym.id()).collect();
-    s.apply("schematic.connect_pins", &json!({"from": {"symbol": syms[0], "terminal": "1"}, "to": {"symbol": syms[1], "terminal": "1"}, "expected_revision": s.revision()})).unwrap();
-    s.apply("schematic.connect_pins", &json!({"from": {"symbol": syms[2], "terminal": "1"}, "to": {"symbol": syms[3], "terminal": "1"}, "expected_revision": s.revision()})).unwrap();
-    s.apply(crate::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision": s.revision()})).unwrap();
-
-    let layers = view(&s).layers();
-    let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
-    let copper = copper_layers(&s);
-    assert_eq!(copper.len(), 4);
-    s.apply(crate::ADD_DRAWING, &json!({"layer": outline, "points": rect(0, 0, 30, 20), "closed": true, "expected_revision": s.revision()})).unwrap();
-    let board = view(&s).target.board;
-    let fps: Vec<_> = view(&s).footprints().map(|f| f.id.clone()).collect();
-    let net_a = json!(view(&s).net_class_target_for_copper(&format!("{}:1", fps[0])).unwrap().unwrap());
-
-    let r1_pad1 = view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
-    route_pad_via(&mut s, board, copper[0], r1_pad1, 6);
-    let r3_pad1 = view(&s).footprints().nth(2).unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
-    route_barrier(&mut s, board, copper[0], r3_pad1, 12);
-
-    let opts = Options { min_island_area_nm2: 0, ..Options::default() };
-    // Tight floating patch on copper[0] right side: [14, 7]..[15, 8] (1x1 mm).
-    s.apply(ADD_ZONE, &json!({"board": board, "layer": copper[0], "target": net_a, "points": rect(1, 2, 15, 14), "options": opts, "expected_revision": s.revision()})).unwrap();
-    let top_zone = view(&s).zones()[0].id;
-    let net = view(&s).zones()[0].net;
-
-    // Reference layer copper[1] has a cutout over the floating patch [13, 2]..[16, 14],
-    // while copper[2] is solid across [1, 2]..[16, 14].
-    s.apply(ADD_ZONE, &json!({"board": board, "layer": copper[1], "net": net, "points": rect(1, 2, 16, 14), "holes": [rect(13, 3, 15, 13)], "options": opts, "expected_revision": s.revision()})).unwrap();
-    s.apply(ADD_ZONE, &json!({"board": board, "layer": copper[2], "net": net, "points": rect(1, 2, 16, 14), "options": opts, "expected_revision": s.revision()})).unwrap();
-    s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
-
-    let res = stitch_islands(&mut s, top_zone, json!({"layer": copper[0]})).unwrap();
-    assert_eq!(res["stitch_islands"]["placed"], 1, "solid second reference layer must repair despite first layer cutout: {res:#}");
-    assert_eq!(res["stitch_islands"]["still_disconnected"].as_array().unwrap().len(), 0);
 }
 
 /// 9. F3: Offset track within full outer radius (0.20 mm from closest permitted source center
@@ -600,9 +603,50 @@ fn f3_offset_track_within_outer_radius_is_discovered() {
     assert!(!cands.is_empty());
     let hole_tree = Tree::new(Vec::new());
     assert!(
-        cands.iter().any(|&p| destination_contacts_via(&dst, p, 600_000, 300_000, &[], &hole_tree, &[]).unwrap()),
+        cands.iter().any(|&p| finish(destination_contacts_via(&dst, p, 600_000, 300_000, &[], &hole_tree, &[])).unwrap()),
         "generated candidates must include a valid annular contact point on the offset track"
     );
+}
+
+#[test]
+fn narrow_unsampled_destination_reports_search_limit_not_absence() {
+    let (mut s, front, back, net_a, _) = two_layer_board();
+    let board = view(&s).target.board;
+    let pad = view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
+    route_pad_via(&mut s, board, front, pad, 6);
+    let opts = Options { min_island_area_nm2: 0, ..Options::default() };
+    s.apply(
+        ADD_ZONE,
+        &json!({"board": board, "layer": front, "target": net_a, "points": rect(6, 7, 8, 9), "options": opts, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let zone = view(&s).zones()[0].id;
+    let net = view(&s).zones()[0].net;
+    // A 600002 nm strip accepts a disk at x=6710001 nm, between the grid probes.
+    let mut left = rect(4, 6, 5, 11);
+    let mut right = rect(7, 6, 12, 11);
+    for i in [1, 2] {
+        left[i].x_nm = 6_410_000;
+    }
+    for i in [0, 3] {
+        right[i].x_nm = 7_010_002;
+    }
+    s.apply(ADD_ZONE, &json!({"board": board, "layer": back, "net": net, "points": rect(1, 2, 17, 14), "holes": [left,right], "options": opts, "expected_revision": s.revision()})).unwrap();
+    s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
+    let res = stitch_islands(&mut s, zone, json!({"layer": front, "via_diameter_nm": 600_000, "via_drill_nm": 300_000})).unwrap();
+    assert_eq!(res["stitch_islands"]["still_disconnected"][0]["reason"], "bounded_search_exhausted", "{res:#}");
+}
+
+#[test]
+fn disjoint_destination_walk_yields_even_without_a_single_hit() {
+    let tree = Tree::new(vec![[0., 0., 1., 1.]; 127]);
+    let mut batch = RouteBatch::default();
+    let mut walk = std::pin::pin!(tree.candidates_incremental([100., 100., 200., 200.], 1., &mut batch));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..3 {
+        assert!(walk.as_mut().poll(&mut cx).is_pending());
+    }
+    assert!(finish(walk).is_empty());
 }
 
 /// 10. F4: Cooperative stitch job never invokes synchronous whole-board physical contact builds
@@ -614,6 +658,9 @@ fn f4_cooperative_job_forbids_sync_geometry_and_cancels_on_tiny_budget() {
     let params = json!({"board": board, "zone": top_zone, "layer": front, "expected_revision": s.revision(), "dry_run": true});
     let mut job = s.prepare_copper_edit(STITCH_POUR_ISLANDS, &params).unwrap();
     let _guard = crate::board::clearance::forbid_synchronous_geometry_for_tests();
+    let mut full = s.prepare_copper_edit(STITCH_POUR_ISLANDS, &params).unwrap();
+    while !full.step(1) {}
+    assert!(full.take_result().unwrap().is_some());
     assert!(!job.step(1), "tiny budget step(1) should yield cooperatively");
     job.cancellation().store(true, std::sync::atomic::Ordering::Release);
     let mut steps = 0usize;
@@ -639,7 +686,11 @@ fn f5_cold_warm_and_browser_preview_parity_on_center_void_island() {
     s.apply(ADD_ZONE, &json!({"board": board, "layer": front, "target": net_a, "points": rect(1, 2, 22, 14), "holes": [rect(15, 6, 19, 10)], "options": opts, "expected_revision": s.revision()})).unwrap();
     let top_zone = view(&s).zones()[0].id;
     let net = view(&s).zones()[0].net;
-    s.apply(ADD_ZONE, &json!({"board": board, "layer": back, "net": net, "points": rect(1, 2, 22, 14), "options": opts, "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        ADD_ZONE,
+        &json!({"board": board, "layer": back, "net": net, "points": rect(1, 2, 22, 14), "options": opts, "expected_revision": s.revision()}),
+    )
+    .unwrap();
 
     // Cold native (freshly reopened snapshot without warm fill cache) vs warm native vs browser worker.
     let encoded = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -667,4 +718,10 @@ fn f5_cold_warm_and_browser_preview_parity_on_center_void_island() {
 
     assert_eq!(cold_dry["stitch_islands"], warm_dry["stitch_islands"], "cold and warm native reports must match");
     assert_eq!(browser_report["stitch_islands"], warm_dry["stitch_islands"], "browser and warm native reports must match");
+    assert_eq!(cold_dry["stitch_islands"]["placed"], 1);
+    for session in [&mut cold, &mut s] {
+        let applied = stitch_islands(session, top_zone, json!({"layer": front})).unwrap();
+        assert_eq!(applied["stitch_islands"]["vias"][0]["at"], cold_dry["stitch_islands"]["vias"][0]["at"]);
+        assert_eq!(applied["stitch_islands"]["repaired"], cold_dry["stitch_islands"]["repaired"]);
+    }
 }

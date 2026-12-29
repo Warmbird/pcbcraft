@@ -2360,6 +2360,65 @@ fn one_click_stitch_disconnected_islands_in_pour_inspector() {
     );
 }
 
+#[test]
+fn one_click_stitch_commits_and_refreshes_bottom_island() {
+    let mut h = crate::tests::board_fill::board();
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run();
+    let project = h.state().session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let view = project.board_view(target).unwrap();
+    let back = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Back)).unwrap().id;
+    let net = view.zones()[0].net;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(
+            ADD_ZONE,
+            &json!({
+                "board": target.board, "layer": back, "net": net, "points": rect_mm(3, 6, -3, 5),
+                "options": Options { connection: Connection::Solid, min_island_area_nm2: 0, ..Options::default() },
+                "expected_revision": session.revision()
+            }),
+        )
+        .unwrap();
+    session.execute(REFILL_ZONES, &json!({"board": target.board})).unwrap();
+    let view = session.project().unwrap().board_view(target).unwrap();
+    let key = crate::board_panels::pour_inspector::PourKey { zone: view.zones()[1].id, layer: back };
+    let before = view.filled_zones().unwrap().unwrap();
+    let index = before.zones.iter().position(|z| z.id == key.zone).unwrap();
+    assert_eq!(before.island_connectivity(index, 0).unwrap().status, IslandStatus::Floating);
+    let revision = session.revision();
+    let via_count = view.vias().len();
+    let inspector = &mut h.state_mut().views.active.board.pour_inspector;
+    inspector.set_open(true);
+    inspector.highlighted = Some(key);
+    inspector.islands_expanded = true;
+    h.run();
+    h.get_by_label("Stitch disconnected islands").scroll_to_me();
+    h.run();
+    h.get_by_label("Stitch disconnected islands").click();
+    h.step();
+    for _ in 0..1000 {
+        h.step();
+        let inspector = &h.state().views.active.board.pour_inspector;
+        if !inspector.stitch_busy() && inspector.fill_state() == FillState::Ready && h.state().session.revision() != revision {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    h.run();
+    let inspector = &h.state().views.active.board.pour_inspector;
+    assert_eq!(h.state().session.revision(), revision + 1, "{:?}", inspector.stitch_feedback);
+    assert_eq!(inspector.fill_state(), FillState::Ready);
+    assert!(inspector.stitch_feedback.as_ref().is_some_and(|f| !f.is_error && f.message.contains("Placed 1")));
+    let view = h.state().session.project().unwrap().board_view(target).unwrap();
+    assert_eq!(view.vias().len(), via_count + 1);
+    let after = view.filled_zones().unwrap().unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&before, &after));
+    let index = after.zones.iter().position(|z| z.id == key.zone).unwrap();
+    assert_eq!(after.island_connectivity(index, 0).unwrap().status, IslandStatus::Connected);
+}
+
 /// 19. F6: Per-patch remaining reasons are retained and surfaced individually in the Pour Inspector,
 ///     and stale feedback is invalidated when switching the highlighted pour.
 #[test]
