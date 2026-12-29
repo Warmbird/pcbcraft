@@ -125,7 +125,9 @@ fn stitch_islands(s: &mut Session, zone: Uuid, extra: Value) -> Result<Value, Co
     s.execute(STITCH_POUR_ISLANDS, &params)
 }
 
-fn drc_fingerprints(s: &Session) -> BTreeMap<(String, String, Option<i64>, Option<i64>), usize> {
+type DrcFingerprints = BTreeMap<(String, String, Option<i64>, Option<i64>), usize>;
+
+fn drc_fingerprints(s: &Session) -> DrcFingerprints {
     let report = s.check_design(&json!({"board": view(s).target.board})).unwrap();
     let mut counts = BTreeMap::new();
     for v in report["violations"].as_array().unwrap() {
@@ -138,10 +140,7 @@ fn drc_fingerprints(s: &Session) -> BTreeMap<(String, String, Option<i64>, Optio
     counts
 }
 
-fn assert_no_new_drc_findings(
-    before: &BTreeMap<(String, String, Option<i64>, Option<i64>), usize>,
-    after: &BTreeMap<(String, String, Option<i64>, Option<i64>), usize>,
-) {
+fn assert_no_new_drc_findings(before: &DrcFingerprints, after: &DrcFingerprints) {
     for (key, &after_count) in after {
         let before_count = before.get(key).copied().unwrap_or(0);
         assert!(
@@ -610,7 +609,7 @@ fn f3_offset_track_within_outer_radius_is_discovered() {
 ///     and observes cancellation promptly on tiny step(1) budgets.
 #[test]
 fn f4_cooperative_job_forbids_sync_geometry_and_cancels_on_tiny_budget() {
-    let (mut s, top_zone, front, _back) = repairable_plus_connected_fixture();
+    let (s, top_zone, front, _back) = repairable_plus_connected_fixture();
     let board = view(&s).target.board;
     let params = json!({"board": board, "zone": top_zone, "layer": front, "expected_revision": s.revision(), "dry_run": true});
     let mut job = s.prepare_copper_edit(STITCH_POUR_ISLANDS, &params).unwrap();
