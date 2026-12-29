@@ -1,5 +1,5 @@
-//! Read-only Pour Inspector table and disconnected-island review panel with keyboard stepping
-//! and canvas highlight.
+//! Pour Inspector table and disconnected-island review panel with keyboard stepping,
+//! canvas highlight and an explicit one-click repair action.
 //!
 //! Reads per-zone fill metrics directly from [`pcbcraft_engine::board::fill::summarize_fill`]
 //! and per-island connectivity directly from [`pcbcraft_engine::board::fill::Fill::island_connectivity`]

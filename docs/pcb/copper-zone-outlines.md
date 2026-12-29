@@ -528,7 +528,7 @@ whose settings, with class thermal settings applied, are valid but probably unin
 a stable `reason` and a `message`; the list is omitted when empty. Neither command dirties native files or adds
 a document undo entry.
 
-In PCB Layout, **View → Panels → Pours** opens the read-only **Pour Inspector** panel displaying a
+In PCB Layout, **View → Panels → Pours** opens the **Pour Inspector** panel displaying a
 board overview above a table of each copper pour's net, layer, priority, pieces, coverage
 percentage and stitching via count from the same fill summary. The overview shows the board
 outline and pours across all copper layers. It outlines the selected pour in its layer color and
@@ -594,6 +594,10 @@ direct contact counts or mesh proximity.
   verification are rejected, and any unrepairable patch stays visible with its reason. Verified
   vias commit atomically in one fresh stitch group and one undo step, then refresh the canvas
   and island review. Click **Cancel stitch** while running to abort without modifying the board.
+  The selected row targets one pour layer. Changing rows or closing the panel cancels pending work.
+  Remaining patches are listed with their layer, location when available, and reason.
+  `bounded_search_exhausted` means the sampled sites did not yield a verified repair, not that
+  placement is impossible. Try a manual via after reviewing the local clearances.
 
 ![Pour island review in wide and narrow layouts](island-review-layouts.svg)
 

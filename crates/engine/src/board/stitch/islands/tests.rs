@@ -354,7 +354,10 @@ fn two_patches_sharing_component_use_single_via() {
     .unwrap();
     s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
 
+    let (net, terminals, witnesses) = reference_terminals_for_zone(&s, top_zone, front);
+    assert_eq!(witnesses.len(), 2);
     let res = stitch_islands(&mut s, top_zone, json!({"layer": front})).unwrap();
+    assert_witnesses_reach_terminals(&s, top_zone, net, front, &witnesses, &terminals);
     assert_eq!(res["stitch_islands"]["placed"], 1, "one via must repair both patches sharing a component: {res:#}");
     assert_eq!(res["stitch_islands"]["repaired"].as_array().unwrap().len(), 2);
     assert_eq!(res["stitch_islands"]["vias"][0]["repaired_patches"], 2);
@@ -646,6 +649,42 @@ fn disjoint_destination_walk_yields_even_without_a_single_hit() {
     assert!(finish(walk).is_empty());
 }
 
+#[test]
+fn large_disjoint_reference_job_resumes_and_cancels_without_publishing() {
+    let (mut s, front, back, net_a, _) = two_layer_board();
+    let board = view(&s).target.board;
+    let pad = view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
+    let via = route_pad_via(&mut s, board, front, pad, 6);
+    let path: Vec<_> = (0..=160).map(|i| Point { x_nm: via.x_nm + i * 100_000, y_nm: via.y_nm + (i % 2) * 100_000 }).collect();
+    s.apply(ADD_TRACKS, &json!({"board":board,"layer":back,"width_nm":200_000,"points":path,"expected_revision":s.revision()})).unwrap();
+    assert!(view(&s).tracks().len() > 128);
+    s.apply(ADD_ZONE, &json!({"board":board,"layer":front,"target":net_a,"points":rect(8, 11, 18, 13),"expected_revision":s.revision()})).unwrap();
+    let zone = view(&s).zones()[0].id;
+    s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+    let source = s.snapshot().unwrap();
+    let params = json!({"board":board, "zone":zone, "expected_revision":s.revision()});
+    let _guard = crate::board::clearance::forbid_synchronous_geometry_for_tests();
+    let mut full = s.prepare_copper_edit(STITCH_POUR_ISLANDS, &params).unwrap();
+    let mut steps = 0;
+    while !full.step(1) {
+        steps += 1;
+        assert!(steps < 100_000);
+    }
+    assert!(steps > 20);
+    let candidate = full.take_result().unwrap().unwrap();
+    assert!(!candidate.is_effectful());
+    let report = s.commit_copper_edit_with_report(candidate).unwrap().1.unwrap();
+    assert_eq!(report["stitch_islands"]["still_disconnected"][0]["reason"], "no_reachable_overlap");
+    let mut job = s.prepare_copper_edit(STITCH_POUR_ISLANDS, &params).unwrap();
+    for _ in 0..steps / 2 {
+        assert!(!job.step(1));
+    }
+    job.cancellation().store(true, std::sync::atomic::Ordering::Release);
+    assert!(job.step(1));
+    assert!(job.take_result().unwrap().is_none());
+    assert!(Arc::ptr_eq(&source, &s.snapshot().unwrap()));
+}
+
 /// 10. F4: Cooperative stitch job never invokes synchronous whole-board physical contact builds
 ///     and observes cancellation promptly on tiny step(1) budgets.
 #[test]
@@ -698,23 +737,32 @@ fn f5_cold_warm_and_browser_preview_parity_on_center_void_island() {
     s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
     let warm_dry = stitch_islands(&mut s, top_zone, json!({"layer": front, "dry_run": true})).unwrap();
 
-    let browser_params = json!({"board": board, "zone": top_zone, "layer": front, "expected_revision": s.revision(), "dry_run": true});
-    let mut bjob = s.prepare_copper_edit(STITCH_POUR_ISLANDS, &browser_params).unwrap().with_browser_fill(true);
-    for _ in 0..10_000 {
-        if bjob.step(16) {
-            break;
+    let mut browser = Session::default();
+    browser.open_snapshot(decode_documents(&encoded).unwrap());
+    for dry_run in [true, false] {
+        let params = json!({"board": board, "zone": top_zone, "layer": front, "expected_revision": browser.revision(), "dry_run": dry_run});
+        let mut job = browser.prepare_copper_edit(STITCH_POUR_ISLANDS, &params).unwrap().with_browser_fill(true);
+        let mut requests = 0;
+        for _ in 0..10_000 {
+            if job.step(16) {
+                break;
+            }
+            if let Some(req) = job.next_browser_fill_request() {
+                requests += 1;
+                job.accept_browser_fill(&worker::execute(&req)).unwrap();
+            }
         }
-        if let Some(req) = bjob.next_browser_fill_request() {
-            let resp = worker::execute(&req);
-            bjob.accept_browser_fill(&resp).unwrap();
+        assert!(requests >= 2, "worker must compute both the uncached baseline and the trial");
+        let prepared = job.take_result().unwrap().unwrap();
+        let report = browser.commit_copper_edit_with_report(prepared).unwrap().1.unwrap();
+        if dry_run {
+            assert_eq!(report["stitch_islands"], warm_dry["stitch_islands"], "browser and warm native reports must match");
+        } else {
+            assert_eq!(report["stitch_islands"]["vias"][0]["at"], warm_dry["stitch_islands"]["vias"][0]["at"]);
+            assert_eq!(report["stitch_islands"]["repaired"], warm_dry["stitch_islands"]["repaired"]);
         }
     }
-    let prepared = bjob.take_result().unwrap().unwrap();
-    let (_, browser_report) = s.commit_copper_edit_with_report(prepared).unwrap();
-    let browser_report = browser_report.unwrap();
-
     assert_eq!(cold_dry["stitch_islands"], warm_dry["stitch_islands"], "cold and warm native reports must match");
-    assert_eq!(browser_report["stitch_islands"], warm_dry["stitch_islands"], "browser and warm native reports must match");
     assert_eq!(cold_dry["stitch_islands"]["placed"], 1);
     for session in [&mut cold, &mut s] {
         let applied = stitch_islands(session, top_zone, json!({"layer": front})).unwrap();

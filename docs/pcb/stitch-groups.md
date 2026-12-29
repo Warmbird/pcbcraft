@@ -42,3 +42,11 @@ verifies post-fill connectivity and baseline-versus-candidate DRC, and commits o
 verified subset atomically in one fresh stitch group and one undo step. Healthy patches are
 not stitched, orphan-to-orphan connections are not treated as repairs, and unrepairable
 patches are reported in `still_disconnected` with reasons.
+
+The search samples up to 256 positions per destination, evaluates up to 1,024
+position/destination pairs and retains up to 512 candidate positions per patch.
+It tries at most 16 refill and design checks per patch, 64 across the request.
+`skipped` includes up to 64 site diagnostics. `bounded_search_exhausted` is not
+proof that no legal position exists. A via needs full retained disk coverage in
+both pours when connecting two pours; for a track, arc, pad or via, its annulus
+must overlap actual copper outside the drill holes.
