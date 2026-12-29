@@ -1677,3 +1677,120 @@ fn swap_checks_and_discloses_jumper_connected_auxiliary_pads() {
     let pads = change["pads"].as_array().unwrap();
     assert!(pads.iter().all(|r| r["pad"] != "15"), "{pads:?}");
 }
+
+/// Pin and gate swaps keep review comments, simulation probes, open-pin ERC waivers and
+/// decoupling ties on the drawn pin, and browser worker patches match native byte-for-byte.
+#[test]
+fn pin_and_gate_swaps_follow_comments_probes_waivers_and_decoupling_in_native_and_browser() {
+    for is_pin in [true, false] {
+        let (mut native, base_params) = fixture(true, false);
+        run(&mut native, PLACE_SYMBOL, json!({"definition":"capacitor","x_nm":60*GRID_NM,"y_nm":20*GRID_NM}));
+        let project = native.project().unwrap();
+        let sym_a = project.symbols()[0].id();
+        let sym_b = project.symbols()[1].id();
+        let part = project.symbols()[0].component_id();
+        let capacitor = project.symbols().last().unwrap().component_id();
+        let sheet = project.sheet_target().id();
+        let board = base_params["board"].clone();
+        run(&mut native, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
+
+        let comment_pin = if is_pin { "2" } else { "1" };
+        let waiver_pin = if is_pin { "3" } else { "6" };
+        let comment = run(
+            &mut native,
+            crate::review_comments::ADD,
+            json!({"object":{"pin":{"symbol":sym_a,"terminal":comment_pin}},"text":"Check pin","author":"Ada"}),
+        );
+        let comment_id: Uuid = serde_json::from_value(comment["comment"]["id"].clone()).unwrap();
+
+        let pin = |symbol: &str, number: &str| json!({"symbol":symbol,"number":number});
+        let configuration = json!({"probes":[
+            {"anchor":{"Pin":pin(&sym_a, "2")},"reading":{"PinCurrent":pin(&sym_a, "2")}},
+            {"anchor":{"Pin":pin(&sym_b, "5")},"reading":{"Differential":[{"Pin":pin(&sym_a, "1")},{"Pin":pin(&sym_a, "13")}]}}
+        ]});
+        run(&mut native, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet,"configuration":configuration}));
+        let key = |p: &str| format!("unconnected_pin/{part}/{p}");
+        run(&mut native, crate::erc::waivers::WAIVE, json!({"finding":{"key":key(waiver_pin)},"reason":"Spare input"}));
+        run(&mut native, crate::decoupling::EDIT, json!({"ties":[{"capacitor":capacitor,"part":part,"pins":["1","2","13"]}]}));
+
+        let base = native.snapshot().unwrap();
+        let mut browser = Session::default();
+        browser.open_snapshot(base);
+
+        let params = if is_pin { pin_swap_params(base_params.clone()) } else { base_params.clone() };
+        let native_report = run(&mut native, PREVIEW_SWAP, params.clone());
+        native.apply(APPLY_SWAP, &approval(&native_report)).unwrap();
+
+        let mut browser_params = params;
+        browser_params["expected_revision"] = json!(browser.revision());
+        let mut job = browser.prepare_terminal_swap(&browser_params).unwrap();
+        let request = (1..256).find_map(|_| job.capture_browser_request(32).unwrap()).unwrap();
+        let response = worker::execute(&request).unwrap();
+        let browser_report = browser.install_terminal_swap_preview(finish_browser(job, &response)).unwrap();
+        browser.apply(APPLY_SWAP, &approval(&browser_report)).unwrap();
+
+        let native_after = native.snapshot().unwrap();
+        let browser_after = browser.snapshot().unwrap();
+        assert_browser_matches_native(&browser_after, &native_after);
+
+        let expected_comment_pin = if is_pin { "3" } else { "4" };
+        assert_eq!(
+            native_after.review_comments.get(&comment_id).unwrap().anchor.object,
+            Some(crate::review_comments::Object::Pin(crate::review_comments::PinAddress {
+                symbol: sym_a.clone(),
+                terminal: expected_comment_pin.into(),
+            }))
+        );
+        let probes = serde_json::to_value(&native_after.simulation_setup().unwrap().probes).unwrap();
+        let expected_probes = if is_pin {
+            json!([
+                {"anchor":{"Pin":pin(&sym_a, "3")},"reading":{"PinCurrent":pin(&sym_a, "3")}},
+                {"anchor":{"Pin":pin(&sym_b, "5")},"reading":{"Differential":[{"Pin":pin(&sym_a, "1")},{"Pin":pin(&sym_a, "13")}]}}
+            ])
+        } else {
+            json!([
+                {"anchor":{"Pin":pin(&sym_a, "5")},"reading":{"PinCurrent":pin(&sym_a, "5")}},
+                {"anchor":{"Pin":pin(&sym_b, "2")},"reading":{"Differential":[{"Pin":pin(&sym_a, "4")},{"Pin":pin(&sym_a, "13")}]}}
+            ])
+        };
+        assert_eq!(probes, expected_probes);
+        let expected_waiver = if is_pin { key("2") } else { key("3") };
+        let waived: Vec<_> = native_after.erc_waivers.iter().map(|w| w.finding.key.clone()).collect();
+        assert_eq!(waived, [expected_waiver]);
+        let expected_tie = if is_pin { ["1", "13", "3"] } else { ["13", "4", "5"] };
+        assert_eq!(native_after.decoupling.ties[0].pins, expected_tie);
+    }
+}
+
+/// A gate swap that replaces short pin numbers with longer ones still enforces the 64 KiB
+/// simulation setup limit.
+#[test]
+fn swap_refuses_simulation_setup_exceeding_size_limit() {
+    let (mut s, mut params) = fixture(false, false);
+    let project = s.project().unwrap();
+    let sym_a = project.symbols()[0].id();
+    let part = project.symbols()[0].component_id();
+    let sheet = project.sheet_target().id();
+    run(&mut s, PLACE_UNIT, json!({"component":part,"unit":"d","x_nm":20*GRID_NM,"y_nm":0}));
+    run(&mut s, INITIALIZE_UPDATE_BASELINE, json!({"board":params["board"]}));
+
+    let probe = json!({"anchor":{"Pin":{"symbol":sym_a,"number":"1"}},"reading":{"PinCurrent":{"symbol":sym_a,"number":"1"}}});
+    let mut probes = Vec::new();
+    let mut cfg = crate::simulation_setup::Configuration::default();
+    loop {
+        let mut next = cfg.clone();
+        next.probes.push(serde_json::from_value(probe.clone()).unwrap());
+        if serde_json::to_vec(&next).unwrap().len() > 64 * 1024 {
+            break;
+        }
+        cfg = next;
+        probes.push(probe.clone());
+    }
+    assert!(serde_json::to_vec(&cfg).unwrap().len() + probes.len() * 2 > 64 * 1024);
+    run(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet,"configuration":{"probes":probes}}));
+
+    params["to"] = json!("d");
+    params["expected_revision"] = json!(s.revision());
+    let error = s.execute(PREVIEW_SWAP, &params).unwrap_err();
+    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("64 KiB")), "{error}");
+}

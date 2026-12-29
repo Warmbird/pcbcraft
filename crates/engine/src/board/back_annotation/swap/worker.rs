@@ -60,6 +60,8 @@ struct Patch {
     sheets: Vec<SheetPatch>,
     registry_anchors: Vec<RegistryAnchorPatch>,
     baseline: BaselinePatch,
+    pins: BTreeMap<String, String>,
+    terminals: Vec<(Value, Value)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -386,7 +388,7 @@ impl TerminalSwapJob {
             }
             Arc::make_mut(&mut Arc::make_mut(&mut next).board).baseline = Some(Arc::new(baseline));
             let plan = CachedSwap { source, token, next, highest };
-            Ok(PreparedTerminalSwap { plan, request, report })
+            Ok(PreparedTerminalSwap { plan, request, report, pins: BTreeMap::new(), terminals: BTreeMap::new() })
         }));
         Ok(())
     }
@@ -438,7 +440,7 @@ fn check(request: Request) -> Result<Checked, Refusal> {
         .and_then(|id| id.strip_prefix("component-"))
         .and_then(|id| id.parse().ok())
         .ok_or_else(|| Refusal::Invalid("Missing swap result component".into()))?;
-    let patch = Patch::between(&snapshot, &preview.plan.next, part).map_err(Refusal::Invalid)?;
+    let patch = Patch::between(&snapshot, &preview.plan.next, part, preview.pins, preview.terminals).map_err(Refusal::Invalid)?;
     Ok(Checked { patch, highest: preview.plan.highest, report: preview.report })
 }
 
@@ -575,7 +577,13 @@ impl BaselinePatch {
 }
 
 impl Patch {
-    fn between(source: &Project, candidate: &Project, component: u64) -> Result<Self, String> {
+    fn between(
+        source: &Project,
+        candidate: &Project,
+        component: u64,
+        pins: BTreeMap<String, String>,
+        terminals: BTreeMap<Terminal, Terminal>,
+    ) -> Result<Self, String> {
         let mut sheets = Vec::new();
         for (before, after) in source.sheets.iter().zip(candidate.sheets.iter()) {
             let units = before
@@ -617,6 +625,8 @@ impl Patch {
             sheets,
             registry_anchors,
             baseline,
+            pins,
+            terminals: terminals.into_iter().map(|(from, to)| (from.inspect(), to.inspect())).collect(),
         })
     }
 
@@ -665,7 +675,19 @@ impl Patch {
             }
         }
         let part = Arc::make_mut(&mut next.components).get_mut(&self.component).ok_or("Missing swap component")?;
+        let part_id = part.id();
         part.no_connects = self.no_connects.map(crate::no_connect::read_intents).transpose()?.unwrap_or_default();
+        let mut terminals = BTreeMap::new();
+        for (from, to) in self.terminals {
+            let from = Terminal::parse(&from).ok_or("Bad swap terminal")?;
+            let to = Terminal::parse(&to).ok_or("Bad swap terminal")?;
+            terminals.insert(from, to);
+        }
+        crate::review_comments::follow_terminals(&mut next.review_comments, &terminals);
+        crate::simulation_setup::follow_terminals(&mut next.simulation_setups, &terminals);
+        crate::no_connect::follow_open_pins(&mut next.erc_waivers, &part_id, &self.pins);
+        crate::decoupling::follow_pins(&mut next.decoupling, self.component, &self.pins);
+        next.validate_simulation_setups()?;
         next.named_graph = Arc::default();
         if !self.registry_anchors.is_empty() {
             let mut registry = (*source.net_registry).clone();

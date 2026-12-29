@@ -23,7 +23,11 @@ use super::super::{
     view::{BoardTarget, BoardView},
     work::{Progress, Source, yield_unit},
 };
-use crate::{CommandError, Project, Session, persistence::DocumentsEncoder, schematic::WireEndpoint};
+use crate::{
+    CommandError, Project, Session,
+    persistence::DocumentsEncoder,
+    schematic::{Terminal, WireEndpoint},
+};
 
 /// Preview an explicit pin or gate exchange for one placed footprint.
 pub const PREVIEW_SWAP: &str = "pcb.preview_terminal_swap";
@@ -58,6 +62,10 @@ pub struct PreparedTerminalSwap {
     plan: CachedSwap,
     request: Arc<()>,
     report: Value,
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pins: BTreeMap<String, String>,
+    #[cfg(any(test, target_arch = "wasm32"))]
+    terminals: BTreeMap<Terminal, Terminal>,
 }
 
 type Candidate = Pin<Box<dyn Future<Output = Result<PreparedTerminalSwap, CommandError>> + Send>>;
@@ -348,7 +356,8 @@ impl TerminalSwapJob {
             return Err(CommandError::Unavailable("resolve pending forward board changes before proposing a swap".into()));
         }
         yield_unit().await;
-        let next = swap.schematic_candidate(snapshot)?;
+        #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(unused_variables))]
+        let (next, pins, terminals) = swap.schematic_candidate(snapshot)?;
         yield_unit().await;
         // The shared detached preparation finalizes board relation references after the
         // explicit anchor continuation. No review here can accept a staged loss or remap.
@@ -452,7 +461,15 @@ impl TerminalSwapJob {
             "missing_endpoints":missing_endpoints,"touches_routed_copper":touches_routed,"pads":rows
         }]}});
         let plan = CachedSwap { source, token, next, highest };
-        Ok(PreparedTerminalSwap { plan, request, report })
+        Ok(PreparedTerminalSwap {
+            plan,
+            request,
+            report,
+            #[cfg(any(test, target_arch = "wasm32"))]
+            pins,
+            #[cfg(any(test, target_arch = "wasm32"))]
+            terminals,
+        })
     }
 }
 
@@ -508,9 +525,10 @@ impl Session {
 impl SchematicSwap<'_> {
     /// Keep placement IDs and geometry; retarget explicit wire ends to the new logical roles.
     /// Reset graph caches before the caller validates the result against the physical proposal.
-    fn schematic_candidate(&self, project: &Project) -> Result<Project, CommandError> {
+    fn schematic_candidate(&self, project: &Project) -> Result<(Project, BTreeMap<String, String>, BTreeMap<Terminal, Terminal>), CommandError> {
         let mut next = project.clone();
         let mut gate_ordinals = [None; 2];
+        let mut terminals = BTreeMap::new();
         let mut changed = false;
         for sheet in Arc::make_mut(&mut next.sheets) {
             let mut remap = BTreeMap::new();
@@ -616,6 +634,7 @@ impl SchematicSwap<'_> {
                     }
                 }
             }
+            terminals.extend(remap);
             changed = true;
             sheet.connectivity = Arc::default();
         }
@@ -632,7 +651,9 @@ impl SchematicSwap<'_> {
             units.insert((self.component, b.to_owned()), old_a);
         }
         next.named_graph = Arc::default();
+        let mut part_id = None;
         if let Some(part) = Arc::make_mut(&mut next.components).get_mut(&self.component) {
+            part_id = Some(part.id());
             part.no_connects = std::mem::take(&mut part.no_connects)
                 .into_iter()
                 .map(|(pin, ty)| {
@@ -641,7 +662,15 @@ impl SchematicSwap<'_> {
                 })
                 .collect();
         }
-        Ok(next)
+        let pins: BTreeMap<String, String> = self.exchange.iter().map(|(&from, &to)| (from.to_owned(), to.to_owned())).collect();
+        crate::review_comments::follow_terminals(&mut next.review_comments, &terminals);
+        crate::simulation_setup::follow_terminals(&mut next.simulation_setups, &terminals);
+        if let Some(part_id) = part_id {
+            crate::no_connect::follow_open_pins(&mut next.erc_waivers, &part_id, &pins);
+        }
+        crate::decoupling::follow_pins(&mut next.decoupling, self.component, &pins);
+        next.validate_simulation_setups().map_err(CommandError::InvalidParams)?;
+        Ok((next, pins, terminals))
     }
 }
 
