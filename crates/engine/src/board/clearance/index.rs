@@ -42,7 +42,6 @@ impl Tree {
         }
     }
 
-
     /// Traverse the same packed tree, yielding on visited nodes (including rejected nodes),
     /// not just on hits. A match and its callback count as part of the same unit.
     async fn visit(&self, bounds: [f64; 4], clearance: f64, batch: &mut RouteBatch, mut hit: impl FnMut(usize)) {

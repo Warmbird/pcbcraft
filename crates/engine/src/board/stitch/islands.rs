@@ -542,11 +542,11 @@ async fn subtract_layer_holes(
     layer: Uuid,
     probe_bounds: [f64; 4],
     drilled_holes: &[(String, Contour, Option<Vec<Uuid>>)],
-    nearby: BTreeSet<usize>,
+    nearby: &BTreeSet<usize>,
     accepted_vias: &[Via],
 ) -> Result<Regions, CommandError> {
     let mut batch = RouteBatch::default();
-    for hole_idx in nearby {
+    for &hole_idx in nearby {
         batch.visit().await;
         let (_, hole_contour, hole_layers) = &drilled_holes[hole_idx];
         if hole_layers.as_ref().is_some_and(|layers| !layers.contains(&layer)) {
@@ -588,6 +588,13 @@ fn has_positive_area(region: &Regions) -> Result<bool, CommandError> {
     Ok(area.value_nm2 > area.error_bound_nm2.max(0.0))
 }
 
+#[derive(Clone, Copy)]
+struct DrillContext<'a> {
+    drilled_holes: &'a [(String, Contour, Option<Vec<Uuid>>)],
+    hole_tree: &'a BlockedTree,
+    accepted_vias: &'a [Via],
+}
+
 /// True when a candidate via at `at` makes genuine positive-area annular copper contact with
 /// `dst` on at least one reached copper layer other than `src_layer`, strictly outside the
 /// candidate via's own drill void and any drilled holes in destination material.
@@ -597,10 +604,9 @@ async fn destination_contacts_via(
     at: Point,
     diameter_nm: i64,
     drill_nm: i64,
-    drilled_holes: &[(String, Contour, Option<Vec<Uuid>>)],
-    hole_tree: &BlockedTree,
-    accepted_vias: &[Via],
+    drills: DrillContext<'_>,
 ) -> Result<bool, CommandError> {
+    let DrillContext { drilled_holes, hole_tree, accepted_vias } = drills;
     let radius = diameter_nm as f64 / 2.0;
     let via_bounds = [at.x_nm as f64 - radius, at.y_nm as f64 - radius, at.x_nm as f64 + radius, at.y_nm as f64 + radius];
     let dst_bounds = dst.bounds();
@@ -630,7 +636,7 @@ async fn destination_contacts_via(
             let outer = Regions::circle([at.x_nm, at.y_nm], diameter_nm).map_err(|e| CommandError::Unavailable(e.to_string()))?;
             let drill = Regions::circle([at.x_nm, at.y_nm], drill_nm).map_err(|e| CommandError::Unavailable(e.to_string()))?;
             let annulus = outer.boolean(&drill, Operation::Difference).map_err(|e| CommandError::Unavailable(e.to_string()))?;
-            let effective = subtract_layer_holes(annulus, *layer, via_bounds, drilled_holes, nearby, accepted_vias).await?;
+            let effective = subtract_layer_holes(annulus, *layer, via_bounds, drilled_holes, &nearby, accepted_vias).await?;
             if effective.is_empty() {
                 return Ok(false);
             }
@@ -656,7 +662,7 @@ async fn destination_contacts_via(
                 if layer == src_layer {
                     continue;
                 }
-                let effective = subtract_layer_holes(overlap.clone(), layer, via_bounds, drilled_holes, nearby.clone(), accepted_vias).await?;
+                let effective = subtract_layer_holes(overlap.clone(), layer, via_bounds, drilled_holes, &nearby, accepted_vias).await?;
                 if has_positive_area(&effective)? {
                     return Ok(true);
                 }
@@ -676,11 +682,10 @@ async fn drill_destroys_terminal_land(
     land_tree: &BlockedTree,
     at: Point,
     drill_nm: i64,
-    drilled_holes: &[(String, Contour, Option<Vec<Uuid>>)],
-    hole_tree: &BlockedTree,
-    accepted_vias: &[Via],
+    drills: DrillContext<'_>,
     canceled: &AtomicBool,
 ) -> Result<bool, CommandError> {
+    let DrillContext { drilled_holes, hole_tree, accepted_vias } = drills;
     let drill_r = drill_nm as f64 / 2.0;
     let drill_contour = Contour::capsule(at, at, drill_r);
     let drill_bounds = [at.x_nm as f64 - drill_r, at.y_nm as f64 - drill_r, at.x_nm as f64 + drill_r, at.y_nm as f64 + drill_r];
@@ -704,8 +709,8 @@ async fn drill_destroys_terminal_land(
                 drill_region.insert(region)
             }
         };
-        let land_copper = fill::contour_copper_region(land_contour)
-            .map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?;
+        let land_copper =
+            fill::contour_copper_region(land_contour).map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?;
         let remaining = land_copper.boolean(drill, Operation::Difference).map_err(|e| CommandError::Unavailable(e.to_string()))?;
         if !has_positive_area(&remaining)? {
             return Ok(true);
@@ -716,7 +721,7 @@ async fn drill_destroys_terminal_land(
         for &layer in &land.layers {
             batch.visit().await;
             check_cancel(canceled)?;
-            let effective = subtract_layer_holes(remaining.clone(), layer, land_bounds, drilled_holes, near_holes.clone(), accepted_vias).await?;
+            let effective = subtract_layer_holes(remaining.clone(), layer, land_bounds, drilled_holes, &near_holes, accepted_vias).await?;
             if !has_positive_area(&effective)? {
                 return Ok(true);
             }
@@ -725,102 +730,44 @@ async fn drill_destroys_terminal_land(
     Ok(false)
 }
 
-/// Verify that a retained island of `(zone_id, layer)` containing `witness` in `cand_fill`
-/// survives the trial and accepted through-via drills with positive copper area, and if the
-/// trial via's drill touches the island, retains positive annular copper contact outside the drill.
-/// Returns `Ok(false)` when a destructive trial drills away the island's copper.
-async fn patch_survives_trial_drills(
-    cand_fill: &Fill,
-    zone_id: Uuid,
-    layer: Uuid,
-    witness: Point,
-    trial_via: &Via,
-    accepted_vias: &[Via],
+/// Fill connectivity treats a via as a solid disk. Prove every such direct pour contact
+/// in the cumulative candidate survives drilling, including incidental islands on unselected
+/// layers. A shared component can connect indirectly: a bounding-box hit alone is not contact.
+async fn pour_contacts_survive_drilling(
+    fill: &Fill,
+    net: Uuid,
+    trial_vias: &[Via],
+    drilled_holes: &[(String, Contour, Option<Vec<Uuid>>)],
+    hole_tree: &BlockedTree,
 ) -> Result<bool, CommandError> {
     let mut batch = RouteBatch::default();
-    let Some(zone) = cand_fill.zones.iter().find(|z| z.id == zone_id && z.layer == layer) else {
-        return Ok(false);
-    };
-    let wx = witness.x_nm as f64;
-    let wy = witness.y_nm as f64;
-    let drill_r = trial_via.drill_nm as f64 / 2.0;
-    let drill_bounds = [
-        trial_via.at.x_nm as f64 - drill_r,
-        trial_via.at.y_nm as f64 - drill_r,
-        trial_via.at.x_nm as f64 + drill_r,
-        trial_via.at.y_nm as f64 + drill_r,
-    ];
-    for island in &zone.islands {
+    for via in trial_vias {
         batch.visit().await;
-        let Some(bounds) = island.region.bounds_nm() else {
-            continue;
-        };
-        if wx < bounds[0] - 1.0 || wx > bounds[2] + 1.0 || wy < bounds[1] - 1.0 || wy > bounds[3] + 1.0 {
-            continue;
-        }
-        let inside = island.region.contains([witness.x_nm, witness.y_nm]).map_err(|e| CommandError::Unavailable(e.to_string()))? == Some(true);
-        if !inside {
-            continue;
-        }
-        let overlaps_trial_drill = trial_via.drill_nm > 0
-            && trial_via.reaches(layer)
-            && !(drill_bounds[2] < bounds[0] - 1.0
-                || drill_bounds[0] > bounds[2] + 1.0
-                || drill_bounds[3] < bounds[1] - 1.0
-                || drill_bounds[1] > bounds[3] + 1.0);
-        let overlaps_accepted_drill = accepted_vias.iter().any(|via| {
-            via.drill_nm > 0
-                && via.reaches(layer)
-                && {
-                    let r = via.drill_nm as f64 / 2.0;
-                    let vx = via.at.x_nm as f64;
-                    let vy = via.at.y_nm as f64;
-                    !(vx + r < bounds[0] - 1.0 || vx - r > bounds[2] + 1.0 || vy + r < bounds[1] - 1.0 || vy - r > bounds[3] + 1.0)
-                }
-        });
-        if !overlaps_trial_drill && !overlaps_accepted_drill {
-            return Ok(true);
-        }
-        let mut surviving = island.region.clone();
-        if overlaps_trial_drill {
-            let trial_drill =
-                Regions::circle([trial_via.at.x_nm, trial_via.at.y_nm], trial_via.drill_nm).map_err(|e| CommandError::Unavailable(e.to_string()))?;
-            surviving = surviving.boolean(&trial_drill, Operation::Difference).map_err(|e| CommandError::Unavailable(e.to_string()))?;
-            if !has_positive_area(&surviving)? {
-                return Ok(false);
-            }
-        }
-        for via in accepted_vias {
+        let outer = Regions::circle([via.at.x_nm, via.at.y_nm], via.diameter_nm).map_err(|e| CommandError::Unavailable(e.to_string()))?;
+        let bounds = Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.0).bounds();
+        let nearby = hole_tree.candidates_incremental(bounds, 1.0, &mut batch).await;
+        for zone in &fill.zones {
             batch.visit().await;
-            if via.drill_nm <= 0 || !via.reaches(layer) {
+            if zone.net != net || !via.reaches(zone.layer) {
                 continue;
             }
-            let r = via.drill_nm as f64 / 2.0;
-            let vx = via.at.x_nm as f64;
-            let vy = via.at.y_nm as f64;
-            if vx + r < bounds[0] - 1.0 || vx - r > bounds[2] + 1.0 || vy + r < bounds[1] - 1.0 || vy - r > bounds[3] + 1.0 {
-                continue;
-            }
-            let hole = Regions::circle([via.at.x_nm, via.at.y_nm], via.drill_nm).map_err(|e| CommandError::Unavailable(e.to_string()))?;
-            surviving = surviving.boolean(&hole, Operation::Difference).map_err(|e| CommandError::Unavailable(e.to_string()))?;
-            if !has_positive_area(&surviving)? {
-                return Ok(false);
-            }
-        }
-        if overlaps_trial_drill {
-            let outer =
-                Regions::circle([trial_via.at.x_nm, trial_via.at.y_nm], trial_via.diameter_nm).map_err(|e| CommandError::Unavailable(e.to_string()))?;
-            let drill =
-                Regions::circle([trial_via.at.x_nm, trial_via.at.y_nm], trial_via.drill_nm).map_err(|e| CommandError::Unavailable(e.to_string()))?;
-            let annulus = outer.boolean(&drill, Operation::Difference).map_err(|e| CommandError::Unavailable(e.to_string()))?;
-            let contact = annulus.boolean(&surviving, Operation::Intersection).map_err(|e| CommandError::Unavailable(e.to_string()))?;
-            if !has_positive_area(&contact)? {
-                return Ok(false);
+            for island in &zone.islands {
+                batch.visit().await;
+                if !island.region.may_intersect_box(bounds).map_err(|e| CommandError::Unavailable(e.to_string()))? {
+                    continue;
+                }
+                let contact = island.region.boolean(&outer, Operation::Intersection).map_err(|e| CommandError::Unavailable(e.to_string()))?;
+                if contact.is_empty() {
+                    continue;
+                }
+                let surviving = subtract_layer_holes(contact, zone.layer, bounds, drilled_holes, &nearby, trial_vias).await?;
+                if !has_positive_area(&surviving)? {
+                    return Ok(false);
+                }
             }
         }
-        return Ok(true);
     }
-    Ok(false)
+    Ok(true)
 }
 
 /// Check fast full-span geometric clearance against nearby foreign copper items and mechanical
@@ -1127,9 +1074,19 @@ pub(super) async fn prepare(
         }
     }
 
-    let dest_tree = BlockedTree::build_incremental(&destinations, Destination::bounds, &canceled)
-        .await
-        .map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?;
+    let dest_tree = BlockedTree::build_incremental(
+        &destinations,
+        |dst| {
+            #[cfg(test)]
+            if matches!(dst, Destination::CopperItem { layers, .. } if layers.len() > 1) {
+                tests::INDEXED_SPANNING.set(tests::INDEXED_SPANNING.get() + 1);
+            }
+            dst.bounds()
+        },
+        &canceled,
+    )
+    .await
+    .map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?;
 
     // Prebuild cooperative keepout, hole, terminal-land, and spatial acceleration structures for candidate prefiltering.
     let keepouts = CopperKeepouts::forbidding_incremental(view, &[Restriction::Vias], &canceled)
@@ -1320,7 +1277,8 @@ pub(super) async fn prepare(
                     permanently_rejected_sites.insert(key);
                     continue;
                 }
-                if !destination_contacts_via(dst, src_layer, at, diameter_nm, drill_nm, &drilled_holes, &hole_tree, &accepted_vias).await? {
+                let drills = DrillContext { drilled_holes: &drilled_holes, hole_tree: &hole_tree, accepted_vias: &accepted_vias };
+                if !destination_contacts_via(dst, src_layer, at, diameter_nm, drill_nm, drills).await? {
                     // Destination-specific miss (e.g. a void or cutout on this layer): do NOT
                     // mark `key` rejected so other reference destinations at the same XY still test it.
                     continue;
@@ -1361,19 +1319,7 @@ pub(super) async fn prepare(
                 }
                 // Independently reject any site whose drill destroys a terminal land's physical
                 // copper across the full span, even if another solid destination passed above.
-                if drill_destroys_terminal_land(
-                    &geometry.lands,
-                    &land_contours,
-                    &land_tree,
-                    at,
-                    drill_nm,
-                    &drilled_holes,
-                    &hole_tree,
-                    &accepted_vias,
-                    &canceled,
-                )
-                .await?
-                {
+                if drill_destroys_terminal_land(&geometry.lands, &land_contours, &land_tree, at, drill_nm, drills, &canceled).await? {
                     permanently_rejected_sites.insert(key);
                     saw_prefilter_block.get_or_insert_with(|| "terminal_drill_conflict".to_owned());
                     record_skip(src_layer, at, "terminal_drill_conflict".to_owned());
@@ -1534,9 +1480,13 @@ pub(super) async fn prepare(
                 last_trial_reason = Some("no_interior_copper".to_owned());
                 continue;
             };
-            if !witness_reaches_original_reference(&cand_fill, &cand_groups, zone_id, net, src_layer, w, &orig_ref_terminals).await?
-                || !patch_survives_trial_drills(&cand_fill, zone_id, src_layer, w, &trial_via, &accepted_vias).await?
-            {
+            if !pour_contacts_survive_drilling(&cand_fill, net, &trial_vias, &drilled_holes, &hole_tree).await? {
+                let reason = "destructive_drill".to_owned();
+                last_trial_reason = Some(reason.clone());
+                record_skip(src_layer, at, reason);
+                continue;
+            }
+            if !witness_reaches_original_reference(&cand_fill, &cand_groups, zone_id, net, src_layer, w, &orig_ref_terminals).await? {
                 let reason = "not_connected_after_refill".to_owned();
                 last_trial_reason = Some(reason.clone());
                 record_skip(src_layer, at, reason);
@@ -1550,9 +1500,7 @@ pub(super) async fn prepare(
                     yield_unit().await;
                     check_cancel(&canceled)?;
                 }
-                if !witness_reaches_original_reference(&cand_fill, &cand_groups, zone_id, net, pl, pw, &orig_ref_terminals).await?
-                    || !patch_survives_trial_drills(&cand_fill, zone_id, pl, pw, &trial_via, &accepted_vias).await?
-                {
+                if !witness_reaches_original_reference(&cand_fill, &cand_groups, zone_id, net, pl, pw, &orig_ref_terminals).await? {
                     preserved_ok = false;
                     break;
                 }
@@ -1565,8 +1513,7 @@ pub(super) async fn prepare(
                     }
                     if other.repaired_by.is_some()
                         && let Some(ow) = other.witness
-                        && (!witness_reaches_original_reference(&cand_fill, &cand_groups, zone_id, net, other.layer, ow, &orig_ref_terminals).await?
-                            || !patch_survives_trial_drills(&cand_fill, zone_id, other.layer, ow, &trial_via, &accepted_vias).await?)
+                        && !witness_reaches_original_reference(&cand_fill, &cand_groups, zone_id, net, other.layer, ow, &orig_ref_terminals).await?
                     {
                         preserved_ok = false;
                         break;
@@ -1580,13 +1527,9 @@ pub(super) async fn prepare(
                 continue;
             }
 
-            // Verify every newly joined target patch also retains physical copper and annular
-            // contact outside the drill; reject a destructive trial rather than crediting or
-            // hiding lost material. Indirect shared-component repairs whose copper is untouched
-            // by the drill remain valid.
-            let mut newly_repaired: Vec<usize> = Vec::new();
-            let mut destructive_drill = false;
-            for (step, other) in patches.iter().enumerate() {
+            // Count indirect shared-component repairs as well as direct annular contacts.
+            let mut repaired_now = 0;
+            for (step, other) in patches.iter_mut().enumerate() {
                 if step > 0 && step % 16 == 0 {
                     yield_unit().await;
                     check_cancel(&canceled)?;
@@ -1598,28 +1541,10 @@ pub(super) async fn prepare(
                     continue;
                 };
                 if witness_reaches_original_reference(&cand_fill, &cand_groups, zone_id, net, other.layer, ow, &orig_ref_terminals).await? {
-                    if !patch_survives_trial_drills(&cand_fill, zone_id, other.layer, ow, &trial_via, &accepted_vias).await? {
-                        destructive_drill = true;
-                        break;
-                    }
-                    newly_repaired.push(step);
+                    other.repaired_by = Some(at);
+                    other.failure_reason = None;
+                    repaired_now += 1;
                 }
-            }
-            if destructive_drill {
-                let reason = "destructive_drill".to_owned();
-                last_trial_reason = Some(reason.clone());
-                record_skip(src_layer, at, reason);
-                continue;
-            }
-
-            // Verified! Accept this via and mark every target patch now proven connected to
-            // the original reference terminals (avoiding redundant vias for shared components
-            // or multi-layer patches, including earlier patches in the same component that
-            // lacked direct overlap themselves).
-            let repaired_now = newly_repaired.len();
-            for idx in newly_repaired {
-                patches[idx].repaired_by = Some(at);
-                patches[idx].failure_reason = None;
             }
             occupied.insert((at.x_nm, at.y_nm));
             accepted_vias.push(trial_via);

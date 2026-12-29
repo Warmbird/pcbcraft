@@ -531,28 +531,25 @@ fn f1_annular_contact_rejects_destination_wholly_inside_drill() {
     let canceled = AtomicBool::new(false);
     // 0.20 mm diameter destination pad centered at (10, 10) vs 0.60 mm via with 0.30 mm drill.
     let small_pad = Contour::capsule(at, at, 100_000.0);
-    let dst_small = Destination::CopperItem {
-        layers: &layers,
-        contour: &small_pad,
-        bounds: small_pad.bounds(),
-        anchor: at,
-        copper: std::sync::OnceLock::new(),
-    };
+    let dst_small =
+        Destination::CopperItem { layers: &layers, contour: &small_pad, bounds: small_pad.bounds(), anchor: at, copper: std::sync::OnceLock::new() };
     let hole_tree = finish(BlockedTree::build_incremental::<[f64; 4]>(&[], |&b| b, &canceled)).unwrap();
+    let drills = DrillContext { drilled_holes: &[], hole_tree: &hole_tree, accepted_vias: &[] };
     assert!(
-        !finish(destination_contacts_via(&dst_small, src_layer, at, 600_000, 300_000, &[], &hole_tree, &[])).unwrap(),
+        !finish(destination_contacts_via(&dst_small, src_layer, at, 600_000, 300_000, drills)).unwrap(),
         "destination wholly inside the 0.30 mm drill must not pass annular contact"
     );
 
     // Shifting the via by 0.20 mm puts the pad into the annular ring (r in [0.15, 0.30] mm).
     let shifted = Point { x_nm: at.x_nm + 200_000, y_nm: at.y_nm };
     assert!(
-        finish(destination_contacts_via(&dst_small, src_layer, shifted, 600_000, 300_000, &[], &hole_tree, &[])).unwrap(),
+        finish(destination_contacts_via(&dst_small, src_layer, shifted, 600_000, 300_000, drills)).unwrap(),
         "shifted via overlapping the pad in its annular ring must pass annular contact"
     );
     let holes = [(String::new(), Contour::capsule(at, at, 125_000.0), Some(vec![layer]))];
     let tree = finish(BlockedTree::build_incremental(&holes, |(_, contour, _)| contour.bounds(), &canceled)).unwrap();
-    assert!(!finish(destination_contacts_via(&dst_small, src_layer, shifted, 600_000, 300_000, &holes, &tree, &[])).unwrap());
+    let drills = DrillContext { drilled_holes: &holes, hole_tree: &tree, accepted_vias: &[] };
+    assert!(!finish(destination_contacts_via(&dst_small, src_layer, shifted, 600_000, 300_000, drills)).unwrap());
 }
 
 /// 8. F2: A cutout in one reference layer must not poison the same XY coordinate for another
@@ -613,8 +610,9 @@ fn f3_offset_track_within_outer_radius_is_discovered() {
     let (cands, _) = generate_candidates(src_bounds, None, &dst, 600_000);
     assert!(!cands.is_empty());
     let hole_tree = finish(BlockedTree::build_incremental::<[f64; 4]>(&[], |&b| b, &canceled)).unwrap();
+    let drills = DrillContext { drilled_holes: &[], hole_tree: &hole_tree, accepted_vias: &[] };
     assert!(
-        cands.iter().any(|&p| finish(destination_contacts_via(&dst, src_layer, p, 600_000, 300_000, &[], &hole_tree, &[])).unwrap()),
+        cands.iter().any(|&p| finish(destination_contacts_via(&dst, src_layer, p, 600_000, 300_000, drills)).unwrap()),
         "generated candidates must include a valid annular contact point on the offset track"
     );
 }
@@ -897,7 +895,7 @@ fn f1_solid_reference_pour_over_tiny_smd_terminal_rejects_destructive_center_and
         .unwrap();
         s.apply(
             crate::PLACE_ASSIGNED_FOOTPRINT,
-            &json!({"component": comps[0], "x_nm": 10_000_000, "y_nm": 10_000_000, "bottom": true, "expected_revision": s.revision()}),
+            &json!({"component": comps[0], "x_nm": 10_000_000, "y_nm": 10_000_000, "side": "back", "expected_revision": s.revision()}),
         )
         .unwrap();
         s.apply(
@@ -911,7 +909,8 @@ fn f1_solid_reference_pour_over_tiny_smd_terminal_rejects_destructive_center_and
         let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
         let copper = track::copper_stack(s.project().unwrap());
         let (front, back) = (copper[0], copper[1]);
-        s.apply(crate::ADD_DRAWING, &json!({"layer": outline, "points": rect(0, 0, 30, 20), "closed": true, "expected_revision": s.revision()})).unwrap();
+        s.apply(crate::ADD_DRAWING, &json!({"layer": outline, "points": rect(0, 0, 30, 20), "closed": true, "expected_revision": s.revision()}))
+            .unwrap();
 
         let board = view(&s).target.board;
         let r1 = view(&s).footprints().next().unwrap();
@@ -935,11 +934,8 @@ fn f1_solid_reference_pour_over_tiny_smd_terminal_rejects_destructive_center_and
             Point { x_nm: tiny_pad.x_nm + source_half_nm, y_nm: tiny_pad.y_nm + source_half_nm },
             Point { x_nm: tiny_pad.x_nm - source_half_nm, y_nm: tiny_pad.y_nm + source_half_nm },
         ];
-        s.apply(
-            ADD_ZONE,
-            &json!({"board": board, "layer": front, "net": net, "points": source, "options": opts, "expected_revision": s.revision()}),
-        )
-        .unwrap();
+        s.apply(ADD_ZONE, &json!({"board": board, "layer": front, "net": net, "points": source, "options": opts, "expected_revision": s.revision()}))
+            .unwrap();
         let front_zone = view(&s).zones()[1].id;
         s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
         (s, front_zone, front, tiny_pad)
@@ -961,7 +957,9 @@ fn f1_solid_reference_pour_over_tiny_smd_terminal_rejects_destructive_center_and
     let res_wide = stitch_islands(&mut s_wide, wide_zone, json!({"layer": front, "via_diameter_nm": 600_000, "via_drill_nm": 300_000})).unwrap();
     assert_eq!(res_wide["stitch_islands"]["placed"], 1, "offset site must repair while preserving tiny pad: {res_wide:#}");
     let placed_at: Point = serde_json::from_value(res_wide["stitch_islands"]["vias"][0]["at"].clone()).unwrap();
-    assert_ne!(placed_at, tiny_pad, "placed via must be offset from tiny SMD terminal");
+    let dx = placed_at.x_nm - tiny_pad.x_nm;
+    let dy = placed_at.y_nm - tiny_pad.y_nm;
+    assert!(dx * dx + dy * dy > 50_000_i64.pow(2), "a 150 µm radius drill must not enclose the 100 µm radius pad");
     assert_eq!(res_wide["stitch_islands"]["still_disconnected"].as_array().unwrap().len(), 0);
 }
 
@@ -969,7 +967,7 @@ fn f1_solid_reference_pour_over_tiny_smd_terminal_rejects_destructive_center_and
 ///     keepout leaving only a concentric 0.20 mm square of the same selected zone, and a solid
 ///     reference plane behind both, the sole 0.60/0.30 mm via drills away the entire inner patch
 ///     and must be rejected rather than crediting both patches. When the inner patch is large
-///     enough (0.80 mm square) to survive the drill with annular contact, one via repairs both.
+///     enough (0.60 mm square) to survive the drill with annular contact, one via repairs both.
 #[test]
 fn f2_concentric_inner_patch_drilled_away_is_rejected_while_surviving_inner_patch_repairs() {
     use crate::board::zones::PourKeepout;
@@ -1028,12 +1026,17 @@ fn f2_concentric_inner_patch_drilled_away_is_rejected_while_surviving_inner_patc
     };
 
     // Case A: inner patch is 0.20 mm square (half = 100_000 nm) -> wholly inside 0.30 mm drill.
-    let (mut s_destroy, zone_destroy, _) = build(100_000);
+    let (mut s_destroy, zone_destroy, layers) = build(100_000);
+    let fill = compute(view(&s_destroy)).unwrap();
+    let inner = fill.zones.iter().find(|z| z.id == zone_destroy && z.layer == layers[1]).unwrap();
+    assert_eq!(inner.islands.len(), 1);
+    assert_eq!(inner.islands[0].region.bounds_nm().unwrap(), [13_900_000.0, 7_900_000.0, 14_100_000.0, 8_100_000.0]);
     let rev = s_destroy.revision();
     let res = stitch_islands(&mut s_destroy, zone_destroy, json!({"via_diameter_nm": 600_000, "via_drill_nm": 300_000})).unwrap();
     assert_eq!(res["stitch_islands"]["placed"], 0, "destructive drill over inner 0.20 mm patch must be rejected: {res:#}");
     assert_eq!(s_destroy.revision(), rev);
     assert_eq!(res["stitch_islands"]["still_disconnected"].as_array().unwrap().len(), 2);
+    assert!(res["stitch_islands"]["skipped"].as_array().unwrap().iter().any(|row| row["reason"] == "destructive_drill"), "{res:#}");
 
     // Case B: inner patch is full 0.60 mm square (half = 300_000 nm) -> survives 0.30 mm drill
     // with full annular contact; one via repairs both front and inner1 patches.
@@ -1042,6 +1045,11 @@ fn f2_concentric_inner_patch_drilled_away_is_rejected_while_surviving_inner_patc
     assert_eq!(res_ok["stitch_islands"]["placed"], 1, "surviving concentric patches should share one via: {res_ok:#}");
     assert_eq!(res_ok["stitch_islands"]["repaired"].as_array().unwrap().len(), 2);
     assert_eq!(res_ok["stitch_islands"]["still_disconnected"].as_array().unwrap().len(), 0);
+}
+
+thread_local! {
+    // Count only bounds supplied to the planner's destination index, not query-time lookups.
+    pub(super) static INDEXED_SPANNING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// 14. F3 (cooperative index build on large spanning reference): BlockedTree builds in bounded
@@ -1068,17 +1076,25 @@ fn f3_large_spanning_reference_cancels_during_incremental_index_build() {
     let (mut s, front, back, net_a, _) = board_with_layers(16);
     let board = view(&s).target.board;
     let pad = view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
-    let anchor = route_pad_via(&mut s, board, front, pad, 6);
+    route_pad_via(&mut s, board, front, pad, 6);
+    let opts = Options { min_island_area_nm2: 0, ..Options::default() };
+    s.apply(
+        ADD_ZONE,
+        &json!({"board": board, "layer": back, "target": net_a, "points": rect(1, 2, 26, 18), "options": opts, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let net = view(&s).zones()[0].net;
     let mut project = s.snapshot().unwrap().as_ref().clone();
+    let address = NetAddress { project: project.id, scope: project.net_scope(), net };
     let vias = &mut Arc::make_mut(&mut project.board).vias;
-    for i in 1..=260_i64 {
+    for i in 0..260_i64 {
         vias.push(Via {
             id: Uuid::from_u128(0xF300_0000 + i as u128),
-            net_assignment: None,
+            net_assignment: Some(address),
             locked: false,
             stitch_group: None,
             protection: None,
-            at: Point { x_nm: anchor.x_nm + (i % 20) * 1_000_000, y_nm: anchor.y_nm + (i / 20) * 1_000_000 },
+            at: mm(5 + i % 20, 3 + i / 20),
             diameter_nm: 600_000,
             drill_nm: 300_000,
             span: None,
@@ -1087,10 +1103,11 @@ fn f3_large_spanning_reference_cancels_during_incremental_index_build() {
     }
     vias.sort_by_key(|v| v.id);
     s.open_snapshot(Arc::new(project));
-    let opts = Options { min_island_area_nm2: 0, ..Options::default() };
-    s.apply(ADD_ZONE, &json!({"board": board, "layer": back, "target": net_a, "points": rect(1, 2, 24, 18), "options": opts, "expected_revision": s.revision()})).unwrap();
-    let net = view(&s).zones()[0].net;
-    s.apply(ADD_ZONE, &json!({"board": board, "layer": front, "net": net, "points": rect(25, 2, 28, 6), "options": opts, "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        ADD_ZONE,
+        &json!({"board": board, "layer": front, "net": net, "points": rect(27, 2, 29, 6), "options": opts, "expected_revision": s.revision()}),
+    )
+    .unwrap();
     let target_zone = view(&s).zones()[1].id;
     s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
 
@@ -1098,9 +1115,15 @@ fn f3_large_spanning_reference_cancels_during_incremental_index_build() {
     let params = json!({"board": board, "zone": target_zone, "layer": front, "expected_revision": s.revision()});
     let _guard = crate::board::clearance::forbid_synchronous_geometry_for_tests();
     let mut job = s.prepare_copper_edit(STITCH_POUR_ISLANDS, &params).unwrap();
-    assert!(!job.step(1), "tiny step(1) budget must yield cooperatively");
+    INDEXED_SPANNING.set(0);
+    while INDEXED_SPANNING.get() == 0 {
+        assert!(!job.step(1), "planner finished without indexing the spanning reference");
+    }
+    let first_block = INDEXED_SPANNING.get();
+    assert!((1..=128).contains(&first_block), "one poll indexed {first_block} spanning items");
     job.cancellation().store(true, std::sync::atomic::Ordering::Release);
     assert!(job.step(1), "canceled job must retire on the next step(1)");
+    assert_eq!(INDEXED_SPANNING.get(), first_block);
     assert!(job.take_result().unwrap().is_none());
     assert!(Arc::ptr_eq(&source, &s.snapshot().unwrap()));
 }
