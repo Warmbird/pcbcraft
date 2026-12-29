@@ -609,6 +609,7 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("add_connection", |h| h.state_mut().open_connection_flow(None)),
     ("report_issue", |h| h.state_mut().open_report()),
     ("component_table", |h| h.state_mut().open_component_table()),
+    ("schematic_search", |h| h.state_mut().open_schematic_search()),
     ("variants", |h| h.state_mut().open_variants()),
     ("bom", |h| h.state_mut().open_bom()),
     ("no_connect_check", |h| h.state_mut().run_erc()),
