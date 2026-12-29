@@ -42,7 +42,7 @@ fn zip_format_returns_the_archive_the_desktop_app_saves() {
 
         let plain = s.execute(EXPORT_FABRICATION, &json!({})).unwrap();
         let keys: Vec<_> = plain["fabrication"].as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["drill_census", "drill_chart", "files", "manifest", "origin", "outline"]);
+        assert_eq!(keys, ["drill_census", "drill_chart", "files", "manifest", "origin", "outline", "preflight_warnings"]);
         let reply = s.execute(EXPORT_FABRICATION, &json!({"format":"zip"})).unwrap();
         assert_eq!(reply["revision"], plain["revision"]);
         let (name, bytes, members) = unpack(&reply["fabrication"]);

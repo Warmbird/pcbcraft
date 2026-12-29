@@ -978,6 +978,7 @@ impl std::fmt::Debug for RemoteAdoption {
         f.debug_struct("RemoteAdoption").field("busy", &self.pending.is_some()).finish_non_exhaustive()
     }
 }
+
 /// Live requests whose `ui.screenshot` was accepted, waiting for the picture: the request,
 /// whether it came from the Assistant's chat, the endpoint's port and the automation token.
 #[derive(Debug, Default)]

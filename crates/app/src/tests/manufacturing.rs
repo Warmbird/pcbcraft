@@ -436,6 +436,7 @@ fn output_setup_saves_a_panel_as_one_recipe_edit() {
     h.state_mut().session.apply("edit.undo", &json!(null)).unwrap();
     assert!(h.state().session.project().unwrap().output_recipes().is_empty());
 }
+
 /// Two resistors joined by one net on terminal 1, with an accepted netlist, a two-layer setup and
 /// a closed outline, under live control. Returns the board's front copper layer and the pad
 /// centres of the net's unrouted connection.
