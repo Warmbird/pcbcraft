@@ -97,3 +97,24 @@ fn the_form_needs_one_symbol() {
     h.state_mut().begin_label_pins();
     assert!(matches!(h.state().dialog, Dialog::None));
 }
+
+/// Applying Label Pins commits the selected symbol's permanent UUID to the edit observer.
+#[test]
+fn label_pins_commits_permanent_symbol_uuid_to_edit_observer() {
+    let mut h = header();
+    let (symbol_handle, symbol_uuid) = {
+        let project = h.state().session.project().unwrap();
+        let handle = project.symbols()[0].id();
+        let uuid = handle_uuid(project, pcbcraft_engine::identity::Kind::Symbol, &handle);
+        (handle, uuid)
+    };
+    let committed = CommittedCommands::attach(h.state_mut());
+    open(&mut h);
+    fill(&mut h, "SDA");
+    click(&mut h, "Add 1 Label");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let entries = committed.entries();
+    let (_, params) = entries.iter().find(|(id, _)| id == pcbcraft_engine::schematic::label_pins::LABEL_PINS).unwrap();
+    assert_eq!(params["symbol"], json!(symbol_uuid));
+    assert_ne!(params["symbol"], json!(symbol_handle));
+}

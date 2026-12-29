@@ -637,3 +637,27 @@ fn merge_from_detached_window_clears_destination_selection_and_preserves_main_se
     assert!(h.state().views.view(destination).unwrap().schematic.selection.is_empty());
     assert_eq!(h.state().views.view(root).unwrap().schematic.selection.single_symbol(), Some(parent_symbol.as_str()));
 }
+
+/// Previewing and applying Move to New Sheet send permanent schematic UUIDs.
+#[test]
+fn split_form_sends_permanent_uuids_for_preview_and_commit() {
+    let mut h = split_harness();
+    let symbol_uuid = {
+        let project = h.state().session.project().unwrap();
+        let selected = h.state().views.active.schematic.selection.single_symbol().unwrap();
+        handle_uuid(project, pcbcraft_engine::identity::Kind::Symbol, selected)
+    };
+    let committed = CommittedCommands::attach(h.state_mut());
+    let executed = record_executed_editor_commands(h.state_mut());
+    open(&mut h);
+    click(&mut h, "Move to Sheet");
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    let executed = executed.lock().unwrap().clone();
+    let (_, preview_params) = executed.iter().find(|(id, _)| id == pcbcraft_engine::sheet_split::PREVIEW).unwrap();
+    assert_eq!(preview_params["items"]["symbols"], json!([symbol_uuid]));
+
+    let committed = committed.entries();
+    let (_, split_params) = committed.iter().find(|(id, _)| id == pcbcraft_engine::sheet_split::SPLIT).unwrap();
+    assert_eq!(split_params["items"]["symbols"], json!([symbol_uuid]));
+}

@@ -862,3 +862,31 @@ fn component_table_can_clear_a_field_with_saved_appearance() {
     click(&mut h, "Apply");
     assert_eq!(field_of(&h, "R1", FIELD), None);
 }
+
+/// Both dry-run preview and Apply in the component table address parts by permanent UUID.
+#[test]
+fn component_table_preview_and_apply_send_permanent_component_uuids() {
+    let mut h = editor();
+    let r1_uuid = {
+        let project = h.state().session.project().unwrap();
+        let handle = project.components().find(|part| part.reference() == "R1").unwrap().id();
+        handle_uuid(project, pcbcraft_engine::identity::Kind::PartInstance, &handle)
+    };
+    let committed = CommittedCommands::attach(h.state_mut());
+    let executed = record_executed_editor_commands(h.state_mut());
+    open(&mut h);
+    row(&mut h, "R1", Modifiers::NONE);
+    value(&mut h, "22k");
+    click(&mut h, "Preview change to 1 selected");
+    assert!(h.query_by_label("Apply").is_some());
+    click(&mut h, "Apply");
+
+    let executed = executed.lock().unwrap().clone();
+    let (_, preview_params) =
+        executed.iter().find(|(id, params)| id == pcbcraft_engine::part_instances::SET_FIELDS && params["dry_run"] == json!(true)).unwrap();
+    assert_eq!(preview_params["edits"][0]["component"], json!(r1_uuid));
+
+    let committed = committed.entries();
+    let (_, apply_params) = committed.iter().find(|(id, _)| id == pcbcraft_engine::part_instances::SET_FIELDS).unwrap();
+    assert_eq!(apply_params["edits"][0]["component"], json!(r1_uuid));
+}

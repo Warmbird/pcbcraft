@@ -45,6 +45,44 @@ fn unchanged_download_advances_the_project_header() {
     assert_eq!(baseline.unchanged(&reopened).unwrap().as_ref(), &current);
 }
 
+/// A recovered tab has no download baseline or intervening edit to initialize object IDs.
+#[test]
+fn browser_recovery_identifies_legacy_objects_before_inspection_and_download() {
+    use crate::browser_recovery::recover_snapshot;
+    use pcbcraft_engine::persistence::{decode_packed, document_format, encode_packed_documents};
+
+    let old = decode(include_bytes!("../../../tests/fixtures/two-resistors.pc")).unwrap();
+    let old = Arc::new(old.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap());
+    assert_eq!(document_format(&encode_documents(old.clone()).unwrap()[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/68"));
+    let recovered = recover_snapshot(old);
+    assert!(recovered.needs_object_id_upgrade);
+    let mut session = Session::default();
+    let prepared = pcbcraft_engine::PreparedOpen::for_empty_session(recovered.project);
+    assert!(crate::project_files::ProjectFiles::default().adopt_recovery(&mut session, prepared));
+    let inspected = session.inspect();
+    let view = &inspected["project"];
+    for records in [&view["components"], &view["schematic"]["symbols"]] {
+        let records = records.as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        for record in records {
+            assert!(record["id"].is_string());
+            assert!(record["uuid"].is_string());
+        }
+    }
+
+    let current = session.snapshot().unwrap();
+    let downloaded = encode(current.clone(), None);
+    assert_eq!(document_format(&downloaded[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
+    let reopened = decode_packed(&encode_packed_documents(downloaded).unwrap()).unwrap().project;
+    let again = recover_snapshot(reopened.clone());
+    assert!(!again.needs_object_id_upgrade);
+    for key in current.object_keys() {
+        let uuid = current.object_uuid(key.0, key.1).unwrap();
+        assert_eq!(reopened.resolve_object_uuid(uuid), Some(key));
+        assert_eq!(again.project.resolve_object_uuid(uuid), Some(key));
+    }
+}
+
 /// Migration preserves unrelated formatting but must never restore changed sheet/library addresses.
 #[test]
 fn migrated_download_reuses_only_logically_unchanged_documents() {
@@ -61,7 +99,7 @@ fn migrated_download_reuses_only_logically_unchanged_documents() {
         assert!(!Arc::ptr_eq(&saved, &current));
         let baseline = original_for_project(saved.clone(), Arc::new(original.clone()), &current).unwrap();
         assert!(baseline.unchanged(&current).is_none(), "migrated input cannot download the old document set");
-        assert!(baseline.unchanged(&saved).is_none(), "pre-UUID project/68 input needs upgrading to project/87");
+        assert!(baseline.unchanged(&saved).is_none(), "pre-UUID project/68 input needs upgrading to project/91");
         let downloaded = encode(current.clone(), Some(baseline));
         let reopened = decode_documents(&downloaded).unwrap();
         assert!(reopened.has_sheet_occurrences());

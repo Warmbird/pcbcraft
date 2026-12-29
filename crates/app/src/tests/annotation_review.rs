@@ -533,3 +533,26 @@ fn annotate_reset_duplicates_flags_two_locked_parts_as_conflict() {
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
     assert_eq!(h.state().session.revision(), revision);
 }
+
+/// Selection-scoped annotation preview sends permanent part-instance UUIDs.
+#[test]
+fn annotate_selection_scope_preview_sends_permanent_component_uuids() {
+    let (mut h, sheets) = fixture();
+    let (placeholder, part_uuid) = {
+        let project = h.state().session.project().unwrap();
+        let unit = project.all_symbols().find(|unit| project.component(unit).unwrap().reference() == "C?").unwrap();
+        let uuid = handle_uuid(project, pcbcraft_engine::identity::Kind::PartInstance, &unit.component_id());
+        (unit.id(), uuid)
+    };
+    h.state_mut().views.active.schematic.selection = pcbcraft_engine::selection::Selection::one_symbol(placeholder);
+    h.run();
+    let executed = record_executed_editor_commands(h.state_mut());
+    open(&mut h);
+    click(&mut h, "Selection: 1 part");
+    h.get_by_label(&format!("C? → C1 · {}", sheets.shown));
+
+    let executed = executed.lock().unwrap().clone();
+    let (_, preview_params) =
+        executed.iter().find(|(id, params)| id == pcbcraft_engine::annotation::PREVIEW && params.get("part_instances").is_some()).unwrap();
+    assert_eq!(preview_params["part_instances"], json!([part_uuid]));
+}

@@ -684,3 +684,59 @@ fn a_group_too_wide_for_the_origin_previews_centred_with_the_same_layout() {
     session.apply(PLACE_ASSIGNED_FOOTPRINTS, &at(anchor.x_nm, anchor.y_nm, session.revision())).unwrap();
     assert_eq!(relative(session.project().unwrap(), anchor), relative(&centred, anchor));
 }
+
+/// Inspected `execute`, `execute_without_inspection` and `apply` all report the caller's exact
+/// UUID (or mixed) request to `EditObserver` for all three footprint-placement commands.
+#[test]
+fn placement_commands_report_original_uuid_requests() {
+    use crate::{PLACE_FOOTPRINT, board::power::tests::command::drop_command::CommittedLog};
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Execute,
+        ExecuteWithoutInspection,
+        Apply,
+    }
+    let dispatch = |session: &mut Session, mode: Mode, id: &str, params: &Value| match mode {
+        Mode::Execute => {
+            session.execute(id, params).unwrap();
+        }
+        Mode::ExecuteWithoutInspection => {
+            session.execute_without_inspection(id, params).unwrap();
+        }
+        Mode::Apply => {
+            session.apply(id, params).unwrap();
+        }
+    };
+    for mode in [Mode::Execute, Mode::ExecuteWithoutInspection, Mode::Apply] {
+        // 1. pcb.place_footprint with a symbol UUID
+        let mut s = fixture();
+        let symbol_uuid = s.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
+        let log = Arc::new(CommittedLog::default());
+        s.observe_edits(Some(log.clone()));
+        let req =
+            json!({"symbol":symbol_uuid,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":s.revision()});
+        dispatch(&mut s, mode, PLACE_FOOTPRINT, &req);
+        assert_eq!(*log.0.lock().unwrap(), [(PLACE_FOOTPRINT.to_owned(), req)]);
+
+        // 2. pcb.place_assigned_footprint with a component UUID
+        let mut s = fixture();
+        let assign = choice(&s);
+        let component_uuid = assign["component"].clone();
+        s.apply(ASSIGN_FOOTPRINT, &assign).unwrap();
+        let log = Arc::new(CommittedLog::default());
+        s.observe_edits(Some(log.clone()));
+        let req = json!({"component":component_uuid,"x_nm":5_000_000,"y_nm":0,"expected_revision":s.revision()});
+        dispatch(&mut s, mode, PLACE_ASSIGNED_FOOTPRINT, &req);
+        assert_eq!(*log.0.lock().unwrap(), [(PLACE_ASSIGNED_FOOTPRINT.to_owned(), req)]);
+
+        // 3. pcb.place_assigned_footprints with a mixed [UUID, handle] components array
+        let (mut s, components) = group_fixture();
+        let inspected = s.inspect();
+        let handle = inspected["project"]["components"][2]["id"].clone();
+        let log = Arc::new(CommittedLog::default());
+        s.observe_edits(Some(log.clone()));
+        let req = json!({"components":[components[1], handle],"x_nm":10_000_000,"y_nm":-5_000_000,"expected_revision":s.revision()});
+        dispatch(&mut s, mode, PLACE_ASSIGNED_FOOTPRINTS, &req);
+        assert_eq!(*log.0.lock().unwrap(), [(PLACE_ASSIGNED_FOOTPRINTS.to_owned(), req)]);
+    }
+}

@@ -21,6 +21,7 @@ mod board_mass;
 #[cfg(not(target_arch = "wasm32"))]
 mod board_statistics;
 mod decoupling_ties;
+mod footprint_array;
 // The browser build has no Assistant, which both tests expect.
 #[cfg(not(target_arch = "wasm32"))]
 mod app_bar_utilities;
@@ -34,6 +35,7 @@ mod board_fill;
 pub(crate) use board_fill::board as fill_harness;
 mod board_code;
 mod board_layers;
+mod board_loop_removal;
 mod board_nudge;
 mod board_outline_corners;
 mod board_outline_dimensions;
@@ -41,6 +43,8 @@ pub(crate) mod board_pair_route;
 mod board_properties;
 mod board_ratsnest;
 mod board_ratsnest_nets;
+mod board_reference_settings;
+mod board_technical_curves;
 mod board_test_points;
 mod board_track_group;
 #[cfg(not(target_arch = "wasm32"))]
@@ -52,6 +56,8 @@ pub(super) mod board_views;
 mod board_waivers;
 mod board_zones;
 #[cfg(not(target_arch = "wasm32"))]
+mod browser_folds;
+#[cfg(not(target_arch = "wasm32"))]
 mod cli_open;
 // Command search runs through the live MCP dispatcher, which the browser build has not.
 #[cfg(not(target_arch = "wasm32"))]
@@ -61,7 +67,10 @@ mod copy_layout;
 mod designator_locks;
 #[cfg(not(target_arch = "wasm32"))]
 mod detached_editors;
+mod dialog_footers;
 mod display_units;
+#[cfg(not(target_arch = "wasm32"))]
+mod easyeda_import;
 mod editor_views;
 #[cfg(not(target_arch = "wasm32"))]
 mod example_projects;
@@ -74,6 +83,8 @@ mod grid_snap;
 mod grid_spacing;
 mod group_grab;
 pub(super) mod hierarchy;
+#[cfg(not(target_arch = "wasm32"))]
+mod home_gerber_viewer;
 mod inspection_selection;
 mod issue_report;
 #[cfg(not(target_arch = "wasm32"))]
@@ -85,11 +96,14 @@ mod mirror;
 mod multiple_sheets;
 mod multiunit;
 mod net_appearance;
+#[cfg(not(target_arch = "wasm32"))]
+mod net_inspector_query;
 mod net_labels;
 mod no_connect;
 mod optional_board;
 mod panel_docking;
 mod pin_pad_counterparts;
+mod power_tree;
 mod preview_style;
 mod project_template;
 mod rating_rules;
@@ -111,6 +125,7 @@ mod split_editors;
 mod symbol_alignment;
 mod symbol_overlap;
 mod tool_modes;
+mod unit_swap;
 mod wire_cleanup;
 mod zoom;
 
@@ -155,6 +170,42 @@ pub(crate) fn assert_same_content_without_object_uuids(expected: &Arc<pcbcraft_e
     let current_watermark = normalize(&mut actual);
     assert!(current_watermark >= previous_watermark);
     assert_eq!(actual, expected);
+}
+
+/// Records committed project edits observed on a session, with their command ID and parameters.
+#[derive(Debug, Default)]
+pub(crate) struct CommittedCommands(std::sync::Mutex<Vec<(String, Value)>>);
+
+impl CommittedCommands {
+    pub(crate) fn attach(app: &mut PcbApp) -> Arc<Self> {
+        let log = Arc::new(Self::default());
+        app.session.observe_edits(Some(log.clone()));
+        log
+    }
+
+    pub(crate) fn entries(&self) -> Vec<(String, Value)> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl pcbcraft_engine::edits::EditObserver for CommittedCommands {
+    fn opened(&self, _project: Arc<pcbcraft_engine::Project>) {}
+    fn committed(&self, edit: pcbcraft_engine::edits::CommittedEdit) {
+        self.0.lock().unwrap().push((edit.command, edit.params));
+    }
+}
+
+/// Record editor-constructed commands sent through [`PcbApp::execute_editor_command`].
+pub(crate) fn record_executed_editor_commands(app: &mut PcbApp) -> crate::ExecutedCommandLog {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    app.executed_editor_commands = Some(log.clone());
+    log
+}
+
+/// Look up the permanent UUID string for a schematic display handle in `project`.
+pub(crate) fn handle_uuid(project: &pcbcraft_engine::Project, kind: pcbcraft_engine::identity::Kind, handle: &str) -> String {
+    let counter = kind.parse_handle(handle).unwrap_or_else(|| panic!("invalid handle {handle:?} for {kind:?}"));
+    project.object_uuid(kind, counter).unwrap_or_else(|| panic!("missing UUID for {handle:?}")).to_string()
 }
 
 /// Reveal the focused pane's actions before inspecting or clicking a header button.
@@ -1293,6 +1344,49 @@ fn narrow_preferences_keep_theme_filters_reachable() {
     assert!(h.query_by_role_and_label(egui::accesskit::Role::RadioButton, "Light").is_none(), "the High contrast filter hides the plain Light theme");
 }
 
+/// The layout switch shows the theme cards in one row or several. The selected card stays in
+/// view, a filter and the theme in use stay as they were, and both buttons fit a narrow window.
+#[test]
+fn theme_cards_switch_between_carousel_and_grid() {
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    click(&mut h, "Preferences");
+    let targets = |h: &Harness<'_, PcbApp>| pcbcraft_chrome::automation::targets(&h.ctx);
+    let rows = |h: &Harness<'_, PcbApp>| {
+        let cards = targets(h)
+            .into_iter()
+            .filter(|target| target.name.starts_with("preferences:theme:") && !target.name.ends_with(":remove") && target.rect.is_positive());
+        cards.map(|card| card.rect.top().round() as i32).collect::<std::collections::BTreeSet<_>>().len()
+    };
+    let shown = |h: &Harness<'_, PcbApp>, id: &str| targets(h).iter().any(|target| target.name == format!("preferences:theme:{id}"));
+    let switch = |h: &mut Harness<'_, PcbApp>, name: &str| {
+        let name = format!("preferences:theme_layout:{name}");
+        let at = targets(h).into_iter().find(|target| target.name == name).unwrap_or_else(|| panic!("no {name}")).rect.center();
+        h.hover_at(at);
+        h.drag_at(at);
+        h.drop_at(at);
+        h.run();
+    };
+    assert!(rows(&h) > 1, "the grid is the default");
+    switch(&mut h, "carousel");
+    assert_eq!(rows(&h), 1);
+    assert!(shown(&h, "dark"), "the selected theme stays in view");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Dark").click();
+    h.run();
+    switch(&mut h, "grid");
+    assert!(rows(&h) > 1 && shown(&h, "dark") && !shown(&h, "light"), "the Dark filter still applies");
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
+
+    h.set_size(egui::vec2(340.0, 800.0));
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Carousel").scroll_to_me();
+    h.run();
+    for label in ["Carousel", "Grid"] {
+        let rect = h.get_by_role_and_label(egui::accesskit::Role::Button, label).rect();
+        assert!(rect.width() > 0.0 && rect.left() >= 0.0 && rect.right() <= 340.0, "{label} at {rect:?}");
+    }
+}
+
 /// Clear filters scrolls the selected theme back into view, as choosing a filter does: the cards
 /// were not drawn while no theme matched, so the grid kept the scroll position it had.
 #[test]
@@ -1803,7 +1897,7 @@ fn preferences_restore_defaults_for_the_open_page() {
 fn preferences_list_pages_by_group_under_a_title_bar_search() {
     let mut harness = harness();
     click(&mut harness, "Preferences");
-    let tops: Vec<f32> = ["Appearance", "Views", "Schematic", "Libraries", "Saving", "Navigation", "Shortcuts", "AI"]
+    let tops: Vec<f32> = ["Appearance", "Views", "Schematic", "PCB Editor", "Libraries", "Saving", "Navigation", "Shortcuts", "AI"]
         .into_iter()
         .map(|page| harness.get_by_role_and_label(egui::accesskit::Role::Button, page).rect().top())
         .collect();
@@ -1812,7 +1906,7 @@ fn preferences_list_pages_by_group_under_a_title_bar_search() {
     // first page of its group (Work, Input, Extend), and pages within a group sit one row apart.
     let row = tops[1] - tops[0];
     for (index, gap) in tops.windows(2).map(|pair| pair[1] - pair[0]).enumerate().skip(1) {
-        let heading = [1, 4, 6].contains(&index);
+        let heading = [1, 5, 7].contains(&index);
         assert_eq!(gap > row + 4.0, heading, "gap above {} in {tops:?}", index + 1);
     }
     let search = harness.get_by_label("Search preferences").rect();
@@ -2545,6 +2639,7 @@ mod live_mcp {
     mod describe_commands;
     mod file_commands;
     mod net_names_lost;
+    mod pin_pad_counterparts;
     mod sheet_pins;
 
     use std::{
@@ -2650,6 +2745,7 @@ mod live_mcp {
         let ids: Vec<&str> = commands.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
         assert_eq!(ids.len(), live);
         assert!(!ids.contains(&pcbcraft_engine::kicad_import::IMPORT));
+        assert!(!ids.contains(&pcbcraft_engine::easyeda_import::IMPORT));
         for id in [
             MOVE_SYMBOL,
             pcbcraft_engine::DELETE_WIRE,
@@ -3617,3 +3713,5 @@ fn finishing_project_open_dismisses_unapplied_preferences_and_stops_capture() ->
 #[path = "../../../vendor/egui-winit/src/canvas_shortcut.rs"]
 mod native_canvas_shortcut;
 mod schematic_pdf_export;
+#[cfg(not(target_arch = "wasm32"))]
+mod step_export_menu;
