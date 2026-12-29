@@ -138,7 +138,7 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
             new.document(path, document)?;
         }
         if let Some(entry) = their_json.get_mut(ENTRY_POINT) {
-            renumber_policy_endpoints(base_json.get(ENTRY_POINT), entry, &their_project, &new)?;
+            renumber_policy_endpoints(base_json.get(ENTRY_POINT), entry, &base_project, &their_project, &new)?;
         }
     }
 
@@ -237,14 +237,14 @@ fn parse(documents: &Documents) -> Result<Parsed, String> {
 }
 
 /// Translate saved net-endpoint fingerprints for routing policies in `theirs` when colliding new
-/// objects are renumbered. Policies that were current in `theirs` take the renumbered digest;
-/// policies added or edited in `theirs` that were already stale or inactive take a domain-separated
-/// unresolved digest so a renumbered copy cannot spuriously match a different part in `ours` at the
-/// same old object number. Unchanged rows copied from `base` stay untouched so three-way merge sees
-/// no spurious edit.
+/// objects are renumbered. Current policies follow their endpoints. Unchanged base rows and
+/// policies authored on the base membership need no translation: only newer objects can move.
+/// Other stale rows get an unresolved digest so they cannot match a different part in `ours`
+/// at the same old object number.
 fn renumber_policy_endpoints(
     base_entry: Option<&Value>,
     entry: &mut Value,
+    base_project: &Project,
     their_project: &Project,
     renumber: &identity::Renumber,
 ) -> Result<(), String> {
@@ -262,7 +262,9 @@ fn renumber_policy_endpoints(
     if ids.is_empty() {
         return Ok(());
     }
-    let translated = their_project.translate_routing_endpoints(ids, |object| renumber.moved(object)).map_err(|error| error.to_string())?;
+    let translated =
+        their_project.translate_routing_endpoints(ids.iter().copied(), |object| renumber.moved(object)).map_err(|error| error.to_string())?;
+    let mut original = None;
     for key in lists {
         let base_rows = base_entry.and_then(|base| base.get(key)).and_then(Value::as_array);
         for row in entry.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
@@ -276,7 +278,13 @@ fn renumber_policy_endpoints(
             {
                 row["endpoints"] = json!(next);
             } else if !base_rows.is_some_and(|rows| rows.iter().any(|base_row| base_row == row)) {
-                row["endpoints"] = json!(unresolved_renumbered_endpoints(saved, renumber));
+                // Both copies can add the same policy before one changes the net. Check the base
+                // graph even without a base policy row, leaving inspection to flag merged changes.
+                let endpoints = original.get_or_insert_with(|| base_project.routing_endpoints(ids.iter().copied()));
+                let endpoints = endpoints.as_ref().map_err(|error| error.to_string())?;
+                if endpoints.get(&owner).map(String::as_str) != Some(saved) {
+                    row["endpoints"] = json!(unresolved_renumbered_endpoints(saved, renumber));
+                }
             }
         }
     }

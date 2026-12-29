@@ -1465,16 +1465,31 @@ fn routing_via_policy_translates_renumbered_endpoints_without_blessing_stale_or_
         connect(session, &first, "2", &part, "1");
         update_board(session);
     });
-    let merged_stale = merge(&base_with_policy, &ours_stale_base, &theirs_stale, None).unwrap();
-    assert!(merged_stale.renumbered > 0 && merged_stale.settled.is_empty());
-    let mut reopened_stale = open(&merged_stale.documents);
-    let stale_report = reopened_stale.execute(crate::design_rules::layers::INSPECT_VIAS, &query).unwrap();
-    assert_eq!(stale_report["requires_review"], true);
-    assert!(stale_report["allowed_vias"].is_null());
-    assert_eq!(stale_report["sources"][0]["requires_review"], true);
-    let stale_layers = reopened_stale.execute(crate::design_rules::layers::INSPECT, &query).unwrap();
-    assert_eq!(stale_layers["requires_review"], true);
-    assert!(stale_layers["allowed_layers"].is_null());
+    let authored = parse(&base_with_policy).unwrap();
+    for (ancestor, ours, theirs) in [
+        (&base_with_policy, &ours_stale_base, &theirs_stale),
+        // With the policy-free ancestor these are identical additions on the original endpoints.
+        // Neither input order should turn R60's later connection into a competing policy edit.
+        (&base, &ours_stale_base, &theirs_stale),
+        (&base, &theirs_stale, &ours_stale_base),
+    ] {
+        let merged_stale = merge(ancestor, ours, theirs, None).unwrap();
+        assert!(merged_stale.renumbered > 0 && merged_stale.settled.is_empty());
+        let merged_rows = parse(&merged_stale.documents).unwrap();
+        for key in ["routing_vias_v1", "routing_layers_v1"] {
+            assert_eq!(merged_rows[ENTRY_POINT][key], authored[ENTRY_POINT][key]);
+        }
+        let mut reopened_stale = open(&merged_stale.documents);
+        assert_eq!(save(&reopened_stale), merged_stale.documents);
+        let stale_report = reopened_stale.execute(crate::design_rules::layers::INSPECT_VIAS, &query).unwrap();
+        assert_eq!(stale_report["requires_review"], true);
+        assert!(stale_report["allowed_vias"].is_null());
+        assert_eq!(stale_report["sources"][0]["requires_review"], true);
+        let stale_layers = reopened_stale.execute(crate::design_rules::layers::INSPECT, &query).unwrap();
+        assert_eq!(stale_layers["requires_review"], true);
+        assert!(stale_layers["allowed_layers"].is_null());
+        assert_eq!(stale_layers["sources"][0]["requires_review"], true);
+    }
     let ours_cleared = edited(&ours_stale_base, |session| {
         set_vias(session, "net", &net, json!({"vias":[]}));
         set_layers(session, "net", &net, json!({"board":board,"layers":[]}));
