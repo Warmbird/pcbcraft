@@ -936,7 +936,7 @@ fn f1_solid_reference_pour_over_tiny_smd_terminal_rejects_destructive_center_and
         ];
         s.apply(ADD_ZONE, &json!({"board": board, "layer": front, "net": net, "points": source, "options": opts, "expected_revision": s.revision()}))
             .unwrap();
-        let front_zone = view(&s).zones()[1].id;
+        let front_zone = view(&s).zones().iter().find(|z| z.layers.contains(&front)).unwrap().id;
         s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
         (s, front_zone, front, tiny_pad)
     };
@@ -1108,7 +1108,7 @@ fn f3_large_spanning_reference_cancels_during_incremental_index_build() {
         &json!({"board": board, "layer": front, "net": net, "points": rect(27, 2, 29, 6), "options": opts, "expected_revision": s.revision()}),
     )
     .unwrap();
-    let target_zone = view(&s).zones()[1].id;
+    let target_zone = view(&s).zones().iter().find(|z| z.layers.contains(&front)).unwrap().id;
     s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
 
     let source = s.snapshot().unwrap();
