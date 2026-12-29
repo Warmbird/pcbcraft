@@ -1125,6 +1125,75 @@ impl BoardGeometry {
         Self::physical_islands_from_lands(view, || lands(view))
     }
 
+    /// Cooperative, cancellable equivalent of [`Self::try_with_physical_islands`], stepping
+    /// footprint projection, routed contacts, and direct pad contacts in bounded chunks so
+    /// resumable planners never trigger a synchronous whole-board contact build inside one poll.
+    pub(super) async fn try_with_physical_islands_incremental(
+        view: BoardView<'_>,
+        canceled: &std::sync::atomic::AtomicBool,
+    ) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
+        let check_cancel = || {
+            if canceled.load(std::sync::atomic::Ordering::Acquire) {
+                Err("Copper preparation canceled.".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        check_cancel()?;
+        view.require_post_machining_support()?;
+        let mut projection = super::view::ProjectionIndex::default();
+        let mut lands = Vec::new();
+        let total_footprints = view.project().board.footprints.len();
+        let mut next = 0usize;
+        while next < total_footprints {
+            check_cancel()?;
+            lands.extend(lands_from_footprints(view.footprints_batch(&mut projection, next, 32)));
+            next = next.saturating_add(32);
+            super::work::yield_unit().await;
+        }
+        for chunk in lands.chunks(64) {
+            check_cancel()?;
+            chunk.iter().try_for_each(Land::validate_material)?;
+            super::work::yield_unit().await;
+        }
+        let arc_tracks = view.arc_tracks();
+        let mut arcs = Vec::with_capacity(arc_tracks.len());
+        for chunk in arc_tracks.chunks(64) {
+            check_cancel()?;
+            for arc in chunk {
+                arcs.push(ArcGeometry::from_track(arc)?);
+            }
+            super::work::yield_unit().await;
+        }
+        let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: arc_tracks };
+        let mut builder = if arcs.is_empty() {
+            super::track::IslandBuilder::new(items.lands, items.tracks, items.vias)
+        } else {
+            super::track::IslandBuilder::with_arc_geometries(items, &arcs)
+        };
+        while !builder.step(64) {
+            check_cancel()?;
+            super::work::yield_unit().await;
+        }
+        check_cancel()?;
+        let (copper, members) = builder.finish_with_arcs(items);
+        let ties = DirectPadTies::capture(view);
+        let mut pad_builder = if arcs.is_empty() {
+            super::track::IslandBuilder::pad_contacts(items.lands, items.tracks, items.vias, &members)
+        } else {
+            super::track::IslandBuilder::with_arc_geometries(items, &arcs).resume_pad_contacts(&members)
+        }
+        .with_direct_pad_ties(items.lands, &ties);
+        while !pad_builder.step_pads(lands.len(), 64) {
+            check_cancel()?;
+            super::work::yield_unit().await;
+        }
+        check_cancel()?;
+        let (_, merged) = pad_builder.finish_with_arcs(items);
+        let geometry = Self::project_contact_refs(view, lands, &copper, &members, merged, arcs);
+        Ok((geometry, copper, members))
+    }
+
     /// Reject unsupported machining and unresolved material before proving copper contacts.
     fn load_validated_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Result<Vec<Land>, String> {
         view.require_post_machining_support()?;
@@ -1135,6 +1204,8 @@ impl BoardGeometry {
 
     /// Keep the checked land projection and prepared arc contours together with their physical islands.
     fn physical_islands_from_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
+        #[cfg(test)]
+        assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity or cooperative command started synchronous board geometry");
         let lands = Self::load_validated_lands(view, load_lands)?;
         let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
         let arcs = items.arcs.iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;

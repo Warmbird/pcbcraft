@@ -2359,3 +2359,117 @@ fn one_click_stitch_disconnected_islands_in_pour_inspector() {
         h.state().views.active.board.pour_inspector.stitch_feedback
     );
 }
+
+/// 19. F6: Per-patch remaining reasons are retained and surfaced individually in the Pour Inspector,
+///     and stale feedback is invalidated when switching the highlighted pour.
+#[test]
+fn f6_stitch_feedback_surfaces_multiple_remaining_reasons_and_invalidates_on_target_change() {
+    let mut h = crate::tests::board_fill::board();
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run();
+
+    let (front, back, top_zone, back_zone) = {
+        let p = h.state().session.project().unwrap();
+        let b = p.board_target().unwrap();
+        let v = p.board_view(b).unwrap();
+        let front = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+        let back = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Back)).unwrap().id;
+        let z = v.zones()[0].clone();
+        let net = z.net;
+        let rev = h.state().session.revision();
+        h.state_mut()
+            .session
+            .apply(
+                ADD_ZONE,
+                &json!({"board": b.board, "layer": back, "net": net, "points": rect_mm(1, 29, 1, 19), "options": Options { min_island_area_nm2: 0, ..Options::default() }, "expected_revision": rev}),
+            )
+            .unwrap();
+        let back_zone = h.state().session.project().unwrap().board_view(b).unwrap().zones()[1].id;
+        (front, back, z.id, back_zone)
+    };
+    let board_id = h.state().session.project().unwrap().board_target().unwrap().board;
+    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": board_id})).unwrap();
+    h.run();
+
+    let key_a = crate::board_panels::pour_inspector::PourKey { zone: top_zone, layer: front };
+    let key_b = crate::board_panels::pour_inspector::PourKey { zone: back_zone, layer: back };
+    h.state_mut().views.active.board.pour_inspector.set_open(true);
+    h.state_mut().views.active.board.pour_inspector.highlighted = Some(key_a);
+    h.run();
+
+    let report = json!({
+        "stitch_islands": {
+            "zone": top_zone,
+            "placed": 1,
+            "repaired": [{"layer": front, "at": {"x_nm": 5_000_000, "y_nm": 5_000_000}}],
+            "already_connected": [],
+            "still_disconnected": [
+                {"layer": front, "at": {"x_nm": 12_000_000, "y_nm": 6_000_000}, "reason": "no_reachable_overlap"},
+                {"layer": front, "at": {"x_nm": 22_000_000, "y_nm": 8_000_000}, "reason": "rule_area"}
+            ]
+        }
+    });
+    let mut layer_names = std::collections::BTreeMap::new();
+    layer_names.insert(front, "F.Cu".to_owned());
+    let (msg, placed, remaining) = crate::board_panels::pour_inspector::State::format_stitch_report_with_details(&report, &layer_names);
+    assert_eq!(placed, 1);
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining[0].reason, "no_reachable_overlap");
+    assert_eq!(remaining[1].reason, "rule_area");
+
+    let opening = h.state().session.history_root_revision();
+    let revision = h.state().session.revision();
+    h.state_mut().views.active.board.pour_inspector.set_stitch_report_feedback(msg, Some(key_a), opening, revision, remaining);
+    h.run();
+
+    assert!(h.query_by_label_contains("no_reachable_overlap").is_some(), "first remaining patch reason must be visible");
+    assert!(h.query_by_label_contains("rule_area").is_some(), "second remaining patch reason must be visible");
+
+    // Switching highlighted pour invalidates stale stitch feedback.
+    h.state_mut().views.active.board.pour_inspector.highlighted = Some(key_b);
+    h.run();
+    assert!(h.state().views.active.board.pour_inspector.stitch_feedback.is_none(), "target change must clear stale feedback");
+}
+
+/// 20. F7: Closing the Pour Inspector mid-job cancels and retires the job to idle without
+///     reopening the panel or mutating the session.
+#[test]
+fn f7_closing_pour_inspector_mid_job_retires_to_idle_without_mutation() {
+    let mut h = crate::tests::board_fill::board();
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run();
+
+    let (front, top_zone) = {
+        let p = h.state().session.project().unwrap();
+        let b = p.board_target().unwrap();
+        let v = p.board_view(b).unwrap();
+        let front = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+        let z = v.zones()[0].id;
+        (front, z)
+    };
+    let board_id = h.state().session.project().unwrap().board_target().unwrap().board;
+    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": board_id})).unwrap();
+    h.run();
+
+    let key = crate::board_panels::pour_inspector::PourKey { zone: top_zone, layer: front };
+    h.state_mut().views.active.board.pour_inspector.set_open(true);
+    h.state_mut().views.active.board.pour_inspector.highlighted = Some(key);
+    h.run();
+
+    let rev_before = h.state().session.revision();
+    h.state_mut().start_stitch_selected_pour(key);
+    assert!(h.state().views.active.board.pour_inspector.stitch_busy());
+
+    // Close the inspector while the job is active; stepping must drain and retire to idle.
+    h.state_mut().views.active.board.pour_inspector.set_open(false);
+    for _ in 0..200 {
+        h.step();
+        if !h.state().views.active.board.pour_inspector.stitch_busy() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!h.state().views.active.board.pour_inspector.open, "panel must remain closed");
+    assert!(!h.state().views.active.board.pour_inspector.stitch_busy(), "canceled job must retire to idle while closed");
+    assert_eq!(h.state().session.revision(), rev_before, "canceled job must not mutate session");
+}

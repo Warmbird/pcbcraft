@@ -231,6 +231,15 @@ fn keep_away(outline: &Regions, distance_nm: i64) -> Result<Regions, String> {
         .map_or_else(|| outline.offset(distance_nm).map_err(|error| error.to_string()), Ok)
 }
 
+/// Exact planar copper material for any conductor contour, including circular arcs and
+/// resolved compound pad profiles.
+pub(super) fn contour_copper_region(contour: &Contour) -> Result<Regions, String> {
+    if let Some(arc) = contour.arc_geometry() {
+        return arcs::copper_region(arc);
+    }
+    region(contour, 0)
+}
+
 /// Test the actual copper boundary, including a circular track's authored end cap.
 pub(super) fn intersects_copper(island: &Regions, contour: &Contour, margin: i64) -> Result<bool, String> {
     if let Some(arc) = contour.arc_geometry() {
@@ -388,52 +397,57 @@ fn board_with_error(view: BoardView<'_>) -> Result<(Regions, i64), String> {
     board_from_outline(&view.outline_edges(), view.effective_rules().values.edge_clearance_nm)
 }
 
-/// Choose a verified point strictly on one retained island's copper, never in a hole or void.
-/// Bounding-box centers, mesh centroids and analytic boundary-normal probes are only candidates:
-/// each candidate is checked against the exact analytic region (`contains == Ok(Some(true))`)
-/// before acceptance. Returns `None` when no verified integer-nanometre interior witness exists.
+/// Choose a verified, mesh-independent point strictly on one retained island's copper, never in
+/// a hole or void. Uses only exact analytic geometry (`bounds_nm`, `contains`, `boundaries`) so
+/// cold native fills (`build_mesh = false`), warm cached fills, and browser-worker fills always
+/// produce the exact same witness coordinate. Returns `None` when no verified integer-nanometre
+/// interior witness exists.
 pub fn island_point(island: &Island) -> Option<Point> {
-    const MAX_TRIANGLE_PROBES: usize = 64;
+    canonical_island_point(&island.region)
+}
+
+/// Canonical mesh-independent interior witness for one planar copper region.
+pub(crate) fn canonical_island_point(region: &Regions) -> Option<Point> {
     const MAX_BOUNDARY_EDGES: usize = 64;
     const INWARD_STEPS_NM: [f64; 9] = [1.0, 2.0, 5.0, 10.0, 50.0, 250.0, 1_000.0, 10_000.0, 100_000.0];
 
-    let inside = |point| matches!(island.region.contains(point), Ok(Some(true)));
-    if let Some([left, top, right, bottom]) = island.region.bounds_nm() {
-        let center = [((left + right) / 2.0).round() as i64, ((top + bottom) / 2.0).round() as i64];
-        if inside(center) {
-            return Some(Point { x_nm: center[0], y_nm: center[1] });
+    let inside = |point| matches!(region.contains(point), Ok(Some(true)));
+    if let Some([left, top, right, bottom]) = region.bounds_nm() {
+        let cx = ((left + right) / 2.0).round() as i64;
+        let cy = ((top + bottom) / 2.0).round() as i64;
+        if inside([cx, cy]) {
+            return Some(Point { x_nm: cx, y_nm: cy });
         }
-    }
-    if let Some([x_nm, y_nm]) = mesh_center([(&island.region, &island.mesh)]) {
-        return Some(Point { x_nm, y_nm });
-    }
-    // Thin or sharply curved slivers may have centroids slightly outside an arc edge; probe
-    // interior barycentric points of the largest triangles before falling back to analytic edges.
-    let mut ranked: Vec<(f64, [[f64; 2]; 3])> = island
-        .mesh
-        .triangles
-        .iter()
-        .filter_map(|triangle| {
-            let a = *island.mesh.vertices_nm.get(triangle[0] as usize)?;
-            let b = *island.mesh.vertices_nm.get(triangle[1] as usize)?;
-            let c = *island.mesh.vertices_nm.get(triangle[2] as usize)?;
-            let area = ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs();
-            (area > 0.0).then_some((area, [a, b, c]))
-        })
-        .collect();
-    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (_, [a, b, c]) in ranked.into_iter().take(MAX_TRIANGLE_PROBES) {
-        for weights in [[0.5, 0.25, 0.25], [0.25, 0.5, 0.25], [0.25, 0.25, 0.5]] {
-            let x_nm = (a[0] * weights[0] + b[0] * weights[1] + c[0] * weights[2]).round() as i64;
-            let y_nm = (a[1] * weights[0] + b[1] * weights[1] + c[1] * weights[2]).round() as i64;
-            if inside([x_nm, y_nm]) {
-                return Some(Point { x_nm, y_nm });
+        // Deterministic coarse-to-fine interior grid probes ordered outward from the bounding-box
+        // center, so concave or center-void islands pick a well-centered interior point without
+        // consulting display tessellation.
+        let width = right - left;
+        let height = bottom - top;
+        if width > 0.0 && height > 0.0 {
+            for divs in [4usize, 8, 16] {
+                let mut candidates = Vec::with_capacity((divs - 1) * (divs - 1));
+                for r in 1..divs {
+                    let y = (top + height * (r as f64 / divs as f64)).round() as i64;
+                    for c in 1..divs {
+                        let x = (left + width * (c as f64 / divs as f64)).round() as i64;
+                        let dx = (x - cx) as i128;
+                        let dy = (y - cy) as i128;
+                        candidates.push((dx * dx + dy * dy, y, x));
+                    }
+                }
+                candidates.sort_unstable();
+                candidates.dedup_by_key(|&(_, y, x)| (y, x));
+                for (_, y, x) in candidates {
+                    if inside([x, y]) {
+                        return Some(Point { x_nm: x, y_nm: y });
+                    }
+                }
             }
         }
     }
     // Analytic interior witness: step inward along the exact outer contour normals (outer loops
     // are oriented with positive signed area, so the left normal points strictly into copper).
-    if let Ok(boundaries) = island.region.boundaries() {
+    if let Ok(boundaries) = region.boundaries() {
         let edge_start = |edge: Edge| match edge {
             Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => start_nm,
         };
@@ -1229,7 +1243,7 @@ pub(in crate::board) async fn compute_incremental(view: BoardView<'_>, canceled:
     check_cancel(Some(canceled))?;
     view.require_pad_group_drc_support()?;
     view.require_no_teardrops()?;
-    let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
+    let (geometry, copper, members) = BoardGeometry::try_with_physical_islands_incremental(view, canceled).await?;
     let root = |node: usize| geometry.items[node].island;
     let objects = obstacles(view, &geometry)?;
     let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members, island_components: Vec::new() };

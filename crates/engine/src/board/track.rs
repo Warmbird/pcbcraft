@@ -809,6 +809,23 @@ pub(super) fn lands_from_footprints<'a>(footprints: impl Iterator<Item = super::
         .collect()
 }
 
+/// Cooperative, cancellable footprint land projection for resumable planners.
+pub(super) async fn lands_incremental(view: BoardView<'_>, canceled: &std::sync::atomic::AtomicBool) -> Result<Vec<Land>, String> {
+    let mut projection = super::view::ProjectionIndex::default();
+    let mut lands = Vec::new();
+    let total_footprints = view.project().board.footprints.len();
+    let mut next = 0usize;
+    while next < total_footprints {
+        if canceled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Land projection canceled.".to_owned());
+        }
+        lands.extend(lands_from_footprints(view.footprints_batch(&mut projection, next, 32)));
+        next = next.saturating_add(32);
+        super::work::yield_unit().await;
+    }
+    Ok(lands)
+}
+
 /// Keep one node for ordinary pads and one for each changed layer group. The physical
 /// barrel remains a member of the island on layers where the copper land is omitted.
 pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<Item = Land> + use<> {

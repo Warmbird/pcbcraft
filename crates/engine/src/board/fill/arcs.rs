@@ -9,6 +9,18 @@ fn end_error_nm(arc: &ArcGeometry) -> f64 {
     ((x - cx).hypot(y - cy) - arc.radius()).abs()
 }
 
+/// Exact planar copper material of a circular arc, including an off-circle authored end cap.
+pub(super) fn copper_region(arc: &ArcGeometry) -> Result<Regions, String> {
+    let sweep = stroke(arc, 0.0)?;
+    if end_error_nm(arc) <= CONTACT_TOLERANCE_NM {
+        return Ok(sweep);
+    }
+    let end = arc.end_point();
+    let diameter = (2.0 * arc.half_width()) as i64;
+    let cap = Regions::circle([end.x_nm, end.y_nm], diameter).map_err(|e| e.to_string())?;
+    super::clip(&sweep, &cap, super::Operation::Union)
+}
+
 /// Include both the sweep and the authored end cap for contact and tighter DRC checks.
 pub(super) fn intersects(island: &Regions, arc: &ArcGeometry, margin: i64) -> Result<bool, String> {
     let sweep = stroke(arc, margin as f64)?;

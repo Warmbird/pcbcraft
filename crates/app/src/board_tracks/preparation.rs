@@ -765,13 +765,24 @@ impl PcbApp {
                 ctx.request_repaint();
             }
             if blocked || !view.board.pour_inspector.open {
-                view.board.pour_inspector.cancel_stitch();
-            } else if let Some(report) = view.board.pour_inspector.poll_stitch(&self.session, target) {
+                view.board.pour_inspector.cancel_and_drain_stitch();
+            } else if let Some((pour_key, report)) = view.board.pour_inspector.poll_stitch(&self.session, target) {
                 match report {
                     Ok(Some(Ok(prepared))) => match self.session.commit_copper_edit_with_report(prepared) {
                         Ok((_, Some(value))) => {
-                            let (msg, placed) = crate::board_panels::pour_inspector::State::format_stitch_report(&value);
-                            view.board.pour_inspector.set_stitch_feedback(msg.clone(), false);
+                            let layer_names: std::collections::BTreeMap<uuid::Uuid, String> = target
+                                .and_then(|t| self.session.project()?.board_view(t))
+                                .map(|bv| bv.layers().into_iter().map(|l| (l.id, l.name.to_owned())).collect())
+                                .unwrap_or_default();
+                            let (msg, placed, remaining) =
+                                crate::board_panels::pour_inspector::State::format_stitch_report_with_details(&value, &layer_names);
+                            view.board.pour_inspector.set_stitch_report_feedback(
+                                msg.clone(),
+                                Some(pour_key),
+                                self.session.history_root_revision(),
+                                self.session.revision(),
+                                remaining,
+                            );
                             self.message = Some(msg);
                             if placed > 0 {
                                 changed = true;

@@ -367,6 +367,38 @@ impl CopperKeepouts {
         Self::including(view, |area| area.disallow.iter().any(|rule| restrictions.contains(rule)))
     }
 
+    /// Cooperative, cancellable equivalent of [`Self::forbidding`] for resumable planners.
+    pub(super) async fn forbidding_incremental(
+        view: BoardView<'_>,
+        restrictions: &[Restriction],
+        canceled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Self, String> {
+        if canceled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Keepout preparation canceled.".to_owned());
+        }
+        let areas = placed(view, |area| area.disallow.iter().any(|rule| restrictions.contains(rule)))?;
+        let mut parsed = Vec::with_capacity(areas.len());
+        for placed in areas {
+            if canceled.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("Keepout preparation canceled.".to_owned());
+            }
+            let area = placed.area;
+            let region = zones::material(&area.points, &area.holes).map_err(|e| format!("{}: {e}", area.name))?;
+            let bounds = region.bounds_nm().ok_or_else(|| format!("{} has no material", area.name))?;
+            parsed.push(CopperKeepout {
+                owner: placed.owner,
+                name: area.name,
+                layers: area.layers,
+                disallow: placed.disallow,
+                exception: placed.exception,
+                region,
+                bounds,
+            });
+            super::work::yield_unit().await;
+        }
+        Ok(Self(parsed))
+    }
+
     /// Resolve and parse the placed areas `includes` selects. Fails when they exceed the placed
     /// geometry limit, need an incompatible stackup or have no material.
     fn including(view: BoardView<'_>, includes: impl Fn(&RuleArea) -> bool) -> Result<Self, String> {

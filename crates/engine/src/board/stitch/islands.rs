@@ -20,7 +20,7 @@ use crate::{
     CommandError, Project, Session,
     board::{
         class_rules,
-        clearance::{BoardGeometry, ObjectKind},
+        clearance::{BoardGeometry, ObjectKind, index::Tree},
         drc::{self, Kind, Report},
         fill::{self, Fill, IslandComponent, IslandStatus, diagnostics_for_fill_incremental},
         footprint_rule_area::{CopperKeepouts, Restriction},
@@ -33,6 +33,7 @@ use crate::{
     nets::NetAddress,
     schematic::Point,
 };
+use pcbcraft_geometry::planar::{Operation, Regions};
 use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
@@ -46,14 +47,19 @@ pub const STITCH_POUR_ISLANDS: &str = "pcb.stitch_pour_islands";
 
 /// Maximum generated raw candidate positions per `(patch, destination)` pair.
 const MAX_RAW_CANDIDATES_PER_DEST: usize = 256;
-/// Maximum prefiltered candidate positions inspected per disconnected patch.
+/// Maximum accepted prefiltered candidate positions retained per disconnected patch.
 const MAX_PREFILTER_PER_PATCH: usize = 512;
+/// Maximum `(destination, site)` prefilter evaluations per disconnected patch so a patch with
+/// many overlapping destinations cannot perform unbounded work in one run.
+const MAX_PREFILTER_EVALS_PER_PATCH: usize = 1024;
 /// Maximum full refill + DRC verification trials per disconnected patch.
 const MAX_DRC_TRIALS_PER_PATCH: usize = 16;
 /// Maximum total full refill + DRC verification trials across the entire request.
 const MAX_TOTAL_DRC_TRIALS: usize = 64;
 /// Maximum recorded skip entries in the returned report so diagnostics stay bounded.
 const MAX_REPORTED_SKIPS: usize = 64;
+/// Maximum random UUID attempts before falling back to a deterministic unused group UUID.
+const MAX_FRESH_GROUP_ATTEMPTS: usize = 64;
 
 type Terminal = (String, String);
 
@@ -82,7 +88,94 @@ impl ComponentInfo {
 
 /// Reconstruct the exact per-component terminal sets and net-reference election matching
 /// `fill::connectivity::classify`, using `Fill::island_connectivity` so native and
-/// browser-worker fills yield identical component graphs.
+/// browser-worker fills yield identical component graphs. Yields cooperatively in bounded chunks.
+async fn analyze_components_incremental(
+    view: BoardView<'_>,
+    fill: &Fill,
+    lands: &[Land],
+    canceled: &AtomicBool,
+) -> Result<(BTreeMap<IslandComponent, ComponentInfo>, BTreeMap<Uuid, IslandComponent>), CommandError> {
+    check_cancel(canceled)?;
+    let project = view.project();
+    let items = CopperItems { lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+    let intrinsic = via_nets::node_membership_with_arcs(project, items, &project.board_intent_memberships());
+    let persistent = fill::persistent_memberships(view).unwrap_or_default();
+    let nets: Vec<_> = intrinsic.iter().map(|member| member.and_then(|id| persistent.get(&id).copied().flatten())).collect();
+    let via_start = lands.len() + items.tracks.len();
+    let via_end = via_start + items.vias.len();
+    let unknown: Vec<bool> = intrinsic
+        .iter()
+        .enumerate()
+        .map(|(node, member)| {
+            let assigned_via = node.checked_sub(via_start).and_then(|i| items.vias.get(i)).is_some_and(|via| via.net_assignment.is_some());
+            nets[node].is_none() && (member.is_some() || node < lands.len() || assigned_via)
+        })
+        .collect();
+
+    let mut groups = BTreeMap::<IslandComponent, ComponentInfo>::new();
+    for (id, members) in fill.members.iter().enumerate() {
+        if id % 64 == 0 {
+            check_cancel(canceled)?;
+            yield_unit().await;
+        }
+        let group = groups.entry(IslandComponent::Copper(id)).or_default();
+        for &node in members {
+            if let Some(&is_unknown) = unknown.get(node) {
+                group.unknown |= is_unknown;
+            }
+            if let Some(Some(member)) = intrinsic.get(node) {
+                group.observe_intrinsic(*member);
+            }
+            if let Some(Some(net)) = nets.get(node) {
+                group.observe_net(*net);
+                if let Some(land) = lands.get(node) {
+                    group.pads.insert(land.key.clone());
+                }
+            }
+            if (via_start..via_end).contains(&node) {
+                group.via = true;
+            }
+        }
+    }
+
+    let mut seen_islands = 0usize;
+    for (zone_idx, zone) in fill.zones.iter().enumerate() {
+        for island_idx in 0..zone.islands.len() {
+            seen_islands += 1;
+            if seen_islands % 64 == 0 {
+                check_cancel(canceled)?;
+                yield_unit().await;
+            }
+            let Some(conn) = fill.island_connectivity(zone_idx, island_idx) else {
+                continue;
+            };
+            let group = groups.entry(conn.component).or_default();
+            if matches!(conn.component, IslandComponent::Copper(_)) && group.net.is_none() {
+                group.unknown = true;
+            }
+            group.observe_net(zone.net);
+        }
+    }
+
+    let mut winners: BTreeMap<Uuid, ((Reverse<usize>, Terminal), IslandComponent)> = BTreeMap::new();
+    for (&component, group) in &groups {
+        if !group.unknown
+            && let (Some(net), Some(first)) = (group.net, group.pads.first())
+        {
+            let score = (Reverse(group.pads.len()), first.clone());
+            match winners.get(&net) {
+                Some((best, _)) if *best <= score => {}
+                _ => {
+                    winners.insert(net, (score, component));
+                }
+            }
+        }
+    }
+    let refs = winners.into_iter().map(|(net, (_, component))| (net, component)).collect();
+    Ok((groups, refs))
+}
+
+#[cfg(test)]
 fn analyze_components(
     view: BoardView<'_>,
     fill: &Fill,
@@ -245,8 +338,18 @@ struct TargetPatch<'a> {
 
 /// One physically reachable same-net destination on another copper layer.
 enum Destination<'a> {
-    PourIsland { layer: Uuid, prepared: PreparedIsland<'a>, witness: Option<Point> },
-    CopperItem { layer: Uuid, contour: &'a Contour, bounds: [f64; 4], anchor: Point },
+    PourIsland {
+        layer: Uuid,
+        prepared: PreparedIsland<'a>,
+        witness: Option<Point>,
+    },
+    CopperItem {
+        layer: Uuid,
+        contour: &'a Contour,
+        bounds: [f64; 4],
+        anchor: Point,
+        copper: std::sync::OnceLock<Result<Regions, String>>,
+    },
 }
 
 impl Destination<'_> {
@@ -269,6 +372,17 @@ impl Destination<'_> {
             Self::CopperItem { .. } => 1,
         }
     }
+
+    /// Lazily resolve exact planar copper for a non-pour destination item.
+    fn copper_region(&self) -> Result<&Regions, CommandError> {
+        match self {
+            Self::PourIsland { prepared, .. } => Ok(prepared.region),
+            Self::CopperItem { contour, copper, .. } => copper
+                .get_or_init(|| fill::contour_copper_region(contour))
+                .as_ref()
+                .map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}"))),
+        }
+    }
 }
 
 /// Verify that a retained island of `(zone_id, layer)` containing `witness` is `Connected` in
@@ -286,7 +400,14 @@ fn witness_reaches_original_reference(
     let Some((z_idx, zone)) = cand_fill.zones.iter().enumerate().find(|(_, z)| z.id == zone_id && z.layer == layer) else {
         return Ok(false);
     };
+    let wx = witness.x_nm as f64;
+    let wy = witness.y_nm as f64;
     for (i_idx, island) in zone.islands.iter().enumerate() {
+        if let Some([min_x, min_y, max_x, max_y]) = island.region.bounds_nm()
+            && (wx < min_x - 1.0 || wx > max_x + 1.0 || wy < min_y - 1.0 || wy > max_y + 1.0)
+        {
+            continue;
+        }
         let inside = island.region.contains([witness.x_nm, witness.y_nm]).map_err(|e| CommandError::Unavailable(e.to_string()))? == Some(true);
         if !inside {
             continue;
@@ -308,13 +429,19 @@ fn witness_reaches_original_reference(
     Ok(false)
 }
 
-/// Compute overlap bounding box between a source patch and a reachable destination.
+/// Compute a conservative overlap bounding box for valid via centers between a source patch
+/// and a reachable destination on another copper layer.
+///
+/// For a destination pour island, the whole via disk must fit inside both pours, so both
+/// bounds are inset by `radius`. For a non-pour copper item (track, arc, pad, via), any via
+/// whose outer circle reaches inside the destination copper can make positive-area annular
+/// contact, so the destination bounds are expanded conservatively by the full outer `radius`.
 fn overlap_box(src_bounds: [f64; 4], dst: &Destination<'_>, diameter_nm: i64) -> Option<[i64; 4]> {
     let dst_bounds = dst.bounds();
     let radius = diameter_nm / 2 + diameter_nm % 2;
     let (inset_src, expand_dst) = match dst {
         Destination::PourIsland { .. } => (radius, -radius),
-        Destination::CopperItem { .. } => (radius, radius / 2),
+        Destination::CopperItem { .. } => (radius, radius),
     };
     let x0 = ((src_bounds[0].ceil() as i64).saturating_add(inset_src)).max((dst_bounds[0].floor() as i64).saturating_sub(expand_dst));
     let y0 = ((src_bounds[1].ceil() as i64).saturating_add(inset_src)).max((dst_bounds[1].floor() as i64).saturating_sub(expand_dst));
@@ -366,15 +493,17 @@ fn generate_candidates(src_bounds: [f64; 4], src_witness: Option<Point>, dst: &D
         }
         Destination::PourIsland { witness: None, .. } => {}
         Destination::CopperItem { contour, anchor, .. } => {
-            if (x0..=x1).contains(&anchor.x_nm) && (y0..=y1).contains(&anchor.y_nm) && !push(*anchor) {
+            let clamp_to_box = |p: Point| Point { x_nm: p.x_nm.clamp(x0, x1), y_nm: p.y_nm.clamp(y0, y1) };
+            if !push(clamp_to_box(*anchor)) {
                 return (out, true);
             }
             if let Some([a, b]) = contour.track_centerline() {
-                // Sample midpoint first, then binary subdivisions along the segment.
+                // Sample midpoint first, then binary subdivisions along the segment, clamped onto
+                // the permitted source overlap box so side-overlapping tracks probe their closest strip.
                 for &(num, den) in &[(1, 2), (1, 4), (3, 4), (1, 8), (3, 8), (5, 8), (7, 8), (0, 1), (1, 1)] {
                     let px = a.x_nm + ((b.x_nm - a.x_nm) as i128 * num / den) as i64;
                     let py = a.y_nm + ((b.y_nm - a.y_nm) as i128 * num / den) as i64;
-                    if (x0..=x1).contains(&px) && (y0..=y1).contains(&py) && !push(Point { x_nm: px, y_nm: py }) {
+                    if !push(clamp_to_box(Point { x_nm: px, y_nm: py })) {
                         return (out, true);
                     }
                 }
@@ -392,7 +521,7 @@ fn generate_candidates(src_bounds: [f64; 4], src_witness: Option<Point>, dst: &D
                     }
                 }
                 for p in order {
-                    if (x0..=x1).contains(&p.x_nm) && (y0..=y1).contains(&p.y_nm) && !push(p) {
+                    if !push(clamp_to_box(p)) {
                         return (out, true);
                     }
                 }
@@ -418,6 +547,8 @@ fn generate_candidates(src_bounds: [f64; 4], src_witness: Option<Point>, dst: &D
         steps.push(fine);
     }
     for step in steps {
+        let mut xs = Vec::new();
+        let mut x = x0;
         let cols = width / step + 1;
         let rows = height / step + 1;
         if cols.saturating_mul(rows) > 4096 {
@@ -427,9 +558,9 @@ fn generate_candidates(src_bounds: [f64; 4], src_witness: Option<Point>, dst: &D
             let sy = (height / 15).max(1);
             let mut ring = Vec::new();
             for r in 0..=15 {
-                let py = (y0 + r * sy).min(y1);
+                let py = if r == 15 { y1 } else { (y0 + r * sy).min(y1) };
                 for c in 0..=15 {
-                    let px = (x0 + c * sx).min(x1);
+                    let px = if c == 15 { x1 } else { (x0 + c * sx).min(x1) };
                     let dx = (px - cx) as i128;
                     let dy = (py - cy) as i128;
                     ring.push((dx * dx + dy * dy, py, px));
@@ -443,11 +574,26 @@ fn generate_candidates(src_bounds: [f64; 4], src_witness: Option<Point>, dst: &D
             }
             continue;
         }
-        let mut ring = Vec::with_capacity((cols * rows) as usize);
-        for r in 0..rows {
-            let py = (y0 + r * step).min(y1);
-            for c in 0..cols {
-                let px = (x0 + c * step).min(x1);
+        xs.reserve(cols as usize + 1);
+        for _ in 0..cols {
+            xs.push(x.min(x1));
+            x = x.saturating_add(step);
+        }
+        if xs.last().copied() != Some(x1) {
+            xs.push(x1);
+        }
+        let mut ys = Vec::with_capacity(rows as usize + 1);
+        let mut y = y0;
+        for _ in 0..rows {
+            ys.push(y.min(y1));
+            y = y.saturating_add(step);
+        }
+        if ys.last().copied() != Some(y1) {
+            ys.push(y1);
+        }
+        let mut ring = Vec::with_capacity(xs.len() * ys.len());
+        for &py in &ys {
+            for &px in &xs {
                 let dx = (px - cx) as i128;
                 let dy = (py - cy) as i128;
                 ring.push((dx * dx + dy * dy, py, px));
@@ -463,21 +609,129 @@ fn generate_candidates(src_bounds: [f64; 4], src_witness: Option<Point>, dst: &D
     (out, truncated)
 }
 
-/// True when a candidate via at `at` makes genuine annular copper contact with `dst` on its layer.
-fn destination_contacts_via(dst: &Destination<'_>, at: Point, diameter_nm: i64, drill_nm: i64) -> Result<bool, CommandError> {
+/// Subtract any drilled holes (existing board holes or already-accepted stitch via drills) that
+/// pass through `layer` and overlap `probe_bounds` from `region`.
+fn subtract_layer_holes(
+    mut region: Regions,
+    layer: Uuid,
+    probe_bounds: [f64; 4],
+    drilled_holes: &[(String, Contour, Option<Vec<Uuid>>)],
+    hole_tree: &Tree,
+    accepted_vias: &[Via],
+) -> Result<Regions, CommandError> {
+    for hole_idx in hole_tree.candidates(probe_bounds, 1.0) {
+        let (_, hole_contour, hole_layers) = &drilled_holes[hole_idx];
+        if hole_layers.as_ref().is_some_and(|layers| !layers.contains(&layer)) {
+            continue;
+        }
+        let hole_region =
+            fill::contour_copper_region(hole_contour).map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?;
+        region = region.boolean(&hole_region, Operation::Difference).map_err(|e| CommandError::Unavailable(e.to_string()))?;
+        if region.is_empty() {
+            return Ok(region);
+        }
+    }
+    for via in accepted_vias {
+        if via.drill_nm <= 0 || !via.reaches(layer) {
+            continue;
+        }
+        let r = via.drill_nm as f64 / 2.0;
+        let vx = via.at.x_nm as f64;
+        let vy = via.at.y_nm as f64;
+        if vx + r < probe_bounds[0] - 1.0 || vx - r > probe_bounds[2] + 1.0 || vy + r < probe_bounds[1] - 1.0 || vy - r > probe_bounds[3] + 1.0 {
+            continue;
+        }
+        let hole_region = Regions::circle([via.at.x_nm, via.at.y_nm], via.drill_nm).map_err(|e| CommandError::Unavailable(e.to_string()))?;
+        region = region.boolean(&hole_region, Operation::Difference).map_err(|e| CommandError::Unavailable(e.to_string()))?;
+        if region.is_empty() {
+            return Ok(region);
+        }
+    }
+    Ok(region)
+}
+
+/// True when a candidate via at `at` makes genuine positive-area annular copper contact with
+/// `dst` on `dst.layer()`, strictly outside the candidate via's own drill void and any drilled
+/// holes in destination material.
+fn destination_contacts_via(
+    dst: &Destination<'_>,
+    at: Point,
+    diameter_nm: i64,
+    drill_nm: i64,
+    drilled_holes: &[(String, Contour, Option<Vec<Uuid>>)],
+    hole_tree: &Tree,
+    accepted_vias: &[Via],
+) -> Result<bool, CommandError> {
+    let radius = diameter_nm as f64 / 2.0;
+    let via_bounds = [at.x_nm as f64 - radius, at.y_nm as f64 - radius, at.x_nm as f64 + radius, at.y_nm as f64 + radius];
+    let dst_bounds = dst.bounds();
+    if via_bounds[2] < dst_bounds[0] - 1.0
+        || via_bounds[0] > dst_bounds[2] + 1.0
+        || via_bounds[3] < dst_bounds[1] - 1.0
+        || via_bounds[1] > dst_bounds[3] + 1.0
+    {
+        return Ok(false);
+    }
+
     match dst {
-        Destination::PourIsland { prepared, .. } => island_covers_disk(prepared, at, diameter_nm),
-        Destination::CopperItem { contour, .. } => {
-            // Require the mid-annular-ring disk to touch the destination copper so the full via
-            // annular ring has positive copper overlap rather than zero-area grazing tangency.
-            let mid_radius = (diameter_nm as f64 + drill_nm as f64) / 4.0;
-            let probe = Contour::capsule(at, at, mid_radius);
-            Ok(probe.touches(contour))
+        Destination::PourIsland { layer, prepared, .. } => {
+            if !island_covers_disk(prepared, at, diameter_nm)? {
+                return Ok(false);
+            }
+            // Fast path: when no existing or accepted drill intersects the via's outer disk on
+            // this layer, full disk coverage already guarantees the entire positive-area annulus
+            // lies in destination copper.
+            let near_existing = hole_tree.candidates(via_bounds, 1.0).into_iter().any(|idx| {
+                drilled_holes[idx].2.as_ref().is_none_or(|layers| layers.contains(layer))
+            });
+            let near_accepted = accepted_vias.iter().any(|via| {
+                via.drill_nm > 0
+                    && via.reaches(*layer)
+                    && (via.at.x_nm as f64 - at.x_nm as f64).hypot(via.at.y_nm as f64 - at.y_nm as f64)
+                        <= radius + via.drill_nm as f64 / 2.0 + 1.0
+            });
+            if !near_existing && !near_accepted {
+                return Ok(true);
+            }
+            let outer = Regions::circle([at.x_nm, at.y_nm], diameter_nm).map_err(|e| CommandError::Unavailable(e.to_string()))?;
+            let drill = Regions::circle([at.x_nm, at.y_nm], drill_nm).map_err(|e| CommandError::Unavailable(e.to_string()))?;
+            let annulus = outer.boolean(&drill, Operation::Difference).map_err(|e| CommandError::Unavailable(e.to_string()))?;
+            let effective = subtract_layer_holes(annulus, *layer, via_bounds, drilled_holes, hole_tree, accepted_vias)?;
+            if effective.is_empty() {
+                return Ok(false);
+            }
+            let overlap = effective.boolean(prepared.region, Operation::Intersection).map_err(|e| CommandError::Unavailable(e.to_string()))?;
+            if overlap.is_empty() {
+                return Ok(false);
+            }
+            let area = overlap.area().map_err(|e| CommandError::Unavailable(e.to_string()))?;
+            Ok(area.value_nm2 > area.error_bound_nm2.max(0.0))
+        }
+        Destination::CopperItem { layer, contour, .. } => {
+            let outer_contour = Contour::capsule(at, at, radius);
+            if outer_contour.gap(contour) > 0.0 {
+                return Ok(false);
+            }
+            let outer = Regions::circle([at.x_nm, at.y_nm], diameter_nm).map_err(|e| CommandError::Unavailable(e.to_string()))?;
+            let drill = Regions::circle([at.x_nm, at.y_nm], drill_nm).map_err(|e| CommandError::Unavailable(e.to_string()))?;
+            let annulus = outer.boolean(&drill, Operation::Difference).map_err(|e| CommandError::Unavailable(e.to_string()))?;
+            let dst_copper = dst.copper_region()?;
+            let overlap = annulus.boolean(dst_copper, Operation::Intersection).map_err(|e| CommandError::Unavailable(e.to_string()))?;
+            if overlap.is_empty() {
+                return Ok(false);
+            }
+            let effective = subtract_layer_holes(overlap, *layer, via_bounds, drilled_holes, hole_tree, accepted_vias)?;
+            if effective.is_empty() {
+                return Ok(false);
+            }
+            let area = effective.area().map_err(|e| CommandError::Unavailable(e.to_string()))?;
+            Ok(area.value_nm2 > area.error_bound_nm2.max(0.0))
         }
     }
 }
 
-/// Check fast full-span geometric clearance against foreign copper items in `geometry`.
+/// Check fast full-span geometric clearance against nearby foreign copper items and mechanical
+/// openings using `BoardGeometry`'s spatial index.
 /// Returns `(hard_short_or_mech, clearance_tight)` where `hard_short_or_mech` means physical
 /// overlap (`gap <= 0`) with a foreign conductor or mechanical opening.
 fn foreign_obstacle_status(
@@ -485,19 +739,15 @@ fn foreign_obstacle_status(
     at: Point,
     diameter_nm: i64,
     clearance_nm: i64,
+    copper_stack: &[Uuid],
     zone_intrinsic_nets: &BTreeSet<usize>,
 ) -> (bool, bool) {
     let radius = diameter_nm as f64 / 2.0;
     let via_contour = Contour::capsule(at, at, radius);
-    let pad = clearance_nm as f64 + radius + 2.0;
-    let x = at.x_nm as f64;
-    let y = at.y_nm as f64;
+    let via_bounds = [at.x_nm as f64 - radius, at.y_nm as f64 - radius, at.x_nm as f64 + radius, at.y_nm as f64 + radius];
     let mut tight = false;
-    for (idx, item) in geometry.items.iter().enumerate() {
-        let [bx0, by0, bx1, by1] = item.contour.bounds();
-        if x + pad < bx0 || x - pad > bx1 || y + pad < by0 || y - pad > by1 {
-            continue;
-        }
+    for idx in geometry.candidates_near(via_bounds, clearance_nm as f64 + 2.0, copper_stack) {
+        let item = &geometry.items[idx];
         if item.mechanical {
             let gap = via_contour.gap(&item.contour);
             if gap <= 0.0 {
@@ -643,10 +893,12 @@ pub(super) async fn prepare(
     }
     let baseline_summary = BaselineSummary::from_report(&baseline_report);
 
-    // Build shared board geometry & component analysis matching canvas island classification.
-    let (geometry, _, _) =
-        BoardGeometry::try_with_physical_islands(view).map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?;
-    let (baseline_groups, baseline_refs) = analyze_components(view, &baseline_fill, &geometry.lands);
+    // Build shared board geometry & component analysis matching canvas island classification,
+    // stepping incrementally so a single poll never triggers a synchronous whole-board contact build.
+    let (geometry, _, _) = BoardGeometry::try_with_physical_islands_incremental(view, &canceled)
+        .await
+        .map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?;
+    let (baseline_groups, baseline_refs) = analyze_components_incremental(view, &baseline_fill, &geometry.lands, &canceled).await?;
     let shorted = net_is_shorted(view, net, &baseline_report, &baseline_groups);
     let baseline_ref_comp = (!shorted).then(|| baseline_refs.get(&net).copied()).flatten();
     let orig_ref_terminals: BTreeSet<Terminal> = baseline_ref_comp
@@ -672,16 +924,14 @@ pub(super) async fn prepare(
         let Some((z_idx, zone_fill)) = baseline_fill.zones.iter().enumerate().find(|(_, z)| z.id == zone_id && z.layer == layer) else {
             continue;
         };
-        let mut order: Vec<(usize, Option<Point>, [f64; 4])> = zone_fill
-            .islands
-            .iter()
-            .enumerate()
-            .map(|(i_idx, island)| {
-                let witness = fill::island_point(island);
-                let bounds = island.region.bounds_nm().unwrap_or([0.0; 4]);
-                (i_idx, witness, bounds)
-            })
-            .collect();
+        let mut order: Vec<(usize, Option<Point>, [f64; 4])> = Vec::with_capacity(zone_fill.islands.len());
+        for (i_idx, island) in zone_fill.islands.iter().enumerate() {
+            yield_unit().await;
+            check_cancel(&canceled)?;
+            let witness = fill::island_point(island);
+            let bounds = island.region.bounds_nm().unwrap_or([0.0; 4]);
+            order.push((i_idx, witness, bounds));
+        }
         order.sort_by(|a, b| {
             let key = |entry: &(usize, Option<Point>, [f64; 4])| match entry.1 {
                 Some(p) => (0u8, p.y_nm, p.x_nm),
@@ -726,6 +976,7 @@ pub(super) async fn prepare(
     // Build reachable destinations on OTHER copper layers belonging strictly to the baseline
     // reference component (never orphans, split components, or unknown copper).
     let mut destinations: Vec<Destination<'_>> = Vec::new();
+    let mut dest_layers: BTreeSet<Uuid> = BTreeSet::new();
     let has_repairable = patches.iter().any(|p| p.failure_reason.is_none());
     if has_repairable && let Some(ref_comp @ IslandComponent::Copper(ref_id)) = baseline_ref_comp {
         // 1. Connected retained pour islands (same multi-layer zone on other layers + other same-net zones).
@@ -745,6 +996,7 @@ pub(super) async fn prepare(
                 let Some(bounds) = island.region.bounds_nm() else {
                     continue;
                 };
+                dest_layers.insert(z_fill.layer);
                 destinations.push(Destination::PourIsland {
                     layer: z_fill.layer,
                     prepared: PreparedIsland { region: &island.region, bounds, boundaries: island.region.boundaries().ok() },
@@ -754,7 +1006,11 @@ pub(super) async fn prepare(
         }
         // 2. Other physically reachable same-net copper items (pads, tracks, arcs, vias) in the reference component.
         if let Some(ref_nodes) = baseline_fill.members.get(ref_id) {
-            for &node in ref_nodes {
+            for (offset, &node) in ref_nodes.iter().enumerate() {
+                if offset % 64 == 0 {
+                    yield_unit().await;
+                    check_cancel(&canceled)?;
+                }
                 let Some(item) = geometry.items.get(node).filter(|item| !item.mechanical) else {
                     continue;
                 };
@@ -763,29 +1019,73 @@ pub(super) async fn prepare(
                 }
                 let bounds = item.contour.bounds();
                 for &layer in &item.layers {
-                    destinations.push(Destination::CopperItem { layer, contour: &item.contour, bounds, anchor: item.at });
+                    dest_layers.insert(layer);
+                    destinations.push(Destination::CopperItem {
+                        layer,
+                        contour: &item.contour,
+                        bounds,
+                        anchor: item.at,
+                        copper: std::sync::OnceLock::new(),
+                    });
                 }
             }
         }
     }
 
-    // Prebuild fast keepout & hole checks for candidate prefiltering.
-    let keepouts = CopperKeepouts::forbidding(view, &[Restriction::Vias])
+    let dest_tree = Tree::new(destinations.iter().map(Destination::bounds).collect());
+
+    // Prebuild cooperative keepout, hole, and spatial acceleration structures for candidate prefiltering.
+    let keepouts = CopperKeepouts::forbidding_incremental(view, &[Restriction::Vias], &canceled)
+        .await
         .map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?;
-    let drilled_holes = drc::drilled_holes(view);
-    let mut occupied: BTreeSet<(i64, i64)> = project.board.vias.iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();
+    let drilled_holes = drc::drilled_holes_incremental(view, &canceled)
+        .await
+        .map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?;
+    let hole_tree = Tree::new(drilled_holes.iter().map(|(_, contour, _)| contour.bounds()).collect());
+    let mut occupied: BTreeSet<(i64, i64)> = BTreeSet::new();
+    for chunk in project.board.vias.chunks(64) {
+        check_cancel(&canceled)?;
+        for via in chunk {
+            occupied.insert((via.at.x_nm, via.at.y_nm));
+        }
+        yield_unit().await;
+    }
     let hole_to_hole_limit = effective.hole_spacing.hole_to_hole_nm.unwrap_or(0);
 
-    // Choose a single fresh non-colliding stitch group UUID for all placed vias in this run.
+    // Choose a single fresh non-colliding stitch group UUID with bounded retries and a deterministic
+    // non-nil unused fallback so this step always terminates and observes cancellation.
     let stitch_group = match caller_group {
         Some(group) => group,
         None => {
             let existing_groups: BTreeSet<Uuid> = project.board.vias.iter().filter_map(|v| v.stitch_group).collect();
-            let mut fresh = crate::fresh_id()?;
-            while existing_groups.contains(&fresh) {
-                fresh = crate::fresh_id()?;
+            let mut chosen = None;
+            for _ in 0..MAX_FRESH_GROUP_ATTEMPTS {
+                check_cancel(&canceled)?;
+                let fresh = crate::fresh_id()?;
+                if !existing_groups.contains(&fresh) {
+                    chosen = Some(fresh);
+                    break;
+                }
             }
-            fresh
+            match chosen {
+                Some(group) => group,
+                None => {
+                    let seed = zone_id.as_u128() ^ 0x5354_4954_4348_5F47_524F_5550_0000_0001u128;
+                    let mut fallback = None;
+                    for step in 0..=(existing_groups.len() as u128 + 1) {
+                        let raw = seed.wrapping_add(step);
+                        if raw == 0 {
+                            continue;
+                        }
+                        let candidate = Uuid::from_u128(raw);
+                        if !candidate.is_nil() && !existing_groups.contains(&candidate) {
+                            fallback = Some(candidate);
+                            break;
+                        }
+                    }
+                    fallback.ok_or_else(|| CommandError::Unavailable("could not allocate a fresh stitch group UUID".into()))?
+                }
+            }
         }
     };
 
@@ -801,7 +1101,10 @@ pub(super) async fn prepare(
         }
     };
 
+    let via_radius_nm = diameter_nm / 2 + diameter_nm % 2;
+
     for patch_idx in 0..patches.len() {
+        yield_unit().await;
         check_cancel(&canceled)?;
         if patches[patch_idx].repaired_by.is_some() || patches[patch_idx].failure_reason.is_some() {
             continue;
@@ -822,63 +1125,143 @@ pub(super) async fn prepare(
         }
 
         // Gather all reachable destinations on OTHER copper layers that overlap this patch.
+        // Cache source coverage and destination-independent blocks per coordinate while allowing
+        // destination-specific misses (e.g. a cutout in one reference layer) to be retried on
+        // other reference layers at the exact same XY coordinate.
         let mut raw_candidates: Vec<RankedCandidate> = Vec::new();
-        let mut any_dest_on_other_layer = false;
-        let mut any_overlap_generated = false;
+        let any_dest_on_other_layer = dest_layers.iter().any(|&l| l != src_layer);
+        let mut any_overlap_box = false;
+        let mut any_contact_site_seen = false;
+        let mut any_inconclusive_sampling = false;
         let mut search_truncated = false;
-        let mut seen_sites: BTreeSet<(i64, i64)> = BTreeSet::new();
+        let mut source_covers_cache: BTreeMap<(i64, i64), bool> = BTreeMap::new();
+        let mut permanently_rejected_sites: BTreeSet<(i64, i64)> = BTreeSet::new();
+        let mut accepted_sites: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+        let mut prefilter_evals: usize = 0;
         let mut saw_prefilter_block: Option<String> = None;
 
-        for dst in &destinations {
+        let nearby_dests = dest_tree.candidates(src_bounds, via_radius_nm as f64);
+        for (dst_visit, dst_idx) in nearby_dests.into_iter().enumerate() {
+            if dst_visit % 4 == 0 {
+                yield_unit().await;
+                check_cancel(&canceled)?;
+            }
+            if prefilter_evals >= MAX_PREFILTER_EVALS_PER_PATCH || accepted_sites.len() >= MAX_PREFILTER_PER_PATCH {
+                search_truncated = true;
+                break;
+            }
+            let dst = &destinations[dst_idx];
             if dst.layer() == src_layer {
                 continue;
             }
-            any_dest_on_other_layer = true;
+            let Some([ox0, oy0, ox1, oy1]) = overlap_box(src_bounds, dst, diameter_nm) else {
+                continue;
+            };
+            // Prove exact planar disjointness for pour-to-pour pairs whose bounding boxes overlap
+            // only in empty space (e.g. complementary L-shapes), so `no_reachable_overlap` is
+            // still reported honestly when absence is mathematically proven.
+            if let (Some(src_prepared), Destination::PourIsland { prepared: dst_prepared, .. }) = (patches[patch_idx].prepared.as_ref(), dst) {
+                let common = src_prepared
+                    .region
+                    .boolean(dst_prepared.region, Operation::Intersection)
+                    .map_err(|e| CommandError::Unavailable(e.to_string()))?;
+                if common.is_empty() {
+                    continue;
+                }
+            }
+            any_overlap_box = true;
             let (pts, truncated) = generate_candidates(src_bounds, src_witness, dst, diameter_nm);
             if truncated {
                 search_truncated = true;
             }
             if pts.is_empty() {
+                any_inconclusive_sampling = true;
                 continue;
             }
-            any_overlap_generated = true;
-            let Some([ox0, oy0, ox1, oy1]) = overlap_box(src_bounds, dst, diameter_nm) else {
-                continue;
-            };
             let cx = ox0.midpoint(ox1);
             let cy = oy0.midpoint(oy1);
+            let box_points: i128 = ((ox1 - ox0) as i128 + 1).saturating_mul((oy1 - oy0) as i128 + 1);
+            let mut tested_for_dst: usize = 0;
+            let mut dst_had_contact = false;
             for at in pts {
                 yield_unit().await;
                 check_cancel(&canceled)?;
-                if seen_sites.len() >= MAX_PREFILTER_PER_PATCH {
+                if prefilter_evals >= MAX_PREFILTER_EVALS_PER_PATCH || accepted_sites.len() >= MAX_PREFILTER_PER_PATCH {
                     search_truncated = true;
                     break;
                 }
-                if !seen_sites.insert((at.x_nm, at.y_nm)) {
+                prefilter_evals += 1;
+                tested_for_dst += 1;
+                let key = (at.x_nm, at.y_nm);
+                if permanently_rejected_sites.contains(&key) {
+                    continue;
+                }
+                if let Some(&existing_idx) = accepted_sites.get(&key) {
+                    dst_had_contact = true;
+                    any_contact_site_seen = true;
+                    // Keep the best destination priority / distance if a higher-priority destination also reaches this site.
+                    let dx = (at.x_nm - cx) as i128;
+                    let dy = (at.y_nm - cy) as i128;
+                    let dist_sq = dx * dx + dy * dy;
+                    let existing = &mut raw_candidates[existing_idx];
+                    if (dst.kind_priority(), dist_sq) < (existing.kind, existing.dist_sq) {
+                        existing.kind = dst.kind_priority();
+                        existing.dist_sq = dist_sq;
+                    }
                     continue;
                 }
                 let Some(src_prepared) = patches[patch_idx].prepared.as_ref() else {
                     continue;
                 };
-                if !island_covers_disk(src_prepared, at, diameter_nm)? {
+                let src_ok = match source_covers_cache.get(&key) {
+                    Some(&ok) => ok,
+                    None => {
+                        let ok = island_covers_disk(src_prepared, at, diameter_nm)?;
+                        source_covers_cache.insert(key, ok);
+                        ok
+                    }
+                };
+                if !src_ok {
+                    permanently_rejected_sites.insert(key);
                     continue;
                 }
-                if !destination_contacts_via(dst, at, diameter_nm, drill_nm)? {
+                if !destination_contacts_via(dst, at, diameter_nm, drill_nm, &drilled_holes, &hole_tree, &accepted_vias)? {
+                    // Destination-specific miss (e.g. a void or cutout on this layer): do NOT
+                    // mark `key` rejected so other reference destinations at the same XY still test it.
                     continue;
                 }
-                if occupied.contains(&(at.x_nm, at.y_nm)) {
+                dst_had_contact = true;
+                any_contact_site_seen = true;
+                if occupied.contains(&key) {
+                    permanently_rejected_sites.insert(key);
                     saw_prefilter_block.get_or_insert_with(|| "occupied".to_owned());
                     record_skip(src_layer, at, "occupied".to_owned());
                     continue;
                 }
-                // Check drill overlap against existing holes and already-accepted vias.
-                let drill_contour = Contour::capsule(at, at, drill_nm as f64 / 2.0);
-                let hits_hole = drilled_holes.iter().any(|(_, hole)| drc::violates_drill_spacing(drill_contour.gap(hole), hole_to_hole_limit))
-                    || accepted_vias.iter().any(|existing| {
+                // Check drill overlap against nearby existing holes and already-accepted vias.
+                let drill_r = drill_nm as f64 / 2.0;
+                let drill_contour = Contour::capsule(at, at, drill_r);
+                let drill_bounds = [at.x_nm as f64 - drill_r, at.y_nm as f64 - drill_r, at.x_nm as f64 + drill_r, at.y_nm as f64 + drill_r];
+                let near_holes = hole_tree.candidates(drill_bounds, hole_to_hole_limit as f64 + 1.0);
+                let mut hits_hole = false;
+                for (h_step, h_idx) in near_holes.into_iter().enumerate() {
+                    if h_step > 0 && h_step % 32 == 0 {
+                        yield_unit().await;
+                        check_cancel(&canceled)?;
+                    }
+                    if drc::violates_drill_spacing(drill_contour.gap(&drilled_holes[h_idx].1), hole_to_hole_limit) {
+                        hits_hole = true;
+                        break;
+                    }
+                }
+                if !hits_hole {
+                    hits_hole = accepted_vias.iter().any(|existing| {
                         let existing_drill = Contour::capsule(existing.at, existing.at, existing.drill_nm as f64 / 2.0);
                         drc::violates_drill_spacing(drill_contour.gap(&existing_drill), hole_to_hole_limit)
                     });
+                }
                 if hits_hole {
+                    permanently_rejected_sites.insert(key);
                     saw_prefilter_block.get_or_insert_with(|| "hole_to_hole".to_owned());
                     record_skip(src_layer, at, "hole_to_hole".to_owned());
                     continue;
@@ -893,13 +1276,16 @@ pub(super) async fn prepare(
                     }
                 }
                 if hits_keepout {
+                    permanently_rejected_sites.insert(key);
                     saw_prefilter_block.get_or_insert_with(|| "rule_area".to_owned());
                     record_skip(src_layer, at, "rule_area".to_owned());
                     continue;
                 }
-                // Fast foreign-obstacle check: hard overlaps are skipped immediately; tight sites are deprioritized.
-                let (hard_short, tight) = foreign_obstacle_status(&geometry, at, diameter_nm, values.clearance_nm, &zone_intrinsic_nets);
+                // Fast foreign-obstacle check via spatial index: hard overlaps are skipped immediately;
+                // tight sites are deprioritized.
+                let (hard_short, tight) = foreign_obstacle_status(&geometry, at, diameter_nm, values.clearance_nm, &copper_stack, &zone_intrinsic_nets);
                 if hard_short {
+                    permanently_rejected_sites.insert(key);
                     saw_prefilter_block.get_or_insert_with(|| "short".to_owned());
                     record_skip(src_layer, at, "short".to_owned());
                     continue;
@@ -907,11 +1293,22 @@ pub(super) async fn prepare(
                 // Count how many OTHER still-unrepaired patches of this pour on other layers this
                 // through-via would also cover, so one via repairs multiple patches when possible.
                 let mut extra_patches = 0usize;
+                let vx = at.x_nm as f64;
+                let vy = at.y_nm as f64;
+                let vr = diameter_nm as f64 / 2.0;
                 for (other_idx, other) in patches.iter().enumerate() {
+                    if other_idx > 0 && other_idx % 16 == 0 {
+                        yield_unit().await;
+                        check_cancel(&canceled)?;
+                    }
                     if other_idx == patch_idx || other.layer == src_layer || other.repaired_by.is_some() || other.failure_reason.is_some() {
                         continue;
                     }
                     if let Some(other_prep) = other.prepared.as_ref()
+                        && vx - vr >= other_prep.bounds[0] - 1.0
+                        && vx + vr <= other_prep.bounds[2] + 1.0
+                        && vy - vr >= other_prep.bounds[1] - 1.0
+                        && vy + vr <= other_prep.bounds[3] + 1.0
                         && island_covers_disk(other_prep, at, diameter_nm)?
                     {
                         extra_patches += 1;
@@ -919,6 +1316,8 @@ pub(super) async fn prepare(
                 }
                 let dx = (at.x_nm - cx) as i128;
                 let dy = (at.y_nm - cy) as i128;
+                let idx = raw_candidates.len();
+                accepted_sites.insert(key, idx);
                 raw_candidates.push(RankedCandidate {
                     tight: u8::from(tight),
                     kind: dst.kind_priority(),
@@ -927,17 +1326,22 @@ pub(super) async fn prepare(
                     at,
                 });
             }
+            if !dst_had_contact && (truncated || (tested_for_dst as i128) < box_points) {
+                any_inconclusive_sampling = true;
+            }
         }
 
         if raw_candidates.is_empty() {
             let reason = if !any_dest_on_other_layer {
                 "no_other_layer_copper".to_owned()
-            } else if !any_overlap_generated {
+            } else if !any_overlap_box {
                 "no_reachable_overlap".to_owned()
-            } else if search_truncated {
+            } else if search_truncated || (!any_contact_site_seen && any_inconclusive_sampling) {
                 "bounded_search_exhausted".to_owned()
             } else if let Some(block) = saw_prefilter_block {
                 block
+            } else if any_inconclusive_sampling {
+                "bounded_search_exhausted".to_owned()
             } else {
                 "no_reachable_overlap".to_owned()
             };
@@ -953,6 +1357,7 @@ pub(super) async fn prepare(
 
         for (patch_drc_trials, cand) in raw_candidates.into_iter().enumerate() {
             let at = cand.at;
+            yield_unit().await;
             check_cancel(&canceled)?;
             if patch_drc_trials >= MAX_DRC_TRIALS_PER_PATCH || total_drc_trials >= MAX_TOTAL_DRC_TRIALS {
                 hit_trial_budget = true;
@@ -1008,8 +1413,10 @@ pub(super) async fn prepare(
             let Some(cand_view) = cand_project.board_view(target) else {
                 return Err(CommandError::Unavailable("cannot verify stitching vias: board view unavailable".into()));
             };
-            let cand_lands = track::lands(cand_view);
-            let (cand_groups, _) = analyze_components(cand_view, &cand_fill, &cand_lands);
+            let cand_lands = track::lands_incremental(cand_view, &canceled)
+                .await
+                .map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?;
+            let (cand_groups, _) = analyze_components_incremental(cand_view, &cand_fill, &cand_lands, &canceled).await?;
             if net_is_shorted(cand_view, net, &cand_report, &cand_groups) {
                 let reason = "short".to_owned();
                 last_trial_reason = Some(reason.clone());
@@ -1030,14 +1437,22 @@ pub(super) async fn prepare(
 
             // Ensure no previously connected or already-repaired patch regressed.
             let mut preserved_ok = true;
-            for &(pl, pw) in &preserved_connected_witnesses {
+            for (step, &(pl, pw)) in preserved_connected_witnesses.iter().enumerate() {
+                if step > 0 && step % 16 == 0 {
+                    yield_unit().await;
+                    check_cancel(&canceled)?;
+                }
                 if !witness_reaches_original_reference(&cand_fill, &cand_groups, zone_id, net, pl, pw, &orig_ref_terminals)? {
                     preserved_ok = false;
                     break;
                 }
             }
             if preserved_ok {
-                for other in &patches {
+                for (step, other) in patches.iter().enumerate() {
+                    if step > 0 && step % 16 == 0 {
+                        yield_unit().await;
+                        check_cancel(&canceled)?;
+                    }
                     if other.repaired_by.is_some()
                         && let Some(ow) = other.witness
                         && !witness_reaches_original_reference(&cand_fill, &cand_groups, zone_id, net, other.layer, ow, &orig_ref_terminals)?
@@ -1059,7 +1474,11 @@ pub(super) async fn prepare(
             // or multi-layer patches, including earlier patches in the same component that
             // lacked direct overlap themselves).
             let mut repaired_now = 0usize;
-            for other in &mut patches {
+            for (step, other) in patches.iter_mut().enumerate() {
+                if step > 0 && step % 16 == 0 {
+                    yield_unit().await;
+                    check_cancel(&canceled)?;
+                }
                 if other.repaired_by.is_some() {
                     continue;
                 }
@@ -1080,14 +1499,14 @@ pub(super) async fn prepare(
         }
 
         if !placed_for_patch && patches[patch_idx].repaired_by.is_none() {
-            let reason = if hit_trial_budget || search_truncated {
+            let reason = if hit_trial_budget || search_truncated || any_inconclusive_sampling {
                 "bounded_search_exhausted".to_owned()
             } else if let Some(r) = last_trial_reason {
                 r
             } else if let Some(b) = saw_prefilter_block {
                 b
             } else {
-                "no_legal_site".to_owned()
+                "bounded_search_exhausted".to_owned()
             };
             patches[patch_idx].failure_reason = Some(reason);
         }

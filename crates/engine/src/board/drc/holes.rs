@@ -99,6 +99,38 @@ pub(in crate::board) fn drilled_holes(view: BoardView<'_>) -> Vec<(String, Conto
         .collect()
 }
 
+/// Cooperative, cancellable equivalent of [`drilled_holes`] for resumable planners,
+/// retaining each hole's layer span (`None` means through all copper layers).
+pub(in crate::board) async fn drilled_holes_incremental(
+    view: BoardView<'_>,
+    canceled: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<(String, Contour, Option<Vec<Uuid>>)>, String> {
+    let mut holes = Vec::new();
+    let mut projection = crate::board::view::ProjectionIndex::default();
+    let total_footprints = view.project().board.footprints.len();
+    let mut next = 0usize;
+    while next < total_footprints {
+        if canceled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Drill collection canceled.".to_owned());
+        }
+        for footprint in view.footprints_batch(&mut projection, next, 32) {
+            holes.extend(footprint_holes(&footprint).map(|hole| (hole.name, hole.contour, hole.layers)));
+        }
+        next = next.saturating_add(32);
+        crate::board::work::yield_unit().await;
+    }
+    for chunk in view.vias().chunks(64) {
+        if canceled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Drill collection canceled.".to_owned());
+        }
+        for via in chunk {
+            holes.push((via.id.to_string(), Contour::capsule(via.at, via.at, via.drill_nm as f64 / 2.), via.span_layers()));
+        }
+        crate::board::work::yield_unit().await;
+    }
+    Ok(holes)
+}
+
 /// Collect every footprint hole of the board for the synchronous checker.
 pub(super) fn board_holes(view: BoardView<'_>) -> Vec<Hole> {
     view.footprints().flat_map(|footprint| footprint_holes(&footprint).collect::<Vec<_>>()).collect()

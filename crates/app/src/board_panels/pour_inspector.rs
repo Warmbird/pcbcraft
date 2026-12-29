@@ -257,21 +257,38 @@ impl std::fmt::Debug for Cache {
 /// In-flight one-click island stitch job bound to one board, revision, and fill authority.
 struct ActiveStitch {
     generation: u64,
+    pour: PourKey,
     source: work::Source,
     authority: Option<FillAuthority>,
 }
 
 impl std::fmt::Debug for ActiveStitch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ActiveStitch").field("generation", &self.generation).finish_non_exhaustive()
+        f.debug_struct("ActiveStitch").field("generation", &self.generation).field("pour", &self.pour).finish_non_exhaustive()
     }
 }
 
-/// Concise user feedback from the most recent one-click island stitch attempt.
+/// One still-disconnected patch reported by the most recent one-click island stitch attempt,
+/// retaining its pour, layer, physical location, and specific reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StitchRemainingPatch {
+    pub(crate) zone: Uuid,
+    pub(crate) layer: Uuid,
+    pub(crate) layer_name: String,
+    pub(crate) at: Option<pcbcraft_engine::schematic::Point>,
+    pub(crate) reason: String,
+}
+
+/// Concise user feedback from the most recent one-click island stitch attempt, bound to the
+/// target pour and board revision so stale feedback is invalidated on target or board changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StitchFeedback {
     pub(crate) message: String,
     pub(crate) is_error: bool,
+    pub(crate) target: Option<PourKey>,
+    pub(crate) opening: Option<u64>,
+    pub(crate) revision: Option<u64>,
+    pub(crate) remaining: Vec<StitchRemainingPatch>,
 }
 
 /// One-click island stitching action requested from the Pour Inspector card.
@@ -360,7 +377,7 @@ impl State {
         if !open {
             self.highlighted = None;
             self.clear_island_focus();
-            self.cancel_stitch();
+            self.cancel_and_drain_stitch();
             self.stitch_feedback = None;
             self.rect = Rect::NOTHING;
             self.overview_rect = Rect::NOTHING;
@@ -373,25 +390,60 @@ impl State {
     }
 
     /// Submit a prepared one-click island stitch job bound to the current fill authority.
-    pub(crate) fn start_stitch(&mut self, job: CopperEditJob, authority: Option<FillAuthority>) {
+    pub(crate) fn start_stitch(&mut self, pour: PourKey, job: CopperEditJob, authority: Option<FillAuthority>) {
         self.stitch_generation = self.stitch_generation.wrapping_add(1);
         let generation = self.stitch_generation;
         let source = job.source().clone();
         self.stitch_feedback = None;
-        self.stitch_active = Some(ActiveStitch { generation, source, authority });
+        self.stitch_active = Some(ActiveStitch { generation, pour, source, authority });
         self.stitch_queue.submit(Request { id: generation, job });
     }
 
     /// Cancel any in-flight one-click island stitch job without blocking.
     pub(crate) fn cancel_stitch(&mut self) {
-        if self.stitch_active.take().is_some() || self.stitch_queue.busy() {
+        if self.stitch_active.take().is_some() {
             self.stitch_queue.cancel();
+        }
+    }
+
+    /// Cancel any active stitch job and drain retiring completions so closed/blocked panels
+    /// reach idle without scheduling indefinite repaints or mutating the session.
+    pub(crate) fn cancel_and_drain_stitch(&mut self) {
+        self.cancel_stitch();
+        if self.stitch_queue.busy() {
+            let _ = self.stitch_queue.poll();
         }
     }
 
     /// Record concise feedback from a completed or refused stitch attempt.
     pub(crate) fn set_stitch_feedback(&mut self, message: String, is_error: bool) {
-        self.stitch_feedback = Some(StitchFeedback { message, is_error });
+        self.stitch_feedback = Some(StitchFeedback {
+            message,
+            is_error,
+            target: self.highlighted,
+            opening: self.cache.as_ref().map(|c| c.opening),
+            revision: self.cache.as_ref().map(|c| c.revision),
+            remaining: Vec::new(),
+        });
+    }
+
+    /// Record structured feedback including per-patch remaining reasons bound to `(target, opening, revision)`.
+    pub(crate) fn set_stitch_report_feedback(
+        &mut self,
+        message: String,
+        target: Option<PourKey>,
+        opening: u64,
+        revision: u64,
+        remaining: Vec<StitchRemainingPatch>,
+    ) {
+        self.stitch_feedback = Some(StitchFeedback {
+            message,
+            is_error: false,
+            target,
+            opening: Some(opening),
+            revision: Some(revision),
+            remaining,
+        });
     }
 
     /// Poll the in-flight one-click island stitch job, canceling immediately if the board,
@@ -400,7 +452,7 @@ impl State {
         &mut self,
         session: &Session,
         target: Option<BoardTarget>,
-    ) -> Option<Result<Option<Result<PreparedCopperEdit, CommandError>>, String>> {
+    ) -> Option<(PourKey, Result<Option<Result<PreparedCopperEdit, CommandError>>, String>)> {
         if let Some(active) = &self.stitch_active {
             let live_authority = target
                 .and_then(|t| session.project()?.board_view(t))
@@ -410,7 +462,7 @@ impl State {
                 && Some(active.source.target()) == target
                 && active.authority.as_ref().is_none_or(|a| live_authority.as_ref() == Some(a));
             if !current {
-                self.cancel_stitch();
+                self.cancel_and_drain_stitch();
                 self.set_stitch_feedback("Island stitching canceled because the board or fill changed.".into(), false);
                 return None;
             }
@@ -420,35 +472,67 @@ impl State {
         if completion.id != active.generation || !completion.source.is_current(session) {
             return None;
         }
-        Some(completion.report)
+        Some((active.pour, completion.report))
     }
 
     /// Format a concise user-facing summary from a `pcb.stitch_pour_islands` report object.
     pub(crate) fn format_stitch_report(report: &Value) -> (String, usize) {
+        let (msg, placed, _) = Self::format_stitch_report_with_details(report, &BTreeMap::new());
+        (msg, placed)
+    }
+
+    /// Format a user-facing summary and per-patch remaining details from a `pcb.stitch_pour_islands` report.
+    pub(crate) fn format_stitch_report_with_details(
+        report: &Value,
+        layer_names: &BTreeMap<Uuid, String>,
+    ) -> (String, usize, Vec<StitchRemainingPatch>) {
         let stitch = &report["stitch_islands"];
+        let zone = stitch["zone"].as_str().and_then(|s| Uuid::parse_str(s).ok()).unwrap_or(Uuid::nil());
         let placed = stitch["placed"].as_u64().unwrap_or(0) as usize;
         let repaired = stitch["repaired"].as_array().map_or(0, Vec::len);
         let already = stitch["already_connected"].as_array().map_or(0, Vec::len);
-        let remaining = stitch["still_disconnected"].as_array().map_or(&[][..], Vec::as_slice);
+        let remaining_arr = stitch["still_disconnected"].as_array().map_or(&[][..], Vec::as_slice);
+        let remaining: Vec<StitchRemainingPatch> = remaining_arr
+            .iter()
+            .map(|entry| {
+                let layer = entry["layer"].as_str().and_then(|s| Uuid::parse_str(s).ok()).unwrap_or(Uuid::nil());
+                let layer_name = layer_names.get(&layer).cloned().unwrap_or_else(|| layer.to_string());
+                let at = entry["at"].as_object().and_then(|obj| {
+                    Some(pcbcraft_engine::schematic::Point {
+                        x_nm: obj.get("x_nm")?.as_i64()?,
+                        y_nm: obj.get("y_nm")?.as_i64()?,
+                    })
+                });
+                let reason = entry["reason"].as_str().unwrap_or("no_legal_site").to_owned();
+                StitchRemainingPatch { zone, layer, layer_name, at, reason }
+            })
+            .collect();
         let msg = if placed > 0 {
             let via_noun = if placed == 1 { "via" } else { "vias" };
             let patch_noun = if repaired == 1 { "patch" } else { "patches" };
             if remaining.is_empty() {
                 format!("Placed {placed} stitching {via_noun} ({repaired} {patch_noun} repaired).")
+            } else if remaining.len() == 1 {
+                format!(
+                    "Placed {placed} stitching {via_noun} ({repaired} repaired, 1 still disconnected: {}).",
+                    remaining[0].reason
+                )
             } else {
-                let first_reason = remaining[0]["reason"].as_str().unwrap_or("blocked");
-                format!("Placed {placed} stitching {via_noun} ({repaired} repaired, {} still disconnected: {first_reason}).", remaining.len())
+                format!("Placed {placed} stitching {via_noun} ({repaired} repaired, {} still disconnected).", remaining.len())
             }
         } else if !remaining.is_empty() {
-            let first_reason = remaining[0]["reason"].as_str().unwrap_or("no_legal_site");
             let patch_noun = if remaining.len() == 1 { "patch" } else { "patches" };
-            format!("No vias placed: {} {patch_noun} still disconnected ({first_reason}).", remaining.len())
+            if remaining.len() == 1 {
+                format!("No vias placed: 1 {patch_noun} still disconnected ({}).", remaining[0].reason)
+            } else {
+                format!("No vias placed: {} {patch_noun} still disconnected.", remaining.len())
+            }
         } else if already > 0 {
             "No vias needed: all retained patches of this pour are already connected.".to_owned()
         } else {
             "No disconnected patches found on this pour.".to_owned()
         };
-        (msg, placed)
+        (msg, placed, remaining)
     }
 
     /// Clear focused-island review state without touching whole-pour selection.
@@ -694,6 +778,9 @@ impl State {
         let had_island = self.focused_island.is_some();
         self.clear_island_focus();
         let changed = self.highlighted != target || had_island;
+        if self.highlighted != target {
+            self.stitch_feedback = None;
+        }
         self.highlighted = target;
         changed
     }
@@ -768,6 +855,14 @@ impl State {
                 incomplete_zones,
                 overview,
             });
+        }
+
+        if let Some(feedback) = &self.stitch_feedback {
+            let stale_board = feedback.opening.is_some_and(|o| o != opening) || feedback.revision.is_some_and(|r| r != revision);
+            let stale_target = feedback.target.is_some() && feedback.target != self.highlighted;
+            if stale_board || stale_target {
+                self.stitch_feedback = None;
+            }
         }
 
         let cache = match self.cache.as_ref() {
@@ -1289,6 +1384,15 @@ impl State {
                             } else {
                                 ui.label(shell::dim(&feedback.message));
                             }
+                            for (idx, patch) in feedback.remaining.iter().enumerate() {
+                                let loc = patch
+                                    .at
+                                    .map(|pt| format!(" at ({}, {})", units::format(pt.x_nm, unit), units::format(pt.y_nm, unit)))
+                                    .unwrap_or_default();
+                                let label = format!("• {}{loc}: {}", patch.layer_name, patch.reason);
+                                let resp = ui.label(shell::dim(&label));
+                                pcbcraft_chrome::automation::publish(ui, &resp, format!("{scope}:stitch_remaining:{idx}"));
+                            }
                         }
 
                         ui.add_space(4.0);
@@ -1320,6 +1424,9 @@ impl State {
         }
         if enabled && let Some(key) = clicked_row {
             self.clear_island_focus();
+            if self.highlighted != Some(key) {
+                self.stitch_feedback = None;
+            }
             self.highlighted = Some(key);
         }
         if enabled && (close_clicked || header_close) {
@@ -1554,7 +1661,7 @@ impl crate::PcbApp {
         match self.session.prepare_copper_edit(STITCH_POUR_ISLANDS, &params) {
             Ok(job) => {
                 self.message = None;
-                self.views.active.board.pour_inspector.start_stitch(job, authority);
+                self.views.active.board.pour_inspector.start_stitch(key, job, authority);
             }
             Err(error) => {
                 let msg = error.to_string();
