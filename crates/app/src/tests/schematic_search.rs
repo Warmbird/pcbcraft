@@ -282,6 +282,12 @@ fn filtered_hits_frame_without_leaving_an_edit_target() {
             assert_eq!(view.id(), destination);
             assert!(view.schematic.selection.is_empty(), "{:?}, live={live}", hit.kind);
             assert!(view.schematic.selected_hierarchy.is_none());
+            assert_eq!(
+                view.schematic.filter_hint,
+                view.filters.excluded_hint(crate::editor_view::Workspace::Schematic, [category]),
+                "{:?}, live={live}",
+                hit.kind
+            );
             if !live || hit.kind == HitKind::Text {
                 assert!(view.camera.zoom() > 0.1, "filtered hit should still frame: {:?}", hit.kind);
             } else {
@@ -336,6 +342,208 @@ fn same_sheet_live_reveals_supersede_pending_board_follow() {
         let peer = views.view(pcb).unwrap();
         assert_eq!((peer.board.selection.clone(), peer.camera.saved_state()), kept);
     }
+}
+
+/// Revealing a cached sheet tab while the pane's currently displayed tab holds a pending Follow
+/// reveal must suspend and clear that pending reveal rather than stranding it on the hidden tab
+/// and spinning `reveal_needs_repaint()` forever.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cached_tab_live_reveals_clear_displayed_tabs_pending_follow_without_spinning() {
+    use pcbcraft_engine::schematic::search::Request;
+
+    let (mut h, main, power, _, footprint) = board_views::power_child_harness();
+    let main_report = main_hits(h.state_mut(), main);
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(pcbcraft_engine::sheet_text::ADD, &json!({"sheet":power.id(),"text":"Power note","x_nm":0,"y_nm":0,"expected_revision":rev}))
+        .unwrap();
+    let power_request = Request { query: r#"sheet = "Power""#.into(), mode: Mode::Query, ..Default::default() };
+    let power_report = h.state().session.project().unwrap().search_schematic(h.state().session.revision(), &power_request).unwrap();
+    h.run();
+
+    let main_view = h.state().views.active.id();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout beside current view");
+    let pcb = h.state().views.hosts[&h.state().views.main].layout.visible_views()[1];
+    let ctx = h.ctx.clone();
+    let power_view = {
+        let app = h.state_mut();
+        let opened = app.views.open_document(main_view, DocumentTarget::Sheet(power), &app.session).unwrap();
+        assert_ne!(opened, main_view);
+        assert_eq!(app.views.open_document(opened, DocumentTarget::Sheet(main), &app.session), Some(main_view));
+        app.preferences.selection_follow = preferences::SelectionFollow::Both;
+        opened
+    };
+    h.run();
+    assert_eq!(h.state().views.pane(main_view), (vec![main_view, power_view], main_view));
+
+    let before = h.state().session.snapshot().unwrap();
+    let history = h.state().session.inspect();
+
+    // 1. Displayed `main_view` has pending Follow queued; live reveal addresses cached `power_view`.
+    for kind in [HitKind::Symbol, HitKind::Text] {
+        let hit = power_report.hits.iter().find(|hit| hit.kind == kind).unwrap();
+        let app = h.state_mut();
+        assert_eq!(app.views.open_document(power_view, DocumentTarget::Sheet(main), &app.session), Some(main_view));
+        app.run_window_command(&ctx, "view.select_footprints", &json!({"view":pcb.0,"footprints":[footprint]})).unwrap();
+        assert_eq!(app.views.pending_reveals(), 1);
+        assert!(app.views.reveal_needs_repaint());
+        let peer = app.views.view(pcb).unwrap();
+        let kept = (peer.board.selection.clone(), peer.camera.saved_state());
+
+        live_reveal(&mut h, power_view, hit);
+        assert_eq!(h.state().views.pending_reveals(), 0, "hiding main_view must clear its pending reveal ({kind:?})");
+        assert!(!h.state().views.reveal_needs_repaint(), "no stranded repaint request ({kind:?})");
+        h.run();
+
+        let views = &h.state().views;
+        assert_eq!(views.pane(main_view).1, power_view);
+        assert_eq!(views.pending_reveals(), 0);
+        assert!(!views.reveal_needs_repaint());
+        let view = views.view(power_view).unwrap();
+        assert_eq!(view.target(), Some(DocumentTarget::Sheet(power)));
+        if kind == HitKind::Symbol {
+            assert_eq!(view.schematic.selection.symbols, BTreeSet::from([hit.object_id.clone()]));
+        } else {
+            assert_eq!(view.schematic.selection.texts, BTreeSet::from([hit.object_id.clone()]));
+        }
+        let peer = views.view(pcb).unwrap();
+        assert_eq!((peer.board.selection.clone(), peer.camera.saved_state()), kept);
+    }
+
+    // 2. Follow switches the pane to `power_view` and queues `pending_reveal[power_view]`;
+    //    live reveal then addresses cached `main_view` for a target on `main`.
+    for kind in [HitKind::Symbol, HitKind::Text] {
+        let hit = main_report.hits.iter().find(|hit| hit.kind == kind).unwrap();
+        {
+            let app = h.state_mut();
+            assert_eq!(app.views.open_document(power_view, DocumentTarget::Sheet(main), &app.session), Some(main_view));
+        }
+        h.run();
+        h.state_mut().run_window_command(&ctx, "view.select_footprints", &json!({"view":pcb.0,"footprints":[footprint]})).unwrap();
+        h.step();
+        assert_eq!(h.state().views.pane(main_view).1, power_view);
+        assert_eq!(h.state().views.pending_reveals(), 1);
+        assert!(h.state().views.reveal_needs_repaint());
+
+        live_reveal(&mut h, main_view, hit);
+        assert_eq!(h.state().views.pending_reveals(), 0, "hiding power_view must clear its pending reveal ({kind:?})");
+        assert!(!h.state().views.reveal_needs_repaint(), "no stranded repaint request ({kind:?})");
+        h.run();
+
+        let views = &h.state().views;
+        assert_eq!(views.pane(main_view).1, main_view);
+        assert_eq!(views.pending_reveals(), 0);
+        assert!(!views.reveal_needs_repaint());
+        let view = views.view(main_view).unwrap();
+        assert_eq!(view.target(), Some(DocumentTarget::Sheet(main)));
+        if kind == HitKind::Symbol {
+            assert_eq!(view.schematic.selection.symbols, BTreeSet::from([hit.object_id.clone()]));
+        } else {
+            assert_eq!(view.schematic.selection.texts, BTreeSet::from([hit.object_id.clone()]));
+        }
+    }
+
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.inspect(), history);
+}
+
+/// Same-sheet Find and live reveals cancel active schematic tools and paste previews, clear
+/// `whole_wire_drag`, and replace stale `filter_hint` text on the destination view.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn schematic_reveal_cancels_active_gesture_whole_wire_drag_and_stale_filter_hint() {
+    let (mut h, main, _, _, _) = board_views::power_child_harness();
+    let report = main_hits(h.state_mut(), main);
+    let g = pcbcraft_engine::schematic::GRID_NM;
+    let rev = h.state().session.revision();
+    let wire = json!({
+        "sheet": main.id(),
+        "from": {"x_nm": 10 * g, "y_nm": 0},
+        "to": {"x_nm": 20 * g, "y_nm": 0},
+        "bends": [],
+        "auto_heal": false,
+        "expected_revision": rev
+    });
+    h.state_mut().session.apply(pcbcraft_engine::DRAW_WIRE, &wire).unwrap();
+    let wire_uuid =
+        h.state().session.project().unwrap().for_sheet(main).unwrap().inspect_schematic()["wires"][0]["uuid"].as_str().unwrap().to_owned();
+    let wire_id = h.state().session.project().unwrap().for_sheet(main).unwrap().wires()[0].id();
+    h.run();
+
+    let ctx = h.ctx.clone();
+    let view_id = h.state().views.active.id();
+    let symbol = report.hits.iter().find(|hit| hit.kind == HitKind::Symbol).unwrap();
+    let note = report.hits.iter().find(|hit| hit.kind == HitKind::Text).unwrap();
+    let before = h.state().session.snapshot().unwrap();
+    let history = h.state().session.inspect();
+
+    // 1. Live reveal cancels an active schematic tool on the same sheet.
+    h.state_mut().begin_wire();
+    assert!(h.state().views.active.schematic.tool.is_some());
+    live_reveal(&mut h, view_id, symbol);
+    assert!(h.state().views.active.schematic.tool.is_none());
+    assert_eq!(h.state().views.active.schematic.selection.symbols, BTreeSet::from([symbol.object_id.clone()]));
+    h.run();
+
+    // 2. Live reveal cancels an active schematic clipboard paste preview on the same sheet.
+    h.event(egui::Event::Copy);
+    h.step();
+    let copied = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|c| if let egui::OutputCommand::CopyText(s) = c { Some(s.clone()) } else { None })
+        .expect("copy revealed symbol");
+    h.event(egui::Event::Paste(copied));
+    h.run();
+    assert!(h.state().views.active.schematic.clipboard.active());
+    live_reveal(&mut h, view_id, note);
+    assert!(!h.state().views.active.schematic.clipboard.active());
+    assert!(h.state().views.active.schematic.tool.is_none());
+    assert_eq!(h.state().views.active.schematic.selection.texts, BTreeSet::from([note.object_id.clone()]));
+    h.run();
+
+    // 3. Stale `whole_wire_drag` clears on wire reveal (allowed and filtered) and GUI Find jump.
+    let reveal_wire = |h: &mut Harness<'_, PcbApp>| {
+        let rev = h.state().session.revision().to_string();
+        let params = json!({"view":view_id.0.to_string(),"uuid":wire_uuid,"expected_revision":rev});
+        h.state_mut().run_live_window_command(&ctx, "view.reveal_schematic_object", &params).unwrap();
+    };
+    h.state_mut().views.active.schematic.whole_wire_drag = true;
+    reveal_wire(&mut h);
+    assert!(!h.state().views.active.schematic.whole_wire_drag);
+    assert_eq!(h.state().views.active.schematic.selection.wires, BTreeSet::from([wire_id.clone()]));
+    assert!(h.state().views.active.schematic.filter_hint.is_none());
+
+    h.state_mut().set_selection_filters(view_id, &json!({"wires":false})).unwrap();
+    h.state_mut().views.active.schematic.whole_wire_drag = true;
+    reveal_wire(&mut h);
+    assert!(!h.state().views.active.schematic.whole_wire_drag);
+    assert!(h.state().views.active.schematic.selection.wires.is_empty());
+    assert_eq!(h.state().views.active.schematic.filter_hint.as_deref(), Some("Selection filters exclude wires"));
+
+    // 4. Jumping to an allowed hit clears a stale `filter_hint` even while another category stays disabled.
+    h.state_mut().jump_to_search_hit(&ctx, view_id, symbol, true).unwrap();
+    assert!(h.state().views.active.schematic.filter_hint.is_none(), "GUI jump to allowed hit clears stale filter_hint");
+    assert_eq!(h.state().views.active.schematic.selection.symbols, BTreeSet::from([symbol.object_id.clone()]));
+
+    // Repeat the stale-hint clear through live reveal after an excluded symbol reveal.
+    h.state_mut().reset_selection_filters(view_id).unwrap();
+    h.state_mut().set_selection_filters(view_id, &json!({"symbols":false})).unwrap();
+    live_reveal(&mut h, view_id, symbol);
+    assert!(h.state().views.active.schematic.selection.is_empty());
+    assert_eq!(h.state().views.active.schematic.filter_hint.as_deref(), Some("Selection filters exclude symbols"));
+    live_reveal(&mut h, view_id, note);
+    assert!(h.state().views.active.schematic.filter_hint.is_none(), "live reveal of allowed hit clears stale filter_hint");
+    assert_eq!(h.state().views.active.schematic.selection.texts, BTreeSet::from([note.object_id.clone()]));
+    h.run();
+
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.inspect(), history);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

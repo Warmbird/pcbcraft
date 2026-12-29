@@ -2603,8 +2603,11 @@ impl PcbApp {
     fn reveal_schematic_target(&mut self, ctx: &egui::Context, dest: &pcbcraft_engine::schematic::navigation::Destination, frame: bool) {
         use pcbcraft_engine::schematic::navigation::Target;
         let view = &mut self.views.active;
+        view.cancel_gesture();
         view.inspection.clear();
         view.schematic.selected_leg = None;
+        view.schematic.whole_wire_drag = false;
+        view.schematic.filter_hint = None;
         view.schematic.selected_hierarchy = None;
         // Replacing the whole selection also drops buses and bus entries.
         match &dest.target {
@@ -2630,6 +2633,15 @@ impl PcbApp {
         let project = view.snapshot(&self.session);
         view.filters.retain(&mut view.schematic.selection, project.as_deref());
         view.schematic.selected_hierarchy = view.schematic.selected_hierarchy.filter(|(kind, _)| kind.allowed(view.filters));
+        let excluded = match &dest.target {
+            Target::Symbol(_) if !view.filters.symbols => Some("symbols"),
+            Target::NetLabel(_) | Target::Port(_) if !view.filters.labels => Some("labels"),
+            Target::Wire(_) if !view.filters.wires => Some("wires"),
+            Target::Text(_) if !view.filters.text => Some("text"),
+            Target::SheetSymbol(_) if !view.filters.sheets => Some("sheets"),
+            _ => None,
+        };
+        view.schematic.filter_hint = view.filters.excluded_hint(Workspace::Schematic, excluded);
     }
 
     /// Frame the active view's new Browser pick once its canvas settles. The selected objects'

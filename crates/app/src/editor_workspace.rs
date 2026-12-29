@@ -1614,7 +1614,9 @@ impl EditorViews {
             return None;
         }
         let owner = self.owner(source)?;
-        let tabs = self.hosts.get(&owner)?.layout.group(source)?.views();
+        let pane = self.hosts.get(&owner)?.layout.group(source)?;
+        let previous = pane.visible_views().first().copied();
+        let tabs = pane.views();
         let existing = tabs.into_iter().find(|id| self.view(*id).is_some_and(|view| view.target() == Some(target)));
         let id = if let Some(id) = existing {
             id
@@ -1639,7 +1641,7 @@ impl EditorViews {
             host.focused = id;
             host.rects.clear();
         }
-        if id != source {
+        if id != source || previous != Some(id) {
             self.suspend();
         }
         // Keep the painting host: a detached window that opens a sheet stays bound, so the
