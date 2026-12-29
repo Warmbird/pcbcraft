@@ -219,10 +219,10 @@ struct Candidate<'a> {
     part_groups: Vec<&'a str>,
     /// Authored label/port/pin names directly owned by this object (searched in plain-text mode).
     authored_net_names: Vec<(&'static str, &'static str, String)>,
-    /// All electrical net names associated with this object (authored + resolved connectivity).
-    nets: BTreeSet<String>,
+    /// Borrowed named groups, only for queries that use `net`. Authored names stay separate.
+    nets: Vec<ResolvedNet<'a>>,
     /// Resolved net class names for this object's nets.
-    net_classes: BTreeSet<String>,
+    net_classes: BTreeSet<&'a str>,
     /// Sheet symbol name (if `HitKind::SheetSymbol`) or free text note body (if `HitKind::Text`).
     direct_text: Option<(&'static str, &'static str, &'a str)>,
     /// Typed numeric properties addressable via `property("...")` in their canonical units.
@@ -431,7 +431,11 @@ impl<'a> Candidate<'a> {
                 matched
             }
             TextField::Net => {
-                let is_equal = if self.nets.is_empty() { target.is_empty() } else { self.nets.contains(target) };
+                let is_equal = if target.is_empty() {
+                    self.authored_net_names.is_empty() && self.nets.is_empty()
+                } else {
+                    self.authored_net_names.iter().any(|(_, _, name)| name == target) || self.nets.iter().any(|net| net.contains(target))
+                };
                 let matched = if eq { is_equal } else { !is_equal };
                 if matched && eq && !target.is_empty() {
                     push_unique(
@@ -569,27 +573,51 @@ fn push_unique(list: &mut Vec<MatchDetail>, detail: MatchDetail) {
     }
 }
 
-/// Collect actual authored or generated net names for one connectivity group, excluding
-/// display-only fallback status text such as `"Unconnected"` on unnamed placeholder stubs.
-fn insert_connectivity_nets(connectivity: &Connectivity, net_index: usize, nets: &mut BTreeSet<String>) {
-    if let Some(primary) = connectivity.borrowed_net_name(net_index)
-        && !primary.is_empty()
-    {
-        nets.insert(primary.to_owned());
+/// Only request electrical projections for selectors present anywhere in the parsed query.
+fn uses_field(expression: &Expression, wanted: TextField) -> bool {
+    match &expression.kind {
+        ExpressionKind::Predicate(Predicate::Text { field, .. }) => *field == wanted,
+        ExpressionKind::Not(child) => uses_field(child, wanted),
+        ExpressionKind::And(children) | ExpressionKind::Or(children) => children.iter().any(|child| uses_field(child, wanted)),
+        ExpressionKind::Constant(_) | ExpressionKind::Predicate(_) => false,
     }
-    for name in connectivity.net_names(net_index) {
-        if !name.is_empty() {
-            nets.insert(name.clone());
-        }
+}
+
+/// One endpoint borrows its group's names rather than copying all aliases into every candidate.
+struct ResolvedNet<'a> {
+    primary: Option<&'a str>,
+    aliases: &'a [String],
+}
+
+impl<'a> ResolvedNet<'a> {
+    /// Ignore unnamed stubs, including the display-only `Unconnected` fallback. `assign_names`
+    /// sorts aliases, so the last entry suffices to check for any nonempty name.
+    fn at(graph: Option<&'a Connectivity>, endpoint: WireEndpoint) -> Option<Self> {
+        let graph = graph?;
+        let index = graph.overview_net_index(endpoint)?;
+        let primary = graph.borrowed_net_name(index).filter(|name| !name.is_empty());
+        let aliases = graph.net_names(index);
+        (primary.is_some() || aliases.last().is_some_and(|name| !name.is_empty())).then_some(Self { primary, aliases })
+    }
+
+    /// Match a nonempty exact name, including generated names and aliases on other sheets.
+    fn contains(&self, target: &str) -> bool {
+        self.primary == Some(target)
+            || self
+                .aliases
+                .binary_search_by(|name| {
+                    #[cfg(test)]
+                    ALIAS_COMPARISONS.with(|count| count.set(count.get() + 1));
+                    name.as_str().cmp(target)
+                })
+                .is_ok()
     }
 }
 
 /// Insert every active net class name bound to `net_id` into `out`.
-fn insert_net_classes(net_id: Option<&Uuid>, net_class_names_by_net: &BTreeMap<Uuid, Vec<&str>>, out: &mut BTreeSet<String>) {
+fn insert_net_classes<'a>(net_id: Option<&Uuid>, net_class_names_by_net: &BTreeMap<Uuid, Vec<&'a str>>, out: &mut BTreeSet<&'a str>) {
     if let Some(names) = net_id.and_then(|id| net_class_names_by_net.get(id)) {
-        for &name in names {
-            out.insert(name.to_owned());
-        }
+        out.extend(names.iter().copied());
     }
 }
 
@@ -641,6 +669,9 @@ fn compare_decimals(lhs: &str, rhs: &str) -> Option<Ordering> {
 #[cfg(test)]
 std::thread_local! {
     static SEARCH_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static GRAPH_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CLASS_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ALIAS_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Project {
@@ -692,7 +723,19 @@ impl Project {
         let rows = self.component_rows();
         let components: BTreeMap<_, _> = rows.iter().map(|row| (row.component.as_str(), row)).collect();
         let part_group_names: BTreeMap<Uuid, &str> = self.part_groups().groups.iter().map(|group| (group.id, group.name.as_str())).collect();
-        let class_names: BTreeMap<Uuid, &str> = self.net_classes().definitions.iter().map(|def| (def.id, def.name.as_str())).collect();
+        let needs = |field| parsed.as_ref().is_some_and(|query| uses_field(&query.expression, field));
+        let connectivity = needs(TextField::Net).then(|| {
+            #[cfg(test)]
+            GRAPH_REQUESTS.with(|count| count.set(count.get() + 1));
+            self.borrowed_electrical_connectivity()
+        });
+        let class_names: BTreeMap<Uuid, &str> = if needs(TextField::NetClass) {
+            #[cfg(test)]
+            CLASS_REQUESTS.with(|count| count.set(count.get() + 1));
+            self.net_classes().definitions.iter().map(|def| (def.id, def.name.as_str())).collect()
+        } else {
+            BTreeMap::new()
+        };
         let classified = if class_names.is_empty() { Default::default() } else { self.classified_anchors().unwrap_or_default() };
         let net_class_names_by_net: BTreeMap<Uuid, Vec<&str>> = if classified.is_empty() {
             BTreeMap::new()
@@ -753,7 +796,6 @@ impl Project {
         for sheet in self.sheets.iter() {
             let sheet_target = SheetTarget { project: self.id(), sheet: sheet.sheet_id };
             let Some(projected) = self.for_sheet(sheet_target) else { continue };
-            let connectivity = projected.connectivity();
 
             // 1. Symbols (placed component units): designator, value, visible & hidden fields,
             //    footprint, part groups, connected nets & net classes.
@@ -798,15 +840,16 @@ impl Project {
                 let part_groups: Vec<&str> =
                     self.groups_of_part_instance(symbol.component).filter_map(|group_id| part_group_names.get(&group_id).copied()).collect();
 
-                let mut nets = BTreeSet::new();
-                let mut net_classes = BTreeSet::new();
-                for terminal in symbol.terminals() {
-                    if let Some(net_index) = connectivity.net_index_for(terminal) {
-                        insert_connectivity_nets(connectivity, net_index, &mut nets);
-                    }
+                let mut nets = Vec::new();
+                if connectivity.is_some() {
+                    nets.extend(symbol.terminals().into_iter().filter_map(|pin| ResolvedNet::at(connectivity, WireEndpoint::Terminal(pin))));
                 }
-                for pin in symbol.unit_definition().pins() {
-                    insert_net_classes(classified.terminals.get(&(symbol.component, pin.number.clone())), &net_class_names_by_net, &mut net_classes);
+                let mut net_classes = BTreeSet::new();
+                if !classified.terminals.is_empty() {
+                    for pin in symbol.unit_definition().pins() {
+                        let net = classified.terminals.get(&(symbol.component, pin.number.clone()));
+                        insert_net_classes(net, &net_class_names_by_net, &mut net_classes);
+                    }
                 }
 
                 let label = if display_val.is_empty() { display_ref.clone() } else { format!("{display_ref} · {display_val}") };
@@ -842,10 +885,7 @@ impl Project {
 
             // 2. Net labels (local, global, bus).
             for label in sheet.net_labels.iter() {
-                let mut nets = BTreeSet::from([label.name.clone()]);
-                if let Some(net_index) = connectivity.overview_net_index(WireEndpoint::NetLabel(label.id)) {
-                    insert_connectivity_nets(connectivity, net_index, &mut nets);
-                }
+                let nets = ResolvedNet::at(connectivity, WireEndpoint::NetLabel(label.id)).into_iter().collect();
                 let mut net_classes = BTreeSet::new();
                 insert_net_classes(classified.labels.get(&label.id), &net_class_names_by_net, &mut net_classes);
                 let mut numbers = BTreeMap::new();
@@ -878,10 +918,7 @@ impl Project {
 
             // 3. Hierarchical ports (labels).
             for port in sheet.labels.iter() {
-                let mut nets = BTreeSet::from([port.name.clone()]);
-                if let Some(net_index) = connectivity.overview_net_index(WireEndpoint::Label(port.id)) {
-                    insert_connectivity_nets(connectivity, net_index, &mut nets);
-                }
+                let nets = ResolvedNet::at(connectivity, WireEndpoint::Label(port.id)).into_iter().collect();
                 let mut net_classes = BTreeSet::new();
                 insert_net_classes(classified.ports.get(&port.id), &net_class_names_by_net, &mut net_classes);
                 let mut numbers = BTreeMap::new();
@@ -915,14 +952,11 @@ impl Project {
             for block in sheet.subsheets.iter() {
                 let child_name = projected.child_name(block);
                 let mut authored_net_names = Vec::new();
-                let mut nets = BTreeSet::new();
+                let mut nets = Vec::new();
                 let mut net_classes = BTreeSet::new();
                 for pin in projected.sheet_pins(block) {
                     authored_net_names.push(("sheet_pin", "Sheet pin", pin.label.name.clone()));
-                    nets.insert(pin.label.name.clone());
-                    if let Some(net_index) = connectivity.overview_net_index(WireEndpoint::SheetPin(pin.label.id)) {
-                        insert_connectivity_nets(connectivity, net_index, &mut nets);
-                    }
+                    nets.extend(ResolvedNet::at(connectivity, WireEndpoint::SheetPin(pin.label.id)));
                     insert_net_classes(classified.ports.get(&pin.label.id), &net_class_names_by_net, &mut net_classes);
                 }
                 let mut numbers = BTreeMap::new();
@@ -976,7 +1010,7 @@ impl Project {
                     footprint_names: Vec::new(),
                     part_groups: Vec::new(),
                     authored_net_names: Vec::new(),
-                    nets: BTreeSet::new(),
+                    nets: Vec::new(),
                     net_classes: BTreeSet::new(),
                     direct_text: Some(("note", "Text note", &note.text)),
                     numbers,
@@ -1443,6 +1477,57 @@ mod tests {
         assert!(oversized_err.to_string().contains(&query::MAX_QUERY_BYTES.to_string()), "{oversized_err}");
     }
 
+    /// Two sheets share a global marker and contribute 63 local aliases each at that point.
+    /// Plain searches need no graph, and a net predicate probes the sorted names logarithmically
+    /// even when every candidate belongs to one group and only a short prefix is retained.
+    #[test]
+    fn cross_sheet_alias_search_borrows_names_only_for_net_predicates() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let rev = session.revision();
+        session.apply(sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":rev})).unwrap();
+        let sheets: Vec<_> = session.project().unwrap().sheets().map(|sheet| sheet.target.id()).collect();
+        for (index, sheet) in sheets.iter().enumerate() {
+            for i in 0..64 {
+                let (style, name) = if i == 0 { ("global", "COMMON".to_owned()) } else { ("local", format!("LOCAL_{index}_{i:02}")) };
+                let params = json!({"sheet":sheet,"name":name,"style":style,"x_nm":0,"y_nm":0,"expected_revision":session.revision()});
+                session.apply(net_labels::ADD, &params).unwrap();
+            }
+        }
+        let project = session.project().unwrap();
+        let run = |query: &str, mode, limit| {
+            GRAPH_REQUESTS.set(0);
+            CLASS_REQUESTS.set(0);
+            ALIAS_COMPARISONS.set(0);
+            let request = Request { query: query.into(), mode, limit, ..Request::default() };
+            project.search_schematic(session.revision(), &request).unwrap()
+        };
+        for (query, mode, total) in [
+            ("missing", Mode::Auto, 0),
+            ("LOCAL_1_63", Mode::Text, 1),
+            (r#"kind = "net_label""#, Mode::Query, 128),
+            (r#"net = "LOCAL_1_63""#, Mode::Text, 0),
+        ] {
+            assert_eq!(run(query, mode, 5).total_hits, total);
+            assert_eq!((GRAPH_REQUESTS.get(), CLASS_REQUESTS.get(), ALIAS_COMPARISONS.get()), (0, 0, 0));
+        }
+        let full = run(r#"net = "LOCAL_1_63""#, Mode::Auto, MAX_RESULTS);
+        assert_eq!(full.total_hits, 128);
+        assert_eq!(full.hits[0].sheet, sheets[0]);
+        assert_eq!(full.hits[127].sheet, sheets[1]);
+        assert_eq!((GRAPH_REQUESTS.get(), CLASS_REQUESTS.get()), (1, 0));
+        assert!((1..=128 * 8).contains(&ALIAS_COMPARISONS.get()));
+        let prefix = run(r#"net = "LOCAL_1_63""#, Mode::Query, 5);
+        assert!(prefix.truncated);
+        assert_eq!(prefix.total_hits, 128);
+        assert_eq!(prefix.hits, full.hits[..5]);
+        let absent = run(r#"not (false or net != "missing")"#, Mode::Query, 5);
+        assert_eq!(absent.total_hits, 0);
+        assert!((128..=128 * 8).contains(&ALIAS_COMPARISONS.get()));
+        assert_eq!(run(r#"net_class = """#, Mode::Query, 5).total_hits, 128);
+        assert_eq!((GRAPH_REQUESTS.get(), CLASS_REQUESTS.get(), ALIAS_COMPARISONS.get()), (0, 1, 0));
+    }
+
     /// A dangling wire stub has a connectivity group without a real net name; structured `net`
     /// queries must never match its display-only `"Unconnected"` fallback, while preserving both
     /// real generated net names and authored nets literally named `"Unconnected"`.
@@ -1495,6 +1580,8 @@ mod tests {
         // Before adding labels literally named `Unconnected`, equality finds none and inequality finds all three.
         let before_eq = session.execute(SEARCH, &json!({"query": r#"kind = "symbol" and net = "Unconnected""#, "mode": "query"})).unwrap();
         assert_eq!(before_eq["total_hits"], 0);
+        let unnamed = session.execute(SEARCH, &json!({"query": r#"net = """#, "mode": "query"})).unwrap();
+        assert_eq!(symbol_ids(&unnamed), symbols);
         let before_ne = session.execute(SEARCH, &json!({"query": r#"kind = "symbol" and net != "Unconnected""#, "mode": "query"})).unwrap();
         assert_eq!(symbol_ids(&before_ne), symbols);
         let before_text = session.execute(SEARCH, &json!({"query": "Unconnected", "mode": "text"})).unwrap();
@@ -1676,6 +1763,10 @@ mod tests {
             assert_eq!(reply["hits"][0]["object_id"], expected_id);
             assert!(reply["hits"][0]["matches"].as_array().unwrap().iter().any(|m| m["source"] == "net_class" && m["value"] == "Power"));
         }
+
+        // The same borrowed network reaches a terminal, label, sheet pin and child port.
+        let combined = session.execute(SEARCH, &json!({"query": r#"net = "PWR_BUS" and net_class = "Power""#})).unwrap();
+        assert_eq!(hit_ids(&combined), hit_ids(&eq));
 
         // `net_class != "Power"` and `net_class = ""` match only the unclassified objects.
         let expected_unclassified = BTreeSet::from([
