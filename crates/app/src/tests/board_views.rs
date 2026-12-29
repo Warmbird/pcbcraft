@@ -255,7 +255,7 @@ const POWER_U3: Point = Point { x_nm: 127_000_000, y_nm: 63_500_000 };
 
 /// Main holds R1 at the origin; its Power child holds U3 at `POWER_U3`, linked to a footprint.
 /// Return the two sheets, U3's symbol ID and its footprint ID.
-fn power_child_harness<'a>() -> (Harness<'a, PcbApp>, pcbcraft_engine::SheetTarget, pcbcraft_engine::SheetTarget, String, String) {
+pub(super) fn power_child_harness<'a>() -> (Harness<'a, PcbApp>, pcbcraft_engine::SheetTarget, pcbcraft_engine::SheetTarget, String, String) {
     use pcbcraft_engine::{PLACE_FOOTPRINT, SET_SYMBOL_FIELDS, hierarchy::CREATE_CHILD};
 
     let mut h = harness();

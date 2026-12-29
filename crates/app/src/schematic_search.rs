@@ -2,8 +2,8 @@
 //!
 //! Covers designators, values, visible and hidden component fields, net labels, hierarchical
 //! ports, sheet symbols and free text notes across every sheet. Jumping to a hit opens its sheet
-//! through upstream's `open_document` (syncing Browser and breadcrumb), selects the target, and
-//! frames it through upstream's `Camera::request_frame` / `schematic_selection_bounds` path.
+//! through upstream's `open_document` (syncing Browser and breadcrumb), frames it through
+//! `Camera::request_frame` / `schematic_selection_bounds`, and selects it if the view allows.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -165,8 +165,8 @@ impl PcbApp {
         }
     }
 
-    /// Jump to one search hit by switching to its sheet (syncing Browser & breadcrumb), selecting
-    /// it, and framing it through upstream's framing path. Previews repaint the destination host
+    /// Jump to one search hit by switching to its sheet (syncing Browser & breadcrumb) and
+    /// framing it through upstream's framing path. Previews repaint the destination host
     /// without stealing native keyboard focus from the modal; final activation transfers focus.
     /// Successful GUI navigation on the main host leaves Home so the selected sheet is visible.
     pub(super) fn jump_to_search_hit(&mut self, ctx: &egui::Context, source: ViewId, hit: &Hit, focus: bool) -> Result<(), String> {
@@ -180,6 +180,8 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Explicit Find and live navigation supersede any older Follow queued for the opened view,
+    /// even when the requested sheet was already visible and no tab switch suspended Follow.
     pub(super) fn open_search_destination(
         &mut self,
         ctx: &egui::Context,
@@ -190,12 +192,9 @@ impl PcbApp {
     ) -> Result<Option<crate::editor_layout::HostId>, String> {
         let target = crate::editor_view::DocumentTarget::Sheet(dest.sheet);
         let opened = self.views.open_document(source, target, &self.session).ok_or("The originating pane is no longer available.")?;
+        self.views.drop_pending_reveal(opened);
         self.views.bind(opened);
-        self.select_schematic_target(opened, &dest.target);
-        self.views.active.camera.request_center(dest.at);
-        if frame {
-            self.frame_browser_pick(ctx);
-        }
+        self.reveal_schematic_target(ctx, dest, frame);
         self.views.bind_main();
         let host = self.views.owner(opened);
         if let Some(host) = host {

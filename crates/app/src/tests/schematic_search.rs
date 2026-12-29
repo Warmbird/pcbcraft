@@ -203,6 +203,141 @@ fn search_10k_across_three_sheets_jumps_to_all_twelve_hits_with_mcp_parity() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
 }
 
+/// Give the Power fixture's Main sheet one hit of each Find kind.
+#[cfg(not(target_arch = "wasm32"))]
+fn main_hits(app: &mut PcbApp, main: SheetTarget) -> pcbcraft_engine::schematic::search::Report {
+    use pcbcraft_engine::schematic::search::Request;
+    for (command, mut params) in [
+        (pcbcraft_engine::sheet_text::ADD, json!({"text":"Note","x_nm":-50_800_000,"y_nm":0})),
+        (pcbcraft_engine::net_labels::ADD, json!({"name":"CLK","style":"local","x_nm":-12_700_000,"y_nm":0})),
+        (pcbcraft_engine::hierarchy::ADD_LABEL, json!({"name":"OUT","direction":"output","x_nm":0,"y_nm":-12_700_000})),
+    ] {
+        params["sheet"] = json!(main.id());
+        params["expected_revision"] = json!(app.session.revision());
+        app.session.apply(command, &params).unwrap();
+    }
+    let request = Request { query: r#"sheet = "Main""#.into(), mode: Mode::Query, ..Default::default() };
+    let report = app.session.project().unwrap().search_schematic(app.session.revision(), &request).unwrap();
+    assert_eq!(report.hits.len(), 5);
+    report
+}
+
+/// Send a hit through the live command for its identity form, without painting the pending camera request.
+#[cfg(not(target_arch = "wasm32"))]
+fn live_reveal(h: &mut Harness<'_, PcbApp>, source: ViewId, hit: &pcbcraft_engine::schematic::search::Hit) {
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let mut params = json!({"view":source.0.to_string(),"expected_revision":app.session.revision().to_string()});
+    let command = if let Some(uuid) = hit.uuid {
+        params["uuid"] = json!(uuid);
+        "view.reveal_schematic_object"
+    } else {
+        params["project"] = json!(app.session.project().unwrap().id());
+        params["sheet"] = json!(hit.sheet);
+        params["object_id"] = json!(hit.object_id);
+        "view.reveal_schematic_note"
+    };
+    app.run_live_window_command(&ctx, command, &params).unwrap();
+}
+
+/// The cached destination, not the originating tab, controls edit authority. A disabled hit
+/// still frames, replaces the old allowed selection and cannot be deleted after the jump.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn filtered_hits_frame_without_leaving_an_edit_target() {
+    let (mut h, main, power, _, _) = board_views::power_child_harness();
+    let report = main_hits(h.state_mut(), main);
+    h.run();
+    let ctx = h.ctx.clone();
+    let destination = h.state().views.active.id();
+    let before = h.state().session.snapshot().unwrap();
+    let history = h.state().session.inspect();
+    let symbol = report.hits.iter().find(|hit| hit.kind == HitKind::Symbol).unwrap();
+    let note = report.hits.iter().find(|hit| hit.kind == HitKind::Text).unwrap();
+    for hit in &report.hits {
+        let category = match hit.kind {
+            HitKind::Symbol => "symbols",
+            HitKind::NetLabel | HitKind::Port => "labels",
+            HitKind::SheetSymbol => "sheets",
+            HitKind::Text => "text",
+        };
+        for live in [false, true] {
+            let app = h.state_mut();
+            app.reset_selection_filters(destination).unwrap();
+            app.set_selection_filters(destination, &json!({(category):false})).unwrap();
+            let old = if hit.kind == HitKind::Symbol { note } else { symbol };
+            app.jump_to_search_hit(&ctx, destination, old, true).unwrap();
+            assert!(!app.views.active.schematic.selection.is_empty());
+            app.views.active.camera.set_zoom(0.1);
+            let source = app.views.open_document(destination, DocumentTarget::Sheet(power), &app.session).unwrap();
+            assert_ne!(source, destination);
+            app.reset_selection_filters(source).unwrap();
+            if live {
+                live_reveal(&mut h, source, hit);
+            } else {
+                h.state_mut().jump_to_search_hit(&ctx, source, hit, true).unwrap();
+            }
+            h.run();
+            let view = &h.state().views.active;
+            assert_eq!(view.id(), destination);
+            assert!(view.schematic.selection.is_empty(), "{:?}, live={live}", hit.kind);
+            assert!(view.schematic.selected_hierarchy.is_none());
+            if !live || hit.kind == HitKind::Text {
+                assert!(view.camera.zoom() > 0.1, "filtered hit should still frame: {:?}", hit.kind);
+            } else {
+                let center = view.camera.center();
+                assert!(center.x_nm.abs_diff(hit.at.x_nm) < 1000 && center.y_nm.abs_diff(hit.at.y_nm) < 1000);
+            }
+            h.key_press(Key::Delete);
+            h.run();
+            assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+            assert_eq!(h.state().session.inspect(), history);
+        }
+    }
+}
+
+/// A PCB pick queues a switch to Power. A later live jump on Main must win before either paints.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn same_sheet_live_reveals_supersede_pending_board_follow() {
+    let (mut h, main, _, _, footprint) = board_views::power_child_harness();
+    let report = main_hits(h.state_mut(), main);
+    h.run();
+    let schematic = h.state().views.active.id();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout beside current view");
+    let pcb = h.state().views.hosts[&h.state().views.main].layout.visible_views()[1];
+    let ctx = h.ctx.clone();
+    h.state_mut().preferences.selection_follow = preferences::SelectionFollow::Both;
+    for kind in [HitKind::Symbol, HitKind::Text] {
+        let hit = report.hits.iter().find(|hit| hit.kind == kind).unwrap();
+        let app = h.state_mut();
+        app.views.view_mut(schematic).unwrap().camera.center_on(pcbcraft_engine::schematic::Point { x_nm: 127_000_000, y_nm: 0 });
+        app.run_window_command(&ctx, "view.select_footprints", &json!({"view":pcb.0,"footprints":[footprint]})).unwrap();
+        assert_eq!(app.views.pending_reveals(), 1);
+        let peer = app.views.view(pcb).unwrap();
+        let kept = (peer.board.selection.clone(), peer.camera.saved_state());
+        live_reveal(&mut h, schematic, hit);
+        assert_eq!(h.state().views.pending_reveals(), 0);
+        h.run();
+        let views = &h.state().views;
+        assert_eq!(views.pane(schematic).1, schematic);
+        let view = views.view(schematic).unwrap();
+        assert_eq!(view.target(), Some(DocumentTarget::Sheet(main)));
+        let selection = &view.schematic.selection;
+        assert_eq!(selection.len(), 1);
+        if kind == HitKind::Symbol {
+            assert!(selection.symbols.contains(&hit.object_id));
+        } else {
+            assert!(selection.texts.contains(&hit.object_id));
+        }
+        let center = view.camera.center();
+        assert!(center.x_nm.abs_diff(hit.at.x_nm) < 10_000_000 && center.y_nm.abs_diff(hit.at.y_nm) < 10_000_000);
+        let peer = views.view(pcb).unwrap();
+        assert_eq!((peer.board.selection.clone(), peer.camera.saved_state()), kept);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn live_note_reveal_checks_search_address_and_only_frames_the_source_pane() {

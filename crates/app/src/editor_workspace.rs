@@ -297,7 +297,6 @@ impl EditorViews {
 
     /// Drop the reveal still waiting for `id`'s next paint, so a camera command that reaches
     /// the view first is not overridden when the view paints.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn drop_pending_reveal(&mut self, id: ViewId) {
         self.pending_reveal.remove(&id);
     }

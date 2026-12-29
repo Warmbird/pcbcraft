@@ -7,7 +7,7 @@ supported subset against addressed board copper; neither API is a selection
 command.
 
 `schematic.search` evaluates text or object queries across all schematic sheets.
-Use Ctrl+F or Analyze → Find to select and frame a result. The report includes
+Use Ctrl+F or Analyze → Find to frame a result. The report includes
 the total and up to 1,000 hits within the 16 MiB live reply budget; refine the
 query if truncated.
 In a live editor, use `view.reveal_schematic_object` with the hit's `uuid`.
@@ -15,6 +15,9 @@ For a free text note, use `view.reveal_schematic_note` with the report's
 `project` and the hit's `sheet` and `object_id` instead. Both commands take
 `view` (the originating editor view ID) and `expected_revision` (the report
 revision) as decimal strings. Search again if the target is stale.
+Find and both live reveals take precedence over a pending Follow in the
+destination view. If its selection filters exclude the hit, the camera still
+moves to it, but the old selection clears and the hit is not selected for editing.
 
 ## Grammar
 

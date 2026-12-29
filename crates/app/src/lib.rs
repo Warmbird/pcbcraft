@@ -2598,18 +2598,16 @@ impl PcbApp {
         self.views.bind_main();
     }
 
-    /// Apply a resolved schematic navigation target to `view_id`'s selection state without
-    /// mutating the project, revision or undo history.
-    pub(crate) fn select_schematic_target(&mut self, view_id: ViewId, target: &pcbcraft_engine::schematic::navigation::Target) {
+    /// Center or frame the resolved hit in the bound sheet, then keep only edit targets
+    /// allowed by that sheet view. A filtered hit still replaces the old pick.
+    fn reveal_schematic_target(&mut self, ctx: &egui::Context, dest: &pcbcraft_engine::schematic::navigation::Destination, frame: bool) {
         use pcbcraft_engine::schematic::navigation::Target;
-        let Some(view) = self.views.view_mut(view_id) else {
-            return;
-        };
+        let view = &mut self.views.active;
         view.inspection.clear();
         view.schematic.selected_leg = None;
         view.schematic.selected_hierarchy = None;
         // Replacing the whole selection also drops buses and bus entries.
-        match target {
+        match &dest.target {
             Target::Symbol(id) => view.schematic.selection = Selection::one_symbol(id.clone()),
             Target::NetLabel(id) => view.schematic.selection = Selection { net_labels: [id.clone()].into(), ..Selection::default() },
             Target::Wire(id) => view.schematic.selection = Selection::one_wire(id.clone()),
@@ -2623,6 +2621,15 @@ impl PcbApp {
                 view.schematic.selected_hierarchy = Some((hierarchy::Kind::Sheet, *id));
             }
         }
+        view.camera.request_center(dest.at);
+        if frame {
+            self.frame_browser_pick(ctx);
+        }
+        // The camera has captured the unfiltered bounds; selection now governs editing only.
+        let view = &mut self.views.active;
+        let project = view.snapshot(&self.session);
+        view.filters.retain(&mut view.schematic.selection, project.as_deref());
+        view.schematic.selected_hierarchy = view.schematic.selected_hierarchy.filter(|(kind, _)| kind.allowed(view.filters));
     }
 
     /// Frame the active view's new Browser pick once its canvas settles. The selected objects'
