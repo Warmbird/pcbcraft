@@ -124,15 +124,21 @@ impl PairIndex {
     /// the order inside a leaf can differ. A full merge sort per split makes the total work
     /// O(n log^2 n) instead of O(n log n), in exchange for a fixed per-poll bound.
     pub(super) async fn new_async(contours: &[Contour], chunk: usize) -> Self {
+        Self::from_items_async(contours, Bounds::from_contour, chunk).await
+    }
+
+    /// Share the resumable partitioner with mixed linear/arc copper without converting
+    /// the snapshot to contours or collecting all source bounds before the first yield.
+    pub(super) async fn from_items_async<T>(items: &[T], bounds_of: impl Fn(&T) -> Bounds, chunk: usize) -> Self {
         let chunk = chunk.max(1);
-        let n = contours.len();
+        let n = items.len();
         let mut ticks = 0usize;
         let mut bounds = Vec::with_capacity(n);
         let mut order = Vec::with_capacity(n);
         let mut scratch = Vec::with_capacity(n);
-        for (item, contour) in contours.iter().enumerate() {
+        for (item, source) in items.iter().enumerate() {
             tick(&mut ticks, chunk).await;
-            bounds.push(Bounds::from_contour(contour));
+            bounds.push(bounds_of(source));
             order.push(item);
             scratch.push(item);
         }
@@ -345,7 +351,11 @@ pub(super) enum PairStep {
 impl PairWalk {
     /// Prepare the index once per clearance pass, including the maximum applicable rule.
     pub(super) fn new<'a>(contours: impl Iterator<Item = &'a Contour>, clearance: i64) -> Self {
-        let index = PairIndex::new(contours);
+        Self::from_index(PairIndex::new(contours), clearance)
+    }
+
+    /// Use an already prepared index, including one built by the cooperative partitioner.
+    pub(super) fn from_index(index: PairIndex, clearance: i64) -> Self {
         let mut search = Search::default();
         let clearance = clearance as f64;
         index.begin(&mut search, clearance);

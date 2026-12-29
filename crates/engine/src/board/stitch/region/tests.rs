@@ -849,9 +849,14 @@ fn snapshot_drc_report(s: &Session) -> Report {
         };
         (effective, fill, problems)
     };
-    let mut job = CheckJob::for_snapshot_with_fill(snapshot, target, effective, Some(fill), problems);
-    while !job.step(1) {}
-    job.take_report().unwrap()
+    let canceled = AtomicBool::new(false);
+    let mut work = std::pin::pin!(run_check_incremental(snapshot, target, effective, Some(fill), problems, &canceled));
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(result) = Future::poll(work.as_mut(), &mut cx) {
+            return result.unwrap();
+        }
+    }
 }
 
 /// Inject an unrepresentable relative paste ratio on a polygon pad so pad mask-opening

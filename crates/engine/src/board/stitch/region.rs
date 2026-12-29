@@ -353,7 +353,9 @@ pub(super) async fn run_check_incremental(
     problems: Vec<Problem>,
     canceled: &AtomicBool,
 ) -> Result<Report, CommandError> {
-    let mut job = CheckJob::for_snapshot_with_fill(snapshot, target, effective, fill, problems);
+    let mut job = CheckJob::for_snapshot_with_fill(snapshot, target, effective, fill, problems, canceled)
+        .await
+        .map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?;
     while !job.step(1) {
         check_cancel(canceled)?;
         yield_unit().await;

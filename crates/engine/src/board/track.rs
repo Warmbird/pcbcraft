@@ -413,6 +413,20 @@ pub struct Copper {
 }
 
 impl Copper {
+    /// Record one node in the canonical land, track, via, arc order.
+    pub(super) fn record(&mut self, items: CopperItems<'_>, node: usize, island: usize) {
+        let (lands, tracks, vias, arcs) = (items.lands, items.tracks, items.vias, items.arcs);
+        if let Some(land) = lands.get(node) {
+            self.pads.insert(land.key.clone(), island);
+        } else if let Some(track) = tracks.get(node - lands.len()) {
+            self.tracks.insert(track.id, island);
+        } else if let Some(via) = vias.get(node - lands.len() - tracks.len()) {
+            self.vias.insert(via.id, island);
+        } else if let Some(arc) = arcs.get(node - lands.len() - tracks.len() - vias.len()) {
+            self.arcs.insert(arc.id, island);
+        }
+    }
+
     /// Look up a routed object in any supported copper geometry collection.
     pub fn island_for(&self, id: &Uuid) -> Option<usize> {
         self.tracks.get(id).or_else(|| self.vias.get(id)).or_else(|| self.arcs.get(id)).copied()
@@ -1036,6 +1050,7 @@ fn build_islands_with_geoms(items: CopperItems<'_>, arc_geoms: &[ArcGeometry], p
 #[cfg(test)]
 thread_local! {
     pub(in crate::board) static WHOLE_BOARD_ISLANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(in crate::board) static INDEXED_CONTACTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether a via touches any pad, straight or arc track, or other via on a layer it reaches, by the
@@ -1264,6 +1279,51 @@ impl IslandBuilder {
         Self::with_path(items.lands.len(), shapes, bounds, layers, pairwise).join_plated_lands(items.lands)
     }
 
+    /// Capture primitives in the same order as `with_arcs_and_pads`, including plated
+    /// barrel joins. The caller checks cancellation before polling each continuation.
+    pub(super) async fn incremental(items: CopperItems<'_>, arcs: &[ArcGeometry]) -> Self {
+        let n = items.lands.len() + items.tracks.len() + items.vias.len() + arcs.len();
+        let mut builder = Self {
+            parent: Vec::with_capacity(n),
+            shapes: Vec::with_capacity(n),
+            bounds: Vec::with_capacity(n),
+            layers: Vec::with_capacity(n),
+            index: None,
+            search: Search::default(),
+            node: items.lands.len(),
+            nearby: Nearby::Lookup,
+            direct_pad_ties: Vec::new(),
+            #[cfg(test)]
+            walk_work: WalkWork::default(),
+        };
+        let pads = items.lands.iter().map(|land| (CopperShape::Linear(land.contour()), Some(land.layers.clone())));
+        let tracks =
+            items.tracks.iter().map(|t| (CopperShape::Linear(PadContour::capsule(t.start, t.end, t.width_nm as f64 / 2.)), Some(vec![t.layer])));
+        let vias = items.vias.iter().map(|v| (CopperShape::Linear(round_end(v.at, v.diameter_nm as f64 / 2.)), v.span_layers()));
+        let curves = arcs.iter().zip(items.arcs).map(|(&arc, track)| (CopperShape::Arc(arc), Some(vec![track.layer])));
+        for (node, (shape, layers)) in pads.chain(tracks).chain(vias).chain(curves).enumerate() {
+            builder.parent.push(node);
+            if node > 0 && node < items.lands.len() && items.lands[node - 1].key == items.lands[node].key {
+                join(&mut builder.parent, node - 1, node);
+            }
+            builder.bounds.push(shape.bounds());
+            builder.shapes.push(shape);
+            builder.layers.push(layers);
+            if (node + 1).is_multiple_of(64) {
+                super::work::yield_unit().await;
+            }
+        }
+        if !compares_every_pair(n) {
+            let bounds = |shape: &CopperShape| {
+                #[cfg(test)]
+                INDEXED_CONTACTS.set(INDEXED_CONTACTS.get() + 1);
+                shape.pair_bounds()
+            };
+            builder.index = Some(PairIndex::from_items_async(&builder.shapes, bounds, 64).await);
+        }
+        builder
+    }
+
     /// The separate copper groups of one pad share one plated barrel. Keep their root
     /// common before testing geometric contact against other copper.
     fn join_plated_lands(mut self, lands: &[Land]) -> Self {
@@ -1473,15 +1533,37 @@ impl IslandBuilder {
         (0..self.parent.len()).map(|i| find(&mut self.parent, i)).collect()
     }
 
-    /// Group completed roots without consuming the builder or allocating identity maps.
-    pub(super) fn members(&mut self) -> Vec<Vec<usize>> {
+    /// Number islands by their first node, independently of contact traversal order.
+    fn grouped_nodes(&mut self) -> impl Iterator<Item = (usize, usize)> {
         let parent = &mut self.parent;
         let mut roots = BTreeMap::new();
-        let mut members: Vec<Vec<usize>> = Vec::new();
-        for node in 0..parent.len() {
+        (0..parent.len()).map(move |node| {
             let root = find(parent, node);
             let next = roots.len();
-            let island = *roots.entry(root).or_insert(next);
+            (node, *roots.entry(root).or_insert(next))
+        })
+    }
+
+    /// Snapshot routed or merged members without discarding the reusable index and roots.
+    pub(super) async fn members_incremental(&mut self, mut record: impl FnMut(usize, usize)) -> Vec<Vec<usize>> {
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        for (node, island) in self.grouped_nodes() {
+            if island == members.len() {
+                members.push(Vec::new());
+            }
+            members[island].push(node);
+            record(node, island);
+            if (node + 1).is_multiple_of(64) {
+                super::work::yield_unit().await;
+            }
+        }
+        members
+    }
+
+    /// Group completed roots without consuming the builder or allocating identity maps.
+    pub(super) fn members(&mut self) -> Vec<Vec<usize>> {
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        for (node, island) in self.grouped_nodes() {
             if island == members.len() {
                 members.push(Vec::new());
             }
@@ -1519,28 +1601,14 @@ impl IslandBuilder {
 
     /// Canonicalize completed roots to pad/track/via/arc identity maps.
     pub(super) fn finish_with_arcs(mut self, items: CopperItems<'_>) -> (Copper, Vec<Vec<usize>>) {
-        let parent = &mut self.parent;
-        let mut roots = BTreeMap::new();
         let mut members: Vec<Vec<usize>> = Vec::new();
         let mut copper = Copper::default();
-        let (lands, tracks, vias, arcs) = (items.lands, items.tracks, items.vias, items.arcs);
-        for node in 0..parent.len() {
-            let root = find(parent, node);
-            let next = roots.len();
-            let island = *roots.entry(root).or_insert(next);
+        for (node, island) in self.grouped_nodes() {
             if island == members.len() {
                 members.push(Vec::new());
             }
             members[island].push(node);
-            if let Some(land) = lands.get(node) {
-                copper.pads.insert(land.key.clone(), island);
-            } else if let Some(track) = tracks.get(node - lands.len()) {
-                copper.tracks.insert(track.id, island);
-            } else if let Some(via) = vias.get(node - lands.len() - tracks.len()) {
-                copper.vias.insert(via.id, island);
-            } else if let Some(arc) = arcs.get(node - lands.len() - tracks.len() - vias.len()) {
-                copper.arcs.insert(arc.id, island);
-            }
+            copper.record(items, node, island);
         }
         (copper, members)
     }

@@ -154,22 +154,21 @@ impl Session {
 impl CheckJob {
     /// Build an incremental DRC job for a private immutable snapshot whose zone fill and
     /// diagnostics were already computed (never touching a live session or fill cache).
-    pub(in crate::board) fn for_snapshot_with_fill(
+    pub(in crate::board) async fn for_snapshot_with_fill(
         snapshot: std::sync::Arc<crate::Project>,
         target: BoardTarget,
         effective: super::super::rules::Effective,
         fill: Option<std::sync::Arc<super::super::fill::Fill>>,
         zone_problems: Vec<super::super::fill::Problem>,
-    ) -> Self {
-        let found = match snapshot.board_view(target) {
-            Some(view) => Findings::with_waivers(Page::default(), view),
-            None => Findings::new(Page::default()),
-        };
-        Self {
+        canceled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Self, String> {
+        let view = snapshot.board_view(target).ok_or("board is unavailable")?;
+        let found = Findings::with_waivers(Page::default(), view);
+        let mut job = Self {
             source: CheckSource {
                 fill_authority: snapshot.fill_authority(),
                 fill_slot_stamp: None,
-                snapshot,
+                snapshot: snapshot.clone(),
                 session: std::sync::Arc::new(()),
                 opening: 0,
                 revision: 0,
@@ -206,7 +205,35 @@ impl CheckJob {
             zone_problems: Some(zone_problems),
             zone_fill: fill,
             matching_check: None,
+        };
+        // A planner poll must not inherit the synchronous index constructors in
+        // phases 0–3 of the ordinary checker. Prepare their exact outputs here.
+        while !job.project_footprints(1) {
+            super::super::work::yield_unit().await;
         }
+        let (geometry, copper, _) = BoardGeometry::contacts_incremental(view, std::mem::take(&mut job.lands), canceled).await?;
+        job.class_rules = capture_class_rules(view, &geometry, &job.source.effective, &mut job.found);
+        job.clearance_walk = Some(geometry.clearance_walk_incremental(job.source.effective.values.clearance_nm, job.class_rules.as_ref()).await);
+        job.geometry = Some(geometry);
+        job.copper = copper;
+        job.phase = 4;
+        job.work = 0;
+        Ok(job)
+    }
+
+    /// Capture the same footprint diagnostics and lands for both preparation paths.
+    fn project_footprints(&mut self, budget: usize) -> bool {
+        let Some(view) = self.source.snapshot.board_view(self.source.target) else { return false };
+        let footprints: Vec<_> = view.footprints_batch(&mut self.projection, self.work, budget.min(32)).collect();
+        self.courtyards.extend(footprints.iter().filter_map(super::courtyard::Courtyard::capture));
+        let silk = self.silk.get_or_insert_with(|| silkscreen::Capture::new(view));
+        for footprint in &footprints {
+            silk.footprint(view, footprint);
+        }
+        self.holes.extend(footprints.iter().flat_map(super::holes::footprint_holes));
+        self.lands.extend(lands_from_footprints(footprints.into_iter()));
+        self.work = self.work.saturating_add(budget.min(32));
+        self.work >= self.source.snapshot.board.footprints.len()
     }
 
     /// Capture analytic zone checking for an isolated browser worker. Remaining checker
@@ -319,7 +346,7 @@ impl CheckJob {
         if self.phase == 15 {
             return true;
         }
-        if budget == 0 {
+        if budget == 0 || (self.phase == 0 && !self.project_footprints(budget)) {
             return false;
         }
         let Some(view) = self.source.snapshot.board_view(self.source.target) else {
@@ -328,18 +355,6 @@ impl CheckJob {
         let rules = self.source.effective.values;
         match self.phase {
             0 => {
-                let footprints: Vec<_> = view.footprints_batch(&mut self.projection, self.work, budget.min(32)).collect();
-                self.courtyards.extend(footprints.iter().filter_map(super::courtyard::Courtyard::capture));
-                let silk = self.silk.get_or_insert_with(|| silkscreen::Capture::new(view));
-                for footprint in &footprints {
-                    silk.footprint(view, footprint);
-                }
-                self.holes.extend(footprints.iter().flat_map(super::holes::footprint_holes));
-                self.lands.extend(lands_from_footprints(footprints.into_iter()));
-                self.work = self.work.saturating_add(budget.min(32));
-                if self.work < self.source.snapshot.board.footprints.len() {
-                    return false;
-                }
                 let arcs = self
                     .lands
                     .iter()

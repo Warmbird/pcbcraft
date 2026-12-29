@@ -1050,6 +1050,98 @@ fn f2_concentric_inner_patch_drilled_away_is_rejected_while_surviving_inner_patc
 thread_local! {
     // Count only bounds supplied to the planner's destination index, not query-time lookups.
     pub(super) static INDEXED_SPANNING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static INDEXED_OBSTACLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A long, single-layer route and a reachable overlap exercise both contact builds
+/// (baseline DRC and planning) and the lazy obstacle build on the first legal site.
+#[test]
+fn reachable_large_route_yields_during_contact_and_first_obstacle_builds() {
+    let (mut s, front, back, net_a, _) = two_layer_board();
+    let board = view(&s).target.board;
+    let pad = view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
+    let via = route_pad_via(&mut s, board, front, pad, 4);
+    let path: Vec<_> = (0..=256).map(|i| Point { x_nm: via.x_nm + i * 80_000, y_nm: via.y_nm + (i % 2) * 100_000 }).collect();
+    s.apply(ADD_TRACKS, &json!({"board":board,"layer":back,"width_nm":200_000,"points":path,"expected_revision":s.revision()})).unwrap();
+    assert!(view(&s).tracks().iter().filter(|t| t.layer == back).count() >= 256);
+    let opts = Options { min_island_area_nm2: 0, ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"board":board,"layer":front,"target":net_a,"points":rect(12,6,16,10),"options":opts,"expected_revision":s.revision()}))
+        .unwrap();
+    let zone = view(&s).zones()[0].id;
+    let net = view(&s).zones()[0].net;
+    s.apply(ADD_ZONE, &json!({"board":board,"layer":back,"net":net,"points":rect(1,2,25,14),"options":opts,"expected_revision":s.revision()}))
+        .unwrap();
+
+    for mixed in [false, true] {
+        if mixed {
+            let start = path[256];
+            let center = Point { x_nm: start.x_nm, y_nm: start.y_nm + 1_000_000 };
+            let end = Point { x_nm: center.x_nm + 1_000_000, y_nm: center.y_nm };
+            let arc =
+                json!({"id":Uuid::from_u128(0xabc),"layer":back,"width_nm":200_000,"center":center,"start":start,"end":end,"direction":"clockwise"});
+            s.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[arc],"expected_revision":s.revision()})).unwrap();
+        }
+        s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+        let bv = view(&s);
+        let (expected, copper, routed) = BoardGeometry::try_with_physical_islands(bv).unwrap();
+        let count = expected.items.len();
+        let canceled = AtomicBool::new(false);
+        track::INDEXED_CONTACTS.set(0);
+        let (actual, map, members) = finish(BoardGeometry::try_with_physical_islands_incremental(bv, &canceled)).unwrap();
+        assert_eq!(track::INDEXED_CONTACTS.get(), count, "pad joins must reuse the routed index");
+        assert_eq!(map, copper);
+        assert_eq!(members, routed);
+        assert_eq!(actual.members, expected.members);
+        // Compare source order, layer filtering and spanning hits with the ordinary query.
+        let tree = finish(BlockedTree::build_incremental(&actual.items, |item| item.contour.bounds(), &canceled)).unwrap();
+        let bounds = [0., 0., 30_000_000., 20_000_000.];
+        for layers in [vec![front], vec![back], vec![front, back]] {
+            let intersects = |idx: &usize| actual.items[*idx].layers.iter().any(|l| layers.contains(l));
+            let hits = finish(tree.candidates_incremental(bounds, 0., &mut RouteBatch::default()));
+            assert_eq!(
+                hits.into_iter().filter(intersects).collect::<Vec<_>>(),
+                expected.candidates_near(bounds, 0., &layers).into_iter().filter(intersects).collect::<Vec<_>>()
+            );
+        }
+
+        let source = s.snapshot().unwrap();
+        let rev = s.revision();
+        let params = json!({"board":board,"zone":zone,"layer":front,"expected_revision":rev});
+        let _guard = crate::board::clearance::forbid_synchronous_geometry_for_tests();
+        for stage in 0..3 {
+            let mut job = s.prepare_copper_edit(STITCH_POUR_ISLANDS, &params).unwrap();
+            track::INDEXED_CONTACTS.set(0);
+            INDEXED_OBSTACLES.set(0);
+            let progress = || (track::INDEXED_CONTACTS.get(), INDEXED_OBSTACLES.get());
+            loop {
+                assert!(!job.step(1), "did not suspend during build {stage}");
+                let (contacts, obstacles) = progress();
+                if stage < 2 && contacts > stage * count {
+                    assert!(contacts - stage * count <= 64);
+                    assert_eq!(obstacles, 0);
+                    break;
+                }
+                if stage == 2 && obstacles > 0 {
+                    assert_eq!(contacts, 2 * count);
+                    assert_eq!(obstacles, 128);
+                    break;
+                }
+            }
+            let before = progress();
+            job.cancellation().store(true, std::sync::atomic::Ordering::Release);
+            assert!(job.step(1));
+            assert_eq!(progress(), before);
+            assert!(job.take_result().unwrap().is_none());
+            assert_eq!(s.revision(), rev);
+            assert!(Arc::ptr_eq(&source, &s.snapshot().unwrap()));
+        }
+        INDEXED_OBSTACLES.set(0);
+        let preview = stitch_islands(&mut s, zone, json!({"layer":front,"dry_run":true})).unwrap();
+        assert_eq!(INDEXED_OBSTACLES.get(), count, "reuse the first obstacle index across sites");
+        assert_eq!(preview["stitch_islands"]["placed"], 1, "{preview:#}");
+        assert_eq!(preview["stitch_islands"]["vias"][0]["at"], json!(mm(14, 8)));
+        assert_eq!(s.revision(), rev);
+    }
 }
 
 /// 14. F3 (cooperative index build on large spanning reference): BlockedTree builds in bounded

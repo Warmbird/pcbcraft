@@ -5,7 +5,7 @@ use super::{
     footprint_rule_area::{CopperKeepouts, Restriction},
     geometry::Contour,
     pad_groups::{DirectPadTies, allows_direct_pad_tie},
-    pair_index::{PairStep, PairWalk},
+    pair_index::{Bounds as PairBounds, PairIndex, PairStep, PairWalk},
     post_machining::NpthStack,
     track::{Copper, Land, Via, islands, lands, lands_from_footprints, with_logical_pad_contacts},
     view::{BoardTarget, BoardView, FootprintView},
@@ -1148,12 +1148,21 @@ impl BoardGeometry {
         view: BoardView<'_>,
         canceled: &std::sync::atomic::AtomicBool,
     ) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
+        view.require_post_machining_support()?;
+        let lands = super::track::lands_incremental(view, canceled).await?;
+        Self::contacts_incremental(view, lands, canceled).await
+    }
+
+    /// Snapshot checks have already projected the lands alongside footprint diagnostics.
+    pub(super) async fn contacts_incremental(
+        view: BoardView<'_>,
+        lands: Vec<Land>,
+        canceled: &std::sync::atomic::AtomicBool,
+    ) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
         let check_cancel = || {
             if canceled.load(std::sync::atomic::Ordering::Acquire) { Err("Copper preparation canceled.".to_owned()) } else { Ok(()) }
         };
         check_cancel()?;
-        view.require_post_machining_support()?;
-        let lands = super::track::lands_incremental(view, canceled).await?;
         for chunk in lands.chunks(64) {
             check_cancel()?;
             chunk.iter().try_for_each(Land::validate_material)?;
@@ -1169,30 +1178,26 @@ impl BoardGeometry {
             super::work::yield_unit().await;
         }
         let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: arc_tracks };
-        let mut builder = if arcs.is_empty() {
-            super::track::IslandBuilder::new(items.lands, items.tracks, items.vias)
-        } else {
-            super::track::IslandBuilder::with_arc_geometries(items, &arcs)
-        };
+        let mut builder = super::track::IslandBuilder::incremental(items, &arcs).await;
         while !builder.step(64) {
             check_cancel()?;
             super::work::yield_unit().await;
         }
         check_cancel()?;
-        let (copper, members) = builder.finish_with_arcs(items);
+        // Freeze the routed partition before pad-only joins. The second walk reuses
+        // the same index and roots; logical pad ties cannot change the saved map.
+        let mut copper = Copper::default();
+        let members = builder.members_incremental(|node, island| copper.record(items, node, island)).await;
         let ties = DirectPadTies::capture(view);
-        let mut pad_builder = if arcs.is_empty() {
-            super::track::IslandBuilder::pad_contacts(items.lands, items.tracks, items.vias, &members)
-        } else {
-            super::track::IslandBuilder::with_arc_geometries(items, &arcs).resume_pad_contacts(&members)
-        }
-        .with_direct_pad_ties(items.lands, &ties);
-        while !pad_builder.step_pads(lands.len(), 64) {
+        builder.begin_pad_contacts();
+        builder.install_direct_pad_ties(&lands, &ties);
+        while !builder.step_pads(lands.len(), 64) {
             check_cancel()?;
             super::work::yield_unit().await;
         }
+        let merged = builder.members_incremental(|_, _| {}).await;
+        drop(builder);
         check_cancel()?;
-        let (_, merged) = pad_builder.finish_with_arcs(items);
         let geometry = Self::project_contact_refs(view, lands, &copper, &members, merged, arcs);
         Ok((geometry, copper, members))
     }
@@ -1579,6 +1584,18 @@ impl BoardGeometry {
         PairWalk::new(self.items.iter().map(|item| &item.contour), maximum)
     }
 
+    /// Build the clearance pair index without a synchronous median partition in a
+    /// cooperative snapshot check. Preserve the same conservative clearance floor.
+    pub(super) async fn clearance_walk_incremental(&self, clearance_nm: i64, context: Option<&super::class_rules::Context>) -> PairWalk {
+        let mut maximum = context.map_or(clearance_nm, |context| context.max_clearance(clearance_nm));
+        for chunk in self.items.chunks(64) {
+            maximum = chunk.iter().map(|item| item.local_clearance_nm).fold(maximum, i64::max);
+            super::work::yield_unit().await;
+        }
+        let index = PairIndex::from_items_async(&self.items, |item| PairBounds::from_contour(&item.contour), 64).await;
+        PairWalk::from_index(index, maximum)
+    }
+
     /// Apply the checker’s exemptions and exact spacing predicate to one canonical pair.
     /// Only one equal, resolved intended net proves a same-net exemption; equal display names
     /// do not exempt unresolved islands.
@@ -1621,17 +1638,6 @@ impl BoardGeometry {
     /// order, from the shared lazily built index. Callers apply their own exact predicate.
     pub(super) fn candidates_near(&self, bounds: [f64; 4], clearance_nm: f64, layers: &[Uuid]) -> Vec<usize> {
         self.index().candidates(bounds, clearance_nm, layers)
-    }
-
-    /// Cooperative broad phase for a through-via site, including rejected index nodes.
-    pub(super) async fn candidates_near_incremental(
-        &self,
-        bounds: [f64; 4],
-        clearance_nm: f64,
-        layers: &[Uuid],
-        batch: &mut RouteBatch,
-    ) -> BTreeSet<usize> {
-        self.index().route_candidates(bounds, clearance_nm, layers, batch, &self.items).await
     }
 
     /// Inspect only the local mechanical neighbors of an already resolved copper contour.

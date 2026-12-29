@@ -771,11 +771,12 @@ async fn pour_contacts_survive_drilling(
 }
 
 /// Check fast full-span geometric clearance against nearby foreign copper items and mechanical
-/// openings using `BoardGeometry`'s spatial index.
+/// openings using the planner's source-ordered obstacle index.
 /// Returns `(hard_short_or_mech, clearance_tight)` where `hard_short_or_mech` means physical
 /// overlap (`gap <= 0`) with a foreign conductor or mechanical opening.
 async fn foreign_obstacle_status(
     geometry: &BoardGeometry,
+    obstacles: &BlockedTree,
     at: Point,
     diameter_nm: i64,
     clearance_nm: i64,
@@ -787,9 +788,12 @@ async fn foreign_obstacle_status(
     let via_bounds = [at.x_nm as f64 - radius, at.y_nm as f64 - radius, at.x_nm as f64 + radius, at.y_nm as f64 + radius];
     let mut tight = false;
     let mut batch = RouteBatch::default();
-    for idx in geometry.candidates_near_incremental(via_bounds, clearance_nm as f64 + 2.0, copper_stack, &mut batch).await {
+    for idx in obstacles.candidates_incremental(via_bounds, clearance_nm as f64 + 2.0, &mut batch).await {
         batch.visit().await;
         let item = &geometry.items[idx];
+        if !item.layers.iter().any(|layer| copper_stack.contains(layer)) {
+            continue;
+        }
         if item.mechanical {
             let gap = via_contour.gap(&item.contour);
             if gap <= 0.0 {
@@ -1157,6 +1161,7 @@ pub(super) async fn prepare(
         }
     };
 
+    let mut obstacle_tree = None;
     let mut accepted_vias: Vec<Via> = Vec::new();
     let mut accepted_patch_counts: Vec<usize> = Vec::new();
     let mut accepted_project: Project = (*project).clone();
@@ -1337,10 +1342,27 @@ pub(super) async fn prepare(
                     record_skip(src_layer, at, "rule_area".to_owned());
                     continue;
                 }
-                // Fast foreign-obstacle check via spatial index: hard overlaps are skipped immediately;
-                // tight sites are deprioritized.
+                // Build only for a qualified site, once per snapshot. The normal geometry
+                // index packs the entire board synchronously on its first query.
+                let obstacles = match &obstacle_tree {
+                    Some(tree) => tree,
+                    None => {
+                        let tree = BlockedTree::build_incremental(
+                            &geometry.items,
+                            |item| {
+                                #[cfg(test)]
+                                tests::INDEXED_OBSTACLES.set(tests::INDEXED_OBSTACLES.get() + 1);
+                                item.contour.bounds()
+                            },
+                            &canceled,
+                        )
+                        .await
+                        .map_err(CommandError::Unavailable)?;
+                        obstacle_tree.insert(tree)
+                    }
+                };
                 let (hard_short, tight) =
-                    foreign_obstacle_status(&geometry, at, diameter_nm, values.clearance_nm, &copper_stack, &zone_intrinsic_nets).await;
+                    foreign_obstacle_status(&geometry, obstacles, at, diameter_nm, values.clearance_nm, &copper_stack, &zone_intrinsic_nets).await;
                 if hard_short {
                     permanently_rejected_sites.insert(key);
                     saw_prefilter_block.get_or_insert_with(|| "short".to_owned());
