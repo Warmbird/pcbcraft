@@ -1059,7 +1059,8 @@ fn f3_large_spanning_reference_cancels_during_incremental_index_build() {
     canceled.store(true, std::sync::atomic::Ordering::Release);
     match build.as_mut().poll(&mut cx) {
         std::task::Poll::Ready(Err(msg)) => assert!(msg.contains("canceled"), "unexpected error: {msg}"),
-        other => panic!("expected immediate cancellation error during index build, got {other:?}"),
+        std::task::Poll::Ready(Ok(_)) => panic!("expected immediate cancellation error during index build, got Ok"),
+        std::task::Poll::Pending => panic!("expected immediate cancellation error during index build, got Pending"),
     }
 
     // End-to-end 16-layer spanning reference with 260 through-vias: tiny step(1) budget yields
