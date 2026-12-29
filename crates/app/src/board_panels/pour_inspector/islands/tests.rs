@@ -2383,9 +2383,10 @@ fn one_click_stitch_commits_and_refreshes_bottom_island() {
         .unwrap();
     session.execute(REFILL_ZONES, &json!({"board": target.board})).unwrap();
     let view = session.project().unwrap().board_view(target).unwrap();
-    let key = crate::board_panels::pour_inspector::PourKey { zone: view.zones()[1].id, layer: back };
+    let back_zone = view.zones().iter().find(|z| z.layers.contains(&back)).expect("added back pour");
+    let key = crate::board_panels::pour_inspector::PourKey { zone: back_zone.id, layer: back };
     let before = view.filled_zones().unwrap().unwrap();
-    let index = before.zones.iter().position(|z| z.id == key.zone).unwrap();
+    let index = before.zones.iter().position(|z| z.id == key.zone && z.layer == key.layer).expect("back fill before stitching");
     assert_eq!(before.island_connectivity(index, 0).unwrap().status, IslandStatus::Floating);
     let revision = session.revision();
     let via_count = view.vias().len();
@@ -2415,7 +2416,7 @@ fn one_click_stitch_commits_and_refreshes_bottom_island() {
     assert_eq!(view.vias().len(), via_count + 1);
     let after = view.filled_zones().unwrap().unwrap();
     assert!(!std::sync::Arc::ptr_eq(&before, &after));
-    let index = after.zones.iter().position(|z| z.id == key.zone).unwrap();
+    let index = after.zones.iter().position(|z| z.id == key.zone && z.layer == key.layer).expect("back fill after stitching");
     assert_eq!(after.island_connectivity(index, 0).unwrap().status, IslandStatus::Connected);
 }
 
@@ -2443,7 +2444,9 @@ fn f6_stitch_feedback_surfaces_multiple_remaining_reasons_and_invalidates_on_tar
                 &json!({"board": b.board, "layer": back, "net": net, "points": rect_mm(1, 29, 1, 19), "options": Options { min_island_area_nm2: 0, ..Options::default() }, "expected_revision": rev}),
             )
             .unwrap();
-        let back_zone = h.state().session.project().unwrap().board_view(b).unwrap().zones()[1].id;
+        let view = h.state().session.project().unwrap().board_view(b).unwrap();
+        let back_zone = view.zones().iter().find(|zone| zone.layers.contains(&back)).expect("added back pour").id;
+        assert_ne!(back_zone, z.id);
         (front, back, z.id, back_zone)
     };
     let board_id = h.state().session.project().unwrap().board_target().unwrap().board;
@@ -2452,6 +2455,8 @@ fn f6_stitch_feedback_surfaces_multiple_remaining_reasons_and_invalidates_on_tar
 
     let key_a = crate::board_panels::pour_inspector::PourKey { zone: top_zone, layer: front };
     let key_b = crate::board_panels::pour_inspector::PourKey { zone: back_zone, layer: back };
+    let fill = h.state().session.project().unwrap().boards().next().unwrap().filled_zones().unwrap().unwrap();
+    assert!(fill.zones.iter().any(|z| z.id == key_b.zone && z.layer == key_b.layer));
     h.state_mut().views.active.board.pour_inspector.set_open(true);
     h.state_mut().views.active.board.pour_inspector.highlighted = Some(key_a);
     h.run();
