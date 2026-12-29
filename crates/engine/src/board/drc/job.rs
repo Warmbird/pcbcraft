@@ -209,11 +209,27 @@ impl CheckJob {
         // A planner poll must not inherit the synchronous index constructors in
         // phases 0–3 of the ordinary checker. Prepare their exact outputs here.
         while !job.project_footprints(1) {
+            if canceled.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("Design check canceled.".to_owned());
+            }
             super::super::work::yield_unit().await;
         }
-        let (geometry, copper, _) = BoardGeometry::contacts_incremental(view, std::mem::take(&mut job.lands), canceled).await?;
+        let (geometry, copper, _) = match BoardGeometry::contacts_incremental(view, std::mem::take(&mut job.lands), canceled).await {
+            Ok(result) => result,
+            Err(message) if canceled.load(std::sync::atomic::Ordering::Acquire) => return Err(message),
+            Err(message) => {
+                let report = view.unsupported_geometry(&job.source.effective, job.found.page.clone(), message);
+                job.completed_violations = Some(report.total);
+                job.report = Some(report);
+                job.phase = 15;
+                return Ok(job);
+            }
+        };
         job.class_rules = capture_class_rules(view, &geometry, &job.source.effective, &mut job.found);
         job.clearance_walk = Some(geometry.clearance_walk_incremental(job.source.effective.values.clearance_nm, job.class_rules.as_ref()).await);
+        if canceled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Design check canceled.".to_owned());
+        }
         job.geometry = Some(geometry);
         job.copper = copper;
         job.phase = 4;

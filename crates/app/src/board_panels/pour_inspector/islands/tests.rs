@@ -2369,6 +2369,7 @@ fn one_click_stitch_commits_and_refreshes_bottom_island() {
     let target = project.board_target().unwrap();
     let view = project.board_view(target).unwrap();
     let back = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Back)).unwrap().id;
+    let front_zone = view.zones()[0].id;
     let net = view.zones()[0].net;
     let session = &mut h.state_mut().session;
     session
@@ -2383,7 +2384,11 @@ fn one_click_stitch_commits_and_refreshes_bottom_island() {
         .unwrap();
     session.execute(REFILL_ZONES, &json!({"board": target.board})).unwrap();
     let view = session.project().unwrap().board_view(target).unwrap();
-    let back_zone = view.zones().iter().find(|z| z.layers.contains(&back)).expect("added back pour");
+    let back_zones: Vec<_> = view.zones().iter().filter(|z| z.layers.contains(&back)).collect();
+    assert_eq!(back_zones.len(), 1);
+    let back_zone = back_zones[0];
+    assert_ne!(back_zone.id, front_zone);
+    assert_eq!(back_zone.layers, vec![back]);
     let key = crate::board_panels::pour_inspector::PourKey { zone: back_zone.id, layer: back };
     let before = view.filled_zones().unwrap().unwrap();
     let index = before.zones.iter().position(|z| z.id == key.zone && z.layer == key.layer).expect("back fill before stitching");
@@ -2445,7 +2450,9 @@ fn f6_stitch_feedback_surfaces_multiple_remaining_reasons_and_invalidates_on_tar
             )
             .unwrap();
         let view = h.state().session.project().unwrap().board_view(b).unwrap();
-        let back_zone = view.zones().iter().find(|zone| zone.layers.contains(&back)).expect("added back pour").id;
+        let back_zones: Vec<_> = view.zones().iter().filter(|zone| zone.layers.contains(&back)).collect();
+        assert_eq!(back_zones.len(), 1);
+        let back_zone = back_zones[0].id;
         assert_ne!(back_zone, z.id);
         (front, back, z.id, back_zone)
     };

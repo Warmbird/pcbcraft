@@ -1062,7 +1062,9 @@ fn reachable_large_route_yields_during_contact_and_first_obstacle_builds() {
     let pad = view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
     let via = route_pad_via(&mut s, board, front, pad, 4);
     let path: Vec<_> = (0..=256).map(|i| Point { x_nm: via.x_nm + i * 80_000, y_nm: via.y_nm + (i % 2) * 100_000 }).collect();
-    s.apply(ADD_TRACKS, &json!({"board":board,"layer":back,"width_nm":200_000,"points":path,"expected_revision":s.revision()})).unwrap();
+    for segment in [&path[..=128], &path[128..]] {
+        s.apply(ADD_TRACKS, &json!({"board":board,"layer":back,"width_nm":200_000,"points":segment,"expected_revision":s.revision()})).unwrap();
+    }
     assert!(view(&s).tracks().iter().filter(|t| t.layer == back).count() >= 256);
     let opts = Options { min_island_area_nm2: 0, ..Options::default() };
     s.apply(ADD_ZONE, &json!({"board":board,"layer":front,"target":net_a,"points":rect(12,6,16,10),"options":opts,"expected_revision":s.revision()}))
