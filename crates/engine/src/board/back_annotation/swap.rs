@@ -15,7 +15,10 @@ pub mod worker;
 use uuid::Uuid;
 
 use super::super::{
+    pad_groups::{DirectPadTies, jumper_components},
     relations::RelationStage,
+    swap_proposal::routed_from_copper,
+    track::{Copper, CopperItems, IslandBuilder, Land, lands},
     update::{self, Baseline, NetState},
     view::{BoardTarget, BoardView},
     work::{Progress, Source, yield_unit},
@@ -194,6 +197,39 @@ impl Session {
     }
 }
 
+/// Build the fixed islands once for both estimates, independent of transient pours. Even on a
+/// pad-only board, touching lands can join terminals or carry a route from a neighbouring pad.
+async fn fixed_copper(view: BoardView<'_>) -> Result<Copper, String> {
+    if view.setup().is_some() {
+        view.require_pad_group_geometry_support()?;
+        view.require_post_machining_support()?;
+    }
+    let lands = lands(view);
+    lands.iter().try_for_each(Land::validate_material)?;
+    let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+    let mut builder = IslandBuilder::try_with_arcs(items)?;
+    while !builder.step(256) {
+        yield_unit().await;
+    }
+    builder.begin_pad_contacts();
+    builder.install_direct_pad_ties(&lands, &DirectPadTies::capture(view));
+    while !builder.step_pads(lands.len(), 256) {
+        yield_unit().await;
+    }
+    Ok(builder.finish_with_arcs(items).0)
+}
+
+/// A pour may disappear after the exchange. Guard its accepted net, not its current fill.
+fn touches_zone_net(view: BoardView<'_>, id: &str, checked_pads: &BTreeSet<&str>) -> Result<bool, CommandError> {
+    if view.zones().is_empty() {
+        return Ok(false);
+    }
+    let intent = view.project().accepted_net_memberships();
+    let zone_nets: BTreeSet<_> = view.zones().iter().filter_map(|zone| intent.ids.get(&zone.net).copied()).collect();
+    let footprint = view.footprint(id).ok_or_else(|| CommandError::NotFound("unknown placed footprint".into()))?;
+    Ok(footprint.pads.iter().any(|pad| checked_pads.contains(pad.number.as_str()) && pad.net_membership.is_some_and(|net| zone_nets.contains(&net))))
+}
+
 impl TerminalSwapJob {
     /// Immutable authority to use when scheduling and receiving this preview.
     pub fn source(&self) -> &Source {
@@ -267,48 +303,22 @@ impl TerminalSwapJob {
             .keys()
             .filter_map(|&terminal| package.mapping.get(terminal).and_then(|pads| pads.pads().first()).map(String::as_str))
             .collect();
-        let touched_jumpers: Vec<BTreeSet<&str>> = snapshot
-            .board
-            .definition_for(placed)
-            .map(|def| {
-                super::super::pad_groups::jumper_components(&def.jumper_groups)
-                    .into_iter()
-                    .filter(|comp| comp.pads.iter().any(|pad| direct_pads.contains(*pad)))
-                    .map(|comp| comp.pads)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let definition =
+            snapshot.board.definition_for(placed).ok_or_else(|| CommandError::Unavailable("missing pinned footprint definition".into()))?;
+        let touched_jumpers: Vec<BTreeSet<&str>> = jumper_components(&definition.jumper_groups)
+            .into_iter()
+            .filter(|comp| comp.pads.iter().any(|pad| direct_pads.contains(*pad)))
+            .map(|comp| comp.pads)
+            .collect();
         let checked_pads: BTreeSet<&str> = direct_pads.iter().copied().chain(touched_jumpers.iter().flatten().copied()).collect();
-        let has_copper = !snapshot.board.tracks.is_empty()
-            || !snapshot.board.vias.is_empty()
-            || !snapshot.board.arcs.is_empty()
-            || !snapshot.board.zones.is_empty();
-        let (copper, touches_routed) = if has_copper {
-            // Only fixed physical contacts survive the exchange. A ready pour belongs to the old
-            // net assignments and is not present in the browser worker's decoded snapshot.
-            let presentation = board_view.copper_presentation_with_fill(!snapshot.board.zones.is_empty(), None).map_err(CommandError::Unavailable)?;
-            let copper = presentation.copper;
-            let routed_islands: BTreeSet<usize> = copper.tracks.values().chain(copper.vias.values()).chain(copper.arcs.values()).copied().collect();
-            let zone_nets: BTreeSet<Uuid> = snapshot.board.zones.iter().map(|zone| zone.net).collect();
-            let mut island_footprints: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
-            if !snapshot.board.zones.is_empty() {
-                for ((fp, _), &island) in &copper.pads {
-                    island_footprints.entry(island).or_default().insert(fp.as_str());
-                }
-            }
-            let touches_routed = checked_pads.iter().any(|&pad| {
-                let key = (id.to_owned(), pad.to_owned());
-                let on_routed_island = copper
-                    .pads
-                    .get(&key)
-                    .is_some_and(|island| routed_islands.contains(island) || island_footprints.get(island).is_some_and(|fps| fps.len() > 1));
-                let on_zone_net = presentation.pad_nets.get(&key).is_some_and(|(net_id, _)| zone_nets.contains(net_id));
-                on_routed_island || on_zone_net
-            });
-            (copper, touches_routed)
-        } else {
-            (super::super::track::Copper::default(), false)
-        };
+        // A tie is permanent footprint copper, not a route that can be repaired after opt-in.
+        if definition.net_ties.iter().flat_map(|tie| &tie.pads).any(|pad| checked_pads.contains(pad.as_str())) {
+            return Err(CommandError::Unavailable("swap would redirect a permanent net tie".into()));
+        }
+        let copper = fixed_copper(board_view).await.map_err(CommandError::Unavailable)?;
+        let routed = routed_from_copper(&copper, BTreeSet::new());
+        let touches_routed =
+            checked_pads.iter().any(|&pad| routed.contains(&(id.to_owned(), pad.to_owned()))) || touches_zone_net(board_view, id, &checked_pads)?;
         if touches_routed && !allow_routed {
             return Err(CommandError::Unavailable("swap touches routed copper; pass allow_routed: true to include routed connections".into()));
         }

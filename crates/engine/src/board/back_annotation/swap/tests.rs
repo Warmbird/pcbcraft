@@ -5,7 +5,7 @@ use crate::{
     persistence::{decode_documents, encode_documents},
     schematic::{
         GRID_NM, Terminal,
-        swap_groups_tests::{package_with_pad_count, place, place_with_package, quad_symbol},
+        swap_groups_tests::{package_with_pad_count, place_with_package, quad_symbol},
     },
 };
 
@@ -74,13 +74,15 @@ fn fixture_with_mapping(place_second_gate: bool, initialize: bool, multipad: boo
 
 /// Exercise changes to the pinned symbol through the same native library loader.
 fn fixture_with_symbol(symbol: &Value, place_second_gate: bool, initialize: bool, multipad: bool) -> (Session, Value) {
+    let package = package_with_pad_count(if multipad { 15 } else { 14 });
+    fixture_with_package(symbol, &package, place_second_gate, initialize, multipad)
+}
+
+/// Pin the physical definition before assignment so the accepted package includes its copper groups.
+fn fixture_with_package(symbol: &Value, package: &Value, place_second_gate: bool, initialize: bool, multipad: bool) -> (Session, Value) {
     let mut s = Session::default();
     run(&mut s, "project.new", json!({"create_board":true}));
-    if multipad {
-        place_with_package(&mut s, symbol, &package_with_pad_count(15));
-    } else {
-        place(&mut s, symbol);
-    }
+    place_with_package(&mut s, symbol, package);
     let first = s.project().unwrap().symbols()[0].id();
     let part = s.project().unwrap().symbols()[0].component_id();
     run(&mut s, SET_SYMBOL_FIELDS, json!({"symbol":first,"reference":"U3"}));
@@ -1061,6 +1063,131 @@ fn swap_respects_unrelated_routing_and_requires_opt_in_for_routed_connections() 
     gate_params["allow_routed"] = json!(true);
     let preview = run(&mut s, PREVIEW_SWAP, gate_params);
     assert_eq!(preview["back_annotation_preview"]["changes"][0]["touches_routed_copper"], true);
+}
+
+/// A same-net neighbour touches A.1. Its far edge can have a trace that never touches A.1 itself.
+/// The 450 um contact is already connected before the exchange and must not count as an airwire.
+#[test]
+fn swap_detects_pad_only_and_indirect_track_contacts() {
+    use crate::{
+        ADD_TRACKS, INITIALIZE_BOARD_SETUP, SET_FOOTPRINT_TRANSFORM,
+        board::{
+            placement_report::airwire_length_nm,
+            setup::{LayerPurpose, Side},
+        },
+    };
+
+    let (mut s, params) = fixture(true, true);
+    let board = &params["board"];
+    run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":board,"copper_layers":2,"resolve_existing_footprints":true}));
+    let fps: Vec<_> = s.project().unwrap().boards().next().unwrap().footprint_ids().collect();
+    run(&mut s, SET_FOOTPRINT_TRANSFORM, json!({"board":board,"footprint":fps[1],"x_nm":475_000,"y_nm":-450_000,"rotation":180}));
+    let view = s.project().unwrap().boards().next().unwrap();
+    let layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+    let pos = |i: usize, number: &str| view.footprint(&fps[i]).unwrap().pads.into_iter().find(|p| p.number == number).unwrap().center;
+    let length = |a, b, c, d| {
+        airwire_length_nm(pos(0, a), pos(1, "1"))
+            + airwire_length_nm(pos(0, b), pos(1, "2"))
+            + airwire_length_nm(pos(0, c), pos(2, "1"))
+            + airwire_length_nm(pos(0, d), pos(2, "2"))
+    };
+    assert_eq!(airwire_length_nm(pos(0, "1"), pos(1, "1")), 450_000);
+    let before = length("1", "2", "4", "3") - 450_000;
+    let after = length("4", "5", "1", "6");
+    for with_track in [false, true] {
+        if with_track {
+            run(
+                &mut s,
+                ADD_TRACKS,
+                json!({"board":board,"layer":layer,"width_nm":250_000,
+                "points":[{"x_nm":1_000_000,"y_nm":-700_000},{"x_nm":1_000_000,"y_nm":-3_000_000}]}),
+            );
+        }
+        assert_preview_refused(&mut s, params.clone(), "swap touches routed copper; pass allow_routed: true to include routed connections");
+        let mut opt_in = params.clone();
+        opt_in["allow_routed"] = json!(true);
+        let report = run(&mut s, PREVIEW_SWAP, opt_in);
+        let change = &report["back_annotation_preview"]["changes"][0];
+        assert_eq!(change["touches_routed_copper"], true);
+        assert_eq!(change["before_length_nm"], before);
+        assert_eq!(change["after_length_nm"], after);
+        assert_eq!(change["estimated_length_saved_nm"], before - after);
+        run(&mut s, CANCEL_SWAP, json!({"plan_token":report["back_annotation_preview"]["plan_token"]}));
+        let unrelated = run(&mut s, PREVIEW_SWAP, pin_swap_params(params.clone()));
+        assert_eq!(unrelated["back_annotation_preview"]["changes"][0]["touches_routed_copper"], false);
+        run(&mut s, CANCEL_SWAP, json!({"plan_token":unrelated["back_annotation_preview"]["plan_token"]}));
+    }
+}
+
+/// Two distinct pad numbers count as a contact even when they share one footprint.
+#[test]
+fn swap_detects_contacts_within_one_package() {
+    let mut package = package_with_pad_count(14);
+    package["pads"][0]["center"]["x_nm"] = json!(1_550_000);
+    let (mut s, gate) = fixture_with_package(&quad_symbol(), &package, true, true, false);
+    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"board":gate["board"],"copper_layers":2,"resolve_existing_footprints":true}));
+    let mut params = pin_swap_params(gate);
+    assert_preview_refused(&mut s, params.clone(), "swap touches routed copper; pass allow_routed: true to include routed connections");
+    params["allow_routed"] = json!(true);
+    let preview = run(&mut s, PREVIEW_SWAP, params);
+    assert_eq!(preview["back_annotation_preview"]["changes"][0]["touches_routed_copper"], true);
+}
+
+/// A declared tie is not ordinary routing. Check direct overlap, an artwork bridge and a
+/// jumper to the tied land, with a control on two unrelated pads of the same package.
+#[test]
+fn swap_excludes_permanent_net_ties_even_with_routing_enabled() {
+    use crate::{
+        board::user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::Point,
+    };
+    for (member, artwork) in [("2", false), ("2", true), ("10", false), ("4", false)] {
+        let mut package = package_with_pad_count(14);
+        package["format"] = json!(crate::board::definition::USER_ARTWORK_FORMAT);
+        package["net_ties"] = json!([{"id":"bridge","pads":["1",member]}]);
+        if artwork {
+            let bridge = Artwork::Shape {
+                layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::NetTie { id: "bridge".into() } },
+                shape: Graphic {
+                    geometry: Geometry::Rectangle { min: Point { x_nm: 1_000_000, y_nm: -100_000 }, max: Point { x_nm: 2_000_000, y_nm: 100_000 } },
+                    stroke_nm: 0,
+                    fill: Fill::Solid,
+                },
+            };
+            package["layer_artwork"] = json!([bridge]);
+        } else {
+            let pad = package["pads"].as_array_mut().unwrap().iter_mut().find(|p| p["number"] == member).unwrap();
+            pad["center"]["x_nm"] = json!(1_450_000);
+        }
+        if member == "10" {
+            package["jumper_groups"] = json!([{"id":"aux","pads":["2","10"]}]);
+        }
+        let (mut s, gate) = fixture_with_package(&quad_symbol(), &package, true, true, false);
+        run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"board":gate["board"],"copper_layers":2,"resolve_existing_footprints":true}));
+        let view = s.project().unwrap().boards().next().unwrap();
+        view.require_pad_group_drc_support().unwrap();
+        let fp = view.footprint(gate["footprint"].as_str().unwrap()).unwrap();
+        let net = |number: &str| fp.pads.iter().find(|p| p.number == number).unwrap().net_membership.unwrap();
+        assert_ne!(net("1"), net(member));
+        if member == "10" {
+            assert_eq!(net(member), net("2"));
+        }
+        let mut pin = pin_swap_params(gate.clone());
+        for allow in [false, true] {
+            pin["allow_routed"] = json!(allow);
+            if member == "4" {
+                let report = run(&mut s, PREVIEW_SWAP, pin.clone());
+                assert_eq!(report["back_annotation_preview"]["changes"][0]["touches_routed_copper"], false);
+                run(&mut s, CANCEL_SWAP, json!({"plan_token":report["back_annotation_preview"]["plan_token"]}));
+            } else {
+                assert_preview_refused(&mut s, pin.clone(), "swap would redirect a permanent net tie");
+            }
+            let mut gate = gate.clone();
+            gate["allow_routed"] = json!(allow);
+            assert_preview_refused(&mut s, gate, "swap would redirect a permanent net tie");
+        }
+    }
 }
 
 /// A completed solid pour really joins the exchanged pad to its peer, but it is not

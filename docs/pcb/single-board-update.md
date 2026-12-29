@@ -426,9 +426,12 @@ affected peer that is unplaced or lacks a mapped pad is reported in
 `length_estimate_partial` set to `true`. The
 estimate uses fixed pad and routed copper contacts, ignoring zone fills even
 when a pour is ready: the old pour may not match the proposed connections.
-Zones on exchanged nets and routed copper on internally jumpered pads still
-require explicit opt-in. Each affected internal jumper must retain exactly one
-accepted net, even with opt-in. Pad labels include inherited jumper connections:
+On a configured board, touching pads count as routed, even on the same
+footprint or when a track touches only the neighbouring pad. Zones on exchanged
+nets and routing on internally jumpered pads also require explicit opt-in.
+A pad on a permanent net tie cannot be exchanged, directly or through a jumper,
+even with opt-in. This includes ties made with copper artwork. Each affected
+internal jumper must retain exactly one accepted net. Pad labels include inherited jumper connections:
 a pad can remain connected even when its own terminal loses its wire. The
 preview also lists other pads whose connections change through the jumper.
 

@@ -224,7 +224,7 @@ fn spanning_length_islands_nm(points: &[PadIsland], cancel: &AtomicBool) -> Resu
 }
 
 /// Pads on any island that carries routed copper, a zone contact or more than one pad.
-fn routed_from_copper(copper: &Copper, mut wired: BTreeSet<usize>) -> BTreeSet<(String, String)> {
+pub(super) fn routed_from_copper(copper: &Copper, mut wired: BTreeSet<usize>) -> BTreeSet<(String, String)> {
     wired.extend(copper.tracks.values().chain(copper.vias.values()).chain(copper.arcs.values()).copied());
     let mut seen = BTreeSet::new();
     for &island in copper.pads.values() {
