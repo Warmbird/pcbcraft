@@ -3746,7 +3746,9 @@ fn decode_zone(
         return Err("board.json: a zone layers list requires board format 70, 75 or 79–103".into());
     }
     if policy.outline_tie.is_some() && !supports_outline_tie {
-        return Err(format!("board.json: zone outline_tie requires board format {TIED_PLANE_BOARD_FORMAT}, {REMOVAL_LIMIT_BOARD_FORMAT} or {DRILL_MAP_FORMAT}"));
+        return Err(format!(
+            "board.json: zone outline_tie requires board format {TIED_PLANE_BOARD_FORMAT}, {REMOVAL_LIMIT_BOARD_FORMAT} or {DRILL_MAP_FORMAT}"
+        ));
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(

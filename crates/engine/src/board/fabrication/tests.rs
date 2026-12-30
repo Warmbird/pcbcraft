@@ -4726,7 +4726,7 @@ fn set_symbols(s: &mut Session, symbols: Value) -> Result<u64, CommandError> {
     s.apply(crate::SET_DRILL_MAP_SYMBOLS, &json!({"board":board.board,"expected_revision":s.revision(),"symbols":symbols}))
 }
 
-/// A symbol survives save/reopen and supersedes automatic allocation; only format 101 can store a nonempty map.
+/// A symbol survives save/reopen and supersedes automatic allocation; only format 103 can store a nonempty map.
 #[test]
 fn drill_symbol_override_round_trips() -> Result<(), String> {
     use crate::persistence::{decode_documents, encode_documents};

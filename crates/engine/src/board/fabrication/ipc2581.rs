@@ -490,9 +490,8 @@ impl BoardView<'_> {
         // The drill layers below cross the whole board, so they cannot hold a blind or buried hole.
         self.require_through_vias("IPC-2581 export").map_err(CommandError::Unavailable)?;
         let mut plots = Vec::new();
-        let fabrication = self
-            .plotted_fabrication(Selection::default(), super::FabricationOptions { variant: variant.map(|build| build.id), ..Default::default() }, Some(&mut plots))
-            .map_err(CommandError::Unavailable)?;
+        let options = super::FabricationOptions { variant: variant.map(|build| build.id), ..Default::default() };
+        let fabrication = self.plotted_fabrication(Selection::default(), options, Some(&mut plots)).map_err(CommandError::Unavailable)?;
         let frame = fabrication.origin.frame();
         let profile = self.one_piece(frame).map_err(CommandError::Unavailable)?;
         let tables = Tables::new(project, variant)?;
