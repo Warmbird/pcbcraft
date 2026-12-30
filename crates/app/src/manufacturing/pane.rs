@@ -437,6 +437,8 @@ mod tests {
                 name: String::new(),
                 role: map,
                 copper: None,
+                drilled: None,
+                panel_copies: 0,
                 marks: vec![Mark::Stroke { ends: [at; 2], diameter_nm: 300_000 }],
                 tools: Vec::new(),
                 pads: Vec::new(),
