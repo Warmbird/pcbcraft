@@ -1136,7 +1136,7 @@ fn erc_pin_conflict_tables_merge_cell_by_cell_and_keep_comments() {
     assert_eq!(project.erc_pin_conflicts().get(passive, input), ConflictSeverity::Warning);
     assert_eq!(project.erc_pin_conflicts().get(output, output), ConflictSeverity::Warning);
 
-    // 3. Concurrent removals emptying the table omit the field and step down from project/88.
+    // 3. Concurrent removals emptying the table omit the field and step down from project/89.
     let ours = edited(&multi, |session| set_cell(session, "passive:input", "ok"));
     let theirs = edited(&multi, |session| set_cell(session, "output:output", "error"));
     let merged = merge(&multi, &ours, &theirs, None).unwrap().documents;
@@ -1154,16 +1154,16 @@ fn erc_pin_conflict_tables_merge_cell_by_cell_and_keep_comments() {
     assert_eq!(project.erc_pin_conflicts().get(passive, input), ConflictSeverity::Ok);
     assert_eq!(project.erc_pin_conflicts().get(output, output), ConflictSeverity::Warning);
 
-    // 5. Merging a /79 review-comment branch with a /88 ERC-table branch keeps both and sets comments: true.
+    // 5. Merging a /79 review-comment branch with a /89 ERC-table branch keeps both and sets comments: true.
     let ours = edited(&plain, |session| {
         comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
     });
     assert_eq!(parse(&ours).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/79");
     let theirs = edited(&plain, |session| set_cell(session, "output:output", "warning"));
-    assert_eq!(parse(&theirs).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/88");
+    assert_eq!(parse(&theirs).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/89");
     let merged = merge(&plain, &ours, &theirs, None).unwrap().documents;
     let entry = &parse(&merged).unwrap()[ENTRY_POINT];
-    assert_eq!(entry["format"], "pcbcraft-project/88");
+    assert_eq!(entry["format"], "pcbcraft-project/89");
     assert_eq!(entry["comments"], json!(true));
     assert!(project_owns_comments(&merged[ENTRY_POINT]));
     let project = decode_documents(&merged).unwrap();
