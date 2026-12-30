@@ -4181,11 +4181,11 @@ fn reference_intent_entry_bytes(intent: &crate::board::reference_intent::StoredR
 }
 
 /// Exact bytes omitted from `board.json` when temporary empty-registry validation clears
-/// `zones`, `pour_keepouts`, `matching_groups`, `reference_intent`, and `relations` from
-/// `stripped_board`: the serialized bytes of those five fields plus any dependent header-format
-/// length change (such as `pcbcraft-board/101` dropping to a two-digit format) and any dependent
-/// `"pad_override_format": true` compatibility marker removed by clearing them. Encoding uses
-/// only stored record data and does not consult `net_registry`.
+/// `zones`, `pour_keepouts`, `matching_groups`, `electrical_targets`, `reference_intent`, and
+/// `relations` from `stripped_board`: the serialized bytes of those six fields plus any dependent
+/// header-format length change (such as `pcbcraft-board/101` dropping to a two-digit format) and
+/// any dependent `"pad_override_format": true` compatibility marker removed by clearing them.
+/// Encoding uses only stored record data and does not consult `net_registry`.
 pub(crate) fn omitted_board_bytes(full_board: &Board, stripped_board: &Board) -> Result<usize, String> {
     let mut bytes = BoardByteCounter::default();
     if let Some(relations) = &full_board.relations
@@ -4206,6 +4206,9 @@ pub(crate) fn omitted_board_bytes(full_board: &Board, stripped_board: &Board) ->
     }
     if stripped_board.pour_keepouts.is_empty() {
         write_optional_rows_with_end(&mut bytes, b"  \"pour_keepouts\": [\n", LIST_END, &full_board.pour_keepouts)?;
+    }
+    if stripped_board.electrical_targets.is_empty() {
+        write_optional_rows_with_end(&mut bytes, b"  \"electrical_targets\": [\n", LIST_END, &full_board.electrical_targets)?;
     }
     let intent_bytes = if stripped_board.reference_intent.is_empty() { reference_intent_entry_bytes(&full_board.reference_intent)? } else { 0 };
     let field_bytes = bytes.0.saturating_add(intent_bytes);

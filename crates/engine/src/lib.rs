@@ -14022,6 +14022,7 @@ impl Session {
                 || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
                 || project.board.has_test_points()
                 || !project.board.reference_intent.is_empty()
+                || !project.board.electrical_targets.is_empty()
                 || relations && project.board.relations.is_some())
     }
 
