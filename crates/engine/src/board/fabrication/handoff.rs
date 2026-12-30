@@ -12,6 +12,28 @@ fn default_erc_scope() -> String {
     "base_population".into()
 }
 
+fn hash_edges(hasher: &mut Sha256, edges: &[pcbcraft_geometry::planar::Edge]) {
+    hasher.update(edges.len().to_le_bytes());
+    for edge in edges {
+        match edge {
+            pcbcraft_geometry::planar::Edge::Line { start_nm: [x, y] } => {
+                hasher.update([0u8]);
+                hasher.update(x.to_bits().to_le_bytes());
+                hasher.update(y.to_bits().to_le_bytes());
+            }
+            pcbcraft_geometry::planar::Edge::Arc { start_nm: [sx, sy], center_nm: [cx, cy], radius_nm, sweep_rad } => {
+                hasher.update([1u8]);
+                hasher.update(sx.to_bits().to_le_bytes());
+                hasher.update(sy.to_bits().to_le_bytes());
+                hasher.update(cx.to_bits().to_le_bytes());
+                hasher.update(cy.to_bits().to_le_bytes());
+                hasher.update(radius_nm.to_bits().to_le_bytes());
+                hasher.update(sweep_rad.to_bits().to_le_bytes());
+            }
+        }
+    }
+}
+
 /// Deterministic SHA-256 digest of a completed copper fill's retained geometry and clearances,
 /// independent of in-memory fill generation counters.
 pub(crate) fn fill_digest(fill: &Fill) -> Result<String, String> {
@@ -27,11 +49,11 @@ pub(crate) fn fill_digest(fill: &Fill) -> Result<String, String> {
         for island in &zone.islands {
             let boundaries = island.region.boundaries().map_err(|error| error.to_string())?;
             hasher.update(boundaries.len().to_le_bytes());
-            for loop_points in boundaries {
-                hasher.update(loop_points.len().to_le_bytes());
-                for [x, y] in loop_points {
-                    hasher.update(x.to_le_bytes());
-                    hasher.update(y.to_le_bytes());
+            for boundary in boundaries {
+                hash_edges(&mut hasher, &boundary.outer);
+                hasher.update(boundary.holes.len().to_le_bytes());
+                for hole in &boundary.holes {
+                    hash_edges(&mut hasher, hole);
                 }
             }
         }
@@ -92,7 +114,7 @@ pub(super) fn package(
     let variant = project.selected_variant(&json!({"variant":options.variant})).map_err(|error| error.to_string())?;
     assembly::unsynchronized(project).map_err(|error| error.to_string())?;
     if fabrication.files.iter().any(|file| file.name.ends_with("-Assembly_Top.gbr") || file.name.ends_with("-Assembly_Bottom.gbr")) {
-        for placement in view.footprints() {
+        for placement in project.board.footprints() {
             if view.assembly_centroid(placement) != placement.reference_point() {
                 return Err(
                     "Drill-map handoff with Gerber X3 assembly layers cannot combine an adopted centroid correction with profile-free Placement.csv; export without assembly layers or use pcb.export_assembly with the assembly profile."
