@@ -257,7 +257,7 @@ fn via_kind_requires_a_string_in_commands_boards_and_profiles() {
     let mut docs = encode_documents(s.snapshot().unwrap()).unwrap();
     let path = docs.keys().find(|k| k.ends_with("/board.json")).unwrap().clone();
     let mut saved: Value = serde_json::from_slice(&docs[&path]).unwrap();
-    assert_eq!(saved["format"], "pcbcraft-board/102");
+    assert_eq!(saved["format"], "pcbcraft-board/103");
     decode_documents(&docs).unwrap();
 
     let tagged = [json!({"through":null}), json!({"blind":[]}), json!({"buried":null})];
@@ -283,8 +283,8 @@ fn named_types_require_their_own_board_header() {
     let mut docs = encode_documents(s.snapshot().unwrap()).unwrap();
     let path = docs.keys().find(|k| k.ends_with("/board.json")).unwrap().clone();
     let saved: Value = serde_json::from_slice(&docs[&path]).unwrap();
-    assert_eq!(saved["format"], "pcbcraft-board/102");
-    for format in [old, "pcbcraft-board/101", "pcbcraft-board/102"] {
+    assert_eq!(saved["format"], "pcbcraft-board/103");
+    for format in [old, "pcbcraft-board/101", "pcbcraft-board/102", "pcbcraft-board/103"] {
         for list in [Some(types.clone()), Some(json!([])), None] {
             let mut value = saved.clone();
             value["format"] = json!(format);
@@ -296,7 +296,7 @@ fn named_types_require_their_own_board_header() {
             docs.insert(path.clone(), serde_json::to_vec(&value).unwrap());
             let valid = if format == old {
                 list.is_none()
-            } else if format == "pcbcraft-board/102" {
+            } else if format == "pcbcraft-board/103" {
                 list.as_ref() == Some(&types)
             } else {
                 false
@@ -322,7 +322,7 @@ fn named_via_types_keep_the_pad_override_marker_across_a_reopen() {
     run(&mut s, json!({"via_types":types})).unwrap();
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let saved_json: Value = serde_json::from_slice(&saved[&path]).unwrap();
-    assert_eq!(saved_json["format"], "pcbcraft-board/102");
+    assert_eq!(saved_json["format"], "pcbcraft-board/103");
     assert_eq!(saved_json["pad_override_format"], json!(true));
 
     let reopened = decode_documents(&saved).unwrap();
@@ -483,13 +483,13 @@ fn named_via_types_coexist_with_outline_tied_plane_zones() {
     let types = definitions(&s);
     run(&mut s, json!({"via_types":types})).unwrap();
     let both = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&both[&path]).unwrap()["format"], "pcbcraft-board/102");
+    assert_eq!(serde_json::from_slice::<Value>(&both[&path]).unwrap()["format"], "pcbcraft-board/103");
     let reopened = decode_documents(&both).unwrap();
     assert_eq!(encode_documents(reopened.clone()).unwrap(), both);
     assert!(reopened.board.zones[0].outline_tie.is_some());
     assert_eq!(json!(reopened.board_setup().unwrap().stackup().via_types), types);
 
-    // Format 102 must still validate stored outline ties against the Board Outline.
+    // Format 103 must still validate stored outline ties against the Board Outline.
     let mut tampered = both.clone();
     let mut raw: Value = serde_json::from_slice(&tampered[&path]).unwrap();
     raw["zones"][0]["points"][0]["x_nm"] = json!(1_234_567);
@@ -499,4 +499,92 @@ fn named_via_types_coexist_with_outline_tied_plane_zones() {
     // Clearing via types reverts to format 101 byte-for-byte.
     run(&mut s, json!({"via_types":[]})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), tied_only);
+}
+
+/// Named via types (format 103) and a non-default Update PCB removal limit (format 102) each save
+/// and reopen alone, coexist together in format 103, refuse the default limit on decode, and
+/// survive independently when the other is removed.
+#[test]
+fn named_via_types_coexist_with_non_default_removal_limit() {
+    let mut s = board();
+    let baseline = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = crate::persistence::test_board_path(&baseline);
+    let types = definitions(&s);
+
+    // 1. Named via types alone: save as format 103 (no removal_limit), reopen, and verify round-trip.
+    run(&mut s, json!({"via_types":types})).unwrap();
+    let types_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    let raw_types_only: Value = serde_json::from_slice(&types_only[&path]).unwrap();
+    assert_eq!(raw_types_only["format"], "pcbcraft-board/103");
+    assert!(raw_types_only.get("removal_limit").is_none());
+    let reopened_types = decode_documents(&types_only).unwrap();
+    assert_eq!(reopened_types.board.removal_limit, None);
+    assert_eq!(json!(reopened_types.board_setup().unwrap().stackup().via_types), types);
+    assert_eq!(encode_documents(reopened_types).unwrap(), types_only);
+
+    // Clear back to baseline before testing removal_limit alone.
+    run(&mut s, json!({"via_types":[]})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), baseline);
+
+    // 2. Non-default removal_limit alone: save as format 102, reopen, and verify round-trip.
+    s.apply(crate::SET_REMOVAL_LIMIT, &json!({"limit":4,"expected_revision":s.revision()})).unwrap();
+    let limit_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    let raw_limit_only: Value = serde_json::from_slice(&limit_only[&path]).unwrap();
+    assert_eq!(raw_limit_only["format"], "pcbcraft-board/102");
+    assert_eq!(raw_limit_only["removal_limit"], 4);
+    assert!(raw_limit_only["setup"]["stackup"].get("via_types").is_none());
+    let reopened_limit = decode_documents(&limit_only).unwrap();
+    assert_eq!(reopened_limit.board.removal_limit, Some(4));
+    assert!(reopened_limit.board_setup().unwrap().stackup().via_types.is_empty());
+    assert_eq!(encode_documents(reopened_limit).unwrap(), limit_only);
+
+    // 3. Both features together: save as format 103 with both present, reopen, and verify round-trip.
+    run(&mut s, json!({"via_types":types})).unwrap();
+    let both = encode_documents(s.snapshot().unwrap()).unwrap();
+    let raw_both: Value = serde_json::from_slice(&both[&path]).unwrap();
+    assert_eq!(raw_both["format"], "pcbcraft-board/103");
+    assert_eq!(raw_both["removal_limit"], 4);
+    let reopened = decode_documents(&both).unwrap();
+    assert_eq!(reopened.board.removal_limit, Some(4));
+    assert_eq!(json!(reopened.board_setup().unwrap().stackup().via_types), types);
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), both);
+
+    // Format 103 still refuses an explicitly stored default removal_limit.
+    let mut default_limit = both.clone();
+    let mut raw: Value = serde_json::from_slice(&default_limit[&path]).unwrap();
+    raw["removal_limit"] = json!(crate::board::update::DEFAULT_REMOVAL_LIMIT);
+    default_limit.insert(path.clone(), serde_json::to_vec(&raw).unwrap());
+    assert!(decode_documents(&default_limit).unwrap_err().contains("removal_limit"));
+
+    // 4a. Remove via types while keeping removal_limit: reverts byte-for-byte to format 102 and reopens.
+    let mut remove_types = Session::default();
+    remove_types.open_snapshot(reopened.clone());
+    run(&mut remove_types, json!({"via_types":[]})).unwrap();
+    let after_types_removed = encode_documents(remove_types.snapshot().unwrap()).unwrap();
+    assert_eq!(after_types_removed, limit_only);
+    let reopened_after_types_removed = decode_documents(&after_types_removed).unwrap();
+    assert_eq!(reopened_after_types_removed.board.removal_limit, Some(4));
+    assert!(reopened_after_types_removed.board_setup().unwrap().stackup().via_types.is_empty());
+
+    // Restoring the default removal limit returns to the original baseline bytes.
+    remove_types
+        .apply(crate::SET_REMOVAL_LIMIT, &json!({"limit":crate::board::update::DEFAULT_REMOVAL_LIMIT,"expected_revision":remove_types.revision()}))
+        .unwrap();
+    assert_eq!(encode_documents(remove_types.snapshot().unwrap()).unwrap(), baseline);
+
+    // 4b. Remove removal_limit while keeping via types: reverts byte-for-byte to format 103 without removal_limit and reopens.
+    let mut remove_limit = Session::default();
+    remove_limit.open_snapshot(reopened);
+    remove_limit
+        .apply(crate::SET_REMOVAL_LIMIT, &json!({"limit":crate::board::update::DEFAULT_REMOVAL_LIMIT,"expected_revision":remove_limit.revision()}))
+        .unwrap();
+    let after_limit_removed = encode_documents(remove_limit.snapshot().unwrap()).unwrap();
+    assert_eq!(after_limit_removed, types_only);
+    let reopened_after_limit_removed = decode_documents(&after_limit_removed).unwrap();
+    assert_eq!(reopened_after_limit_removed.board.removal_limit, None);
+    assert_eq!(json!(reopened_after_limit_removed.board_setup().unwrap().stackup().via_types), types);
+
+    // Clearing via types afterward also returns to the original baseline bytes.
+    run(&mut remove_limit, json!({"via_types":[]})).unwrap();
+    assert_eq!(encode_documents(remove_limit.snapshot().unwrap()).unwrap(), baseline);
 }
