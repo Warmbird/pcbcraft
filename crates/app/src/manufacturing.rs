@@ -90,6 +90,28 @@ pub(super) struct State {
     source_match: Option<SourceMatch>,
 }
 
+/// Whether the open package's handoff snapshot matches the open project.
+pub(super) fn source_comparison_status(
+    source: &pcbcraft_engine::board::fabrication::Handoff,
+    source_match: &Option<SourceMatch>,
+    session: &pcbcraft_engine::Session,
+) -> &'static str {
+    let revision = session.revision();
+    match source_match {
+        Some(checked)
+            if checked.same
+                && checked.revision == revision
+                && session
+                    .snapshot()
+                    .is_some_and(|current| checked.project.ptr_eq(&Arc::downgrade(&current)) && source.fill_matches(&current)) =>
+        {
+            "match"
+        }
+        Some(_) => "stale",
+        None => "not_compared",
+    }
+}
+
 impl State {
     /// Whether a fabrication package is currently loaded in this pane.
     pub(super) fn is_opened(&self) -> bool {
@@ -153,20 +175,7 @@ impl State {
     /// Whether the open package's handoff snapshot matches the open project.
     pub(super) fn source_comparison(&self, session: &pcbcraft_engine::Session) -> Option<&'static str> {
         let source = self.opened.as_ref()?.package.handoff.as_ref()?;
-        let revision = session.revision();
-        Some(match &self.source_match {
-            Some(checked)
-                if checked.same
-                    && checked.revision == revision
-                    && session
-                        .snapshot()
-                        .is_some_and(|current| checked.project.ptr_eq(&Arc::downgrade(&current)) && source.fill_matches(&current)) =>
-            {
-                "match"
-            }
-            Some(_) => "stale",
-            None => "not_compared",
-        })
+        Some(source_comparison_status(source, &self.source_match, session))
     }
 
     /// Expose the same verified drill tool counts, findings, layer visibility and last

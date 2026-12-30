@@ -66,7 +66,7 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
     assert!(h.state().views.active.input(&h.state().session).is_none());
     click(&mut h, "Open the last saved fabrication ZIP");
     let inspect = |app: &PcbApp| {
-        app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.manufacturing_files, &app.manufacturing_checks, view)
+        app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.session, &app.manufacturing_files, &app.manufacturing_checks, view)
     };
     for _ in 0..120 {
         h.run();
@@ -299,7 +299,7 @@ fn export_package(h: &mut Harness<'_, PcbApp>, path: &std::path::Path) -> Vec<u8
 
 /// The Manufacturing pane `view`'s state as `inspect_editor` reports it.
 fn inspect_pane(app: &PcbApp, view: ViewId) -> Value {
-    app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.manufacturing_files, &app.manufacturing_checks, view)
+    app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.session, &app.manufacturing_files, &app.manufacturing_checks, view)
 }
 
 /// Run frames until `done` holds for pane `view`, or about five seconds pass, and return its

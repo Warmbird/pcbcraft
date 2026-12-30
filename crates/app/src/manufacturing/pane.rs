@@ -79,9 +79,9 @@ impl PcbApp {
                                     Some(SourceMatch { revision, project: compared, same })
                                 });
                             }
-                            ui.label(match state.source_comparison(&self.session) {
-                                Some("match") => "Checks match open snapshot",
-                                Some("stale") => "Stale for open project — compare again",
+                            ui.label(match super::source_comparison_status(source, &state.source_match, &self.session) {
+                                "match" => "Checks match open snapshot",
+                                "stale" => "Stale for open project — compare again",
                                 _ => "Not compared with open project",
                             });
                             ui.collapsing("Output settings and checks", |ui| {
