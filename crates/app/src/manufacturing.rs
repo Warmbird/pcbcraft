@@ -91,7 +91,7 @@ pub(super) struct State {
 }
 
 /// Whether the open package's handoff snapshot matches the open project.
-pub(super) fn source_comparison_status(
+fn source_comparison_status(
     source: &pcbcraft_engine::board::fabrication::Handoff,
     source_match: &Option<SourceMatch>,
     session: &pcbcraft_engine::Session,
