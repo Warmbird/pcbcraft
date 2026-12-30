@@ -50,7 +50,7 @@ Changing the source from live to accepted or renumbering a net can also require 
 Saving a jumper waiver requires `pcbcraft-board/100`, `pcbcraft-board/101` when the board also has an outline-tied plane, `pcbcraft-board/102` when the board also has a non-default Update PCB removal limit, or `pcbcraft-board/103` when the board also has named via constructions. Running DRC alone does not change the board format. To return to a
 build that supports format 100, break all outline ties, reset any non-default Update PCB removal limit to 10, clear named via constructions, and save again; this keeps your jumper
 waivers and allows `pcbcraft-board/100`. To return to a build older than format 100, remove **both
-active and stale** jumper waivers, break any outline ties, reset any non-default Update PCB removal limit to 10, and save again. The board then uses the
+active and stale** jumper waivers, break any outline ties, reset any non-default Update PCB removal limit to 10, clear named via constructions, and save again. The board then uses the
 format required by its remaining features, which may still require a newer format.
 
 ## What cannot be waived
