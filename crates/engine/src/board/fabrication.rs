@@ -2634,7 +2634,7 @@ fn parse_options(project: &Project, params: &Value) -> Result<FabricationOptions
     let drill_chart_offset_nm = params
         .get("drill_chart_offset_mm")
         .map(|value| {
-            drill_map_chart::offset_nm(value).ok_or_else(|| CommandError::InvalidParams("drill_chart_offset_mm must be between -100 and 100".into()))
+            drill_map_chart::offset_nm(value).ok_or_else(|| CommandError::InvalidParams("drill_chart_offset_mm must be between -1 and 100".into()))
         })
         .transpose()?
         .unwrap_or_default();

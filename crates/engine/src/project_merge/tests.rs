@@ -1161,6 +1161,19 @@ fn decoupling_ties_merge_one_by_one() {
     assert!(decode_documents(&merged.documents).unwrap().decoupling().is_empty());
 }
 
+/// Removing the last two drill-map symbol overrides on opposite sides drops the empty
+/// `drill_map_symbols` object so the merged board decodes cleanly.
+#[test]
+fn drill_map_symbols_emptied_by_three_way_merge_omits_field() {
+    let empty = base();
+    let edit = |from: &Documents, symbols: Value| edited(from, |session| apply(session, crate::SET_DRILL_MAP_SYMBOLS, json!({"symbols": symbols})));
+    let both = edit(&empty, json!({"pth:300000": "A1", "npth:1000000": "B1"}));
+    let ours = edit(&both, json!({"npth:1000000": "B1"}));
+    let theirs = edit(&both, json!({"pth:300000": "A1"}));
+    let merged = merge(&both, &ours, &theirs, None).unwrap();
+    assert!(decode_documents(&merged.documents).unwrap().board.drill_map_symbols.is_empty());
+}
+
 /// A non-default `removal_limit` whose value falls inside the renumbered object-ID range `(after,
 /// last]` is treated as a plain count and survives three-way merge renumbering unchanged.
 #[test]

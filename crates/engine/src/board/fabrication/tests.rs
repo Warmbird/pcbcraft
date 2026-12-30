@@ -5147,7 +5147,7 @@ fn drill_map_rejects_legend_over_hit_and_accepts_clear_offset() {
     )
     .unwrap();
     let export = |mm| s.export_fabrication_archive(&json!({"drill_maps":true,"drill_chart_offset_mm":mm}));
-    assert!(export(-5.0).unwrap_err().to_string().contains("clearance"));
+    assert!(export(-5.0).unwrap_err().to_string().contains("-1 and 100"));
     assert_eq!(export(-1.0).unwrap(), export(-1.0).unwrap());
 }
 
@@ -5166,11 +5166,24 @@ fn drill_map_variant_controls_bom_placement_and_x3() {
     let archive = s.export_fabrication_archive(&params).unwrap();
     let package = review::Package::read(archive.bytes()).unwrap();
     assert_eq!(embedded_manifest(&archive)["variant"], json!(id));
-    assert_eq!(package.handoff.unwrap().variant, Some(id));
+    let handoff = package.handoff.unwrap();
+    assert_eq!(handoff.variant, Some(id));
+    assert_eq!(handoff.erc_scope, "base_population");
+    assert!(package.assembly.iter().any(|file| file.name == "lite-Lite-Placement.csv"), "{:?}", package.assembly.iter().map(|f| &f.name).collect::<Vec<_>>());
+    assert!(package.assembly.iter().any(|file| file.name == "lite-Lite-BOM.csv"));
     assert_eq!(file(&package.assembly, "-Placement.csv"), "\"Ref, build\",X (mm)\r\n");
     assert!(file(&package.assembly, "-BOM.csv").contains(",DNP,"));
     assert_eq!(file(&package.assembly, "-Placement.csv").lines().count(), 1);
     assert!(!package.layers.iter().any(|layer| layer.role == review::LayerRole::BottomAssembly));
+}
+
+#[test]
+fn drill_map_files_pass_connectivity_check_directly() {
+    let s = legend_fixture();
+    let exported = s.execute(EXPORT_FABRICATION, &json!({"drill_maps": true})).unwrap();
+    let files = exported["fabrication"]["files"].clone();
+    let checked = s.execute(review::connectivity::CHECK_CONNECTIVITY, &json!({"files": files})).unwrap();
+    assert_ne!(checked["connectivity"]["verdict"], "incomplete", "{checked:#}");
 }
 
 /// Re-export immediately after an edit: no stored row count or manual regeneration.
