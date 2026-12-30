@@ -101,9 +101,7 @@ fn source_comparison_status(
         Some(checked)
             if checked.same
                 && checked.revision == revision
-                && session
-                    .snapshot()
-                    .is_some_and(|current| checked.project.ptr_eq(&Arc::downgrade(&current)) && source.fill_matches(&current)) =>
+                && session.snapshot().is_some_and(|current| checked.project.ptr_eq(&Arc::downgrade(&current)) && source.fill_matches(&current)) =>
         {
             "match"
         }

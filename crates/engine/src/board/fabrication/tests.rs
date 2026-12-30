@@ -5169,7 +5169,11 @@ fn drill_map_variant_controls_bom_placement_and_x3() {
     let handoff = package.handoff.unwrap();
     assert_eq!(handoff.variant, Some(id));
     assert_eq!(handoff.erc_scope, "base_population");
-    assert!(package.assembly.iter().any(|file| file.name == "lite-Lite-Placement.csv"), "{:?}", package.assembly.iter().map(|f| &f.name).collect::<Vec<_>>());
+    assert!(
+        package.assembly.iter().any(|file| file.name == "lite-Lite-Placement.csv"),
+        "{:?}",
+        package.assembly.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
     assert!(package.assembly.iter().any(|file| file.name == "lite-Lite-BOM.csv"));
     assert_eq!(file(&package.assembly, "-Placement.csv"), "\"Ref, build\",X (mm)\r\n");
     assert!(file(&package.assembly, "-BOM.csv").contains(",DNP,"));

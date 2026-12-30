@@ -1992,11 +1992,8 @@ fn flash_drill_group(gerber: &mut Gerber, holes: &DrillHits, function: ApertureF
     for (diameter, points) in holes {
         let width = diameter.diameter_nm;
         let finished = diameter.finished.unwrap_or_default();
-        let function = if finished.press_fit && function == ApertureFunction::ComponentDrill {
-            ApertureFunction::ComponentDrillPressFit
-        } else {
-            function
-        };
+        let function =
+            if finished.press_fit && function == ApertureFunction::ComponentDrill { ApertureFunction::ComponentDrillPressFit } else { function };
         let aperture = Aperture::Circle(width.max(1));
         gerber.aperture_with_tolerance(aperture, Some(function), finished.tolerance);
         let mut sorted = points.clone();

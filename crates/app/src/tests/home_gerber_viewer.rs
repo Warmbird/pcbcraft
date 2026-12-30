@@ -46,7 +46,11 @@ fn choose(h: &mut Harness<'_, PcbApp>, choice: Option<std::path::PathBuf>) {
 /// What the focused view's Manufacturing review reports, or null when it shows something else.
 fn shown(app: &PcbApp) -> Value {
     let id = app.views.active.id();
-    app.views.active.manufacturing.as_ref().map_or(Value::Null, |state| state.inspect(&app.session, &app.manufacturing_files, &app.manufacturing_checks, id))
+    app.views
+        .active
+        .manufacturing
+        .as_ref()
+        .map_or(Value::Null, |state| state.inspect(&app.session, &app.manufacturing_files, &app.manufacturing_checks, id))
 }
 
 /// From a fresh launch the card opens a PCBcraft package in Manufacturing. No project, recent

@@ -208,9 +208,8 @@ impl crate::Session {
         let recipe_id = super::requested_recipe(params)?;
         let board = params.get("board").and_then(Value::as_str);
         let configured_board = params.get("configuration").and_then(|c| c.get("board")).and_then(Value::as_str);
-        let recipe_board = recipe_id
-            .and_then(|id| snapshot.output_recipes().iter().find(|saved| saved.id == id))
-            .map(|saved| saved.content.board.to_string());
+        let recipe_board =
+            recipe_id.and_then(|id| snapshot.output_recipes().iter().find(|saved| saved.id == id)).map(|saved| saved.content.board.to_string());
         let target = snapshot.resolve_board(board.or(configured_board).or(recipe_board.as_deref()))?;
         let view = snapshot.board_view(target).ok_or_else(|| crate::CommandError::Unavailable("Board unavailable.".into()))?;
         let (fill_authority, fill_slot_stamp) = if view.zones().is_empty() {

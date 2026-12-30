@@ -65,13 +65,8 @@ impl PcbApp {
                                 source.drc_violations,
                                 source.accepted_findings.len()
                             ));
-                            if controls::named_button(
-                                ui,
-                                true,
-                                "Compare source with open project",
-                                format!("manufacturing:{}:compare_source", id.0),
-                            )
-                            .clicked()
+                            if controls::named_button(ui, true, "Compare source with open project", format!("manufacturing:{}:compare_source", id.0))
+                                .clicked()
                             {
                                 state.source_match = self.session.snapshot().and_then(|project| {
                                     let compared = Arc::downgrade(&project);
