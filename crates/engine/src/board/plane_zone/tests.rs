@@ -1014,7 +1014,7 @@ fn tied_plane_persists_in_board_format_101_and_reverts_when_broken() {
     let reopened = decode_documents(&tied_docs).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), tied_docs);
 
-    // Earlier formats refuse outline_tie; format 101 without a tied zone is refused; format 103 is newer.
+    // Earlier formats refuse outline_tie; format 101 without a tied zone is refused; format 104 is newer.
     let relabel = |docs: &crate::persistence::Documents, from: &str, to: &str| {
         let mut copy = docs.clone();
         let text = String::from_utf8(copy[&path].clone()).unwrap().replacen(from, to, 1);

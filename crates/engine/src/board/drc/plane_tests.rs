@@ -436,4 +436,17 @@ fn request_local_plane_perforation_waiver_uses_plane_rule_format() {
         let err = decode_documents(&downgraded).err().unwrap();
         assert!(err.contains(crate::persistence::PLANE_RULE_BOARD_FORMAT), "{older}: {err}");
     }
+
+    // Coexists with a non-default Update PCB removal limit under format 103, and reverts to
+    // format 102 when the plane waiver is removed.
+    let board = view(&s).target.board;
+    let waiver_id = view(&s).waivers()[0].id;
+    s.apply(crate::SET_REMOVAL_LIMIT, &json!({"board":board,"limit":4,"expected_revision":s.revision()})).unwrap();
+    let with_limit = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(String::from_utf8_lossy(&with_limit[&path]).contains(crate::persistence::PLANE_RULE_BOARD_FORMAT));
+    assert_eq!(encode_documents(decode_documents(&with_limit).unwrap()).unwrap(), with_limit);
+    s.apply(crate::board::drc::waivers::REMOVE_WAIVER, &json!({"board":board,"waiver":waiver_id,"expected_revision":s.revision()})).unwrap();
+    let limit_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(String::from_utf8_lossy(&limit_only[&path]).contains("pcbcraft-board/102"));
+    assert_eq!(encode_documents(decode_documents(&limit_only).unwrap()).unwrap(), limit_only);
 }

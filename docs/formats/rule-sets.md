@@ -144,7 +144,7 @@ The [template schema](../schemas/rule-template-v1.schema.json) uses the dimensio
 | `net_classes` | The [net classes](net-classes.md), with the fields `net_classes.create` takes |
 | `scoped_rules` | The [design rules](../pcb/design-rules.md), with the fields `rules.create` takes |
 
-Readers that only support `/1` or `/2` cannot import `/3` files. Net IDs are kept exactly,
+Readers that only support `/1` or `/2` cannot import `/3` files, and readers up to `/3` cannot import `/4` files. Net IDs are kept exactly,
 not mapped by name. If any ID
 is missing or inactive in the destination, preview lists it under `unresolved` with the rule name
 and `scope.nets`, and import is refused without changing the project.
@@ -188,8 +188,8 @@ import is refused.
 
 By default, the import keeps a limit that the file would make less strict:
 
-- a minimum the file lowers or leaves out, such as clearance, annular ring, hole spacing or mask
-  sliver;
+- a minimum the file lowers or leaves out, such as clearance, annular ring, hole spacing, mask
+  sliver or plane web;
 - a maximum the file raises, such as the largest via drill;
 - a parallel run limit, unless the file has one for the same or more nets with at least the same
   gap and at most the same length;

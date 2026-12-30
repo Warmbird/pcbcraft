@@ -183,6 +183,7 @@ class RuleTemplateSchemaTests(unittest.TestCase):
                 },
                 "hole_spacing": {"hole_to_hole_nm": 250000},
                 "solder_mask": {"min_mask_sliver_nm": 100000},
+                "planes": {"min_plane_web_nm": 200000},
                 "parallel_runs": [
                     {"classes": [0, None], "layers": "same", "gap_nm": 300000, "length_nm": 20000000},
                 ],
@@ -222,6 +223,8 @@ class RuleTemplateSchemaTests(unittest.TestCase):
             (["board", "values", "min_plated_drill_nm"], 0),
             (["board", "hole_spacing"], {}),
             (["board", "solder_mask"], {}),
+            (["board", "planes"], {}),
+            (["board", "planes", "min_plane_web_nm"], -1),
             (["board", "parallel_runs", 0, "classes"], [256, None]),
             (["net_classes", 0, "name"], "Power"),
             (["net_classes", 0, "id"], str(uuid.UUID(int=1))),

@@ -322,6 +322,8 @@ fn template_rejects_project_fields_bad_slots_and_invalid_limits() {
         ("/net_classes/0", json!({"rules":{},"thermal":{"spoke_width_nm":null}})),
         ("/board/hole_spacing", json!({})),
         ("/board/solder_mask", json!({})),
+        ("/board/planes", json!({})),
+        ("/board/planes", json!({"min_plane_web_nm":-1})),
         ("/net_classes/0", json!({"rules":{},"clearance_to":{"0":1}})),
         ("/net_classes/0", json!({"rules":{},"clearance_to":{"2":1}})),
         ("/net_classes/0", json!({"rules":{},"clearance_to":{"01":100_000}})),
@@ -1377,4 +1379,33 @@ fn diff_keeps_unlisted_class_references_apart_from_classes_paired_by_name() {
     let found = compare(&before, &document(new, json!({new:400_000}), &[new, old], &[new]));
     assert_eq!(found, [row(&Value::Null, run)]);
     assert_eq!(compare(&before, &document(new, json!({new:400_000}), &[new], &[new, old])), [scope(&[new, old])]);
+}
+
+/// Templates preserve `board.planes`, and `rules.diff` reports `min_plane_web_nm` additions,
+/// changes, and removals across `/1` and `/4` documents.
+#[test]
+fn template_and_diff_carry_board_plane_rules() {
+    let mut session = source();
+    let doc_plain = export(&mut session);
+    let values = saved(&session).values;
+    set_board(&mut session, values, json!({"planes":{"min_plane_web_nm":200_000}}));
+    let doc_plane = export(&mut session);
+    assert_eq!(doc_plane["format"], PLANE_FORMAT);
+
+    let template = session.execute(EXPORT_TEMPLATE, &json!({})).unwrap()["template"].clone();
+    assert_eq!(template["board"]["planes"], json!({"min_plane_web_nm":200_000}));
+    let decoded = RuleTemplate::decode(template.to_string().as_bytes()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), template);
+
+    let mut diff_session = Session::default();
+    let added = diff_session.execute(DIFF, &json!({"before":doc_plain,"after":doc_plane})).unwrap();
+    assert_eq!(added["entries"][0]["fields"], json!([{"field":"min_plane_web_nm","change":"added","before":null,"after":200_000}]));
+
+    let mut doc_tighter = doc_plane.clone();
+    doc_tighter["board"]["planes"]["min_plane_web_nm"] = json!(350_000);
+    let changed = diff_session.execute(DIFF, &json!({"before":doc_plane,"after":doc_tighter})).unwrap();
+    assert_eq!(changed["entries"][0]["fields"], json!([{"field":"min_plane_web_nm","change":"changed","before":200_000,"after":350_000}]));
+
+    let removed = diff_session.execute(DIFF, &json!({"before":doc_plane,"after":doc_plain})).unwrap();
+    assert_eq!(removed["entries"][0]["fields"], json!([{"field":"min_plane_web_nm","change":"removed","before":200_000,"after":null}]));
 }

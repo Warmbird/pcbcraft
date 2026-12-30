@@ -898,7 +898,7 @@ waiver returns the board to the format its other records need.
 
 `pcbcraft-board/100` requires at least one saved `jumper_nets` waiver, active or stale. Running
 DRC alone does not change the format. Format 100 allows the other format 99 records, including
-via spans and drill limits, but does not require them; [format 101](#plane-rules) also accepts `jumper_nets` waivers alongside a plane rule or `plane_perforation` waiver. Earlier formats reject both the new
+via spans and drill limits, but does not require them; [formats 101](#outline-tied-plane-zones), [102](#removal-limit) and [103](#plane-rules) also accept `jumper_nets` waivers alongside their records. Earlier formats reject both the new
 waiver kind and its `jumper_conflict` field.
 
 A `jumper_nets` waiver adds `jumper_conflict`, a 32-byte SHA-256 digest of the ordered compact
