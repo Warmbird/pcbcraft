@@ -1146,6 +1146,18 @@ impl Project {
         })
     }
 
+    /// Return a conflict message when a net and its assigned classes disagree on working voltage
+    /// or when an assigned class references the net itself.
+    pub(crate) fn working_voltage_conflict(&self, net_id: Uuid) -> Option<String> {
+        let NetVoltage::ConflictingClasses { classes, direct, self_reference } = self.resolve_net_voltage(Some(net_id)) else {
+            return None;
+        };
+        let list: Vec<_> = classes.iter().map(|c| format!("{} ({})", c.name, c.id)).collect();
+        let issue = if self_reference { "self-referenced" } else { "conflicting" };
+        let scope = if direct { "net and classes" } else { "classes" };
+        Some(format!("{net_id}: {issue} working voltage declarations ({scope}: {}).", list.join(", ")))
+    }
+
     /// Require agreement across the net and every assigned class, without implicit precedence.
     fn resolve_net_voltage(&self, net_id: Option<Uuid>) -> NetVoltage {
         let Some(id) = net_id else { return NetVoltage::Missing };

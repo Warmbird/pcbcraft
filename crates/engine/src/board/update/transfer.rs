@@ -155,18 +155,25 @@ impl DirectiveReview {
                     }
                 }
             }
+            if let Some(message) = next.working_voltage_conflict(net)
+                && !self.conflicts.contains(&message)
+            {
+                self.conflicts.push(message);
+            }
         }
     }
 
     /// Resolve final staged rules for every affected net across live and full modes so
-    /// incompatible dimensions (such as min > max) and conflicting class sizing targets block
-    /// full Apply before mutation, while missing or unverified sizing inputs stay visible as
-    /// UNRESOLVED warnings.
+    /// incompatible dimensions (such as min > max, including across authored class bounds and
+    /// scoped rules) and conflicting class sizing targets block full Apply before mutation, while
+    /// missing or unverified sizing inputs stay visible as UNRESOLVED warnings.
     fn check_staged_rules(&mut self, next: &Project, board: Uuid, affected_nets: &BTreeSet<Uuid>) {
         let mut seen = BTreeSet::new();
         for &net in affected_nets {
+            let authored_class_values = self.authored_class_values(next, net);
             let mut derived_checked = false;
             for mode in [Mode::Live, Mode::Full] {
+                let mut combined = authored_class_values.clone();
                 for kind in RULE_KINDS {
                     match next.resolve_design_rule(board, Some(net), kind, mode) {
                         Ok(resolution) => {
@@ -175,6 +182,20 @@ impl DirectiveReview {
                                 if let Some(derived) = &resolution.derived {
                                     self.record_derived_width(net, derived);
                                 }
+                            }
+                            if let Some(value_nm) = resolution.value_nm {
+                                combined
+                                    .entry(kind)
+                                    .and_modify(|existing| {
+                                        *existing = if kind.is_preference() {
+                                            value_nm
+                                        } else if kind.is_maximum() {
+                                            (*existing).min(value_nm)
+                                        } else {
+                                            (*existing).max(value_nm)
+                                        };
+                                    })
+                                    .or_insert(value_nm);
                             }
                             for conflict in resolution.conflicts {
                                 if seen.insert((net, conflict.properties.clone(), conflict.message)) {
@@ -191,8 +212,45 @@ impl DirectiveReview {
                         }
                     }
                 }
+                for (properties, message) in crate::net_classes::relationships(&combined) {
+                    if seen.insert((net, properties.clone(), message)) {
+                        let dims: Vec<_> = properties.iter().map(|p| p.as_str()).collect();
+                        self.conflicts.push(format!("{net}: {message} ({})", dims.join(", ")));
+                    }
+                }
             }
         }
+    }
+
+    /// Collect effective dimensional values explicitly authored by the net's final staged classes
+    /// (excluding board defaults and built-ins) for cross-checking against scoped design rules.
+    fn authored_class_values(&self, next: &Project, net: Uuid) -> BTreeMap<Property, i64> {
+        let Some(record) = next.net_registry.record(net) else {
+            return BTreeMap::new();
+        };
+        let mut classes: Vec<_> = record.class_bindings.iter().map(|b| b.class).collect();
+        classes.sort();
+        classes.dedup();
+        if classes.is_empty() {
+            return BTreeMap::new();
+        }
+        let Ok(result) = next.resolve_net_classes(&classes, next.board_target()) else {
+            return BTreeMap::new();
+        };
+        let mut values = BTreeMap::new();
+        for (property, value) in result.values {
+            let Some(value_nm) = value else {
+                continue;
+            };
+            let has_class = result
+                .contributions
+                .get(&property)
+                .is_some_and(|list| list.iter().any(|c| matches!(c.source, crate::net_classes::Source::Class { .. })));
+            if has_class {
+                values.insert(property, value_nm);
+            }
+        }
+        values
     }
 
     /// Surface the staged minimum-width derived status once per affected net. Conflicting class

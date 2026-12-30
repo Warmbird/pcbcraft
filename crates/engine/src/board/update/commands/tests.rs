@@ -575,6 +575,132 @@ fn directive_transfer_blocks_conflicting_class_sizing_and_warns_on_missing_input
     assert_eq!(assigned, BTreeSet::from([c_1a, c_2a]));
 }
 
+#[test]
+fn directive_transfer_blocks_mixed_class_and_scoped_rule_via_conflict() {
+    let (mut s, request) = directive_fixture();
+    let project_value = request["project"].clone();
+    let net_value = request["directives"][0]["net"].clone();
+    let net: Uuid = serde_json::from_value(net_value.clone()).unwrap();
+
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"ViaCap700","rules":{"max_via_diameter_nm":700_000}}));
+    let cap_class = s.project().unwrap().net_classes().definitions.iter().find(|d| d.name == "ViaCap700").unwrap().id;
+
+    // Mixed class max (700_000 nm) and scoped rule min (800_000 nm) on the same net blocks Apply without mutation.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(105),"net":net_value,"entries":[
+            {"kind":"class","class":cap_class},
+            {"kind":"rule","property":"min_via_diameter_nm","value_nm":800_000,"priority":10}
+        ]}]}),
+    );
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_arc = s.snapshot().unwrap();
+    let rev = s.revision();
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    let conflicts = blocked["directives"]["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{blocked}");
+    let conflict = conflicts[0].as_str().unwrap();
+    assert!(conflict.contains(&net.to_string()), "{conflict}");
+    assert!(conflict.contains("min_via_diameter_nm") && conflict.contains("max_via_diameter_nm"), "{conflict}");
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before_arc, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+    assert!(s.project().unwrap().design_rules().is_empty());
+
+    // Compatible control (650_000 nm min <= 700_000 nm max) passes preview and applies cleanly.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(106),"net":net_value,"entries":[
+            {"kind":"class","class":cap_class},
+            {"kind":"rule","property":"min_via_diameter_nm","value_nm":650_000,"priority":10}
+        ]}]}),
+    );
+    let allowed = plan(&mut s);
+    assert_eq!(allowed["can_apply"], true, "{allowed}");
+    assert!(allowed["directives"]["conflicts"].as_array().unwrap().is_empty(), "{allowed}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":allowed["plan_token"]}));
+    assert_eq!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.len(), 1);
+    assert_eq!(s.project().unwrap().design_rules().len(), 1);
+}
+
+#[test]
+fn directive_transfer_blocks_conflicting_class_working_voltages() {
+    let (mut s, request) = directive_fixture();
+    let project_value = request["project"].clone();
+    let project_id = s.project().unwrap().id();
+    let net_value = request["directives"][0]["net"].clone();
+    let net: Uuid = serde_json::from_value(net_value.clone()).unwrap();
+
+    for name in ["Volt5V", "Volt12V", "Volt5VMatch"] {
+        edit(&mut s, crate::net_classes::CREATE, json!({"name":name,"rules":{}}));
+    }
+    let class_id = |s: &Session, name: &str| s.project().unwrap().net_classes().definitions.iter().find(|d| d.name == name).unwrap().id;
+    let c_5v = class_id(&s, "Volt5V");
+    let c_12v = class_id(&s, "Volt12V");
+    let c_5v_match = class_id(&s, "Volt5VMatch");
+
+    let set_voltage = |s: &mut Session, class: Uuid, volts: &str| {
+        edit(
+            s,
+            crate::nets::intent::SET,
+            json!({
+                "version": 1,
+                "target": {"kind": "net_class", "project": project_id, "class": class},
+                "intent": {"working_voltage": {"magnitude": {"value": volts, "unit": "V"}, "basis": "dc", "reference": {"kind": "earth"}}}
+            }),
+        );
+    };
+    set_voltage(&mut s, c_5v, "5");
+    set_voltage(&mut s, c_12v, "12");
+    set_voltage(&mut s, c_5v_match, "5");
+
+    // Conflicting working voltages (5 V vs 12 V DC to earth) block full Apply without mutation.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(107),"net":net_value,"entries":[
+            {"kind":"class","class":c_5v},
+            {"kind":"class","class":c_12v}
+        ]}]}),
+    );
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_arc = s.snapshot().unwrap();
+    let rev = s.revision();
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    let conflicts = blocked["directives"]["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{blocked}");
+    let conflict = conflicts[0].as_str().unwrap();
+    assert!(conflict.contains(&net.to_string()), "{conflict}");
+    assert!(conflict.contains(&c_5v.to_string()) && conflict.contains(&c_12v.to_string()), "{conflict}");
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before_arc, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+
+    // Agreeing working voltages (5 V and 5 V DC to earth) pass preview and apply both classes.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(108),"net":net_value,"entries":[
+            {"kind":"class","class":c_5v},
+            {"kind":"class","class":c_5v_match}
+        ]}]}),
+    );
+    let allowed = plan(&mut s);
+    assert_eq!(allowed["can_apply"], true, "{allowed}");
+    assert!(allowed["directives"]["conflicts"].as_array().unwrap().is_empty(), "{allowed}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":allowed["plan_token"]}));
+    let assigned: BTreeSet<_> = s.project().unwrap().net_registry.record(net).unwrap().class_bindings.iter().map(|b| b.class).collect();
+    assert_eq!(assigned, BTreeSet::from([c_5v, c_5v_match]));
+}
+
 /// Update PCB keeps a local override across a revision whose pad is unchanged.
 /// The preview identifies overrides that Apply cannot carry and leaves the board untouched.
 #[test]
