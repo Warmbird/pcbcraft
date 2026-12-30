@@ -2,8 +2,8 @@
 //! separate wire type so new name or ID fields on a rule set cannot silently enter a template.
 
 use super::{
-    BoardRules, BoardView, Draft, Enabled, HoleSpacing, Keyed, MAX_BYTES, MAX_RULES, ParallelRun, Planes, Property, Rules, Scope, SolderMask, Thermal,
-    Values, check_json_shape, keyed, keyed_list, net_classes, present_keyed, write_document,
+    BoardRules, BoardView, Draft, Enabled, HoleSpacing, Keyed, MAX_BYTES, MAX_RULES, ParallelRun, Planes, Property, Rules, Scope, SolderMask,
+    Thermal, Values, check_json_shape, keyed, keyed_list, net_classes, present_keyed, write_document,
 };
 use crate::{board::rules::ParallelLayers, persistence::present};
 use serde::{Deserialize, Serialize};
@@ -164,7 +164,13 @@ impl BoardView<'_> {
                 let classes = [a.map(class_slot).transpose()?, b.map(class_slot).transpose()?];
                 parallel_runs.push(Run { classes, layers, gap_nm, length_nm });
             }
-            Some(Board { values: board.values, hole_spacing: board.hole_spacing, solder_mask: board.solder_mask, parallel_runs, planes: board.planes })
+            Some(Board {
+                values: board.values,
+                hole_spacing: board.hole_spacing,
+                solder_mask: board.solder_mask,
+                parallel_runs,
+                planes: board.planes,
+            })
         } else {
             None
         };
@@ -240,7 +246,14 @@ impl RuleTemplate {
                 let classes = run.classes.map(|slot| slot.map(stand_in));
                 parallel_runs.push(ParallelRun { classes, layers: run.layers, gap_nm: run.gap_nm, length_nm: run.length_nm });
             }
-            BoardRules { values: board.values, hole_spacing: board.hole_spacing, solder_mask: board.solder_mask, parallel_runs, planes: board.planes }.validate()?;
+            BoardRules {
+                values: board.values,
+                hole_spacing: board.hole_spacing,
+                solder_mask: board.solder_mask,
+                parallel_runs,
+                planes: board.planes,
+            }
+            .validate()?;
         }
         for (slot, class) in self.net_classes.iter().enumerate() {
             net_classes::validate_rules(&class.rules)?;
