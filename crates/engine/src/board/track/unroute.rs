@@ -193,6 +193,7 @@ async fn delete_candidate(project: &Project, tracks: &[Uuid], vias: &[Uuid]) -> 
     let board = Board {
         relations: source.relations.clone(),
         dimension_follow: source.dimension_follow,
+        removal_limit: source.removal_limit,
         reference_intent: source.reference_intent.clone(),
         electrical_targets: source.electrical_targets.clone(),
         local_nets: source.local_nets.clone(),
