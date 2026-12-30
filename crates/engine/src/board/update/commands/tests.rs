@@ -504,8 +504,7 @@ fn directive_transfer_blocks_conflicting_class_sizing_and_warns_on_missing_input
     assert_eq!(warning["can_apply"], true, "{warning}");
     assert!(warning["directives"]["conflicts"].as_array().unwrap().is_empty(), "{warning}");
     let messages = warning["directives"]["messages"].as_array().unwrap();
-    let sizing_warnings: Vec<_> =
-        messages.iter().filter_map(Value::as_str).filter(|m| m.contains("min_track_width_nm sizing UNRESOLVED")).collect();
+    let sizing_warnings: Vec<_> = messages.iter().filter_map(Value::as_str).filter(|m| m.contains("min_track_width_nm sizing UNRESOLVED")).collect();
     assert_eq!(sizing_warnings.len(), 1, "{warning}");
     assert!(sizing_warnings[0].contains(&c_partial.to_string()), "{warning}");
     assert!(sizing_warnings[0].contains("allowed_temperature_rise"), "{warning}");
