@@ -5179,7 +5179,7 @@ fn drill_map_variant_controls_bom_placement_and_x3() {
 
 #[test]
 fn drill_map_files_pass_connectivity_check_directly() {
-    let s = legend_fixture();
+    let mut s = legend_fixture();
     let exported = s.execute(EXPORT_FABRICATION, &json!({"drill_maps": true})).unwrap();
     let files = exported["fabrication"]["files"].clone();
     let checked = s.execute(review::connectivity::CHECK_CONNECTIVITY, &json!({"files": files})).unwrap();
