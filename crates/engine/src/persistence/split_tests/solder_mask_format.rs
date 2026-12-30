@@ -101,11 +101,11 @@ fn earlier_headers_with_solder_mask_entries_open_and_save_as_format_72() {
     let unmasked = with_board_header(&documents(&board_session()), CURRENT_BOARD_FORMAT, SOLDER_MASK_BOARD_FORMAT);
     assert!(decode_documents(&unmasked).unwrap_err().contains("format 72 requires a front or back solder mask entry"));
     assert!(decode_documents(&with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/43")).unwrap_err().contains("solder mask"));
-    // Format 102 is the newest header, so the newer-release probe uses 103.
-    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/103");
+    // Format 103 is the newest header, for imported external impedance results, so the newer-release probe uses 104.
+    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/104");
     assert_eq!(
         decode_documents(&newer_header).unwrap_err(),
-        newer(&path, "pcbcraft-board/103", super::super::documents::EXTERNAL_IMPEDANCE_BOARD_FORMAT)
+        newer(&path, "pcbcraft-board/104", super::super::documents::EXTERNAL_IMPEDANCE_BOARD_FORMAT)
     );
 }
 

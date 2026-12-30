@@ -68,6 +68,7 @@ const PLAIN_FIELDS: &[&str] = &[
     "pin_1_pad",
     "at_nm",
     "groups",
+    "removal_limit",
 ];
 /// Endings of measured values.
 const UNITS: &[&str] = &["_nm", "_nm2", "_ppm", "_hz", "_um", "_mdeg", "_udeg", "_bytes"];
@@ -118,6 +119,9 @@ impl Renumber {
         }
         match value {
             Value::Object(fields) if key == "local_nets" => self.fields(fields),
+            // External impedance results carry only UUIDs, physical measurements, a SHA-256
+            // stackup fingerprint and provenance text — never project object numbers.
+            Value::Object(_) if key == "external_impedance_results" => Ok(()),
             // Waivers store sorted object names. Only the footprint number moves; pad names
             // and indexed mechanical openings belong to that footprint's definition.
             Value::Object(fields) if key == "waivers" => {
