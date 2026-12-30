@@ -169,6 +169,9 @@ pub(super) fn export(setup: &BoardSetup, timestamp: &str) -> Result<Export, Comm
     if !stack.layer_groups.is_empty() {
         omitted.insert("stackup.layer_groups".into());
     }
+    if !stack.via_types.is_empty() {
+        omitted.insert("stackup.via_types".into());
+    }
     if stack.declared_minimum_thickness_nm.is_some() {
         omitted.insert("stackup.declared_minimum_thickness_nm".into());
     }

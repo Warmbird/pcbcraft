@@ -38,6 +38,7 @@ const TEXT_FIELDS: &[&str] = &[
     "author",
     "content",
     "description",
+    "requirements",
     "metadata",
     "parameters",
     "fields",

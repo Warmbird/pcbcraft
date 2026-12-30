@@ -1188,3 +1188,93 @@ fn removal_limit_in_renumbered_id_range_survives_merge() {
     let project = decode_documents(&merged.documents).unwrap();
     assert_eq!(project.board.removal_limit, Some(chosen));
 }
+
+/// Deleting the last two named via types across both copies omits `via_types` and lets the merged
+/// board reopen cleanly on its lower format.
+#[test]
+fn deleting_the_last_via_types_on_both_sides_omits_the_list() {
+    let plain = base();
+    let plain_format = board(&parse(&plain).unwrap()).unwrap()["format"].clone();
+    let copper: Vec<_> = open(&plain).project().unwrap().board_setup().unwrap().copper_stack().map(|c| c.layer).collect();
+    let first = json!({
+        "id": uuid::Uuid::from_u128(1),
+        "name": "Thru A",
+        "kind": "through",
+        "start": copper[0],
+        "end": copper[copper.len() - 1],
+        "diameter_nm": 600_000,
+        "drill_nm": 300_000,
+    });
+    let second = json!({
+        "id": uuid::Uuid::from_u128(2),
+        "name": "Thru B",
+        "kind": "through",
+        "start": copper[0],
+        "end": copper[copper.len() - 1],
+        "diameter_nm": 800_000,
+        "drill_nm": 400_000,
+    });
+    let base = edited(&plain, |session| apply(session, crate::SET_VIA_TYPES, json!({"via_types": [&first, &second]})));
+    assert_eq!(board(&parse(&base).unwrap()).unwrap()["format"], json!("pcbcraft-board/103"));
+    let ours = edited(&base, |session| apply(session, crate::SET_VIA_TYPES, json!({"via_types": [&second]})));
+    let theirs = edited(&base, |session| apply(session, crate::SET_VIA_TYPES, json!({"via_types": [&first]})));
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    let merged_board = board(&parse(&merged.documents).unwrap()).unwrap().clone();
+    assert!(merged_board["setup"]["stackup"].get("via_types").is_none());
+    assert_eq!(merged_board["format"], plain_format);
+    assert!(decode_documents(&merged.documents).unwrap().board_setup().unwrap().stackup().via_types.is_empty());
+}
+
+/// Authored `requirements` text on a named via type that matches a renumbered object token in
+/// `(after, last]` is treated as text and survives three-way merge renumbering unchanged.
+#[test]
+fn via_type_requirements_matching_renumbered_token_survives_merge() {
+    let base = base();
+    let after = parse(&base).unwrap()[ENTRY_POINT]["numeric_id_high_water"].as_u64().unwrap();
+    let ours = edited(&base, |session| {
+        let symbol = resistor(session, 3);
+        rename(session, &symbol, "R50");
+        update_board(session);
+    });
+    let mut component_note = String::new();
+    let mut text_note = String::new();
+    let theirs = edited(&base, |session| {
+        let symbol = resistor(session, 4);
+        rename(session, &symbol, "R60");
+        update_board(session);
+        let last = session.project().unwrap().numeric_id_high_water.unwrap();
+        let target = after + 1;
+        assert!(target <= last);
+        component_note = format!("component-{target}");
+        text_note = format!("text-{target}");
+        let copper: Vec<_> = session.project().unwrap().board_setup().unwrap().copper_stack().map(|c| c.layer).collect();
+        let types = json!([
+            {
+                "id": uuid::Uuid::from_u128(10),
+                "name": "Thru A",
+                "kind": "through",
+                "start": copper[0],
+                "end": copper[copper.len() - 1],
+                "diameter_nm": 600_000,
+                "drill_nm": 300_000,
+                "requirements": component_note,
+            },
+            {
+                "id": uuid::Uuid::from_u128(11),
+                "name": "Thru B",
+                "kind": "through",
+                "start": copper[0],
+                "end": copper[copper.len() - 1],
+                "diameter_nm": 800_000,
+                "drill_nm": 400_000,
+                "requirements": text_note,
+            }
+        ]);
+        apply(session, crate::SET_VIA_TYPES, json!({"via_types": types}));
+    });
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    assert!(merged.renumbered > 0);
+    let project = decode_documents(&merged.documents).unwrap();
+    let notes: Vec<&str> = project.board_setup().unwrap().stackup().via_types.iter().map(|t| t.requirements.as_str()).collect();
+    assert_eq!(notes, [component_note.as_str(), text_note.as_str()]);
+}

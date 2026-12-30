@@ -292,3 +292,29 @@ fn export_reports_solder_mask_entries_as_unmapped_only_when_set() {
         assert_eq!(exported.unmapped_fields.iter().any(|f| f == "stackup.back_solder_mask"), back);
     }
 }
+
+/// Named via constructions are reported in `unmapped_fields` if and only if `via_types` is non-empty.
+#[test]
+fn export_reports_via_types_as_unmapped_only_when_non_empty() {
+    let mut session = fixture();
+    let baseline = export(session.project().unwrap().board_setup().unwrap(), "2026-01-01T00:00:00Z").unwrap();
+    assert!(!baseline.unmapped_fields.iter().any(|f| f == "stackup.via_types"));
+
+    let copper: Vec<_> = session.project().unwrap().board_setup().unwrap().copper_stack().map(|c| c.layer).collect();
+    let via_type = json!({
+        "id": uuid::Uuid::from_u128(1),
+        "name": "Thru",
+        "kind": "through",
+        "start": copper[0],
+        "end": copper[copper.len() - 1],
+        "diameter_nm": 600_000,
+        "drill_nm": 300_000,
+    });
+    session.apply(crate::SET_VIA_TYPES, &json!({"via_types": [via_type], "expected_revision": session.revision()})).unwrap();
+    let with_types = export(session.project().unwrap().board_setup().unwrap(), "2026-01-01T00:00:00Z").unwrap();
+    assert!(with_types.unmapped_fields.iter().any(|f| f == "stackup.via_types"));
+
+    session.apply(crate::SET_VIA_TYPES, &json!({"via_types": [], "expected_revision": session.revision()})).unwrap();
+    let cleared = export(session.project().unwrap().board_setup().unwrap(), "2026-01-01T00:00:00Z").unwrap();
+    assert!(!cleared.unmapped_fields.iter().any(|f| f == "stackup.via_types"));
+}
