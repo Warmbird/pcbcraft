@@ -305,7 +305,7 @@ fn folder_packed_stepped_and_last_removal_restore_bytes() {
     let saved = save(&s);
     let path = test_board_path(&saved);
     let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
-    assert_eq!(board["format"], "pcbcraft-board/101");
+    assert_eq!(board["format"], "pcbcraft-board/103");
     assert!(board["net_branches"][0].get("net_splits_seen").is_none());
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     let packed = encode_packed(s.snapshot().unwrap()).unwrap();
@@ -319,6 +319,8 @@ fn folder_packed_stepped_and_last_removal_restore_bytes() {
     }
     for (pointer, value) in [
         ("/format", json!("pcbcraft-board/100")),
+        ("/format", json!("pcbcraft-board/101")),
+        ("/format", json!("pcbcraft-board/102")),
         ("/net_branches", json!([])),
         ("/net_branches/0", json!([])),
         ("/net_branches/0/pads/0", json!(["footprint-1", "1"])),
@@ -326,10 +328,12 @@ fn folder_packed_stepped_and_last_removal_restore_bytes() {
     ] {
         let mut bad = saved.clone();
         let mut doc = board.clone();
-        *doc.pointer_mut(pointer).unwrap() = value;
+        *doc.pointer_mut(pointer).unwrap() = value.clone();
         bad.insert(path.clone(), serde_json::to_vec(&doc).unwrap());
-        assert!(decode_documents(&bad).is_err(), "{pointer}");
+        assert!(decode_documents(&bad).is_err(), "{pointer} = {value}");
     }
+    // Coexists with a non-default Update PCB removal_limit (format 102) under format 103, and
+    // removing the last branch restores format 102; resetting removal_limit restores plain bytes.
     let mut update = rows[0].clone();
     update["name"] = json!("Renamed");
     update["id"] = created["id"].clone();
@@ -338,7 +342,18 @@ fn folder_packed_stepped_and_last_removal_restore_bytes() {
     let updated = run(&mut s, UPDATE, update);
     assert_eq!(updated["branch_revision"], 2);
     assert!(updated["net_branch"].get("current_a").is_none());
+    s.apply(crate::SET_REMOVAL_LIMIT, &json!({"limit":4,"expected_revision":s.revision()})).unwrap();
+    let with_limit = save(&s);
+    let with_limit_doc: Value = serde_json::from_slice(&with_limit[&path]).unwrap();
+    assert_eq!(with_limit_doc["format"], "pcbcraft-board/103");
+    assert_eq!(with_limit_doc["removal_limit"], 4);
+    assert_eq!(encode_documents(decode_documents(&with_limit).unwrap()).unwrap(), with_limit);
     run(&mut s, REMOVE, json!({"id":created["id"]}));
+    let limit_only = save(&s);
+    let limit_only_doc: Value = serde_json::from_slice(&limit_only[&path]).unwrap();
+    assert_eq!(limit_only_doc["format"], "pcbcraft-board/102");
+    assert!(limit_only_doc.get("net_branches").is_none());
+    s.apply(crate::SET_REMOVAL_LIMIT, &json!({"limit":10,"expected_revision":s.revision()})).unwrap();
     assert_eq!(save(&s), plain);
 }
 

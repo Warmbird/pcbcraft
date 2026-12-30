@@ -15,7 +15,8 @@ use web_time::Instant;
 
 use super::{RunReport, SessionHost};
 use crate::{
-    CommandError, EXPECTED_REVISION, PLACE_SYMBOL, Session, annotation, command, error_codes::ErrorCode, schematic::sheet_inspect::INSPECT_SHEET,
+    CommandError, EXPECTED_REVISION, PLACE_SYMBOL, SET_PROPERTY, Session, annotation, command, error_codes::ErrorCode,
+    schematic::sheet_inspect::INSPECT_SHEET,
 };
 
 /// Strict subset of [`super::COMMANDS`] allowed in `engine.execute_batch`.
@@ -27,6 +28,7 @@ pub const BATCH_COMMANDS: &[&str] = &[
     "project.rename",
     PLACE_SYMBOL,
     annotation::PREVIEW,
+    SET_PROPERTY,
     crate::board::net_branches::CREATE,
     crate::board::net_branches::UPDATE,
     crate::board::net_branches::REMOVE,
@@ -343,6 +345,8 @@ fn preview_changes(tx: &super::Transaction) -> Option<Value> {
         "net": counts(before.net_registry.records.iter().map(|n| (n.id, n)), after.net_registry.records.iter().map(|n| (n.id, n))),
         "pair": counts(before.net_registry.pairs.iter().map(|p| (p.id, p)), after.net_registry.pairs.iter().map(|p| (p.id, p))),
         "net_branch": counts(before.board.net_branches.iter().map(|b| (b.id, b)), after.board.net_branches.iter().map(|b| (b.id, b))),
+        "track": counts(before.board.tracks.iter().map(|t| (t.id, t)), after.board.tracks.iter().map(|t| (t.id, t))),
+        "via": counts(before.board.vias.iter().map(|v| (v.id, v)), after.board.vias.iter().map(|v| (v.id, v))),
     }))
 }
 

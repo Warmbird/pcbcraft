@@ -22,7 +22,9 @@ use craft_plugin::{CommandSchema, DesignToken, Effect, FileGrant, HostError, Log
 use serde_json::{Value, json};
 use web_time::Instant;
 
-use crate::{CommandError, PLACE_SYMBOL, Project, Session, annotation, command, is_read_command, schematic::sheet_inspect::INSPECT_SHEET};
+use crate::{
+    CommandError, PLACE_SYMBOL, Project, SET_PROPERTY, Session, annotation, command, is_read_command, schematic::sheet_inspect::INSPECT_SHEET,
+};
 
 /// Review additions for effects outside the open project, not just session scope.
 /// In particular, an editable session could replace the entire project or load a library.
@@ -32,6 +34,7 @@ pub const COMMANDS: &[&str] = &[
     PLACE_SYMBOL,
     annotation::PREVIEW,
     annotation::APPLY,
+    SET_PROPERTY,
     crate::board::net_branches::CREATE,
     crate::board::net_branches::UPDATE,
     crate::board::net_branches::REMOVE,

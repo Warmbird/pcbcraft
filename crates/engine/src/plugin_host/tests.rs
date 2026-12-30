@@ -53,13 +53,21 @@ fn resistor(revision: u64) -> Value {
 #[test]
 fn catalog_is_exactly_the_runnable_contracts() {
     use crate::board::net_branches as branch;
+    use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
     // Board intent needs actual persistent nets, not the empty schematic fixture.
     let (board, rows) = branch::tests::fixture();
     let mut board_revision = board.revision();
     let mut board_host = host(&Arc::new(Mutex::new(board)));
     board_host.begin_transaction().unwrap();
     let mut branch_id = Value::Null;
-    let live = open();
+    // A board with one track gives the board commands something to edit.
+    let mut routed = routed_fixture();
+    let layer = copper_layers(&routed)[0];
+    let end = |x_nm| crate::schematic::Point { x_nm, y_nm: 30_000_000 };
+    route(&mut routed, layer, &[end(0), end(2_000_000)]).unwrap();
+    let track = view(&routed).tracks()[0].id;
+    let symbols = routed.project().unwrap().symbols().len();
+    let live = Arc::new(Mutex::new(routed));
     let mut host = host(&live);
     let catalog = host.command_catalog();
     assert_eq!(catalog.iter().map(|schema| schema.name.as_str()).collect::<Vec<_>>(), COMMANDS);
@@ -77,6 +85,10 @@ fn catalog_is_exactly_the_runnable_contracts() {
             "project.rename" => (Effect::Edit, json!({"name":"Guest"})),
             PLACE_SYMBOL => (Effect::Edit, resistor(revision + 1)),
             annotation::APPLY => (Effect::Edit, json!({"token":token})),
+            SET_PROPERTY => {
+                let revision = host.transaction.as_ref().unwrap().scratch.revision();
+                (Effect::Edit, json!({"ids":[track],"property":"width_nm","value":400_000,"expected_revision":revision}))
+            }
             branch::CREATE | branch::UPDATE => {
                 let mut input = rows[0].clone();
                 input["expected_revision"] = json!(board_revision);
@@ -112,7 +124,9 @@ fn catalog_is_exactly_the_runnable_contracts() {
     }
     board_host.commit_transaction().unwrap();
     host.commit_transaction().unwrap();
-    assert_eq!(live.lock().unwrap().project().unwrap().symbols().len(), 1);
+    let live = live.lock().unwrap();
+    assert_eq!(live.project().unwrap().symbols().len(), symbols + 1);
+    assert_eq!(view(&live).tracks()[0].width_nm, 400_000);
 }
 
 #[test]

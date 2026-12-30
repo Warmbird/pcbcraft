@@ -221,10 +221,10 @@ impl NetBranch {
         if !self.pads.is_sorted() {
             return Err(Refusal::UnsortedPads);
         }
-        if self.current_a.as_ref().is_some_and(|n| !n.positive()) {
+        if self.current_a.as_ref().is_some_and(|n| !n.is_positive()) {
             return Err(Refusal::InvalidCurrent);
         }
-        if self.temp_rise_k.as_ref().is_some_and(|n| !n.positive()) {
+        if self.temp_rise_k.as_ref().is_some_and(|n| !n.is_positive()) {
             return Err(Refusal::InvalidRise);
         }
         if self.min_via_count.is_some_and(|n| !(1..=64).contains(&n)) {
