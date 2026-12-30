@@ -1796,15 +1796,7 @@ impl BoardView<'_> {
         if options.drill_maps {
             review::check_optional_outputs(&files, selection.0.is_some())?;
         }
-        Ok(Fabrication {
-            panel_findings: layout.findings,
-            origin,
-            files,
-            drill_chart,
-            drill_map_chart,
-            outline: outline_view,
-            drill_census,
-        })
+        Ok(Fabrication { panel_findings: layout.findings, origin, files, drill_chart, drill_map_chart, outline: outline_view, drill_census })
     }
 
     /// The plated and non-plated holes exactly as the drill files list them. Refused, as the drill
@@ -2432,9 +2424,12 @@ impl Session {
     /// in a read-only session, a board whose zone fill has not been calculated is poured in
     /// memory first; otherwise a pending fill is refused.
     fn fabrication(&self, params: &Value, pour_missing: bool) -> Result<Captured, CommandError> {
-        self.open_project()?.fabrication_with_pour(params, |view, selection, drill_maps| {
-            if pour_missing { self.pour_missing_fill(view, selection, drill_maps) } else { Ok(()) }
-        })
+        self.open_project()?.fabrication_with_pour(
+            params,
+            |view, selection, drill_maps| {
+                if pour_missing { self.pour_missing_fill(view, selection, drill_maps) } else { Ok(()) }
+            },
+        )
     }
 
     /// The name the desktop export suggests for this run's archive: the stem of the saved
