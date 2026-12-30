@@ -9,6 +9,7 @@ use std::io::Read as _;
 mod circular;
 mod hole_tolerance;
 mod outline_arcs;
+mod panels;
 
 /// Two identical lands exercise aperture reuse as their placement rotates and flips.
 fn aperture_fixture(shape: PadShape, width: i64, height: i64, pad_rotation: u16, rotation: u16, bottom: bool) -> Session {
@@ -2829,7 +2830,7 @@ fn aperture_exports_preserve_revision_storage_and_history() {
             "drill_chart": direct.drill_chart,
             "drill_census": direct.drill_census,
             "outline": direct.outline,
-            "manifest": {"generator_version": env!("CARGO_PKG_VERSION"), "files": records},
+            "manifest": {"generator_version": env!("CARGO_PKG_VERSION"), "origin_record": direct.origin.record().unwrap(), "files": records},
         })
     );
     assert_eq!(s.revision(), revision);
@@ -3577,6 +3578,7 @@ fn drill_chart_counts_equal_the_drill_file_census() {
             .iter()
             .map(|&(plating, tool, diameter_nm, size, count)| DrillChartRow {
                 plating,
+                layers: None,
                 tool,
                 diameter_nm,
                 size_mm: size.into(),
@@ -3618,6 +3620,7 @@ fn diameters_that_round_to_one_tool_size_share_one_tool() {
         [
             DrillChartRow {
                 plating: DrillPlating::NonPlated,
+                layers: None,
                 tool: 1,
                 diameter_nm: 3_200_000,
                 size_mm: "3.200".into(),
@@ -3626,6 +3629,7 @@ fn diameters_that_round_to_one_tool_size_share_one_tool() {
             },
             DrillChartRow {
                 plating: DrillPlating::NonPlated,
+                layers: None,
                 tool: 2,
                 diameter_nm: 3_201_000,
                 size_mm: "3.201".into(),
@@ -3712,7 +3716,10 @@ fn embedded_manifest_matches_every_generated_member() {
     assert!(!read_gerber(&outputs, TOP_COPPER).rounded_flashes.is_empty(), "the archive fixture exercises macros");
     assert_eq!(outputs, session.export_fabrication(&json!({})).unwrap());
     let capture = session.export_fabrication_archive(&json!({})).unwrap();
-    assert_eq!(capture.bytes(), zip(&outputs).unwrap());
+    let expected_origin = view(&session).placement_origin().unwrap().record().unwrap();
+    let mut expected_manifest = Manifest::from_outputs(&outputs, false);
+    expected_manifest.origin_record = Some(expected_origin);
+    assert_eq!(capture.bytes(), Archive::with_manifest(&outputs, &expected_manifest).unwrap().bytes());
     assert_eq!(capture, session.export_fabrication_archive(&json!({})).unwrap());
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(capture.bytes())).unwrap();
     let names: Vec<_> = archive.file_names().map(|name| name.unwrap().into_owned()).collect();
@@ -3734,7 +3741,10 @@ fn embedded_manifest_matches_every_generated_member() {
         } else {
             assert_eq!(entry.name().unwrap(), "manifest.json");
             assert_eq!(bytes.last(), Some(&b'\n'));
-            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({"generator_version": env!("CARGO_PKG_VERSION"), "files": records}));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"generator_version": env!("CARGO_PKG_VERSION"), "origin_record": expected_origin, "files": records})
+            );
         }
     }
 }
@@ -3904,7 +3914,9 @@ fn fabrication_apply_and_execute_share_validation() {
     assert_eq!(s.inspect(), before);
 }
 
+mod archive_reply;
 mod connectivity;
+mod span_drills;
 mod test_netlist;
 pub(super) mod zone_pours;
 
@@ -4287,10 +4299,16 @@ fn configured_archive_is_built_once_and_reviewed_as_saved() {
     let files = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
     let plain = s.export_fabrication_archive(&json!({"configuration": configuration})).unwrap();
     assert_eq!(archive_builds() - before, 4);
-    assert_eq!(plain.bytes(), &zip_selection(&files, true).unwrap()[..]);
+    let expected_origin = view(&s).placement_origin().unwrap().record().unwrap();
+    let mut expected_plain = Manifest::from_outputs(&files, true);
+    expected_plain.origin_record = Some(expected_origin);
+    assert_eq!(plain.bytes(), Archive::with_manifest(&files, &expected_plain).unwrap().bytes());
     assert!(!review::Package::read(plain.bytes()).unwrap().layers.iter().any(|layer| layer.name.contains("Assembly")));
-    // The default export is the legacy archive, byte for byte.
-    assert_eq!(s.export_fabrication_archive(&json!({})).unwrap().bytes(), &zip(&s.export_fabrication(&json!({})).unwrap()).unwrap()[..]);
+    // The default export carries the same manifest and deterministic bytes.
+    let default_files = s.export_fabrication(&json!({})).unwrap();
+    let mut expected_default = Manifest::from_outputs(&default_files, false);
+    expected_default.origin_record = Some(expected_origin);
+    assert_eq!(s.export_fabrication_archive(&json!({})).unwrap().bytes(), Archive::with_manifest(&default_files, &expected_default).unwrap().bytes());
 }
 
 /// A saved output recipe with assembly layers stamps `.CreationDate` and `.ProjectId` onto its
@@ -4473,7 +4491,8 @@ fn recipe_drill_setting_covers_the_non_plated_drill_file() {
     assert_eq!(zip.len(), files.len() + 1);
     let member =
         |name: &str, contents: &str| json!({"name":name,"size_bytes":contents.len(),"sha256":format!("{:x}", Sha256::digest(contents.as_bytes()))});
-    let manifest = |files: Vec<Value>| json!({"generator_version":env!("CARGO_PKG_VERSION"),"selected_outputs":true,"files":files});
+    let expected_origin = view(&session).placement_origin().unwrap().record().unwrap();
+    let manifest = |files: Vec<Value>| json!({"generator_version":env!("CARGO_PKG_VERSION"),"selected_outputs":true,"origin_record":expected_origin,"files":files});
     let (mut reported_members, mut archived_members) = (Vec::new(), Vec::new());
     for (index, file) in files.iter().enumerate() {
         let name = file["name"].as_str().unwrap();
@@ -4721,7 +4740,7 @@ fn drill_symbol_override_round_trips() -> Result<(), String> {
     set_symbols(&mut s, json!({"npth:3200000":"H2"})).map_err(|error| format!("{error:?}"))?;
     let saved = encode_documents(s.snapshot().ok_or("No saved snapshot")?)?;
     let saved_board: Value = serde_json::from_slice(&saved[&path]).map_err(|error| error.to_string())?;
-    assert_eq!(saved_board["format"], "pcbcraft-board/101");
+    assert_eq!(saved_board["format"], "pcbcraft-board/103");
     assert_eq!(saved_board["drill_map_symbols"]["npth:3200000"], "H2");
     let reopened = decode_documents(&saved)?;
     assert_eq!(encode_documents(reopened.clone())?, saved);
@@ -4951,7 +4970,7 @@ fn drill_map_distinguishes_as_and_a5_tool_symbols_in_exported_artwork() -> Resul
     Ok(())
 }
 
-/// Clearing drill-map symbols restores `/60` both immediately in memory and after saving/reopening `/101`
+/// Clearing drill-map symbols restores `/60` both immediately in memory and after saving/reopening `/103`
 /// when a board previously cleared its last pad override; plain `/59` boards still return to `/59`.
 #[test]
 fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<(), String> {
@@ -4959,17 +4978,17 @@ fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<()
     let mut s = legend_fixture();
     let path = crate::persistence::test_board_path(&encode_documents(s.snapshot().ok_or("No snapshot")?)?);
 
-    // Control: a plain /59 board keeps /59 after saving/reopening /101 and clearing symbols.
+    // Control: a plain /59 board keeps /59 after saving/reopening /103 and clearing symbols.
     let plain_docs = encode_documents(s.snapshot().ok_or("No plain snapshot")?)?;
     let plain_board: Value = serde_json::from_slice(&plain_docs[&path]).map_err(|error| error.to_string())?;
     assert_eq!(plain_board["format"], "pcbcraft-board/59");
     set_symbols(&mut s, json!({"npth:3200000":"H2"})).map_err(|error| format!("{error:?}"))?;
-    let plain_101 = encode_documents(s.snapshot().ok_or("No /101 snapshot")?)?;
-    let plain_101_board: Value = serde_json::from_slice(&plain_101[&path]).map_err(|error| error.to_string())?;
-    assert_eq!(plain_101_board["format"], "pcbcraft-board/101");
-    assert!(plain_101_board.get("pad_override_format").is_none());
+    let plain_103 = encode_documents(s.snapshot().ok_or("No /103 snapshot")?)?;
+    let plain_103_board: Value = serde_json::from_slice(&plain_103[&path]).map_err(|error| error.to_string())?;
+    assert_eq!(plain_103_board["format"], "pcbcraft-board/103");
+    assert!(plain_103_board.get("pad_override_format").is_none());
     let mut plain_reopened = Session::default();
-    plain_reopened.open_snapshot(decode_documents(&plain_101)?);
+    plain_reopened.open_snapshot(decode_documents(&plain_103)?);
     set_symbols(&mut plain_reopened, json!({})).map_err(|error| format!("{error:?}"))?;
     let plain_cleared = encode_documents(plain_reopened.snapshot().ok_or("No cleared snapshot")?)?;
     let plain_cleared_board: Value = serde_json::from_slice(&plain_cleared[&path]).map_err(|error| error.to_string())?;
@@ -5000,11 +5019,11 @@ fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<()
     assert!(retained_60_board.get("pad_override_format").is_none());
 
     set_symbols(&mut s, json!({"npth:3200000":"H2"})).map_err(|error| format!("{error:?}"))?;
-    let saved_101 = encode_documents(s.snapshot().ok_or("No retained /101 snapshot")?)?;
-    let saved_101_board: Value = serde_json::from_slice(&saved_101[&path]).map_err(|error| error.to_string())?;
-    assert_eq!(saved_101_board["format"], "pcbcraft-board/101");
-    assert_eq!(saved_101_board["pad_override_format"], true);
-    crate::persistence::check_board_document_size(s.snapshot().ok_or("No /101 size snapshot")?.as_ref())?;
+    let saved_103 = encode_documents(s.snapshot().ok_or("No retained /103 snapshot")?)?;
+    let saved_103_board: Value = serde_json::from_slice(&saved_103[&path]).map_err(|error| error.to_string())?;
+    assert_eq!(saved_103_board["format"], "pcbcraft-board/103");
+    assert_eq!(saved_103_board["pad_override_format"], true);
+    crate::persistence::check_board_document_size(s.snapshot().ok_or("No /103 size snapshot")?.as_ref())?;
 
     // Path 1: clear drill symbols immediately in memory before reopening.
     set_symbols(&mut s, json!({})).map_err(|error| format!("{error:?}"))?;
@@ -5013,9 +5032,9 @@ fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<()
     assert_eq!(cleared_in_memory_board["format"], "pcbcraft-board/60");
     assert!(cleared_in_memory_board.get("pad_override_format").is_none());
 
-    // Path 2: reopen /101, confirm byte-exact round trip, then clear drill symbols.
-    let reopened = decode_documents(&saved_101)?;
-    assert_eq!(encode_documents(reopened.clone())?, saved_101);
+    // Path 2: reopen /103, confirm byte-exact round trip, then clear drill symbols.
+    let reopened = decode_documents(&saved_103)?;
+    assert_eq!(encode_documents(reopened.clone())?, saved_103);
     let mut s_reopened = Session::default();
     s_reopened.open_snapshot(reopened);
     set_symbols(&mut s_reopened, json!({})).map_err(|error| format!("{error:?}"))?;
@@ -5023,18 +5042,18 @@ fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<()
     assert_eq!(cleared_after_reopen, cleared_in_memory, "clearing drill symbols after reopen must preserve /60 identically");
 
     // Reader refusals for invalid pad_override_format values and old headers.
-    let mut bad_false = saved_101_board.clone();
+    let mut bad_false = saved_103_board.clone();
     bad_false["pad_override_format"] = json!(false);
-    let mut bad_null = saved_101_board.clone();
+    let mut bad_null = saved_103_board.clone();
     bad_null["pad_override_format"] = Value::Null;
     let mut bad_old_format = retained_60_board;
     bad_old_format["pad_override_format"] = json!(true);
     for (label, invalid_board, expected_error) in [
-        ("false on /101", bad_false, "pad_override_format must be true when present"),
-        ("null on /101", bad_null, "invalid type: null, expected a boolean"),
+        ("false on /103", bad_false, "pad_override_format must be true when present"),
+        ("null on /103", bad_null, "invalid type: null, expected a boolean"),
         ("true on /60", bad_old_format, "pad_override_format is a board format"),
     ] {
-        let mut invalid = saved_101.clone();
+        let mut invalid = saved_103.clone();
         invalid.insert(path.clone(), serde_json::to_vec(&invalid_board).map_err(|error| error.to_string())?);
         let message = decode_documents(&invalid).err().ok_or_else(|| format!("expected refusal for {label}"))?;
         assert!(message.contains(expected_error), "unexpected refusal for {label}: {message}");
@@ -5721,6 +5740,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
     let expected_entries = vec![
         DrillCensusEntry {
             plating: DrillPlating::Plated,
+            layers: None,
             tool: 1,
             diameter_nm: 300_000,
             diameter_mm: "0.300".into(),
@@ -5729,6 +5749,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
         },
         DrillCensusEntry {
             plating: DrillPlating::Plated,
+            layers: None,
             tool: 2,
             diameter_nm: 1_000_000,
             diameter_mm: "1.000".into(),
@@ -5737,6 +5758,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
         },
         DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 2_000_000,
             diameter_mm: "2.000".into(),
@@ -5745,6 +5767,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
         },
         DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 2,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -5822,6 +5845,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         dropped_pth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::Plated,
+            layers: None,
             tool: 2,
             diameter_nm: 1_000_000,
             diameter_mm: "1.000".into(),
@@ -5849,6 +5873,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         dropped_npth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -5866,6 +5891,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         missing_npth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -5889,6 +5915,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         extra_npth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -6204,6 +6231,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
         vec![
             DrillCensusEntry {
                 plating: DrillPlating::Plated,
+                layers: None,
                 tool: 1,
                 diameter_nm: 600_000,
                 diameter_mm: "0.600".into(),
@@ -6212,6 +6240,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
             },
             DrillCensusEntry {
                 plating: DrillPlating::Plated,
+                layers: None,
                 tool: 2,
                 diameter_nm: 1_000_000,
                 diameter_mm: "1.000".into(),
@@ -6220,6 +6249,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
             },
             DrillCensusEntry {
                 plating: DrillPlating::NonPlated,
+                layers: None,
                 tool: 1,
                 diameter_nm: 1_200_000,
                 diameter_mm: "1.200".into(),
@@ -6248,6 +6278,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
         dropped_slot.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 1_200_000,
             diameter_mm: "1.200".into(),
