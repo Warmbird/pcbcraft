@@ -957,7 +957,6 @@ fn rule_set_import_leaves_fabrication_constraints_and_net_intent_unchanged() {
     crate::assert_same_content(&before_import, &session.snapshot().unwrap());
 }
 
-
 /// Comparing a rule set with itself, or with a copy imported into another board and re-exported
 /// (including classes matched by unique name across different IDs and reordered parallel runs),
 /// produces an empty diff. Works without an open project and in read-only sessions.
