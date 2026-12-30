@@ -204,6 +204,7 @@ impl CheckJob {
             hole_check: None,
             parallel_check: None,
             mask_check: None,
+            perforation_check: None,
             report: None,
             zone_worker: None,
             zone_problems: Some(zone_problems),
