@@ -103,6 +103,15 @@ fn assert_job_matches(s: &Session, params: &serde_json::Value) {
     }
 }
 
+/// A board with a reference plane and two vias leaving a 0.1 mm web, for DRC report fixtures.
+pub(super) fn report_board() -> Session {
+    let (mut s, _, _) = plane(Connection::Solid);
+    let pitch = pitch(&s, 100_000);
+    via(&mut s, 10 * MM);
+    via(&mut s, 10 * MM + pitch);
+    s
+}
+
 /// Two vias whose plane openings leave a 0.1 mm web under a 0.2 mm rule give one finding on
 /// the plane's layer, naming the zone, with the measured web and the middle of the strip.
 #[test]
@@ -343,7 +352,7 @@ fn saved_plane_rule_round_trips_and_unset_keeps_bytes() {
     assert_ne!(older, crate::persistence::PLANE_RULE_BOARD_FORMAT);
     let mut relabelled = saved.clone();
     let expected = format!("plane rules require board format {}", crate::persistence::PLANE_RULE_BOARD_FORMAT);
-    for downgraded in [older, "pcbcraft-board/100"] {
+    for downgraded in [older, "pcbcraft-board/100", "pcbcraft-board/101", "pcbcraft-board/102"] {
         relabelled.insert(path.clone(), text.replacen(&header, &format!("\"format\": \"{downgraded}\""), 1).into_bytes());
         assert!(decode_documents(&relabelled).unwrap_err().contains(&expected), "{downgraded}");
     }
@@ -421,7 +430,7 @@ fn request_local_plane_perforation_waiver_uses_plane_rule_format() {
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
 
     // Older headers must refuse a `plane_perforation` waiver.
-    for older in ["pcbcraft-board/97", "pcbcraft-board/98", "pcbcraft-board/99", "pcbcraft-board/100"] {
+    for older in ["pcbcraft-board/97", "pcbcraft-board/98", "pcbcraft-board/99", "pcbcraft-board/100", "pcbcraft-board/101", "pcbcraft-board/102"] {
         let mut downgraded = saved.clone();
         downgraded.insert(path.clone(), text.replace(crate::persistence::PLANE_RULE_BOARD_FORMAT, older).into_bytes());
         let err = decode_documents(&downgraded).err().unwrap();

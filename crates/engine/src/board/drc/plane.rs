@@ -238,6 +238,7 @@ fn measure(plane: &Plane, island: &Regions, holes: &[Regions], [a, b]: [usize; 2
         Err(error) => return unmeasured(error.to_string()),
     }
     Some(Violation {
+        origin: Default::default(),
         kind: Kind::PlanePerforation,
         message: format!("{} plane web {} is below the {} rule", plane.name, mm(gap), mm(limit)),
         at,
@@ -272,6 +273,7 @@ fn center([x0, y0, x1, y1]: [f64; 4]) -> Point {
 /// A finding that the plane web rule could not check part of a plane, with the reason.
 fn unavailable(layer: &str, reason: &str, at: Point, zone: Uuid) -> Violation {
     Violation {
+        origin: Default::default(),
         kind: Kind::PlanePerforationUnavailable,
         message: format!("{layer} plane web could not be checked: {reason}"),
         at,
