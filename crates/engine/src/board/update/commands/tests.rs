@@ -436,6 +436,146 @@ fn directive_transfer_resolves_complementary_classes_regardless_of_order() {
     }
 }
 
+#[test]
+fn directive_transfer_blocks_conflicting_class_sizing_and_warns_on_missing_inputs() {
+    let (mut s, request) = directive_fixture();
+    let project_value = request["project"].clone();
+    let project_id = s.project().unwrap().id();
+    let scope = s.project().unwrap().net_scope();
+    let net_value = request["directives"][0]["net"].clone();
+    let net: Uuid = serde_json::from_value(net_value.clone()).unwrap();
+
+    for name in ["Sizing1A", "Sizing2A", "Sizing1AMatch", "SizingPartial"] {
+        edit(&mut s, crate::net_classes::CREATE, json!({"name":name,"rules":{}}));
+    }
+    let class_id = |s: &Session, name: &str| s.project().unwrap().net_classes().definitions.iter().find(|d| d.name == name).unwrap().id;
+    let c_1a = class_id(&s, "Sizing1A");
+    let c_2a = class_id(&s, "Sizing2A");
+    let c_1a_match = class_id(&s, "Sizing1AMatch");
+    let c_partial = class_id(&s, "SizingPartial");
+
+    let set_intent = |s: &mut Session, target: Value, intent: Value| {
+        edit(s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":intent}));
+    };
+    let class_target = |class: Uuid| json!({"kind":"net_class","project":project_id,"class":class});
+    let sizing_1a = json!({"maximum_continuous_current":{"value":"1","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    let sizing_2a = json!({"maximum_continuous_current":{"value":"2","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    let sizing_partial = json!({"maximum_continuous_current":{"value":"1","unit":"A"}});
+    set_intent(&mut s, class_target(c_1a), sizing_1a.clone());
+    set_intent(&mut s, class_target(c_2a), sizing_2a);
+    set_intent(&mut s, class_target(c_1a_match), sizing_1a);
+    set_intent(&mut s, class_target(c_partial), sizing_partial);
+
+    // Conflicting class sizing targets (1 A / 10 K vs 2 A / 10 K) block full Apply without mutation.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(101),"net":net_value,"entries":[
+            {"kind":"class","class":c_1a},
+            {"kind":"class","class":c_2a}
+        ]}]}),
+    );
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_arc = s.snapshot().unwrap();
+    let rev = s.revision();
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    let conflicts = blocked["directives"]["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{blocked}");
+    let conflict = conflicts[0].as_str().unwrap();
+    assert!(conflict.contains(&net.to_string()), "{conflict}");
+    assert!(conflict.contains(&c_1a.to_string()) && conflict.contains(&c_2a.to_string()), "{conflict}");
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before_arc, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+
+    // Missing sizing input surfaces an UNRESOLVED warning without blocking unverified impedance transfer.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(102),"net":net_value,"entries":[
+            {"kind":"class","class":c_partial},
+            {"kind":"impedance","target_milliohms":50000}
+        ]}]}),
+    );
+    let warning = plan(&mut s);
+    assert_eq!(warning["can_apply"], true, "{warning}");
+    assert!(warning["directives"]["conflicts"].as_array().unwrap().is_empty(), "{warning}");
+    let messages = warning["directives"]["messages"].as_array().unwrap();
+    let sizing_warnings: Vec<_> =
+        messages.iter().filter_map(Value::as_str).filter(|m| m.contains("min_track_width_nm sizing UNRESOLVED")).collect();
+    assert_eq!(sizing_warnings.len(), 1, "{warning}");
+    assert!(sizing_warnings[0].contains(&c_partial.to_string()), "{warning}");
+    assert!(sizing_warnings[0].contains("allowed_temperature_rise"), "{warning}");
+    assert!(messages.iter().filter_map(Value::as_str).any(|m| m.contains("50000 mΩ UNRESOLVED")), "{warning}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":warning["plan_token"]}));
+    assert_eq!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.len(), 1);
+    assert_eq!(s.project().unwrap().board.electrical_targets.len(), 1);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+
+    // Matching class sizing targets pass preview with an UNRESOLVED layer warning and apply both classes.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(103),"net":net_value,"entries":[
+            {"kind":"class","class":c_1a},
+            {"kind":"class","class":c_1a_match}
+        ]}]}),
+    );
+    let matching = plan(&mut s);
+    assert_eq!(matching["can_apply"], true, "{matching}");
+    assert!(matching["directives"]["conflicts"].as_array().unwrap().is_empty(), "{matching}");
+    let matching_warnings: Vec<_> = matching["directives"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|m| m.contains("min_track_width_nm sizing"))
+        .collect();
+    assert_eq!(matching_warnings.len(), 1, "{matching}");
+    assert!(matching_warnings[0].contains("UNRESOLVED"), "{matching}");
+    assert!(matching_warnings[0].contains(&c_1a.to_string()) && matching_warnings[0].contains(&c_1a_match.to_string()), "{matching}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":matching["plan_token"]}));
+    let assigned: BTreeSet<_> = s.project().unwrap().net_registry.record(net).unwrap().class_bindings.iter().map(|b| b.class).collect();
+    assert_eq!(assigned, BTreeSet::from([c_1a, c_1a_match]));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+
+    // An explicit net-level sizing override resolves the class disagreement and allows Apply.
+    let net_target = json!({"kind":"net","address":{"project":project_id,"scope":scope,"net":net}});
+    set_intent(
+        &mut s,
+        net_target,
+        json!({"maximum_continuous_current":{"value":"1.5","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}}),
+    );
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project_value,"directives":[{"id":Uuid::from_u128(104),"net":net_value,"entries":[
+            {"kind":"class","class":c_1a},
+            {"kind":"class","class":c_2a}
+        ]}]}),
+    );
+    let overridden = plan(&mut s);
+    assert_eq!(overridden["can_apply"], true, "{overridden}");
+    assert!(overridden["directives"]["conflicts"].as_array().unwrap().is_empty(), "{overridden}");
+    let override_warnings: Vec<_> = overridden["directives"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|m| m.contains("min_track_width_nm sizing"))
+        .collect();
+    assert_eq!(override_warnings.len(), 1, "{overridden}");
+    assert!(override_warnings[0].contains("1.5 A") && override_warnings[0].contains("UNRESOLVED"), "{overridden}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":overridden["plan_token"]}));
+    let assigned: BTreeSet<_> = s.project().unwrap().net_registry.record(net).unwrap().class_bindings.iter().map(|b| b.class).collect();
+    assert_eq!(assigned, BTreeSet::from([c_1a, c_2a]));
+}
+
 /// Update PCB keeps a local override across a revision whose pad is unchanged.
 /// The preview identifies overrides that Apply cannot carry and leaves the board untouched.
 #[test]

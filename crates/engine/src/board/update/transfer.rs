@@ -5,9 +5,11 @@ use crate::{
     CommandError, Project,
     design_rules::{self, Enabled, Mode, RULE_KINDS, Rule, Scope},
     directives::{Directive, Entry},
+    net_classes::Property,
     nets::{ClassBinding, Pair},
 };
 use serde::Serialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -157,14 +159,23 @@ impl DirectiveReview {
     }
 
     /// Resolve final staged rules for every affected net across live and full modes so
-    /// incompatible dimensions (such as min > max) block full Apply before mutation.
+    /// incompatible dimensions (such as min > max) and conflicting class sizing targets block
+    /// full Apply before mutation, while missing or unverified sizing inputs stay visible as
+    /// UNRESOLVED warnings.
     fn check_staged_rules(&mut self, next: &Project, board: Uuid, affected_nets: &BTreeSet<Uuid>) {
         let mut seen = BTreeSet::new();
         for &net in affected_nets {
+            let mut derived_checked = false;
             for mode in [Mode::Live, Mode::Full] {
                 for kind in RULE_KINDS {
                     match next.resolve_design_rule(board, Some(net), kind, mode) {
                         Ok(resolution) => {
+                            if kind == Property::MinTrackWidthNm && !derived_checked {
+                                derived_checked = true;
+                                if let Some(derived) = &resolution.derived {
+                                    self.record_derived_width(net, derived);
+                                }
+                            }
                             for conflict in resolution.conflicts {
                                 if seen.insert((net, conflict.properties.clone(), conflict.message)) {
                                     let dims: Vec<_> = conflict.properties.iter().map(|p| p.as_str()).collect();
@@ -181,6 +192,53 @@ impl DirectiveReview {
                     }
                 }
             }
+        }
+    }
+
+    /// Surface the staged minimum-width derived status once per affected net. Conflicting class
+    /// sizing targets block full Apply; missing, unreviewed or layer-dependent inputs stay
+    /// visible as UNRESOLVED warnings without blocking ordinary unverified transfer.
+    fn record_derived_width(&mut self, net: Uuid, derived: &Value) {
+        let source = if let Some(classes) = derived["source"]["net_classes"].as_array() {
+            let ids: Vec<_> = classes.iter().filter_map(Value::as_str).collect();
+            match ids.as_slice() {
+                [] => "net classes".to_owned(),
+                [only] => format!("class {only}"),
+                many => format!("classes {}", many.join(", ")),
+            }
+        } else if let Some(owner) = derived["source"]["net"].as_str() {
+            format!("net {owner}")
+        } else {
+            "authored intent".to_owned()
+        };
+        match derived["status"].as_str() {
+            Some("conflicting_classes") => {
+                self.conflicts.push(format!(
+                    "{net}: conflicting current/temperature sizing targets across {source}; set matching class inputs or an explicit net intent."
+                ));
+            }
+            Some("incomplete_intent") => {
+                let missing = match (derived["current_a"].is_null(), derived["rise_k"].is_null()) {
+                    (true, false) => "maximum_continuous_current",
+                    (false, true) => "allowed_temperature_rise",
+                    _ => "maximum_continuous_current and allowed_temperature_rise",
+                };
+                self.messages.push(format!("{net}: min_track_width_nm sizing UNRESOLVED ({source}) — missing {missing}."));
+            }
+            Some("layer_required") => {
+                let current = derived["current_a"].as_str().unwrap_or("?");
+                let rise = derived["rise_k"].as_str().unwrap_or("?");
+                self.messages.push(format!(
+                    "{net}: min_track_width_nm sizing ({current} A, {rise} K, {source}) UNRESOLVED — needs copper layer and stackup thickness."
+                ));
+            }
+            Some("needs_review") => {
+                self.messages.push(format!("{net}: min_track_width_nm sizing UNRESOLVED ({source}) — sizing intent needs review after net split."));
+            }
+            Some(status) => {
+                self.messages.push(format!("{net}: min_track_width_nm sizing UNRESOLVED ({source}) — {status}."));
+            }
+            None => {}
         }
     }
 
@@ -221,7 +279,7 @@ impl DirectiveReview {
         next: &mut Project,
         board: Uuid,
         directive: &Directive,
-        kind: crate::net_classes::Property,
+        kind: Property,
         value_nm: i64,
         priority: u32,
     ) -> Result<(), CommandError> {
