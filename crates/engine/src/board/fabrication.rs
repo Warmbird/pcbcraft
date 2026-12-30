@@ -1444,7 +1444,7 @@ impl BoardView<'_> {
         }
         let outline_view = closed_outline.as_deref().map(|profile| OutlineView::new(frame, profile).ok_or(OUTLINE_REQUIRED)).transpose()?;
         let (mut via_holes, mut pad_holes, mut spans, mut non_plated) = if selection.drill() {
-            let (vias, pads, spans) = self.plated_drill_groups_and_spans(&order)?;
+            let PlatedDrillGroups { vias, pads, spans } = self.plated_drill_groups_and_spans(&order)?;
             (vias, pads, spans, self.non_plated_drill_hits()?)
         } else {
             (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
@@ -1827,14 +1827,14 @@ impl BoardView<'_> {
     /// Refuses a pad drill or slot the board-wide file cannot write, and a via whose end layer is
     /// not in `order`.
     fn plated_drill_files(self, order: &[Uuid]) -> Result<(DrillHits, BTreeMap<[usize; 2], DrillHits>), String> {
-        let (vias, pads, spans) = self.plated_drill_groups_and_spans(order)?;
+        let PlatedDrillGroups { vias, pads, spans } = self.plated_drill_groups_and_spans(order)?;
         Ok((combine_drill_hits(&vias, &pads), spans))
     }
 
     /// Like [`Self::plated_drill_files`], keeping board-wide via hits separate from pad drills and
     /// slots so Gerber drill files tag `ViaDrill` and `ComponentDrill` accurately while Excellon
     /// merges them by diameter.
-    fn plated_drill_groups_and_spans(self, order: &[Uuid]) -> Result<(DrillHits, DrillHits, BTreeMap<[usize; 2], DrillHits>), String> {
+    fn plated_drill_groups_and_spans(self, order: &[Uuid]) -> Result<PlatedDrillGroups, String> {
         let (vias, pads) = self.plated_drill_groups_with(|via| via.span.is_none())?;
         let mut spans = BTreeMap::<[usize; 2], DrillHits>::new();
         for via in self.vias() {
@@ -1851,7 +1851,7 @@ impl BoardView<'_> {
             let tool = DrillTool { diameter_nm: written_drill_nm(via.drill_nm), finished: None };
             spans.entry([a.min(b), a.max(b)]).or_default().entry(tool).or_default().push([via.at; 2]);
         }
-        Ok((vias, pads, spans))
+        Ok(PlatedDrillGroups { vias, pads, spans })
     }
 
     /// Like [`Self::plated_drill_hits`], with only the vias `include` accepts.
@@ -1962,6 +1962,13 @@ pub(super) struct DrillTool {
 
 /// Tool mapped to the cap centres of each finished opening. Equal centres are a drill.
 pub(super) type DrillHits = BTreeMap<DrillTool, Vec<[Point; 2]>>;
+
+/// Plated drill groups split into board-wide vias, pad/slot hits and blind/buried via spans.
+struct PlatedDrillGroups {
+    vias: DrillHits,
+    pads: DrillHits,
+    spans: BTreeMap<[usize; 2], DrillHits>,
+}
 
 /// Merge two drill-hit maps by tool diameter without discarding duplicate coordinates.
 fn combine_drill_hits(first: &DrillHits, second: &DrillHits) -> DrillHits {
