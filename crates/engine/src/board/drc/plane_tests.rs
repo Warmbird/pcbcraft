@@ -440,7 +440,7 @@ fn request_local_plane_perforation_waiver_uses_plane_rule_format() {
     // Coexists with a non-default Update PCB removal limit under format 103, and reverts to
     // format 102 when the plane waiver is removed.
     let board = view(&s).target.board;
-    let waiver_id = view(&s).waivers()[0].id;
+    let waiver_id = s.project().unwrap().board.waivers[0].id;
     s.apply(crate::SET_REMOVAL_LIMIT, &json!({"board":board,"limit":4,"expected_revision":s.revision()})).unwrap();
     let with_limit = encode_documents(s.snapshot().unwrap()).unwrap();
     assert!(String::from_utf8_lossy(&with_limit[&path]).contains(crate::persistence::PLANE_RULE_BOARD_FORMAT));
