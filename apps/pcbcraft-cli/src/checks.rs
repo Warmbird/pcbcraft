@@ -338,6 +338,10 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
         let at = finding.open_pins.iter().flat_map(|pin| &pin.appearances).next();
         add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
     }
+    for finding in report.unspecified_pin().into_iter().flat_map(|report| &report.findings) {
+        let what = format!("{} pin {} on net {}", finding.reference, finding.target.terminal, finding.net);
+        add(finding.severity.as_str(), finding.rule, &what, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
+    }
     let unlisted = report.total_findings.saturating_sub(found.len());
     found.sort_by_key(|(severity, _)| *severity != "error");
     let unchecked = ratings.map_or(0, |report| report.total_not_checked);

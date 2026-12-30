@@ -213,6 +213,56 @@ fn missing_pull_is_listed_in_the_erc_summary() {
     assert!(!summary.contains("not listed in detail"), "{summary}");
 }
 
+/// Connect an unspecified-type pin and check that its warning is listed in the ERC summary.
+#[test]
+fn unspecified_pin_is_listed_in_the_erc_summary() {
+    use pcbcraft_engine::library::sources;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": false})).unwrap();
+    let library = json!({"format":"pcbcraft-library/1","id":"erc-fixture","name":"ERC fixture","license":"MIT OR Apache-2.0"});
+    let symbol = |id: &str, electrical_type: &str| {
+        json!({
+            "format":"pcbcraft-symbol/1","id":id,"revision":1,"name":id,
+            "reference_prefix":"U","default_value":id,
+            "terminals":[{"id":"1","electrical_type":electrical_type}],
+            "units":[{"id":"main","drawing":[{"type":"circle","center_nm":[0,-1_905_000],"radius_nm":635_000}],
+                     "pins":[{"terminal":"1","at_nm":[0,0]}]}]
+        })
+    };
+    let documents = json!({
+        "library.json": library.to_string(),
+        "symbols/untyped.json": symbol("untyped", "unspecified").to_string(),
+        "symbols/load.json": symbol("load", "passive").to_string(),
+    });
+    session.execute(sources::LOAD, &json!({"source":"custom","documents":documents})).unwrap();
+    for (id, x_nm) in [("untyped", 0), ("load", 12_700_000)] {
+        let definition = session.libraries().latest_symbol("erc-fixture", id).unwrap();
+        let digest = sources::symbol_digest(&definition).unwrap();
+        let params = json!({
+            "library":"erc-fixture", "definition":id, "definition_revision":definition.revision(), "definition_digest":digest,
+            "x_nm":x_nm, "y_nm":0, "expected_revision":session.revision()
+        });
+        session.apply(PLACE_SYMBOL, &params).unwrap();
+    }
+    let symbols = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect::<Vec<_>>();
+    let wire = json!({
+        "from":{"symbol":symbols[0],"terminal":"1"}, "to":{"symbol":symbols[1],"terminal":"1"}, "expected_revision":session.revision()
+    });
+    session.apply(CONNECT_PINS, &wire).unwrap();
+    let pin = session.project().unwrap().symbols()[0].pins()[0];
+    let label = json!({"name":"SIG_A","style":"local","x_nm":pin.x_nm,"y_nm":pin.y_nm,"expected_revision":session.revision()});
+    session.apply(pcbcraft_engine::net_labels::ADD, &label).unwrap();
+    save(&session, dir.path());
+
+    let output = run(dir.path(), &["check", "board.pc", "--erc", "--fail-on", "warning"]);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    let summary = text(&output.stdout);
+    assert!(summary.starts_with("ERC: 0 errors, 1 warning\n  warning: unspecified pin · U1 pin 1 on net SIG_A, sheet "), "{summary}");
+    assert!(!summary.contains("not listed in detail"), "{summary}");
+}
+
 /// Unconnected pins are warnings: they fail the check only with `--fail-on warning`. A project
 /// without a board passes on its ERC alone, and `--drc` on it cannot run.
 #[test]
