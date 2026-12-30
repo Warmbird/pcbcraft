@@ -322,8 +322,6 @@ fn template_rejects_project_fields_bad_slots_and_invalid_limits() {
         ("/net_classes/0", json!({"rules":{},"thermal":{"spoke_width_nm":null}})),
         ("/board/hole_spacing", json!({})),
         ("/board/solder_mask", json!({})),
-        ("/board/planes", json!({})),
-        ("/board/planes", json!({"min_plane_web_nm":-1})),
         ("/net_classes/0", json!({"rules":{},"clearance_to":{"0":1}})),
         ("/net_classes/0", json!({"rules":{},"clearance_to":{"2":1}})),
         ("/net_classes/0", json!({"rules":{},"clearance_to":{"01":100_000}})),
@@ -1396,6 +1394,10 @@ fn template_and_diff_carry_board_plane_rules() {
     assert_eq!(template["board"]["planes"], json!({"min_plane_web_nm":200_000}));
     let decoded = RuleTemplate::decode(template.to_string().as_bytes()).unwrap();
     assert_eq!(serde_json::to_value(decoded).unwrap(), template);
+    for invalid in [json!({}), json!({"min_plane_web_nm":-1})] {
+        let bad = with(&template, "/board/planes", invalid);
+        assert!(RuleTemplate::decode(bad.to_string().as_bytes()).is_err(), "{bad}");
+    }
 
     let mut diff_session = Session::default();
     let added = diff_session.execute(DIFF, &json!({"before":doc_plain,"after":doc_plane})).unwrap();
