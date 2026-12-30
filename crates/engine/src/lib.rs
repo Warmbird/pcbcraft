@@ -1229,7 +1229,7 @@ impl ParamKind {
             Self::ParallelRunNets => json!({"type":"array","minItems":2,"maxItems":2,"items":Self::ClassTarget.schema()}),
             Self::PlacementOrigin => board::origin::schema(),
             Self::DrillMapSymbols => board::fabrication::drill_map_chart::override_schema(),
-            Self::DrillChartOffset => json!({"type":"number","minimum":-100,"maximum":100}),
+            Self::DrillChartOffset => json!({"type":"number","minimum":-1,"maximum":100}),
             Self::DxfLayers => {
                 json!({"type":"array","maxItems":board::setup::MAX_LAYERS,"uniqueItems":true,"items":canonical_non_nil_uuid_schema()})
             }
@@ -2334,7 +2334,7 @@ impl ParamKind {
             Self::DrillMapSymbols if board::fabrication::drill_map_chart::parse(value).is_ok() => Ok(()),
             Self::DrillMapSymbols => Err("must map pth:<nm> or npth:<nm> keys to 1-3 uppercase ASCII symbols (at most 256)"),
             Self::DrillChartOffset if board::fabrication::drill_map_chart::offset_nm(value).is_some() => Ok(()),
-            Self::DrillChartOffset => Err("must be a finite millimeter offset between -100 and 100"),
+            Self::DrillChartOffset => Err("must be a finite millimeter offset between -1 and 100"),
             Self::PlacedPadProperties if board::padstack::valid_properties(value) => Ok(()),
             Self::PlacedPadProperties => Err("must contain valid pad properties or null"),
             Self::PhysicalPadId if value.as_str().and_then(schematic::PinNumber::new).is_some() => Ok(()),
@@ -8577,7 +8577,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "drill_chart_offset_mm",
                 required: false,
-                summary: "Optional vertical offset (-100 to 100 mm) for the drill-map legend below the outline (positive is down)",
+                summary: "Optional vertical offset (-1 to 100 mm) for the drill-map legend below the outline (positive is down)",
                 kind: ParamKind::DrillChartOffset,
             },
             Param {

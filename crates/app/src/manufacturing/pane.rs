@@ -60,30 +60,29 @@ impl PcbApp {
                         if let Some(source) = &opened.package.handoff {
                             ui.label(format!("Board {} · snapshot {}", source.target.board, source.snapshot_sha256));
                             ui.label(format!(
-                                "At capture: ERC {} · DRC {} · accepted {}",
+                                "At capture: ERC {} (Base population) · DRC {} · accepted {}",
                                 source.erc_findings,
                                 source.drc_violations,
                                 source.accepted_findings.len()
                             ));
-                            if ui.button("Compare source with open project").clicked() {
+                            if controls::named_button(
+                                ui,
+                                true,
+                                "Compare source with open project",
+                                format!("manufacturing:{}:compare_source", id.0),
+                            )
+                            .clicked()
+                            {
                                 state.source_match = self.session.snapshot().and_then(|project| {
                                     let compared = Arc::downgrade(&project);
                                     let same = source.matches(project).ok()?;
                                     Some(SourceMatch { revision, project: compared, same })
                                 });
                             }
-                            ui.label(match &state.source_match {
-                                Some(checked)
-                                    if checked.same
-                                        && checked.revision == revision
-                                        && self.session.snapshot().is_some_and(|current| {
-                                            checked.project.ptr_eq(&Arc::downgrade(&current)) && source.fill_matches(&current)
-                                        }) =>
-                                {
-                                    "Checks match open snapshot"
-                                }
-                                Some(_) => "Stale for open project — compare again",
-                                None => "Not compared with open project",
+                            ui.label(match state.source_comparison(&self.session) {
+                                Some("match") => "Checks match open snapshot",
+                                Some("stale") => "Stale for open project — compare again",
+                                _ => "Not compared with open project",
                             });
                             ui.collapsing("Output settings and checks", |ui| {
                                 ui.monospace(serde_json::to_string_pretty(source).unwrap_or_default());

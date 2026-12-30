@@ -32,7 +32,7 @@ mod drill_chart;
 pub(crate) mod drill_map_chart;
 mod file_attributes;
 mod handoff;
-pub use handoff::Handoff;
+pub use handoff::{ExportJob, Handoff};
 pub mod ipc2581;
 mod object_attributes;
 pub(crate) mod opening_area;
@@ -336,10 +336,12 @@ enum ApertureFunction {
     PartPin,
     ViaDrill,
     ComponentDrill,
+    ComponentDrillPressFit,
     MechanicalDrill,
 }
 
 const DELETE_APERTURE_FUNCTION: &str = "%TD.AperFunction*%\n";
+const DELETE_DRILL_TOLERANCE: &str = "%TD.DrillTolerance*%\n";
 
 impl ApertureFunction {
     /// Add the function to the attribute dictionary, for the next AD or region to capture.
@@ -358,6 +360,7 @@ impl ApertureFunction {
             Self::PartPin => "ComponentPin",
             Self::ViaDrill => "ViaDrill",
             Self::ComponentDrill => "ComponentDrill",
+            Self::ComponentDrillPressFit => "ComponentDrill,PressFit",
             Self::MechanicalDrill => "MechanicalDrill",
         };
         let _ = writeln!(text, "%TA.AperFunction,{value}*%");
@@ -404,7 +407,7 @@ impl RoundedCore {
 /// Accumulates Gerber drawing operations and the apertures they use.
 struct Gerber {
     copies: Vec<super::panel::Placement>,
-    apertures: BTreeMap<(Aperture, Option<ApertureFunction>), usize>,
+    apertures: BTreeMap<(Aperture, Option<ApertureFunction>, Option<Tolerance>), usize>,
     body: String,
     current: Option<usize>,
     frame: Frame,
@@ -443,8 +446,13 @@ impl Gerber {
     /// Select an aperture by shape, size and function. Untagged geometry does not share
     /// a D-code with tagged geometry, even when their shape and size agree.
     fn aperture(&mut self, aperture: Aperture, function: Option<ApertureFunction>) {
+        self.aperture_with_tolerance(aperture, function, None);
+    }
+
+    /// Select an aperture by shape, size, function and optional drill tolerance.
+    fn aperture_with_tolerance(&mut self, aperture: Aperture, function: Option<ApertureFunction>, tolerance: Option<Tolerance>) {
         let next = 10 + self.apertures.len();
-        let code = *self.apertures.entry((aperture, function)).or_insert(next);
+        let code = *self.apertures.entry((aperture, function, tolerance)).or_insert(next);
         if self.current != Some(code) {
             let _ = writeln!(self.body, "D{code}*");
             self.current = Some(code);
@@ -742,7 +750,7 @@ impl Gerber {
         let _ = writeln!(text, "%TF.FilePolarity,{polarity}*%");
         text.push_str(snapshot_header);
         text.push_str("%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n");
-        for ((aperture, aperture_function), code) in &self.apertures {
+        for ((aperture, aperture_function, tolerance), code) in &self.apertures {
             // Define a macro template first, so the function attribute directly precedes its AD.
             match aperture {
                 Aperture::Rounded { diameter, core, fill } => write_rounded_macro(&mut text, *code, *diameter, *core, *fill),
@@ -751,6 +759,9 @@ impl Gerber {
             }
             if let Some(function) = aperture_function {
                 function.set(&mut text);
+            }
+            if let Some(Tolerance { plus_nm, minus_nm }) = tolerance {
+                let _ = writeln!(text, "%TA.DrillTolerance,{},{}*%", exact_mm(*plus_nm), exact_mm(*minus_nm));
             }
             match *aperture {
                 Aperture::Circle(diameter) => {
@@ -772,6 +783,9 @@ impl Gerber {
             }
             if aperture_function.is_some() {
                 text.push_str(DELETE_APERTURE_FUNCTION);
+            }
+            if tolerance.is_some() {
+                text.push_str(DELETE_DRILL_TOLERANCE);
             }
         }
         if self.has_arcs {
@@ -1972,18 +1986,29 @@ fn combine_drill_hits(first: &DrillHits, second: &DrillHits) -> DrillHits {
 }
 
 /// Write circular drill hits as Gerber flashes and routed slots as Gerber linear strokes,
-/// using the same 0.001 mm rounded tool diameters and exact whole-nanometre coordinates as XNC.
+/// using the same 0.001 mm rounded tool diameters, X2 drill attributes and exact whole-nanometre
+/// coordinates as XNC.
 fn flash_drill_group(gerber: &mut Gerber, holes: &DrillHits, function: ApertureFunction) {
     for (diameter, points) in holes {
         let width = diameter.diameter_nm;
-        let aperture = Aperture::Circle(width);
+        let finished = diameter.finished.unwrap_or_default();
+        let function = if finished.press_fit && function == ApertureFunction::ComponentDrill {
+            ApertureFunction::ComponentDrillPressFit
+        } else {
+            function
+        };
+        let aperture = Aperture::Circle(width.max(1));
+        gerber.aperture_with_tolerance(aperture, Some(function), finished.tolerance);
         let mut sorted = points.clone();
         sorted.sort_by_key(|[a, b]| (a.x_nm, a.y_nm, b.x_nm, b.y_nm));
         for [a, b] in sorted {
-            if a == b {
-                gerber.flash(a, aperture.clone(), function);
-            } else {
-                gerber.stroke(&[a, b], width, Some(function));
+            for copy in &gerber.copies {
+                if a == b {
+                    let _ = writeln!(gerber.body, "{}D03*", xy(gerber.frame, copy.point(a)));
+                } else {
+                    let _ = writeln!(gerber.body, "{}D02*", xy(gerber.frame, copy.point(a)));
+                    let _ = writeln!(gerber.body, "{}D01*", xy(gerber.frame, copy.point(b)));
+                }
             }
         }
     }
@@ -2285,6 +2310,41 @@ impl Project {
         Ok(archive)
     }
 
+    /// Build the `pcb.export_fabrication` JSON report from an immutable project snapshot without
+    /// pouring missing zones, suitable for background worker threads.
+    pub(super) fn export_fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
+        if wants_archive(params) {
+            let archive = self.export_fabrication_archive(params)?;
+            let name = self.fabrication_archive_name(params)?;
+            return archive_reply(name, &archive, MAX_ARCHIVE_REPLY_BYTES);
+        }
+        let Captured { fabrication, manifest, .. } = self.fabrication_with_pour(params, |_, _, _| Ok(()))?;
+        let mut report = json!({
+            "files": fabrication.files,
+            "origin": fabrication.origin,
+            "drill_chart": fabrication.drill_chart,
+            "drill_census": fabrication.drill_census,
+            "outline": fabrication.outline,
+            "manifest": manifest,
+        });
+        if let Some(chart) = fabrication.drill_map_chart {
+            report["drill_map_chart"] = json!(chart);
+        }
+        if !fabrication.panel_findings.is_empty() {
+            report["panel_findings"] = json!(fabrication.panel_findings);
+        }
+        Ok(report)
+    }
+
+    fn fabrication_archive_name(&self, params: &Value) -> Result<String, CommandError> {
+        if let Some(recipe) = requested_recipe(params)? {
+            let saved = self.output_recipes().iter().find(|saved| saved.id == recipe);
+            return Ok(archive_name(saved.map_or(self.name.as_str(), |saved| saved.content.file_stem.as_str())));
+        }
+        let content = params.get("configuration").map(output_recipe::parse).transpose().map_err(CommandError::InvalidParams)?.flatten();
+        Ok(archive_name(content.as_ref().map_or(self.name.as_str(), |content| content.file_stem.as_str())))
+    }
+
     fn fabrication_with_pour(
         &self,
         params: &Value,
@@ -2533,6 +2593,36 @@ impl Session {
         };
         Err(CommandError::Unavailable(format!("Copper zones could not be poured: {failure} No fabrication files were generated.")))
     }
+}
+
+/// Build a `pcb.export_fabrication` JSON report for an already-captured saved recipe run.
+pub(super) fn fabrication_recipe_report(project: &Project, params: &Value, capture: &CapturedRun) -> Result<Value, CommandError> {
+    let options = parse_options(project, params)?;
+    let generated = capture.generate_with_options(options).map_err(CommandError::Unavailable)?;
+    if wants_archive(params) {
+        let run = json!(generated.record());
+        let archive = generated.into_archive().map_err(CommandError::Unavailable)?;
+        let mut reply = archive_reply(project.fabrication_archive_name(params)?, &archive, MAX_ARCHIVE_REPLY_BYTES)?;
+        reply["run"] = run;
+        return Ok(reply);
+    }
+    let record = generated.record();
+    let mut report = json!({
+        "files": generated.files(),
+        "origin": record.origin,
+        "drill_chart": generated.drill_chart(),
+        "drill_census": record.drill_census,
+        "outline": generated.outline(),
+        "manifest": record.manifest,
+        "run": record,
+    });
+    if let Some(chart) = generated.drill_map_chart() {
+        report["drill_map_chart"] = json!(chart);
+    }
+    if !generated.panel_findings.is_empty() {
+        report["panel_findings"] = json!(generated.panel_findings);
+    }
+    Ok(report)
 }
 
 /// Parse optional drill-map export settings from command parameters.

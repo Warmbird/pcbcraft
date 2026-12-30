@@ -107,9 +107,10 @@ files.
 
 ## Optional Gerber drill maps and drill drawing
 
-Default fabrication export writes only the XNC drill files (`-PTH.drl`, and
-`-NPTH.drl` when non-plated holes or slots are present) plus any machining and
-via-protection schedules. Pass `drill_maps: true` to `pcb.export_fabrication`
+Default fabrication export writes only the XNC drill files (`-PTH.drl`, any
+blind/buried `-PTH-L<first>-L<last>.drl` span files, and `-NPTH.drl` when
+non-plated holes or slots are present) plus any machining and via-protection
+schedules. Pass `drill_maps: true` to `pcb.export_fabrication`
 (or use **Manufacture › Drill map… › Export ZIP with drill map** on desktop) to
 also emit Gerber X2 drill data and a stroke-drawn drill map in the same
 coordinate frame and integrity manifest:

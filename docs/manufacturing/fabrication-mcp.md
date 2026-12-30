@@ -94,7 +94,7 @@ revision. Without `format`, `execute` returns the file text and does not build a
 with `format: "zip"` it returns [the archive](#get-the-fabrication-zip).
 
 Pass optional `drill_maps: true` (and optional `drill_chart_offset_mm` in
-`-100..=100`) to add optional Gerber X2 drill data (`-PTH.gbr`, and `-NPTH.gbr`
+`-1..=100`) to add optional Gerber X2 drill data (`-PTH.gbr`, and `-NPTH.gbr`
 when non-plated openings exist) and the vector drill-map drawing
 (`-Drillmap.gbr`) to the returned files and manifest, and to include
 `fabrication.drill_map_chart` (`rows` with `tool_key`, `symbol`,
@@ -128,9 +128,10 @@ variant is refused as `invalid_params`, and a variant with choices for deleted p
 as unavailable, naming them. Parts without an explicit choice in the variant follow
 Base. The selection applies to this run, including when using a saved `recipe`.
 The report and ZIP manifest record the selected UUID as `variant` even when no
-assembly layers are requested. Base omits this field. Only Gerber X3 assembly
-layers omit unfitted parts. Silkscreen (including reference designators), paste
-openings, copper, solder mask, outline and drill files stay unchanged.
+assembly layers are requested. Base omits this field. On standard exports, only Gerber X3 assembly layers omit unfitted parts (with
+`drill_maps: true`, the bundled BOM and placement tables also follow the
+selected variant). Silkscreen (including reference designators), paste openings,
+copper, solder mask, outline and drill files stay unchanged.
 
 For a panel, add this `panel` object to `configuration` or to the `content` of
 `pcb.set_output_recipe`, then export with the saved recipe ID:
@@ -216,17 +217,17 @@ sets `selected_outputs: true`, so Manufacturing checks the included files withou
 requiring all files in the default set. Clients that used
 `fabrication.manifest.archive` must adapt: the outer ZIP name, size and digest are
 no longer reported. Member records are independent of the ZIP filename. They
-support byte checks. Source identity and design-check freshness are reported in
-`fabrication.run` for saved `recipe` runs and remain unavailable on default or
-inline-`configuration` runs. See [desktop/browser publication limits](../editor-guide.md).
+support byte checks. Source identity and design-check freshness are reported in `fabrication.run` for
+saved `recipe` runs and in `manifest.handoff` for `drill_maps: true` runs, and
+remain unavailable on standard default or inline-`configuration` runs. See
+[desktop/browser publication limits](../editor-guide.md).
 
 ## Get the fabrication ZIP
 
 Pass `format: "zip"` to `pcb.export_fabrication` to receive the package as one archive
 instead of the file list. It comes from the builder **Output Setup** saves with: the same
-member names and the same embedded `manifest.json`. A default or `configuration` export
-is the same archive, byte for byte, for the same board revision, configuration and
-`variant`. A saved `recipe` export is a capture with its own time, written to
+member names and the same embedded `manifest.json`. A default or `configuration` export is the same archive, byte for byte, for the
+same board revision, copper fill content, configuration and `variant`. A saved `recipe` export is a capture with its own time, written to
 `.CreationDate` in every Gerber, so two exports of one recipe at one revision differ in
 those members and in their manifest digests. Only one capture gives identical contents
 and manifest records. No dialog opens and nothing is written on the

@@ -150,16 +150,37 @@ impl State {
         Ok(())
     }
 
+    /// Whether the open package's handoff snapshot matches the open project.
+    pub(super) fn source_comparison(&self, session: &pcbcraft_engine::Session) -> Option<&'static str> {
+        let source = self.opened.as_ref()?.package.handoff.as_ref()?;
+        let revision = session.revision();
+        Some(match &self.source_match {
+            Some(checked)
+                if checked.same
+                    && checked.revision == revision
+                    && session
+                        .snapshot()
+                        .is_some_and(|current| checked.project.ptr_eq(&Arc::downgrade(&current)) && source.fill_matches(&current)) =>
+            {
+                "match"
+            }
+            Some(_) => "stale",
+            None => "not_compared",
+        })
+    }
+
     /// Expose the same verified drill tool counts, findings, layer visibility and last
     /// connectivity report, with the session revision it checked, as the pane, and whether a
     /// package read or a connectivity check for this pane is running.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn inspect(&self, files: &Files, checks: &Checks, id: ViewId) -> serde_json::Value {
+    pub(super) fn inspect(&self, session: &pcbcraft_engine::Session, files: &Files, checks: &Checks, id: ViewId) -> serde_json::Value {
+        let source_comparison = self.source_comparison(session);
         let package = self.opened.as_ref().map(|opened| {
             serde_json::json!({
                 "filename": opened.name,
                 "generator_version": opened.package.generator_version,
                 "handoff": opened.package.handoff,
+                "source_comparison": source_comparison,
                 "assembly": opened.package.assembly.iter().map(|file| &file.name).collect::<Vec<_>>(),
                 "selected_outputs": opened.package.selected_outputs,
                 "layers": opened.package.layers.iter().zip(&self.visible).map(|(layer, visible)| serde_json::json!({

@@ -16880,7 +16880,7 @@
           },
           "drill_chart_offset_mm": {
             "maximum": 100,
-            "minimum": -100,
+            "minimum": -1,
             "type": "number"
           },
           "drill_maps": {

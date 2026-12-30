@@ -144,7 +144,7 @@ impl BoardView<'_> {
 
     /// The Gerber export does not select a vendor profile. Use an explicit centroid from
     /// the board's adopted revisions only when their supplied centroids agree.
-    fn assembly_centroid(self, placement: &Footprint) -> Point {
+    pub(super) fn assembly_centroid(self, placement: &Footprint) -> Point {
         let origin = placement.reference_point();
         let mut centroids = self
             .assembly_profiles()

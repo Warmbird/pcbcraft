@@ -1228,22 +1228,26 @@ impl PcbApp {
             ui.separator();
             let offset = ui.label("Legend offset below outline (mm)");
             ui.add(egui::DragValue::new(&mut settings.offset_mm).speed(0.1).range(-1.0..=100.0)).labelled_by(offset.id);
+            let unapplied_symbols = target
+                .and_then(|target| self.session.project()?.board_view(target))
+                .and_then(|board| serde_json::to_string_pretty(board.drill_map_symbols()).ok())
+                .is_some_and(|saved| saved != settings.symbols);
             if let Some(project) = self.session.project() {
                 let variants = project.assembly_variants();
-                let selected = variants.iter().find(|variant| Some(variant.id) == settings.variant);
-                egui::ComboBox::from_label("Assembly build").selected_text(selected.map_or("Base", |variant| variant.name.as_str())).show_ui(
-                    ui,
-                    |ui| {
-                        ui.selectable_value(&mut settings.variant, None, "Base");
-                        for variant in variants {
-                            ui.selectable_value(&mut settings.variant, Some(variant.id), &variant.name);
-                        }
-                    },
-                );
+                ui.label("Assembly build");
+                ui.radio_value(&mut settings.variant, None, "Base");
+                for variant in variants {
+                    ui.radio_value(&mut settings.variant, Some(variant.id), &variant.name);
+                }
             }
-            let export = ui.add_enabled(!crate::IN_BROWSER && !self.fabrication_exports.busy(), egui::Button::new("Export ZIP with drill map"));
+            let export = ui.add_enabled(
+                !crate::IN_BROWSER && !self.fabrication_exports.busy() && !unapplied_symbols,
+                egui::Button::new("Export ZIP with drill map"),
+            );
             if crate::IN_BROWSER {
                 export.on_disabled_hover_text("Use the desktop editor to export drill maps in a background worker.");
+            } else if unapplied_symbols {
+                export.on_disabled_hover_text("Apply drill map symbols before exporting.");
             } else if export.clicked() {
                 self.export_drill_map_fabrication(ui.ctx(), settings.offset_mm, settings.variant);
                 ui.close();

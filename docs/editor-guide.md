@@ -1778,8 +1778,10 @@ record contains the member `name`, `size_bytes` and lowercase hexadecimal
 `sha256` of its uncompressed UTF-8 bytes, including line endings. To check a
 member, compare its extracted byte length and SHA-256 with that record. The
 manifest lists neither itself nor the outer ZIP and does not depend on the save
-name. It checks file integrity, not source identity, configuration or DRC/ERC
-freshness, and cannot authorize a synchronized release.
+name. For standard exports, it checks file integrity, not source identity,
+configuration or DRC/ERC freshness, and cannot authorize a synchronized release.
+Optional drill-map exports also record snapshot identity, copper fill digest,
+settings, and DRC/ERC check summaries in `manifest.handoff`.
 
 Desktop re-export can replace the same ZIP without moving any old companion
 file. Cancelling the save dialog writes nothing. One editor limits its own

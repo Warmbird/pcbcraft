@@ -454,6 +454,7 @@ enum CheckKind {
     Models,
     Swaps,
     RoutedImpedance,
+    DrillMapExport,
 }
 
 impl CheckKind {
@@ -468,6 +469,7 @@ impl CheckKind {
             model_states::INSPECT_MODEL_STATES => Some(Self::Models),
             swap_proposal::PROPOSE_SWAPS => Some(Self::Swaps),
             impedance::SOLVE_ROUTED_NET => Some(Self::RoutedImpedance),
+            pcbcraft_engine::EXPORT_FABRICATION if body["params"]["params"]["drill_maps"] == Value::Bool(true) => Some(Self::DrillMapExport),
             _ => None,
         }
     }
@@ -475,7 +477,7 @@ impl CheckKind {
     /// Route swap reads independently of blocking and ticketed board checks.
     fn pool(self) -> WorkerPool {
         match self {
-            Self::Design | Self::Reference | Self::Models | Self::RoutedImpedance => WorkerPool::Shared,
+            Self::Design | Self::Reference | Self::Models | Self::RoutedImpedance | Self::DrillMapExport => WorkerPool::Shared,
             Self::Swaps => WorkerPool::Swaps,
         }
     }
@@ -488,6 +490,7 @@ impl CheckKind {
             Self::Models => model_states::INSPECT_MODEL_STATES,
             Self::Swaps => swap_proposal::PROPOSE_SWAPS,
             Self::RoutedImpedance => impedance::SOLVE_ROUTED_NET,
+            Self::DrillMapExport => pcbcraft_engine::EXPORT_FABRICATION,
         }
     }
 
@@ -499,6 +502,7 @@ impl CheckKind {
             Self::Models => "Model state check",
             Self::Swaps => "Swap proposal",
             Self::RoutedImpedance => "Routed net impedance solve",
+            Self::DrillMapExport => "Drill-map fabrication export",
         }
     }
 
@@ -513,6 +517,7 @@ impl CheckKind {
             Self::Models => session.model_states_job(params).map(|job| RemoteCheckJob::Models(Box::new(job))),
             Self::Swaps => session.swap_proposal_job(params).map(|job| RemoteCheckJob::Swaps(Box::new(job))),
             Self::RoutedImpedance => session.routed_impedance_job(params).map(|job| RemoteCheckJob::RoutedImpedance(Box::new(job))),
+            Self::DrillMapExport => session.drill_map_export_job(params).map(|job| RemoteCheckJob::DrillMapExport(Box::new(job))),
         }
     }
 }
@@ -802,6 +807,7 @@ enum RemoteCheckJob {
     Models(Box<model_states::Job>),
     Swaps(Box<swap_proposal::Job>),
     RoutedImpedance(Box<impedance::RoutedImpedanceJob>),
+    DrillMapExport(Box<pcbcraft_engine::board::fabrication::ExportJob>),
 }
 
 enum RemoteCheckReport {
@@ -810,6 +816,7 @@ enum RemoteCheckReport {
     Models(model_states::Report),
     Swaps(Result<Value, CommandError>),
     RoutedImpedance(impedance::RoutedImpedanceReport),
+    DrillMapExport(Result<Value, CommandError>),
 }
 
 impl RemoteCheckReport {
@@ -821,6 +828,7 @@ impl RemoteCheckReport {
             Self::Models(report) => report.reply(source),
             Self::Swaps(report) => report?,
             Self::RoutedImpedance(report) => report.reply(source),
+            Self::DrillMapExport(report) => report?,
         })
     }
 }
@@ -832,7 +840,7 @@ impl Work for RemoteCheckJob {
     /// Match the live admission slot with the corresponding process-wide worker permit.
     fn worker_pool(&self) -> WorkerPool {
         match self {
-            Self::Design(_) | Self::Reference(_) | Self::Models(_) | Self::RoutedImpedance(_) => WorkerPool::Shared,
+            Self::Design(_) | Self::Reference(_) | Self::Models(_) | Self::RoutedImpedance(_) | Self::DrillMapExport(_) => WorkerPool::Shared,
             Self::Swaps(_) => WorkerPool::Swaps,
         }
     }
@@ -845,6 +853,7 @@ impl Work for RemoteCheckJob {
             Self::Models(job) => Work::source(job.as_ref()),
             Self::Swaps(job) => job.source(),
             Self::RoutedImpedance(job) => Work::source(job.as_ref()),
+            Self::DrillMapExport(job) => job.source(),
         }
     }
 
@@ -856,6 +865,7 @@ impl Work for RemoteCheckJob {
             Self::Models(job) => Work::progress(job.as_ref()),
             Self::Swaps(job) => job.progress(),
             Self::RoutedImpedance(job) => Work::progress(job.as_ref()),
+            Self::DrillMapExport(job) => job.progress(),
         }
     }
 
@@ -870,6 +880,10 @@ impl Work for RemoteCheckJob {
                 true
             }
             Self::RoutedImpedance(job) => Work::step(job.as_mut(), budget),
+            Self::DrillMapExport(job) => {
+                job.run();
+                true
+            }
         }
     }
 
@@ -881,6 +895,7 @@ impl Work for RemoteCheckJob {
             Self::Models(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Models)),
             Self::Swaps(job) => Ok(job.take_result().map(RemoteCheckReport::Swaps)),
             Self::RoutedImpedance(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::RoutedImpedance)),
+            Self::DrillMapExport(job) => Ok(job.take_result().map(RemoteCheckReport::DrillMapExport)),
         }
     }
 
@@ -892,6 +907,7 @@ impl Work for RemoteCheckJob {
             Self::Models(job) => Work::cancellation(job.as_ref()),
             Self::Swaps(job) => Some(job.cancellation()),
             Self::RoutedImpedance(job) => Work::cancellation(job.as_ref()),
+            Self::DrillMapExport(job) => Some(job.cancellation()),
         }
     }
 }
