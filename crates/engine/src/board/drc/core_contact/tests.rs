@@ -257,7 +257,8 @@ fn core_contact_accepted_jumper() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Budget one covers preparation, digest, page insertion and disposal of excluded detail.
+/// Budget one covers preparation, digest, filtering, page insertion and disposal of detail
+/// that a cursor, an unresolved oversized cursor or a filter keeps off the page.
 #[test]
 fn core_contact_large_report_preparation_is_bounded() -> Result<(), Box<dyn std::error::Error>> {
     let s = fixture("VOUT", true)?;
@@ -268,27 +269,75 @@ fn core_contact_large_report_preparation_is_bounded() -> Result<(), Box<dyn std:
         contacts.terminals.entry(component as usize % 2).or_default().insert(TerminalKey { component, terminal: "1".into() });
         contacts.terminal_count += 1;
     }
-    use crate::board::drc::{Cursor, Findings, Page};
+    use crate::board::drc::{Cursor, Filter, Findings, Page, Severity};
     let after = Cursor((Kind::CoreShort, 0, 0, Vec::new(), 0));
-    for cursor in [None, Some(after)] {
+    let unresolved = Cursor((Kind::Clearance, 0, 0, vec!["@finding:".into()], 0));
+    let last = contacts.clone().short(view).and_then(|short| short.nets.last().map(|net| net.name.clone())).ok_or("missing net")?;
+    let net = |name: &str| Some(Filter { nets: BTreeSet::from([name.to_owned()]), ..Filter::default() });
+    let kind = |kind| Some(Filter { kinds: BTreeSet::from([kind]), ..Filter::default() });
+    let warnings = Some(Filter { severities: BTreeSet::from([Severity::Warning]), ..Filter::default() });
+    let item = "footprint-2048:1";
+    for (cursor, filter, net_item, listed) in [
+        (None, None, None, true),
+        (Some(after), None, None, false),
+        (Some(unresolved), None, None, false),
+        (None, net(&last), None, true),
+        (None, net("No such net"), None, false),
+        (None, net("Net of one pad"), Some(item), true),
+        (None, kind(Kind::CoreShort), None, true),
+        (None, kind(Kind::Clearance), None, false),
+        (None, warnings, None, false),
+    ] {
         let page = Page { after: cursor, ..Page::default() };
-        let mut sync = Findings::new(page.clone());
+        let collector =
+            || Findings { filter: filter.clone(), net_items: net_item.into_iter().map(str::to_owned).collect(), ..Findings::new(page.clone()) };
+        let mut sync = collector();
         sync.push(contacts.clone().short(view).ok_or("missing short")?);
-        let mut found = Findings::new(page);
+        assert_eq!(sync.listed.len(), usize::from(listed));
+        let mut found = collector();
         let mut preparation = Preparation::new(contacts.clone());
         let digest_end = 4096 + 6 + 4096 + 5;
         assert_eq!(preparation.progress(), (0, digest_end));
-        let total = digest_end + if sync.before == 1 { 4096 + 2 } else { 0 };
+        let total = digest_end + if listed { 0 } else { 4096 + 2 };
         for expected in 1..=total {
             assert_eq!(preparation.step(view, 1, &mut found), expected == total);
             assert_eq!(preparation.progress().0, expected);
-            assert_eq!(found.total, usize::from(expected >= digest_end));
+            assert_eq!(found.overall_counts.contains_key(&Kind::CoreShort), expected >= digest_end);
         }
         assert_eq!(preparation.progress(), (total, total));
         assert_eq!(found.fingerprint, sync.fingerprint);
         assert_eq!(found.before, sync.before);
+        assert_eq!(found.total, sync.total);
+        assert_eq!(found.overall_counts, sync.overall_counts);
         assert_eq!(found.counts, sync.counts);
         assert_eq!(found.listed, sync.listed);
+    }
+    Ok(())
+}
+
+/// Filters choose the listed core short identically in both checkers without changing the
+/// board-wide counts, so a filtered metal-base report never reads as a pass.
+#[test]
+fn core_contact_filters_match_between_checkers() -> Result<(), Box<dyn std::error::Error>> {
+    let mut s = fixture("VOUT", true)?;
+    for (params, listed) in [
+        (json!({"kinds":[]}), 1),
+        (json!({"kinds":["core_short"]}), 1),
+        (json!({"kinds":["core_short"],"nets":["VOUT"]}), 1),
+        (json!({"kinds":["core_short"],"nets":["No such net"]}), 0),
+        (json!({"kinds":["core_short"],"severities":["warning"]}), 0),
+        (json!({"kinds":["clearance"]}), 0),
+    ] {
+        let sync = s.execute(CHECK_DESIGN, &params)?["design_check"].clone();
+        let count = sync["violations"].as_array().ok_or("missing violations")?.iter().filter(|finding| finding["kind"] == "core_short").count();
+        assert_eq!(count, listed, "{params}");
+        assert_eq!(sync["overall"]["counts"]["core_short"], 1, "{params}");
+        assert_eq!(sync["overall"]["passed"], false, "{params}");
+        for budget in [1, 4096] {
+            let mut job = s.design_check_job(&params)?;
+            assert!((0..100_000).any(|_| job.step(budget)), "resumable check did not finish");
+            assert_eq!(serde_json::to_value(job.take_report().ok_or("missing report")?)?, sync, "{params} budget={budget}");
+        }
     }
     Ok(())
 }

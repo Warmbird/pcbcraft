@@ -22,6 +22,8 @@ pub(in crate::board::drc) struct Preparation {
     message_size: usize,
     message_cursor: usize,
     stream: Stream,
+    /// Whether an item or net row encoded so far satisfies the report's net criterion.
+    selected: bool,
     digest_units: usize,
     discard_units: usize,
 }
@@ -113,6 +115,7 @@ impl Preparation {
             message_size: PREFIX.len(),
             message_cursor: 0,
             stream: Stream::default(),
+            selected: false,
             digest_units,
             discard_units: 0,
         }
@@ -130,7 +133,7 @@ impl Preparation {
         self.finding
     }
 
-    /// Charge the digest and disposal of a cursor-excluded finding to the same budget.
+    /// Charge the digest, net filter and disposal of an unlisted finding to the same budget.
     pub(in crate::board::drc) fn step(&mut self, view: BoardView<'_>, budget: usize, found: &mut Findings) -> bool {
         let before = self.completed;
         if !self.prepare(view, budget) {
@@ -150,10 +153,12 @@ impl Preparation {
             } else {
                 self.digest_units -= 1;
                 self.completed += 1;
+                self.selected = self.selected || self.stream.selects(finding, found);
                 if let Some(digest) = self.stream.step(finding) {
                     debug_assert_eq!(self.digest_units, 0);
                     let units = finding.items.len() + finding.nets.len() + self.contacts.terminal_count;
-                    self.finding = self.finding.take().and_then(|short| found.push_hashed(short, found.total, &digest));
+                    let selected = found.selects_kind(Kind::CoreShort) && (found.selects_every_net() || self.selected);
+                    self.finding = self.finding.take().and_then(|short| found.push_hashed(short, selected.then_some(&digest)));
                     if self.finding.is_some() {
                         self.discard_units = units;
                     }

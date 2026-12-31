@@ -1,6 +1,7 @@
 //! Stream the compact serde_json encoding of a CoreShort in Violation/ShortNet field order.
 //! Only individual labels, item IDs and terminals go through the serializer, never a whole list.
 use super::Violation;
+use crate::board::drc::Findings;
 use sha2::{Digest, Sha256};
 
 #[derive(Default)]
@@ -26,6 +27,15 @@ impl Stream {
         }
         if let Ok(bytes) = serde_json::to_vec(&finding.message[start..]) {
             self.hash.update(&bytes[1..bytes.len() - 1]);
+        }
+    }
+
+    /// Whether the item or net row that the next [`Self::step`] encodes satisfies the report's
+    /// net criterion, so filtering inspects no more than one record per unit.
+    pub(super) fn selects(&self, finding: &Violation, found: &Findings) -> bool {
+        match finding.items.get(self.item) {
+            Some(item) => found.selects_item(item),
+            None => self.terminal.is_none() && finding.nets.get(self.net).is_some_and(|net| found.selects_net(&net.name)),
         }
     }
 

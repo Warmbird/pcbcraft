@@ -71,21 +71,21 @@ fn aluminium_single_copper_saves_reopens_and_undoes() {
     let saved = persistence::encode_documents(project.clone()).unwrap();
     let path = persistence::test_board_path(&saved);
     let text = std::str::from_utf8(&saved[&path]).unwrap();
-    assert!(text.contains("\"format\": \"pcbcraft-board/102\""), "{text}");
+    assert!(text.contains("\"format\": \"pcbcraft-board/103\""), "{text}");
     assert!(text.contains("\"kind\":\"metal_base\""), "{text}");
     let reopened = persistence::decode_documents(&saved).unwrap();
     assert_eq!(reopened.board_setup(), Some(installed));
     assert_eq!(persistence::encode_documents(reopened).unwrap(), saved);
 
     let mut downgraded = saved.clone();
-    downgraded.insert(path, text.replace("pcbcraft-board/102", persistence::CURRENT_BOARD_FORMAT).into_bytes());
-    refused_because(&downgraded, "metal-base construction requires board format 102");
+    downgraded.insert(path, text.replace("pcbcraft-board/103", persistence::CURRENT_BOARD_FORMAT).into_bytes());
+    refused_because(&downgraded, "metal-base construction requires board format 103");
     let mut upgraded = before.clone();
     let old_path = persistence::test_board_path(&upgraded);
     let old_text = std::str::from_utf8(&upgraded[&old_path]).unwrap();
     assert!(old_text.contains(persistence::CURRENT_BOARD_FORMAT));
-    upgraded.insert(old_path, old_text.replace(persistence::CURRENT_BOARD_FORMAT, "pcbcraft-board/102").into_bytes());
-    refused_because(&upgraded, "format 102 requires a metal base");
+    upgraded.insert(old_path, old_text.replace(persistence::CURRENT_BOARD_FORMAT, "pcbcraft-board/103").into_bytes());
+    refused_because(&upgraded, "format 103 requires a metal base");
 
     let profile = SetupProfile::new("Synthetic aluminium".into(), installed.clone(), Default::default()).unwrap();
     let profile_bytes = profile.encode().unwrap();
@@ -257,19 +257,19 @@ fn metal_base_guarded_surfaces_and_outputs() {
     let locked = persistence::encode_documents(Arc::new(locked)).unwrap();
     let path = persistence::test_board_path(&locked);
     let board: Value = serde_json::from_slice(&locked[&path]).unwrap();
-    assert_eq!(board["format"], "pcbcraft-board/102");
+    assert_eq!(board["format"], "pcbcraft-board/103");
     assert_eq!(board["setup"]["stackup"]["strata"][2]["kind"], "metal_base");
     let mut mismatched = locked.clone();
     let mut alternate = board;
     for header in [persistence::CURRENT_BOARD_FORMAT, "pcbcraft-board/35"] {
         alternate["format"] = json!(header);
         mismatched.insert(path.clone(), serde_json::to_vec(&alternate).unwrap());
-        refused_because(&mismatched, "metal-base construction requires board format 102");
+        refused_because(&mismatched, "metal-base construction requires board format 103");
     }
     alternate["format"] = json!("pcbcraft-board/34");
     alternate.as_object_mut().unwrap().remove("arcs");
     mismatched.insert(path, serde_json::to_vec(&alternate).unwrap());
-    refused_because(&mismatched, "metal-base construction requires board format 102");
+    refused_because(&mismatched, "metal-base construction requires board format 103");
     let loaded = persistence::decode_documents(&locked).unwrap();
     assert!(loaded.board.footprints()[0].locked);
     assert_eq!(loaded.board.arcs.len(), 1);
@@ -301,7 +301,7 @@ fn metal_base_preserves_hole_limits_and_waivers() {
     let mut saved = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let path = persistence::test_board_path(&saved);
     let mut board: Value = serde_json::from_slice(&saved[&path]).unwrap();
-    assert_eq!(board["format"], "pcbcraft-board/102");
+    assert_eq!(board["format"], "pcbcraft-board/103");
     assert_eq!(board["rules"]["format"], "pcbcraft-rules/2");
     board["waivers"] = json!([{"id":Uuid::from_u128(7),"kind":"courtyard_overlap","items":["footprint-1","footprint-2"],"at":{"x_nm":0,"y_nm":0},"reason":"Agreed"}]);
     saved.insert(path.clone(), serde_json::to_vec(&board).unwrap());
@@ -357,14 +357,14 @@ fn metal_base_refuses_vias_and_via_teardrops() {
     let saved = persistence::encode_documents(Arc::new(drop)).unwrap();
     let path = persistence::test_board_path(&saved);
     let mut board: Value = serde_json::from_slice(&saved[&path]).unwrap();
-    assert_eq!(board["format"], "pcbcraft-board/102");
+    assert_eq!(board["format"], "pcbcraft-board/103");
     assert_eq!(board["teardrops"], json!([record]));
     refused_because(&saved, "via teardrops are not supported on a single-copper metal-base board");
     let mut mismatched = saved.clone();
     board["format"] = json!(persistence::CURRENT_BOARD_FORMAT);
     mismatched.insert(path.clone(), serde_json::to_vec(&board).unwrap());
-    refused_because(&mismatched, "metal-base construction requires board format 102");
-    board["format"] = json!("pcbcraft-board/102");
+    refused_because(&mismatched, "metal-base construction requires board format 103");
+    board["format"] = json!("pcbcraft-board/103");
     board.as_object_mut().unwrap().remove("teardrops");
     mismatched.insert(path.clone(), serde_json::to_vec(&board).unwrap());
     refused_because(&mismatched, "vias need at least two copper layers in the board setup");
@@ -398,10 +398,10 @@ fn initialize_board_setup_accepts_single_copper_metal_base_and_builders_switch()
     assert!(empty.snapshot().unwrap().board_setup().is_none());
 }
 
-/// Metal-base format 102 preserves board-local pad overrides and front board-only footprints,
+/// Metal-base format 103 preserves board-local pad overrides and front board-only footprints,
 /// refuses back-side board-only placements, and keeps rigid format selection after switching back.
 #[test]
-fn metal_base_round_trips_pad_overrides_and_board_only_footprints_in_format_102() {
+fn metal_base_round_trips_pad_overrides_and_board_only_footprints_in_format_103() {
     use crate::board::padstack::SET_PAD_PROPERTIES;
 
     let mut s = session(2);
@@ -432,8 +432,8 @@ fn metal_base_round_trips_pad_overrides_and_board_only_footprints_in_format_102(
     let saved = persistence::encode_documents(combined.clone()).unwrap();
     let path = persistence::test_board_path(&saved);
     let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
-    assert_eq!(board["format"], "pcbcraft-board/102");
-    assert_eq!(combined.board_write_format(), "pcbcraft-board/102");
+    assert_eq!(board["format"], "pcbcraft-board/103");
+    assert_eq!(combined.board_write_format(), "pcbcraft-board/103");
     let mut encoder = persistence::DocumentsEncoder::new(combined.clone());
     let stepped = (0..4096).find_map(|_| encoder.step(1).unwrap()).expect("metered save should finish");
     assert_eq!(stepped, saved);
@@ -442,7 +442,7 @@ fn metal_base_round_trips_pad_overrides_and_board_only_footprints_in_format_102(
     assert_eq!(reopened.board.footprints()[1].board_reference.as_deref(), Some("FID1"));
     assert_eq!(persistence::encode_documents(reopened).unwrap(), saved);
 
-    // After clearing the last override, format 102 must still carry the format-60 marker.
+    // After clearing the last override, format 103 must still carry the format-60 marker.
     let mut cleared = persistence::decode_documents(&saved).unwrap();
     let data = Arc::make_mut(&mut Arc::make_mut(&mut cleared).board);
     data.footprints.pop();
@@ -516,6 +516,101 @@ fn metal_base_configured_fabrication_omits_bottom_and_drill_and_refuses_drilled_
     assert!(err.to_string().contains("Metal-base drill tooling"), "{err}");
     assert_eq!(s.revision(), revision);
     assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+}
+
+/// A complete default metal-base package passes the Manufacturing preflight: its manifest records
+/// the construction, so the omitted bottom copper and drill files are not reported missing. Its
+/// top copper and outline stay required, a selected export does not record the construction, and a
+/// rigid package still needs both omitted files.
+#[test]
+fn metal_base_default_package_passes_preflight_without_weakening_rigid_checks() {
+    use crate::board::fabrication::{
+        Archive, Manifest,
+        review::{Finding, Package},
+    };
+
+    let mut s = session(2);
+    let export = |s: &Session| {
+        let archive = s.export_fabrication_archive(&json!({})).unwrap();
+        (s.export_fabrication(&json!({})).unwrap(), Package::read(archive.bytes()).unwrap())
+    };
+    outline(&mut s);
+    let (rigid_files, rigid) = export(&s);
+    assert!(rigid.findings.is_empty(), "{:#?}", rigid.findings);
+    let report = s.execute(crate::EXPORT_FABRICATION, &json!({})).unwrap();
+    assert!(report["fabrication"]["manifest"].get("metal_base").is_none());
+    let front_only: Vec<_> =
+        rigid_files.into_iter().filter(|file| !file.contents.contains("Copper,L2,Bot") && !file.name.ends_with(".drl")).collect();
+    let package = Package::read(Archive::new(&front_only).unwrap().bytes()).unwrap();
+    assert_eq!(package.findings, [Finding::MissingBottomCopper, Finding::MissingPlatedDrill]);
+
+    let candidate = aluminium(&s);
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
+    let (files, package) = export(&s);
+    assert!(!package.selected_outputs);
+    assert!(package.findings.is_empty(), "{:#?}", package.findings);
+    let report = s.execute(crate::EXPORT_FABRICATION, &json!({})).unwrap();
+    assert_eq!(report["fabrication"]["manifest"]["metal_base"], true);
+
+    for (member, finding) in [("Copper,L1,Top", Finding::MissingTopCopper), ("Profile,NP", Finding::MissingOutline)] {
+        let partial: Vec<_> = files.iter().filter(|file| !file.contents.contains(member)).cloned().collect();
+        assert_eq!(partial.len() + 1, files.len());
+        let mut manifest = Manifest::from_outputs(&partial, false);
+        manifest.metal_base = true;
+        let package = Package::read(Archive::with_manifest(&partial, &manifest).unwrap().bytes()).unwrap();
+        assert_eq!(package.findings, [finding]);
+    }
+
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let top = s.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
+    let configuration = json!({"board":board,"name":"Front","file_stem":"front","units":"mm","gerber_layers":[top],"drill":false});
+    let report = s.execute(crate::EXPORT_FABRICATION, &json!({"configuration":configuration})).unwrap();
+    assert_eq!(report["fabrication"]["manifest"]["selected_outputs"], true);
+    assert!(report["fabrication"]["manifest"].get("metal_base").is_none());
+}
+
+/// Panel tooling holes are non-plated drill features and must be refused on a metal-base board
+/// whether or not the fabrication recipe enables drill output.
+#[test]
+fn metal_base_refuses_panel_tooling_holes_with_or_without_drill() {
+    use crate::board::setup::{LayerPurpose, Side};
+
+    let mut s = session(2);
+    let candidate = aluminium(&s);
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
+    outline(&mut s);
+    let before = s.snapshot().unwrap();
+    let board = before.board_target().unwrap().board;
+    let layers = before.board_view(before.board_target().unwrap()).unwrap().layers();
+    let top = layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+    let front_mask = layers.iter().find(|l| l.purpose == LayerPurpose::Mask && l.side == Some(Side::Front)).unwrap().id;
+    let revision = s.revision();
+    let can_undo = s.inspect()["can_undo"].clone();
+    for drill in [false, true] {
+        let params = json!({
+            "board": board,
+            "configuration": {
+                "board": board,
+                "name": "Metal Base Panel",
+                "file_stem": "mb-panel",
+                "units": "mm",
+                "gerber_layers": [top, front_mask],
+                "drill": drill,
+                "panel": {
+                    "rows": 1,
+                    "columns": 1,
+                    "spacing_nm": 0,
+                    "rails_nm": [4_000_000, 0, 0, 0],
+                    "tooling_holes": [[2_000_000, 2_000_000, 1_000_000]]
+                }
+            }
+        });
+        let err = s.execute(crate::EXPORT_FABRICATION, &params).unwrap_err();
+        assert!(err.to_string().contains("Metal-base drill tooling"), "drill={drill}: {err}");
+        assert_eq!(s.revision(), revision);
+        assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+        assert_eq!(s.inspect()["can_undo"], can_undo);
+    }
 }
 
 /// Plated-slot pads have no circular drill diameter, yet they are machined through-holes and
@@ -840,10 +935,10 @@ fn with_rigid_picks_unique_bottom_copper_name_when_bottom_names_are_taken() {
     assert_eq!(back.name, "Bottom copper 3");
 }
 
-/// Rigid jumper waivers keep format 100 while metal-base boards use format 102 and preserve
-/// jumper waivers and outline-tied planes without weakening format 100, 101 or 102 gates.
+/// Rigid jumper waivers keep format 100 while metal-base boards use format 103 and preserve
+/// jumper waivers and outline-tied planes without weakening format 100, 101, 102 or 103 gates.
 #[test]
-fn rigid_jumper_waiver_uses_format_100_and_metal_base_jumper_waiver_uses_format_102() {
+fn rigid_jumper_waiver_uses_format_100_and_metal_base_jumper_waiver_uses_format_103() {
     let jumper_waiver = json!([{
         "id": Uuid::from_u128(9),
         "kind": "jumper_nets",
@@ -870,18 +965,18 @@ fn rigid_jumper_waiver_uses_format_100_and_metal_base_jumper_waiver_uses_format_
     rigid_too_old.insert(rigid_path.clone(), serde_json::to_vec(&older).unwrap());
     refused_because(&rigid_too_old, "jumper waivers require board format pcbcraft-board/100");
     let mut rigid_too_new = rigid_saved.clone();
-    older["format"] = json!("pcbcraft-board/102");
+    older["format"] = json!("pcbcraft-board/103");
     rigid_too_new.insert(rigid_path, serde_json::to_vec(&older).unwrap());
-    refused_because(&rigid_too_new, "format 102 requires a metal base");
+    refused_because(&rigid_too_new, "format 103 requires a metal base");
 
-    // Aluminium metal-base board with a jumper waiver saves and reopens as pcbcraft-board/102.
+    // Aluminium metal-base board with a jumper waiver saves and reopens as pcbcraft-board/103.
     let mut metal = session(2);
     let candidate = aluminium(&metal);
     apply(&mut metal, SET_BOARD_SETUP, json!({"setup":candidate}));
     let mut metal_saved = persistence::encode_documents(metal.snapshot().unwrap()).unwrap();
     let metal_path = persistence::test_board_path(&metal_saved);
     let mut metal_board: Value = serde_json::from_slice(&metal_saved[&metal_path]).unwrap();
-    assert_eq!(metal_board["format"], "pcbcraft-board/102");
+    assert_eq!(metal_board["format"], "pcbcraft-board/103");
     metal_board["waivers"] = jumper_waiver;
     metal_saved.insert(metal_path.clone(), serde_json::to_vec(&metal_board).unwrap());
     let reopened_metal = persistence::decode_documents(&metal_saved).unwrap();
@@ -890,9 +985,9 @@ fn rigid_jumper_waiver_uses_format_100_and_metal_base_jumper_waiver_uses_format_
     let mut metal_downgraded = metal_saved.clone();
     metal_board["format"] = json!("pcbcraft-board/100");
     metal_downgraded.insert(metal_path.clone(), serde_json::to_vec(&metal_board).unwrap());
-    refused_because(&metal_downgraded, "metal-base construction requires board format 102");
+    refused_because(&metal_downgraded, "metal-base construction requires board format 103");
 
-    // Aluminium metal-base board with an outline-tied plane zone saves and reopens as pcbcraft-board/102.
+    // Aluminium metal-base board with an outline-tied plane zone saves and reopens as pcbcraft-board/103.
     outline(&mut metal);
     for x_nm in [0, 25_400_000] {
         apply(&mut metal, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x_nm,"y_nm":0}));
@@ -919,14 +1014,14 @@ fn rigid_jumper_waiver_uses_format_100_and_metal_base_jumper_waiver_uses_format_
     metal.execute(crate::board::plane_zone::APPLY_PLANE_ZONE, &apply_args).unwrap();
     let tied_saved = persistence::encode_documents(metal.snapshot().unwrap()).unwrap();
     let mut tied_board: Value = serde_json::from_slice(&tied_saved[&metal_path]).unwrap();
-    assert_eq!(tied_board["format"], "pcbcraft-board/102");
+    assert_eq!(tied_board["format"], "pcbcraft-board/103");
     assert_eq!(tied_board["zones"][0]["outline_tie"]["pullback_nm"], 500_000);
     let reopened_tied = persistence::decode_documents(&tied_saved).unwrap();
     assert_eq!(persistence::encode_documents(reopened_tied).unwrap(), tied_saved);
     let mut tied_downgraded = tied_saved.clone();
     tied_board["format"] = json!("pcbcraft-board/101");
     tied_downgraded.insert(metal_path.clone(), serde_json::to_vec(&tied_board).unwrap());
-    refused_because(&tied_downgraded, "metal-base construction requires board format 102");
+    refused_because(&tied_downgraded, "metal-base construction requires board format 103");
     let mut tied_drifted = tied_saved.clone();
     let mut drifted_board: Value = serde_json::from_slice(&tied_saved[&metal_path]).unwrap();
     drifted_board["zones"][0]["points"][0]["x_nm"] = json!(0);
