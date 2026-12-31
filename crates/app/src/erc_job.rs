@@ -19,11 +19,6 @@ pub(crate) struct ErcCheck {
 }
 
 impl ErcCheck {
-    /// Capture a full run of the open project without evaluating any rule here.
-    pub(crate) fn start(&mut self, session: &Session) -> Result<(), String> {
-        self.start_strict(session, false)
-    }
-
     /// Capture a full run of the open project with the requested strict-mode setting, without
     /// evaluating any rule here.
     pub(crate) fn start_strict(&mut self, session: &Session, strict: bool) -> Result<(), String> {
