@@ -2,12 +2,16 @@
 //! where a leg would break clearance, it follows the blocking copper's hull round, in the
 //! cheaper sense, until the posture elbow to the target no longer enters the hull. Copper met
 //! while following a hull joins it. Every kept leg is confirmed by the exact clearance probe and
-//! the board-outline predicates that DRC uses; where no way round exists the head stops at the
-//! last legal point. A final pass replaces runs of corners with elbows where they are clear.
+//! the board-outline predicates that DRC uses; where no way round exists the route ends at the
+//! walk's nearest legal point to the target. Final passes replace runs of corners with elbows
+//! where they are clear, drop loops and retraced legs and cut hairpin corners.
 mod alternatives;
 mod approach;
+mod follow;
+mod neck_down;
 mod portals;
 mod tidy;
+mod unfold;
 
 use super::{
     Outcome, Plan, Request,
@@ -17,15 +21,19 @@ use super::{
 use crate::{
     CommandError,
     board::{
-        clearance::RouteObstacles,
+        clearance::{RouteBatch, RouteObstacles},
         drc,
         geometry::{Contour, continues_straight},
         track::MAX_PATH_POINTS,
     },
     schematic::Point,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
+
+/// A gesture piece's node and the copper layer of one of its ends; a via's `None` reaches
+/// every layer.
+type PieceEnd = (usize, Option<Uuid>);
 
 /// Most blocking obstacles (or merged clusters) one walk goes round.
 const MAX_BLOCKS: usize = 24;
@@ -41,6 +49,8 @@ const MARGIN_NM: f64 = 2.;
 const MIN_REACH_NM: i64 = 1_000;
 /// A detour on the previous result's side is kept unless the other is this much shorter.
 const HYSTERESIS: f64 = 0.1;
+/// Distinct board objects remembered from failed probes for blocker attribution.
+const MAX_MET: usize = 64;
 
 /// Why a walk stopped before finishing.
 pub(super) enum Stop {
@@ -115,6 +125,11 @@ pub(super) struct Walker<'a> {
     clear: BTreeSet<(i64, i64, i64, i64)>,
     /// The side of the head-to-target line the previous result ran on, if any.
     prefer_side: Option<i8>,
+    /// Board objects that made any probe illegal, in first-encounter order, bounded by
+    /// [`MAX_MET`]. Planner-added fragments are never recorded.
+    met: Vec<usize>,
+    /// Narrowest segment in the contiguous fixed prefix joined at the route head.
+    fixed_min_width_nm: Option<i64>,
 }
 
 impl<'a> Walker<'a> {
@@ -132,12 +147,7 @@ impl<'a> Walker<'a> {
         let at_head = Contour::capsule(request.head, request.head, half);
         let objects = query;
         let head_candidates = query.candidates(&at_head, &layers)?;
-        let (origin, origin_layer, origin_width) = if request.mode != super::Mode::Walkaround {
-            super::shove::pickup_geometry(request)
-        } else {
-            let (origin, layer) = request.origin.unwrap_or((request.head, request.layer));
-            (origin, layer, request.width_nm)
-        };
+        let (origin, origin_layer, origin_width) = super::shove::pickup_geometry(request);
         let at_origin = Contour::capsule(origin, origin, origin_width as f64 / 2.);
         let candidates = if (origin, origin_layer, origin_width) == (request.head, request.layer, request.width_nm) {
             head_candidates
@@ -168,6 +178,8 @@ impl<'a> Walker<'a> {
             progress,
             clear: BTreeSet::new(),
             prefer_side: None,
+            met: Vec::new(),
+            fixed_min_width_nm: fixed_prefix_min_width(&request.fixed, request.head, request.layer, request.width_nm),
         };
         walker.prefer_side = walker.side(&request.previous);
         Ok(walker)
@@ -180,6 +192,7 @@ impl<'a> Walker<'a> {
         self.displacement_contacts = contacts;
         self.own_islands = [object.island].into_iter().collect();
         self.intended_from = None;
+        self.fixed_min_width_nm = None;
     }
 
     /// Restrict displacement to the side ahead of the incoming gesture. A parallel approach
@@ -201,6 +214,19 @@ impl<'a> Walker<'a> {
         Ok(self.check(point, point).await?.legal)
     }
 
+    /// Check the original shove pickup and retain the address of any named obstacle.
+    pub(super) async fn displacement_pickup(&mut self, point: Point) -> Result<(bool, Option<String>), Stop> {
+        let head = self.check(point, point).await?;
+        let blocker = self.named_blocker(&head.blockers).and_then(|index| self.query.get(index)).map(|object| object.name.clone());
+        Ok((head.legal, blocker))
+    }
+
+    /// Certify one altered leg against the current displacement overlay and hard rules.
+    pub(super) async fn displacement_leg(&mut self, a: Point, b: Point, original: [Point; 2]) -> Result<bool, Stop> {
+        let baseline = Contour::capsule(original[0], original[1], self.half);
+        Ok(self.check_with_baseline(a, b, Some(&baseline)).await?.legal)
+    }
+
     /// Probes charged so far; never more than the budget.
     pub(super) fn probes(&self) -> usize {
         self.probes
@@ -211,6 +237,9 @@ impl<'a> Walker<'a> {
     pub(super) async fn highlight(&mut self, request: &Request) -> Result<Plan, Stop> {
         let points = super::posture::elbow(request.head, request.target, request.posture, request.flipped);
         let head = self.check(self.head, self.head).await?;
+        // Keep the head's own blocker: the preview legs add theirs below, and only the head
+        // decides whether the pickup itself is refused.
+        let head_blocker = self.named_blocker(&head.blockers);
         let mut legal = head.legal;
         let mut blockers = head.blockers;
         for pair in points.windows(2) {
@@ -224,8 +253,9 @@ impl<'a> Walker<'a> {
         } else {
             Outcome::Blocked { last_legal: self.head }
         };
-        let mut plan = self.plan(points, outcome, blockers.first().map(|b| b.0));
+        let mut plan = self.plan(points, outcome, self.named_blocker(&blockers));
         plan.start_blocked = !head.legal;
+        plan.start_blocker = head_blocker.and_then(|index| self.query.get(index)).map(|object| object.name.clone());
         plan.collisions = blockers.into_iter().map(|(index, _)| self.query[index].name.clone()).collect();
         Ok(plan)
     }
@@ -235,20 +265,27 @@ impl<'a> Walker<'a> {
         Ok(self.check(start, end).await?.legal)
     }
 
-    /// Plan the route, yielding between work units. Errors are budget exhaustion or a refused probe; the owner cancels by dropping the continuation.
-    pub(super) async fn run(&mut self, request: &Request) -> Result<Plan, Stop> {
+    /// Check the route head and reuse an eligible still-legal previous path before searching.
+    async fn start(&mut self, request: &Request) -> Result<Option<Plan>, Stop> {
         let head = self.check(self.head, self.head).await?;
         if !head.legal {
-            let mut plan = self.plan(vec![self.head], Outcome::Blocked { last_legal: self.head }, head.blockers.first().map(|b| b.0));
+            let head_blocker = self.named_blocker(&head.blockers);
+            let mut plan = self.plan(vec![self.head], Outcome::Blocked { last_legal: self.head }, head_blocker);
             plan.start_blocked = true;
-            return Ok(plan);
+            plan.start_blocker = head_blocker.and_then(|index| self.query.get(index)).map(|object| object.name.clone());
+            return Ok(Some(plan));
         }
         if self.head == self.target {
-            return Ok(self.plan(vec![self.head], Outcome::Reached, None));
+            return Ok(Some(self.plan(vec![self.head], Outcome::Reached, None)));
         }
         if self.continues(&request.previous).await? {
-            return Ok(self.plan(request.previous.clone(), Outcome::Reached, None));
+            return Ok(Some(self.plan(request.previous.clone(), Outcome::Reached, None)));
         }
+        Ok(None)
+    }
+
+    /// Run ordinary hull walkaround after the head and previous-path checks have been cleared.
+    async fn walk_plan(&mut self, request: &Request) -> Result<Plan, Stop> {
         let walked = self.walk(self.head, self.target, request.flipped).await?;
         if walked.points.len() > MAX_PATH_POINTS {
             return Ok(self.plan(vec![self.head], Outcome::Incomplete, None));
@@ -258,14 +295,34 @@ impl<'a> Walker<'a> {
         Ok(self.plan(walked.points, outcome, walked.blocker))
     }
 
+    /// Plan the route, yielding between work units. Errors are budget exhaustion or a refused probe; the owner cancels by dropping the continuation.
+    pub(super) async fn run(&mut self, request: &Request) -> Result<Plan, Stop> {
+        if let Some(plan) = self.start(request).await? {
+            return Ok(plan);
+        }
+        self.walk_plan(request).await
+    }
+
     /// Resolve an exact target, retry legal concave pockets from their other end, or approach
     /// an obstructed walkaround cursor's clearance boundary. All searches retain the original
     /// pickup intent and global budget; a nearby boundary stays explicitly blocked.
     pub(super) async fn run_target(&mut self, request: &Request) -> Result<Plan, Stop> {
-        let first = match self.run(request).await {
-            Ok(plan) if plan.outcome == Outcome::Reached || plan.start_blocked => return Ok(plan),
+        let first = match self.start(request).await {
+            Ok(Some(plan)) => return Ok(plan),
+            Ok(None) => {
+                if request.mode == super::Mode::Walkaround
+                    && let Some(plan) = self.neck_down(request).await?
+                {
+                    return Ok(plan);
+                }
+                match self.walk_plan(request).await {
+                    Ok(plan) if plan.outcome == Outcome::Reached => return Ok(plan),
+                    Err(Stop::Failed(error)) => return Err(Stop::Failed(error)),
+                    result => result,
+                }
+            }
             Err(Stop::Failed(error)) => return Err(Stop::Failed(error)),
-            result => result,
+            Err(Stop::Exhausted) => Err(Stop::Exhausted),
         };
         if self.probes >= self.budget {
             return first;
@@ -349,6 +406,7 @@ impl<'a> Walker<'a> {
         reverse_request.flipped = !request.flipped;
         reverse_request.previous.reverse();
         let mut reverse = Self::new(self.query, &reverse_request, self.budget, self.progress.clone()).map_err(Stop::Failed)?;
+        reverse.fixed_min_width_nm = self.fixed_min_width_nm;
         let result = reverse.run(&reverse_request).await;
         self.probes = reverse.probes();
         match result {
@@ -364,21 +422,46 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// Assemble a result, naming the blocking copper by its query address.
+    /// Assemble a result, naming the blocking copper by its query address. Only a blocked
+    /// outcome carries a blocker, and only one that names a board object: a planner-added
+    /// fragment (the incoming route pushing displaced copper) is never reported by its
+    /// synthetic overlay name, so the caller supplies its own attribution instead.
     fn plan(&self, points: Vec<Point>, outcome: Outcome, blocker: Option<usize>) -> Plan {
-        let blocker = blocker.filter(|_| matches!(outcome, Outcome::Blocked { .. })).and_then(|i| self.query.get(i)).map(|o| o.name.clone());
+        let blocker = blocker
+            .filter(|_| matches!(outcome, Outcome::Blocked { .. }))
+            .filter(|i| self.query.names_board_object(*i))
+            .and_then(|i| self.query.get(i))
+            .map(|o| o.name.clone());
         Plan {
             adjusted_target: None,
             start_blocked: false,
+            start_blocker: None,
             via_moves: Vec::new(),
             replacements: Vec::new(),
             shove: None,
             points,
+            narrowed: None,
             outcome,
             blocker,
             collisions: Default::default(),
             probes: self.probes,
         }
+    }
+
+    /// The first obstruction in `blockers` that names a board object. Planner-added overlay
+    /// fragments are skipped so a later stationary obstacle in the same leg is reported;
+    /// `None` when every obstruction is planner-added copper.
+    fn named_blocker(&self, blockers: &[(usize, i64)]) -> Option<usize> {
+        blockers.iter().map(|b| b.0).find(|&index| self.query.names_board_object(index))
+    }
+
+    /// The first board object that made any of this walker's probes illegal and that
+    /// `accept` admits, by query address; `None` when no recorded object qualifies, for
+    /// example when only the board outline, a keepout or planner-added copper stopped it.
+    /// Shove uses this to name the stationary obstacle behind a failed displacement even
+    /// when the reported prefix ended at other copper.
+    pub(super) fn first_met(&self, accept: impl Fn(usize) -> bool) -> Option<String> {
+        self.met.iter().copied().find(|&index| accept(index)).and_then(|index| self.query.get(index)).map(|object| object.name.clone())
     }
 
     /// Certify an incoming shove candidate against the same geometry and membership as
@@ -401,11 +484,201 @@ impl<'a> Walker<'a> {
         Ok(self.confirm(previous.to_vec()).await?.points == previous)
     }
 
+    /// Spend one probe of the budget and publish the count.
+    ///
+    /// # Errors
+    ///
+    /// [`Stop::Exhausted`] when the budget is already spent.
+    fn charge_probe(&mut self) -> Result<(), Stop> {
+        if self.probes >= self.budget {
+            return Err(Stop::Exhausted);
+        }
+        self.probes += 1;
+        self.progress.store(self.probes, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// For each fixed piece, the nets of the connected part of the gesture it belongs to. Pieces
+    /// join when they share an end point on a common layer (a via spans every copper layer),
+    /// and the part holding the pickup also carries the route's nets. Each part collects the
+    /// nets of the copper its pieces touch, ignoring mechanical openings, net-tie bridges and
+    /// copper for which `may_move` holds.
+    ///
+    /// # Errors
+    ///
+    /// [`Stop::Exhausted`] when the budget is spent; [`Stop::Failed`] when the query fails.
+    async fn gesture_parts(
+        &mut self,
+        request: &Request,
+        copper: &[Uuid],
+        may_move: &(dyn Fn(usize) -> bool + Sync),
+    ) -> Result<Vec<BTreeSet<usize>>, Stop> {
+        let count = request.fixed.len();
+        // Node `count` stands for the pickup at the origin.
+        let mut parent: Vec<usize> = (0..=count).collect();
+        let root = |parent: &mut Vec<usize>, mut node: usize| {
+            while parent[node] != node {
+                parent[node] = parent[parent[node]];
+                node = parent[node];
+            }
+            node
+        };
+        let (origin, origin_layer, _) = super::shove::pickup_geometry(request);
+        // Ends by point: (node, layer), where a via's `None` reaches every layer.
+        let mut ends: BTreeMap<(i64, i64), Vec<PieceEnd>> = BTreeMap::new();
+        ends.entry((origin.x_nm, origin.y_nm)).or_default().push((count, Some(origin_layer)));
+        let mut touched = Vec::with_capacity(count);
+        for (index, piece) in request.fixed.iter().enumerate() {
+            super::search::yield_unit().await;
+            self.charge_probe()?;
+            let (contour, layers) = match *piece {
+                super::FixedCopper::Segment { start, end, layer, width_nm } => {
+                    for point in [start, end] {
+                        ends.entry((point.x_nm, point.y_nm)).or_default().push((index, Some(layer)));
+                    }
+                    match Contour::segment(start, end, width_nm) {
+                        Ok(contour) => (contour, vec![layer]),
+                        Err(_) => {
+                            touched.push(BTreeSet::new());
+                            continue;
+                        }
+                    }
+                }
+                super::FixedCopper::Via { at, diameter_nm } => {
+                    ends.entry((at.x_nm, at.y_nm)).or_default().push((index, None));
+                    (Contour::capsule(at, at, diameter_nm as f64 / 2.), copper.to_vec())
+                }
+            };
+            let mut batch = RouteBatch::default();
+            let results = self.query.probe_membership_batched_without(&contour, &layers, &[], may_move, &mut batch).await.map_err(Stop::Failed)?;
+            let mut nets = BTreeSet::new();
+            for decision in results.decisions.iter().filter(|decision| decision.touches) {
+                batch.visit().await;
+                let object = &self.query[decision.second];
+                if !object.mechanical && !self.query.is_tie_bridge(decision.second) {
+                    nets.extend(object.intended_nets.iter().copied());
+                }
+            }
+            touched.push(nets);
+        }
+        // At each point, ends on one layer join that layer's first end, vias join the first
+        // via, and that via joins every layer's representative: linear in the ends.
+        for at_point in ends.values() {
+            let mut via = None;
+            let mut by_layer: BTreeMap<Uuid, usize> = BTreeMap::new();
+            for &(node, layer) in at_point {
+                let representative = match layer {
+                    None => *via.get_or_insert(node),
+                    Some(layer) => *by_layer.entry(layer).or_insert(node),
+                };
+                let (a, b) = (root(&mut parent, node), root(&mut parent, representative));
+                parent[a] = b;
+            }
+            if let Some(via) = via {
+                for &representative in by_layer.values() {
+                    let (a, b) = (root(&mut parent, representative), root(&mut parent, via));
+                    parent[a] = b;
+                }
+            }
+        }
+        let mut nets_of: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        let pickup = root(&mut parent, count);
+        nets_of.entry(pickup).or_default().extend(self.route_nets.iter().copied());
+        for (index, nets) in touched.iter().enumerate() {
+            let part = root(&mut parent, index);
+            nets_of.entry(part).or_default().extend(nets.iter().copied());
+        }
+        Ok((0..count).map(|index| nets_of.get(&root(&mut parent, index)).cloned().unwrap_or_default()).collect())
+    }
+
+    /// A head-only blocked plan when one of the gesture's fixed vias breaks clearance, crosses
+    /// the board edge clearance or would join distinct nets, naming the first copper it meets as
+    /// the start blocker; `None` when every fixed via is legal. Each via is probed on every
+    /// copper layer, so front-only copper near a via counts even while the route continues on
+    /// the back. Copper the via touches without joining distinct nets is a contact, not an
+    /// obstacle, and copper on the route's or those contacts' nets, or in the pickup's own
+    /// islands (even without a net), needs no clearance. A net-tie bridge is judged as for any
+    /// leg: a contact it does not approve blocks. The via replaces no copper, so unlike a leg
+    /// probe it keeps the pickup contact: a via on a tie's member pad thereby proves that pad's
+    /// net and may touch the bridge, while a via touching only the bridge stays refused.
+    /// Copper for which `may_move` holds is left out of the probe entirely, so it adds no net to
+    /// the via; the caller's solver may displace it and validates the final placement itself.
+    /// A via's own nets are those of its connected part of the gesture, whatever the order of
+    /// the pieces: segments sharing an end on one layer, a via and the segment ends at its
+    /// centre, and the pickup at the origin are joined, and each part collects the nets of the
+    /// copper its pieces touch. Pieces that share no end stay apart, so a disconnected piece
+    /// lends no net. Every piece costs one probe and yields as a leg probe does.
+    ///
+    /// # Errors
+    ///
+    /// [`Stop::Exhausted`] when the budget is spent; [`Stop::Failed`] when the query fails.
+    pub(super) async fn fixed_via_blocked(&mut self, request: &Request, may_move: &(dyn Fn(usize) -> bool + Sync)) -> Result<Option<Plan>, Stop> {
+        let copper: Vec<Uuid> = {
+            let view = self.query.authority().view().ok_or_else(|| Stop::Failed(CommandError::Unavailable("Board unavailable.".into())))?;
+            view.layers().into_iter().filter(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper).map(|layer| layer.id).collect()
+        };
+        let parts = self.gesture_parts(request, &copper, may_move).await?;
+        for (index, piece) in request.fixed.iter().enumerate() {
+            let super::FixedCopper::Via { at, diameter_nm } = *piece else { continue };
+            super::search::yield_unit().await;
+            self.charge_probe()?;
+            let contour = Contour::capsule(at, at, diameter_nm as f64 / 2.);
+            let mut batch = RouteBatch::default();
+            let gesture = &parts[index];
+            let nets: Vec<usize> = gesture.iter().copied().collect();
+            let results = self.query.probe_membership_batched_without(&contour, &copper, &nets, may_move, &mut batch).await.map_err(Stop::Failed)?;
+            let objects = self.query;
+            // The nets the via joins: the gesture's so far and those of copper it touches.
+            let mut own = gesture.clone();
+            for decision in results.decisions.iter().filter(|decision| decision.touches && !decision.conflicting_nets) {
+                own.extend(objects[decision.second].intended_nets.iter().copied());
+            }
+            let mut blockers = Vec::new();
+            for decision in &results.decisions {
+                batch.visit().await;
+                let object = &objects[decision.second];
+                let shares_net = !object.intended_nets.is_empty() && object.intended_nets.iter().all(|net| own.contains(net));
+                let violation = if objects.is_tie_bridge(decision.second) {
+                    // As for any leg: an unapproved net-tie bridge contact blocks in every mode.
+                    decision.clearance_violation || decision.conflicting_nets
+                } else {
+                    decision.conflicting_nets
+                        || (object.mechanical && decision.clearance_violation)
+                        || (!object.mechanical
+                            && !decision.touches
+                            && !shares_net
+                            && !self.own_islands.contains(&object.island)
+                            && decision.gap_nm < decision.clearance_nm as f64)
+                };
+                if violation {
+                    blockers.push((decision.second, decision.clearance_nm));
+                }
+            }
+            let baseline = self.query.authority().rules().values;
+            let rules = results.probe_rules.as_ref().map_or(baseline, |rules| rules.hard_values(baseline));
+            if blockers.is_empty() && self.outline.allows_copper(&contour, rules.edge_clearance_nm) {
+                continue;
+            }
+            let blocker = self.named_blocker(&blockers);
+            let mut plan = self.plan(vec![self.head], Outcome::Blocked { last_legal: self.head }, blocker);
+            plan.start_blocked = true;
+            plan.start_blocker = blocker.and_then(|index| self.query.get(index)).map(|object| object.name.clone());
+            return Ok(Some(plan));
+        }
+        Ok(None)
+    }
+
     /// Exactly check the leg `a`–`b` against captured copper and the board outline, charging
     /// one probe unless the same leg was already confirmed. Contact with the head's islands is
     /// exempt unless it joins distinct nets; copper of the route's own single net never becomes
     /// a hull, though it still makes a leg illegal when a short widens the leg's membership.
     async fn check(&mut self, a: Point, b: Point) -> Result<Leg, Stop> {
+        self.check_with_baseline(a, b, None).await
+    }
+
+    /// A local slide can retain an existing tight gap within its own island.
+    /// Such a check depends on the original leg and cannot certify cached geometry alone.
+    async fn check_with_baseline(&mut self, a: Point, b: Point, original: Option<&Contour>) -> Result<Leg, Stop> {
         let key = (a.x_nm, a.y_nm, b.x_nm, b.y_nm);
         if self.clear.contains(&key) {
             return Ok(Leg { legal: true, edge_blocked: false, blockers: Vec::new() });
@@ -417,11 +690,9 @@ impl<'a> Walker<'a> {
         self.probes += 1;
         self.progress.store(self.probes, std::sync::atomic::Ordering::Relaxed);
         let contour = Contour::capsule(a, b, self.half);
-        let results = match &self.path_membership {
-            Some(nets) => self.query.probe_membership(&contour, &self.layers, nets, None),
-            None => self.query.probe_membership(&contour, &self.layers, &self.route_nets, self.intended_from),
-        }
-        .map_err(Stop::Failed)?;
+        let mut batch = RouteBatch::default();
+        let (nets, excluded) = self.path_membership.as_deref().map_or((self.route_nets.as_slice(), self.intended_from), |nets| (nets, None));
+        let results = self.query.probe_membership_batched(&contour, &self.layers, nets, excluded, &mut batch).await.map_err(Stop::Failed)?;
         let objects = self.query;
         let mut legal = self.displacement_side.is_none_or(|(start, end, side)| {
             [a, b].iter().all(|p| {
@@ -431,8 +702,16 @@ impl<'a> Walker<'a> {
             })
         });
         let mut blockers = Vec::new();
-        for decision in &results.decisions {
+        for decision in results.decisions {
+            batch.visit().await;
             let object = &objects[decision.second];
+            if objects.is_tie_bridge(decision.second) {
+                if decision.clearance_violation || decision.conflicting_nets {
+                    legal = false;
+                    blockers.push((decision.second, decision.clearance_nm));
+                }
+                continue;
+            }
             // Only the starting contact's resolved net grants a clearance exemption. A probe combines
             // contacted nets for short/class checks; that union cannot assign this route a
             // foreign net merely by crossing it, including during previous-path confirmation.
@@ -449,6 +728,13 @@ impl<'a> Walker<'a> {
             if !object.mechanical && !decision.conflicting_nets && permitted_contact {
                 continue;
             }
+            if !object.mechanical
+                && self.own_islands.contains(&object.island)
+                && !decision.touches
+                && original.is_some_and(|original| super::shove::retains_gap(original, &contour, &object.contour))
+            {
+                continue;
+            }
             legal = false;
             if !same_net || self.highlight {
                 blockers.push((decision.second, decision.clearance_nm));
@@ -456,13 +742,23 @@ impl<'a> Walker<'a> {
         }
         let baseline = self.query.authority().rules().values;
         let rules = results.probe_rules.as_ref().map_or(baseline, |rules| rules.hard_values(baseline));
-        if self.half * 2. < rules.min_track_width_nm as f64 {
+        if self.half * 2. < rules.min_track_width_nm as f64 || self.fixed_min_width_nm.is_some_and(|width| width < rules.min_track_width_nm) {
             legal = false;
         }
         let edge_blocked = !self.outline.allows_copper(&contour, rules.edge_clearance_nm);
-        legal &= !edge_blocked;
-        if legal {
+        use crate::board::footprint_rule_area::Restriction;
+        let rule_blocked =
+            self.query.authority().restricted_area(&contour, &self.layers, Restriction::Tracks, &self.route_nets).map_err(Stop::Failed)?.is_some();
+        legal &= !edge_blocked && !rule_blocked;
+        if legal && original.is_none() {
             self.clear.insert(key);
+        }
+        if !legal {
+            for &(index, _) in &blockers {
+                if self.met.len() < MAX_MET && self.query.names_board_object(index) && !self.met.contains(&index) {
+                    self.met.push(index);
+                }
+            }
         }
         Ok(Leg { legal, edge_blocked, blockers })
     }
@@ -486,15 +782,19 @@ impl<'a> Walker<'a> {
     /// The hull of source copper `index` for this route, grown by its pair requirement.
     fn hull(&self, index: usize, clearance_nm: i64) -> Option<Hull> {
         let object = self.query.get(index)?;
-        let mut hull = Hull::grown(&object.contour.core, object.contour.radius + self.half + clearance_nm as f64 + MARGIN_NM, self.posture)?;
+        let mut hull =
+            Hull::grown(&object.contour.routing_hull_vertices(), object.contour.radius + self.half + clearance_nm as f64 + MARGIN_NM, self.posture)?;
         if self.displacement_side.is_some()
             && let Some(group) = self.query.guide_group(index)
         {
             for sibling in group.filter(|i| *i != index) {
                 let other = &self.query[sibling];
                 if other.layers.iter().any(|l| self.layers.contains(l))
-                    && let Some(grown) =
-                        Hull::grown(&other.contour.core, other.contour.radius + self.half + clearance_nm as f64 + MARGIN_NM, self.posture)
+                    && let Some(grown) = Hull::grown(
+                        &other.contour.routing_hull_vertices(),
+                        other.contour.radius + self.half + clearance_nm as f64 + MARGIN_NM,
+                        self.posture,
+                    )
                 {
                     hull.merge(&grown);
                 }
@@ -506,13 +806,17 @@ impl<'a> Walker<'a> {
     /// Walk from `from` toward `to`, going round blocking hulls, then shorten and re-confirm.
     /// Each obstacle is gone round on the preferred side first. Should the walk then block,
     /// it resumes from the most recent obstacle's other side, at most [`MAX_RETRIES`] times;
-    /// when every try blocks, the first try's legal prefix and blocker are reported.
+    /// when every try blocks, the first try's legal prefix is reported up to its nearest point to
+    /// `to`, with the obstacle it was going round or toward there. Either way [`Self::unfold`]
+    /// then drops loops and retraced legs and cuts hairpin corners.
     async fn walk(&mut self, from: Point, to: Point, flipped: bool) -> Result<Walked, Stop> {
         let mut points = vec![from];
         let (mut cur, mut flip, mut reached, mut blocker) = (from, flipped, false, None);
         let (mut blocks, mut retries) = (0, 0);
         let mut branches: Vec<Branch> = Vec::new();
-        let mut first_block: Option<(Vec<Point>, Option<usize>)> = None;
+        // Where each block of the first try began, as an index into its points, and the blocker.
+        let mut stops: Vec<(usize, Option<usize>)> = Vec::new();
+        let mut first_try: Option<Vec<Point>> = None;
         loop {
             let ended = if blocks >= MAX_BLOCKS {
                 return Err(Stop::Exhausted);
@@ -536,7 +840,7 @@ impl<'a> Walker<'a> {
                     reached = true;
                     break;
                 };
-                blocker = blockers.first().map(|b| b.0).or(blocker);
+                blocker = self.named_blocker(&blockers).or(blocker);
                 let (a, b) = (legs[leg], legs[leg + 1]);
                 // The blocking hull the leg enters first; ties keep the lower source index.
                 let first = blockers
@@ -547,6 +851,10 @@ impl<'a> Walker<'a> {
                         Some((t, index, hull))
                     })
                     .min_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+                if first_try.is_none() {
+                    let ahead = first.as_ref().map(|(_, index, _)| *index).filter(|&index| self.query.names_board_object(index));
+                    stops.push((points.len() - 1, ahead.or(blocker)));
+                }
                 let mut detours = Vec::new();
                 if let Some((_, index, hull)) = first {
                     for ccw in [true, false] {
@@ -583,8 +891,8 @@ impl<'a> Walker<'a> {
             if !ended {
                 continue;
             }
-            if first_block.is_none() {
-                first_block = Some((points.clone(), blocker));
+            if first_try.is_none() {
+                first_try = Some(points.clone());
             }
             if !branches.is_empty() && retries >= MAX_RETRIES {
                 return Err(Stop::Exhausted);
@@ -597,14 +905,19 @@ impl<'a> Walker<'a> {
             flip = branch.flip;
             blocks = branch.blocks;
         }
-        if !reached && let Some((first, first_blocker)) = first_block {
-            points = first;
-            blocker = first_blocker;
-        }
-        let mut points = simplify(&points);
-        if reached {
-            points = self.shortcut(&points, flipped).await?;
-        }
+        let points = if reached {
+            let short = self.shortcut(&simplify(&points), flipped).await?;
+            self.unfold(&short).await?
+        } else {
+            let walked = first_try.unwrap_or(points);
+            let unfolded = self.unfold(&unfold::nearest_prefix(&walked, to).0).await?;
+            // A cut can pass nearer to the target than the walk did, so the end is taken again and
+            // the obstacle looked up where the walk came nearest to that end.
+            let path = unfold::nearest_prefix(&unfolded, to).0;
+            let last = path.last().map_or(0, |&end| unfold::nearest_prefix(&walked, end).1);
+            blocker = stops.iter().rev().find(|(start, _)| *start <= last).and_then(|stop| stop.1);
+            path
+        };
         let mut confirmed = self.confirm(points).await?;
         confirmed.reached &= reached && confirmed.points.last() == Some(&to);
         if !confirmed.reached && confirmed.blocker.is_none() {
@@ -660,7 +973,7 @@ impl<'a> Walker<'a> {
             for (index, leg) in points.windows(2).enumerate() {
                 let verdict = self.check(leg[0], leg[1]).await?;
                 if !verdict.legal {
-                    blocker = verdict.blockers.first().map(|b| b.0).or(blocker);
+                    blocker = self.named_blocker(&verdict.blockers).or(blocker);
                     let last = self.reach(leg[0], leg[1]).await?;
                     trimmed = Some((index, last));
                     break;
@@ -837,4 +1150,60 @@ pub(super) fn simplify(points: &[Point]) -> Vec<Point> {
         out.push(p);
     }
     out
+}
+
+/// Fixed copper physically connected to `(head, layer)` at `width_nm`, including segments joined
+/// on the same layer or across through-hole vias and any fixed vias touching joined copper (at
+/// vertices or along segment interiors).
+pub(super) fn joined_fixed_prefix(fixed: &[super::FixedCopper], head: Point, layer: Uuid, width_nm: i64) -> Vec<super::FixedCopper> {
+    if fixed.is_empty() {
+        return Vec::new();
+    }
+    let items: Vec<_> = fixed
+        .iter()
+        .map(|piece| {
+            let (contour, piece_layer) = match *piece {
+                super::FixedCopper::Segment { start, end, layer, width_nm } => (Contour::capsule(start, end, width_nm as f64 / 2.), Some(layer)),
+                super::FixedCopper::Via { at, diameter_nm } => (Contour::capsule(at, at, diameter_nm as f64 / 2.), None),
+            };
+            let bounds = contour.bounds();
+            (contour, bounds, piece_layer)
+        })
+        .collect();
+    let overlaps = |a: [f64; 4], b: [f64; 4]| a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
+    let touches = |(a, a_bounds, a_layer): &(Contour, [f64; 4], Option<Uuid>), (b, b_bounds, b_layer): &(Contour, [f64; 4], Option<Uuid>)| {
+        (a_layer.is_none() || b_layer.is_none() || a_layer == b_layer) && overlaps(*a_bounds, *b_bounds) && a.touches(b)
+    };
+    let head_contour = Contour::capsule(head, head, width_nm as f64 / 2.);
+    let head_bounds = head_contour.bounds();
+    let seed = (head_contour, head_bounds, Some(layer));
+    let mut visited = vec![false; fixed.len()];
+    let mut remaining: Vec<usize> = (0..fixed.len()).collect();
+    let mut frontier = vec![None];
+    while let Some(current) = frontier.pop() {
+        let source = current.map_or(&seed, |index| &items[index]);
+        let mut i = 0;
+        while i < remaining.len() {
+            let index = remaining[i];
+            if touches(source, &items[index]) {
+                visited[index] = true;
+                frontier.push(Some(index));
+                remaining.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    fixed.iter().zip(visited).filter(|&(_, joined)| joined).map(|(piece, _)| piece.clone()).collect()
+}
+
+/// Narrowest segment in the fixed prefix physically connected to `(head, layer)` at `width_nm`.
+fn fixed_prefix_min_width(fixed: &[super::FixedCopper], head: Point, layer: Uuid, width_nm: i64) -> Option<i64> {
+    joined_fixed_prefix(fixed, head, layer, width_nm)
+        .into_iter()
+        .filter_map(|piece| match piece {
+            super::FixedCopper::Segment { width_nm, .. } => Some(width_nm),
+            super::FixedCopper::Via { .. } => None,
+        })
+        .min()
 }

@@ -52,6 +52,64 @@ fn cuboid_round_trips_through_step_within_one_micrometre() {
     assert!(back.max_deviation_nm(&expected) <= ROUND_TRIP_TOLERANCE_NM, "{back:?} against {expected:?}");
 }
 
+/// Overlapping drills and slots are cut as one opening: the board keeps its box, the openings
+/// are open together, and a tilted pair that the kernel's own union broke still builds (#1962).
+#[test]
+fn overlapping_drills_and_slots_build_a_substrate() {
+    use substrate::{BoardPoint, OutlinePath, RoundDrill, SlotDrill};
+    let mm = NM_PER_MM;
+    let outline = OutlinePath { points: [[0, 0], [30 * mm, 0], [30 * mm, 20 * mm], [0, 20 * mm]].map(BoardPoint).to_vec(), closed: true };
+    let drill = |x, y, diameter_nm| RoundDrill { center: BoardPoint([x, y]), diameter_nm };
+    let drills = [
+        drill(14_811_095, 11_438_905, 200_000),
+        drill(14_705_030, 11_544_970, 200_000),
+        // One hole inside another, and one that crosses the slot's side.
+        drill(5 * mm, 5 * mm, mm),
+        drill(5 * mm + 100_000, 5 * mm, 300_000),
+        drill(22 * mm, 5 * mm + 600_000, 800_000),
+    ];
+    let slot = SlotDrill { ends: [BoardPoint([20 * mm, 5 * mm]), BoardPoint([24 * mm, 5 * mm])], width_nm: mm };
+    let body = substrate::build_with_slots(std::slice::from_ref(&outline), &drills, &[slot], 1_600_000).unwrap();
+    let expected = BoundingBox { min_nm: [0; 3], max_nm: [30 * mm, 20 * mm, 1_600_000] };
+    assert!(body.bounding_box().unwrap().max_deviation_nm(&expected) <= ROUND_TRIP_TOLERANCE_NM);
+
+    let mesh = substrate::tessellate(&body, 100).unwrap();
+    // The top face's area is the outline less the union of the openings.
+    let top: f64 = mesh
+        .triangles
+        .iter()
+        .map(|triangle| triangle.map(|index| mesh.positions_nm[index as usize]))
+        .filter(|corners| corners.iter().all(|corner| corner[2] == 1_600_000))
+        .map(|[a, b, c]| ((b[0] - a[0]) as f64 * (c[1] - a[1]) as f64 - (b[1] - a[1]) as f64 * (c[0] - a[0]) as f64).abs() / 2e12)
+        .sum();
+    let circle = |diameter: f64| std::f64::consts::PI * diameter * diameter / 4.0;
+    // The area two circles of radius `r` share when their centres are `d` apart.
+    let lens = |r: f64, d: f64| 2.0 * r * r * (d / (2.0 * r)).acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
+    // The part of the last drill beyond the slot's straight side, 0.1 mm below its centre.
+    let (r, h) = (0.4_f64, 0.1_f64);
+    let beyond = circle(0.8) - (r * r * (h / r).acos() - h * (r * r - h * h).sqrt());
+    let openings = 2.0 * circle(0.2) - lens(0.1, 0.106_065 * 2.0_f64.sqrt()) + circle(1.0) + circle(1.0) + 4.0 + beyond;
+    assert!((top - (600.0 - openings)).abs() < 0.003, "{top} mm² of board, expected {}", 600.0 - openings);
+}
+
+/// Overlapping drills too small for the kernel are refused with their centres; a refusal that no
+/// overlap caused names none.
+#[test]
+fn a_refused_overlap_names_its_drills() {
+    use substrate::{BoardPoint, OutlinePath, RoundDrill};
+    let mm = NM_PER_MM;
+    let outline = OutlinePath { points: [[0, 0], [10 * mm, 0], [10 * mm, 10 * mm], [0, 10 * mm]].map(BoardPoint).to_vec(), closed: true };
+    let centers = [BoardPoint([5 * mm, 5 * mm]), BoardPoint([5 * mm + 2, 5 * mm])];
+    let drills = centers.map(|center| RoundDrill { center, diameter_nm: 4 });
+    let error = substrate::build(std::slice::from_ref(&outline), &drills, mm).unwrap_err();
+    assert_eq!(error.openings(), centers, "{error}");
+
+    let everything = RoundDrill { center: BoardPoint([5 * mm, 5 * mm]), diameter_nm: 20 * mm };
+    let error = substrate::build(&[outline], &[everything], mm).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidParams);
+    assert!(error.openings().is_empty());
+}
+
 /// Both bodies of a part read back by name, in the order written, in either order.
 #[test]
 fn every_body_of_a_part_reads_back() {
@@ -422,4 +480,69 @@ fn a_surface_model_with_shells_out_of_order_reads_back_in_entity_order() {
         let min_x = body.bounding_box().unwrap().min_nm[0];
         assert!((min_x - x_of(shell)).abs() <= ROUND_TRIP_TOLERANCE_NM as i64, "{min_x} for shell #{shell}");
     }
+}
+
+/// A part placed twice is written once and read back as one body with two placements, each
+/// where the assembly put it; a second part keeps its own placement.
+#[test]
+fn an_assembly_writes_each_part_once_and_places_every_occurrence() {
+    let (block, expected) = block();
+    let pin = Body::cuboid("Pin", [0; 3], [1_000_000; 3]).unwrap();
+    let quarter = Transform { axes: [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], translation_nm: [20_000_000, 0, 0] };
+    let parts = [AssemblyPart { name: "block", bodies: &[&block] }, AssemblyPart { name: "pin", bodies: &[&pin] }];
+    let occurrences = [
+        Occurrence { part: 0, name: "first", transform: Transform::IDENTITY },
+        Occurrence { part: 0, name: "second", transform: quarter },
+        Occurrence { part: 1, name: "pin", transform: Transform::translation([0, 0, 5_000_000]) },
+    ];
+    let bytes = write_step_assembly("fixture", &parts, &occurrences).unwrap();
+    assert_eq!(bytes, write_step_assembly("fixture", &parts, &occurrences).unwrap());
+    let read = read_step(&bytes).unwrap();
+    assert_eq!(read.bodies.len(), 2);
+    let mut placed: Vec<_> = read.placements.iter().map(|p| (read.bodies[p.body].name().to_owned(), p.transform.translation_nm)).collect();
+    placed.sort();
+    assert_eq!(placed, [("Block".to_owned(), [0, 0, 0]), ("Block".to_owned(), [20_000_000, 0, 0]), ("Pin".to_owned(), [0, 0, 5_000_000])]);
+    let boxes: Vec<_> = read.placed_bodies().unwrap().iter().map(|b| b.bounding_box().unwrap()).collect();
+    assert!(boxes.iter().any(|b| b.max_deviation_nm(&expected) <= ROUND_TRIP_TOLERANCE_NM));
+    // The quarter turn takes x to y and y to −x: [−11.5, −3.5] mm on X before the 20 mm move.
+    let turned = BoundingBox { min_nm: [8_500_000, -2_000_000, 0], max_nm: [16_500_000, 10_500_000, 1_600_000] };
+    assert!(boxes.iter().any(|b| b.max_deviation_nm(&turned) <= ROUND_TRIP_TOLERANCE_NM), "{boxes:?}");
+}
+
+/// No occurrence, an occurrence of a missing part, a part without bodies and a placement that
+/// scales are refused as invalid parameters.
+#[test]
+fn bad_assemblies_are_refused() {
+    let (block, _) = block();
+    let parts = [AssemblyPart { name: "block", bodies: &[&block] }];
+    let at = |part, transform| [Occurrence { part, name: "o", transform }];
+    let scaled = Transform { axes: [[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], translation_nm: [0; 3] };
+    for (parts, occurrences) in [
+        (&parts[..], &[][..]),
+        (&parts[..], &at(1, Transform::IDENTITY)[..]),
+        (&[AssemblyPart { name: "empty", bodies: &[] }][..], &at(0, Transform::IDENTITY)[..]),
+        (&parts[..], &at(0, scaled)[..]),
+    ] {
+        assert_eq!(write_step_assembly("fixture", parts, occurrences).unwrap_err().code(), ErrorCode::InvalidParams);
+    }
+}
+
+/// Planar material extrudes between the given heights with its round holes kept, and empty
+/// material, a flat or inverted range and a bad name are refused before the kernel runs.
+#[test]
+fn planar_material_extrudes_between_two_heights() {
+    use crate::planar::{Operation, Regions};
+    let plate = Regions::polygon(&[[0, 0], [10_000_000, 0], [10_000_000, 4_000_000], [0, 4_000_000]]).unwrap();
+    let hole = Regions::circle([5_000_000, 2_000_000], 1_000_000).unwrap();
+    let material = plate.boolean(&hole, Operation::Difference).unwrap();
+    let slab = Body::extruded("Copper top", &material, 0, 35_000).unwrap();
+    assert_eq!(slab.name(), "Copper top");
+    let expected = BoundingBox { min_nm: [0, 0, 0], max_nm: [10_000_000, 4_000_000, 35_000] };
+    assert!(slab.bounding_box().unwrap().max_deviation_nm(&expected) <= ROUND_TRIP_TOLERANCE_NM);
+    let read = read_step(&write_step("slab", &[slab]).unwrap()).unwrap();
+    assert_eq!(read.bodies.len(), 1);
+    for (regions, bottom, top) in [(&Regions::default(), 0, 1), (&material, 5, 5), (&material, 5, -5)] {
+        assert_eq!(Body::extruded("slab", regions, bottom, top).unwrap_err().code(), ErrorCode::InvalidParams);
+    }
+    assert_eq!(Body::extruded("bad\nname", &material, 0, 1).unwrap_err().code(), ErrorCode::InvalidParams);
 }

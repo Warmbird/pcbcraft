@@ -5,7 +5,7 @@ use std::sync::{Arc, mpsc::Sender};
 use js_sys::{Promise, Uint8Array};
 use pcbcraft_engine::{
     Project,
-    persistence::{Documents, Encoding, MAX_ARCHIVE_BYTES, PackedEncoder, decode_packed},
+    persistence::{Documents, Encoding, MAX_ARCHIVE_BYTES, PackedEncoder, decode_packed, has_current_write_formats},
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -91,7 +91,7 @@ pub(super) async fn open(file: Promise) -> Result<Outcome, String> {
         return Err(pcbcraft_engine::persistence::UNSUPPORTED_PROJECT_LAYOUT.to_owned());
     }
     let packed = decode_packed(&bytes)?;
-    let needs_project_upgrade = !super::has_current_write_formats(&packed.documents, &packed.project);
+    let needs_project_upgrade = !has_current_write_formats(&packed.documents, &packed.project);
     let (snapshot, documents, needs_manifest) = (packed.project, Some(Arc::new(packed.documents)), packed.needs_manifest);
     Saved { snapshot, opened: None, upgrades: Upgrades::default(), bytes, encoding, needs_manifest, needs_project_upgrade, documents }
         .prepare_open()
@@ -179,7 +179,7 @@ fn send_download(bytes: &[u8], name: &str) -> Result<Outcome, String> {
 }
 
 /// Show the browser's error message or string rejection in the status bar.
-fn error_message(error: &JsValue) -> String {
+pub(crate) fn error_message(error: &JsValue) -> String {
     error
         .dyn_ref::<js_sys::Error>()
         .map(|error| String::from(error.message()))

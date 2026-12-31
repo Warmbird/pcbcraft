@@ -201,8 +201,18 @@ pub fn is_bridge_tool(title: &str, kind: Option<&str>, server: &str) -> bool {
 
 /// The tools the bridge serves (`pcbcraft-cli mcp`); only these count as its tools. The desktop
 /// app checks this list against the MCP server's own.
-pub const BRIDGE_TOOLS: &[&str] =
-    &["list_commands", "describe_command", "execute", "inspect_project", "inspect_editor", "cross_probe", "resolve_counterparts"];
+pub const BRIDGE_TOOLS: &[&str] = &[
+    "list_commands",
+    "describe_command",
+    "describe_commands",
+    "execute",
+    "design_check_job",
+    "inspect_project",
+    "inspect_project_page",
+    "inspect_editor",
+    "cross_probe",
+    "resolve_counterparts",
+];
 
 /// The MCP server the agent starts to reach the project:
 /// `pcbcraft-cli mcp --connect PORT --token-file FILE --wait SECONDS`, bridged to the chat's own
@@ -284,9 +294,10 @@ pub fn wsl_path(path: &std::path::Path) -> std::path::PathBuf {
 /// What every session is told about where it is. An agent with no route for it in
 /// [`session_new_params`] doesn't get it.
 pub const SYSTEM_NOTE: &str = "You are running inside PCBCraft, an electronics design application, as the user's assistant. \
-The open project is reachable through the PCBCraft MCP server, whose name starts with `pcbcraft-app`: use its tools (list_commands, describe_command, execute, \
+The open project is reachable through the PCBCraft MCP server, whose name starts with `pcbcraft-app`: use its tools (list_commands, describe_commands, describe_command, execute, \
 inspect_project, inspect_editor, cross_probe) to read and change the project and the editor windows the user is looking at. \
-Call list_commands with {\"detail\": false} to keep the command catalog within tool output limits. Use describe_command for a command's full summary and parameters. \
+Call list_commands with {\"detail\": false} to keep the command catalog within tool output limits. Commands it folds into lines such as \"12 more pcb commands: use search\" are found by searching with list_commands {\"filter\": ...}. Use describe_commands in small batches (at most 8-10 commands, or fewer for large schemas) to fetch full summaries and parameters without hitting tool output limits, or describe_command for a single command. \
+For a schematic-to-PCB design, read the MCP resource pcbcraft://guides/schematic-to-pcb first if your client reads resources: it names the usual commands of each step and gives the describe_commands calls that fetch them. \
 Inspect the project for its current revision and IDs before an edit, and inspect again to verify. Project commands are undoable \
 with edit.undo; view., window., arrangement., app. and file. commands change the editor's views, windows, arrangements and \
 settings, using IDs from inspect_editor. Unless the user requests otherwise, keep the area you are editing visible in the appropriate editor pane. \
@@ -534,11 +545,15 @@ pub enum Incoming {
     },
     /// Text the agent streams (`thought`: its reasoning, shown dimmed).
     Text {
+        /// The session the text belongs to.
+        session: String,
         thought: bool,
         text: String,
     },
     /// A new tool call, or news about one (`title`/`status` when they changed).
     Tool {
+        /// The session the tool call belongs to.
+        session: String,
         id: String,
         title: Option<String>,
         kind: Option<String>,
@@ -662,11 +677,12 @@ fn update(u: &Value, session: &str) -> Incoming {
     let s = |k: &str| u.get(k).and_then(Value::as_str).map(str::to_string);
     match u.get("sessionUpdate").and_then(Value::as_str) {
         Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => match u.get("content").and_then(content_text) {
-            Some(text) => Incoming::Text { thought: kind == "agent_thought_chunk", text },
+            Some(text) => Incoming::Text { session: session.into(), thought: kind == "agent_thought_chunk", text },
             None => Incoming::Ignored,
         },
         Some("tool_call" | "tool_call_update") => match s("toolCallId") {
             Some(id) => Incoming::Tool {
+                session: session.into(),
                 id,
                 title: s("title"),
                 kind: s("kind"),
@@ -785,6 +801,8 @@ mod tests {
         assert!(SYSTEM_NOTE.contains(&format!("name starts with `{BRIDGE_PREFIX}`")), "{SYSTEM_NOTE}");
         assert!(!SYSTEM_NOTE.contains("`pcbcraft` MCP server"));
         assert!(SYSTEM_NOTE.contains(r#"list_commands with {"detail": false}"#));
+        assert!(SYSTEM_NOTE.contains("describe_commands in small batches"));
+        assert!(SYSTEM_NOTE.contains("8-10"));
         // The panel recognises this chat's tools by its server's whole name.
         assert!(is_bridge_tool(&format!("mcp__{name}__execute"), Some("other"), &name));
     }
@@ -796,7 +814,7 @@ mod tests {
     #[test]
     fn only_the_bridges_exact_tool_names_are_its_tools() {
         let name = bridge_name(NONCE);
-        for tool in ["execute", "inspect_project", "describe_command"] {
+        for tool in ["execute", "inspect_project", "inspect_project_page", "describe_command", "describe_commands", "design_check_job"] {
             assert!(is_bridge_tool(&format!("mcp__{name}__{tool}"), None, &name), "{tool}");
             assert!(is_bridge_tool(&format!("mcp__{name}__{tool}"), Some("other"), &name), "{tool}");
         }
@@ -959,11 +977,12 @@ mod tests {
     #[test]
     fn updates_permissions_and_replies_are_told_apart() {
         let text = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hi"}}}}"#;
-        assert_eq!(parse(text), Some(Incoming::Text { thought: false, text: "Hi".into() }));
+        assert_eq!(parse(text), Some(Incoming::Text { session: "s".into(), thought: false, text: "Hi".into() }));
         let tool = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"ok"}}]}}}"#;
         assert_eq!(
             parse(tool),
             Some(Incoming::Tool {
+                session: "s".into(),
                 id: "t1".into(),
                 title: None,
                 kind: None,

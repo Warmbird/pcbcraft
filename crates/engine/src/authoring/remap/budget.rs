@@ -17,7 +17,7 @@ pub const MAX_PREVIEW_GRAPH_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Count conservative graph inputs before cold preparation, including unrelated sheets. Cached
 /// access uses the same admission rule; model caches cannot change whether a review is accepted.
-pub(super) fn check_graph(project: &Project) -> Result<(), String> {
+pub(crate) fn check_graph(project: &Project) -> Result<(), String> {
     let sheet_count = project.sheets().count();
     // Each path can walk at most S parents, scanning at most S sheets and S-1 child slots
     // per hop. Also charge rebuilding the bounded occurrence projection for each sheet.
@@ -46,7 +46,7 @@ pub(super) fn check_graph(project: &Project) -> Result<(), String> {
         let contacts = pins + interfaces;
         let anchors = contacts + project.junctions().count();
         let powers: Vec<_> = project.power_terminals().map(|(_, name, _)| name).collect();
-        let markers = labels.len() + powers.len();
+        let markers = labels.len() + hierarchy.len() + powers.len();
         // `wire_path` may add an elbow per authored interval; legacy diagonals use up to
         // three segments. Interface endpoint resolution scans the sheet's hierarchy endpoints.
         let mut route_work = Some(0usize);
@@ -76,6 +76,8 @@ pub(super) fn check_graph(project: &Project) -> Result<(), String> {
         work = add_work(work, added)?;
         let mut name_bytes = 0usize;
         for name in labels.iter().map(|label| label.name.as_str()).chain(hierarchy.iter().map(|label| label.name.as_str())).chain(powers) {
+            let resolved = project.resolved_net_name(name);
+            let name = resolved.as_ref();
             name_bytes += name.len();
             if let Some(count) = frequencies.get_mut(name) {
                 *count += 1;

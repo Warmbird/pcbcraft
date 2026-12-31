@@ -319,3 +319,7 @@ fn hierarchy_and_physical_footprints_round_trip_together() {
     assert_eq!(reopened.for_sheet(child).unwrap().hierarchical_labels()[0].name, "ENABLE");
     assert_eq!(encode_documents(reopened).unwrap(), saved);
 }
+
+mod net_joins;
+mod orientation;
+mod sheet_pins;

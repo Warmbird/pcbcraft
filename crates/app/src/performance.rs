@@ -7,14 +7,19 @@ mod bga;
 mod browser_capture;
 pub mod budget;
 pub mod checker;
+pub mod curved_outline;
 mod envelope;
+pub mod erc;
 mod fixture;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pointer;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project;
+mod proposal;
 #[cfg(not(target_arch = "wasm32"))]
 mod remote;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod render3d;
 pub mod rendered;
 mod replay;
 mod report;
@@ -375,6 +380,9 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize) -> 
             bga::measure(&mut samples)?;
         }
     }
+    if artifact.project_sha256 == proposal::PROJECT {
+        proposal::measure(&artifact, iterations, &mut samples)?;
+    }
     Ok(Report {
         schema: "pcbcraft-performance-report/1".into(),
         environment,
@@ -458,6 +466,15 @@ mod tests {
             assert!(report.metrics.iter().any(|m| m.id == id), "missing boundary {id}");
         }
         assert!(!report.unmeasured.is_empty());
+    }
+
+    #[test]
+    fn saved_reference_checks_proposal_publication_and_assigned_via() {
+        let artifact = include_str!("../../../tools/performance/fixtures/reference-v1.json");
+        let report = run(artifact, environment(), 1).unwrap();
+        for id in ["overlay", "drc", "apply", "assigned_overlay", "assigned_drc"] {
+            assert!(report.metrics.iter().any(|m| m.id == format!("proposal.{id}") && m.samples_ms.len() == 1));
+        }
     }
 
     /// Extend the retained recipe using only shared commands, preserving its trace and copper.
@@ -935,6 +952,116 @@ mod tests {
         let mut unlabeled = environment();
         unlabeled.hardware.clear();
         assert!(run(&artifact, unlabeled, 1).is_err());
+    }
+
+    /// ERC diagnostics time first and repeat shared-registry runs over a saved artifact while
+    /// verifying deterministic output, exact totals and input validation outside the timers.
+    #[test]
+    fn erc_diagnostic_records_timings_and_preserves_exact_totals() {
+        let artifact = generate("reference-v1", "test").unwrap();
+        assert!(erc::run(&artifact, environment(), 0).is_err());
+        assert!(erc::run(&artifact, environment(), 1001).is_err());
+        let mut unlabeled = environment();
+        unlabeled.hardware.clear();
+        assert!(erc::run(&artifact, unlabeled, 1).is_err());
+
+        let report = erc::run(&artifact, environment(), 2).unwrap();
+        assert_eq!(report["schema"], "pcbcraft-erc-performance/1");
+        assert_eq!(report["iterations"], 2);
+        assert_eq!(report["recipe"], "reference-v1");
+        assert_eq!(report["geometry"]["sheets"], 1);
+        assert_eq!(report["geometry"]["symbols"], 8);
+        assert_eq!(report["geometry"]["components"], 8);
+        assert_eq!(report["geometry"]["max_net_pins"], 8);
+        assert_eq!(report["erc_summary"]["total_findings"], 8);
+        assert_eq!(report["erc_summary"]["error_count"], 0);
+        assert_eq!(report["erc_summary"]["truncated"], false);
+        let rules = report["erc_summary"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), pcbcraft_engine::erc::rules().len());
+        assert_eq!(rules[0]["rule"], "no_connect");
+        assert_eq!(rules[0]["total_findings"], 8);
+        assert_eq!(rules[0]["detailed_findings"], 8);
+        assert_eq!(rules[0]["truncated"], false);
+        for id in ["erc.decode_cold", "erc.run_cold", "erc.run_warm"] {
+            let metric = report["metrics"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap();
+            assert_eq!(metric["samples_ms"].as_array().unwrap().len(), 2);
+        }
+    }
+
+    /// ERC diagnostics preserve exact totals, truncation flags and byte-identical JSON when
+    /// unconnected-pin findings exceed the 256-item detailed listing cap.
+    #[test]
+    fn erc_diagnostic_preserves_exact_totals_under_truncation() {
+        let mut artifact = load_artifact(&generate("reference-v1", "test").unwrap()).unwrap();
+        let mut author = Session::default();
+        author.open_snapshot(decode_packed(&artifact.project).unwrap().project);
+        let sheet = author.project().unwrap().sheet_target();
+        let copied = {
+            let project = author.project().unwrap();
+            let items = pcbcraft_engine::selection::Selection {
+                symbols: project.symbols().iter().map(|symbol| symbol.id()).collect(),
+                wires: project.wires().iter().map(|wire| wire.id()).collect(),
+                ..pcbcraft_engine::selection::Selection::default()
+            };
+            let reply = author.execute(pcbcraft_engine::clipboard::COPY, &json!({"items": items, "expected_revision": author.revision()})).unwrap();
+            reply["clipboard"].as_str().unwrap().to_owned()
+        };
+        for row in 1..35i64 {
+            let params = json!({"text": copied, "sheet": sheet.id().to_string(), "x_nm": 0, "y_nm": row * 12_700_000});
+            fixture::apply(&mut author, pcbcraft_engine::clipboard::PASTE, params).unwrap();
+        }
+        artifact.project = pcbcraft_engine::persistence::encode_packed(author.snapshot().unwrap()).unwrap();
+        artifact.project_sha256 = digest(&artifact.project);
+        artifact.recipe = "reference-v1-erc-truncated".into();
+
+        let report = erc::run(&serde_json::to_string(&artifact).unwrap(), environment(), 2).unwrap();
+        assert_eq!(report["schema"], "pcbcraft-erc-performance/1");
+        assert_eq!(report["geometry"]["symbols"], 280);
+        assert_eq!(report["geometry"]["components"], 280);
+        assert_eq!(report["erc_summary"]["total_findings"], 280);
+        assert_eq!(report["erc_summary"]["error_count"], 0);
+        assert_eq!(report["erc_summary"]["truncated"], true);
+        let rules = report["erc_summary"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), pcbcraft_engine::erc::rules().len());
+        assert_eq!(rules[0]["rule"], "no_connect");
+        assert_eq!(rules[0]["total_findings"], 280);
+        assert_eq!(rules[0]["detailed_findings"], 256);
+        assert_eq!(rules[0]["truncated"], true);
+        for id in ["erc.decode_cold", "erc.run_cold", "erc.run_warm"] {
+            let metric = report["metrics"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap();
+            assert_eq!(metric["samples_ms"].as_array().unwrap().len(), 2);
+        }
+    }
+
+    /// Two separate generations differ only in identities: both reports carry the same geometry
+    /// digest. The ordinary replay accepts the artifact, and other artifacts are refused.
+    #[test]
+    fn curved_outline_fixture_repeats_its_geometry_and_reports_each_cost() {
+        let artifacts = [0, 1].map(|_| generate(curved_outline::RECIPE, "test").unwrap());
+        assert_ne!(artifacts[0], artifacts[1]);
+        let reports = [0, 1].map(|index| curved_outline::run(&artifacts[index], environment(), 2).unwrap());
+        for report in &reports {
+            // A new digest means different geometry, which needs a new recipe version.
+            assert_eq!(report["geometry_sha256"], "5942bce34609f6376d329de54ab41c5e3302afa77a8da6dc612cda91197195c7");
+        }
+        assert_eq!(reports[0]["geometry"], reports[1]["geometry"]);
+        let report = &reports[0];
+        assert_eq!(report["schema"], "pcbcraft-curved-outline-performance/1");
+        assert_eq!((&report["geometry"]["outer_arcs"], &report["geometry"]["cutouts"]), (&json!(256), &json!(8)));
+        assert_eq!(report["geometry"]["cutout_arcs"], 136);
+        assert_eq!(report["geometry"]["outer_joints"], json!({"smooth":190,"cusp":62,"right_angle":4,"other":0}));
+        for (id, count) in [("outline.bounds", 2), ("outline.select_edge", 8), ("outline.local_edit", 2)] {
+            let metric = report["metrics"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap();
+            assert_eq!(metric["samples_ms"].as_array().unwrap().len(), count, "{id}");
+        }
+
+        assert_eq!(run(&artifacts[0], environment(), 1).unwrap().geometry["tracks"], 60);
+        assert!(curved_outline::run(&artifacts[0], environment(), 0).is_err());
+        let reference = generate("reference-v1", "test").unwrap();
+        assert!(curved_outline::run(&reference, environment(), 1).unwrap_err().contains(curved_outline::RECIPE));
+        let mut altered = load_artifact(&reference).unwrap();
+        altered.recipe = curved_outline::RECIPE.into();
+        assert!(curved_outline::run(&serde_json::to_string(&altered).unwrap(), environment(), 1).unwrap_err().contains("differs"));
     }
 
     /// Deferred live `pcb.merge_tracks` on `envelope-v1` (65,536 tracks, 32,768 selected)

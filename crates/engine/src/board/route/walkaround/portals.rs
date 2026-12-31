@@ -45,7 +45,7 @@ impl Walker<'_> {
             if self.own_islands.contains(&object.island) || (self.route_nets.len() == 1 && object.intended_nets == self.route_nets) {
                 continue;
             }
-            let clearance = self.query.membership_clearance(&self.route_nets, &object.intended_nets);
+            let clearance = self.query.obstacle_clearance(&self.route_nets, object);
             if let Some(hull) = self.hull(index, clearance) {
                 portals.extend(hull.corners_from(request.head, true).into_iter().filter(crate::wire::valid_point));
             }
@@ -86,7 +86,8 @@ impl Walker<'_> {
                     for part in parts.into_iter().rev() {
                         path.extend(part.into_iter().skip(1));
                     }
-                    let confirmed = self.confirm(simplify(&path)).await?;
+                    let path = self.unfold(&path).await?;
+                    let confirmed = self.confirm(path).await?;
                     if confirmed.reached && confirmed.points.last() == Some(&request.target) {
                         return Ok(Some(self.plan(confirmed.points, Outcome::Reached, None)));
                     }

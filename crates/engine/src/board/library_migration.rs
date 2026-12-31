@@ -9,6 +9,10 @@ impl Board {
                 assignment.library = library.into();
             }
         }
+        if let Some(mut rows) = self.relations.take() {
+            Arc::make_mut(&mut rows).migrate_library_addresses(self, replacements);
+            self.relations = Some(rows);
+        }
         for placement in &mut self.footprints {
             if let Some(key) = placement.key()
                 && let Some(library) = replacements.footprint_library(&key)
@@ -18,18 +22,26 @@ impl Board {
         }
         replacements.definitions(&mut self.definitions)?;
         if let Some(baseline) = &mut self.baseline {
-            for component in Arc::make_mut(baseline).components.values_mut() {
-                if let Some(library) = replacements.symbol_library(&component.library, &component.definition, component.revision) {
-                    component.library = library.into();
-                }
-                if let Some(package) = &mut component.package
-                    && let Some(library) = &package.library
-                    && let Some(library) = replacements.footprint_library(&(library.clone(), package.definition.clone(), package.revision))
-                {
-                    package.library = Some(library.into());
-                }
-            }
+            migrate_components(&mut Arc::make_mut(baseline).components, replacements);
         }
         Ok(())
+    }
+}
+
+/// Apply the same qualified addresses to accepted and projected logical inputs.
+pub(super) fn migrate_components(
+    components: &mut std::collections::BTreeMap<u64, update::PartInstanceState>,
+    replacements: &crate::library::compatibility::migration::Replacements,
+) {
+    for component in components.values_mut() {
+        if let Some(library) = replacements.symbol_library(&component.library, &component.definition, component.revision) {
+            component.library = library.into();
+        }
+        if let Some(package) = &mut component.package
+            && let Some(library) = &package.library
+            && let Some(library) = replacements.footprint_library(&(library.clone(), package.definition.clone(), package.revision))
+        {
+            package.library = Some(library.into());
+        }
     }
 }

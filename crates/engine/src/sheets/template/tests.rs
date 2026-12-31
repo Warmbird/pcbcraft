@@ -63,6 +63,21 @@ fn the_frame_fits_every_paper_with_zones_and_a_corner_title_block() {
     assert_eq!(markers, ["1", "1", "2", "2", "3", "3", "4", "4", "5", "5", "6", "6", "A", "A", "B", "B", "C", "C", "D", "D"]);
 }
 
+/// A point belongs to the zone whose markers stand beside and above it; a point outside the border
+/// or on a plain sheet has none.
+#[test]
+fn points_fall_in_the_zones_the_markers_show() {
+    let at = |x: i64, y: i64| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
+    let a4 = Page::new(Paper::A4, Orientation::Landscape, at(0, 0)).unwrap();
+    let framed = a4.with_template(default_template());
+    let zone = |point| framed.zone(point).map(|zone| zone.to_string());
+    assert_eq!(zone(at(5, 5)).as_deref(), Some("A1"));
+    assert_eq!(zone(at(60, 20)).as_deref(), Some("A2"));
+    assert_eq!(zone(at(292, 205)).as_deref(), Some("D6"));
+    assert_eq!((zone(at(4, 5)), zone(at(293, 20))), (None, None));
+    assert_eq!(a4.zone(at(60, 20)), None);
+}
+
 #[test]
 fn zone_rows_skip_i_and_o_and_continue_with_two_letters() {
     let letters: String = (0..24).map(row_letter).collect();
@@ -106,6 +121,82 @@ fn the_title_block_resolves_sheet_parameters() {
     let frame = s.project().unwrap().frame().unwrap();
     let company = frame.texts.iter().find(|t| t.text.ends_with(" Ltd")).unwrap();
     assert_eq!(company.unknown, std::iter::once(0..13).collect::<Vec<_>>());
+}
+
+/// A title-block text may run up to the cell's ruled edge, or to the next text on its row such as
+/// `Date` after the revision, less half its size; zone markers keep their size without a room.
+#[test]
+fn title_block_texts_get_the_room_up_to_their_cell_edge() {
+    let s = titled_project();
+    let frame = s.project().unwrap().frame().unwrap();
+    // Zone markers come first and are centred; the row letter B is not the revision.
+    let room = |text: &str| frame.texts.iter().find(|t| t.text == text && t.align == Align::Left).unwrap().room_nm;
+    assert_eq!(room("Power supply"), Some(118_000_000 - 1_750_000), "the title spans the block");
+    assert_eq!(room("B"), Some(15_000_000 - 900_000), "the revision stops before Date");
+    assert_eq!(room("Sheet"), Some(10_000_000 - 700_000), "a label stops before its value");
+    assert!(frame.texts.iter().filter(|t| t.align == Align::Center).all(|t| t.room_nm.is_none()), "zone markers");
+}
+
+/// Fitting keeps a text that fits, prints a wider one smaller, and past the minimum size keeps
+/// the leading characters that fit with the ellipsis, dropping spaces before it.
+#[test]
+fn fit_shrinks_then_shortens_with_an_ellipsis() {
+    let text = |text: &str, room_nm| FrameText {
+        at: Point { x_nm: 0, y_nm: 0 },
+        size_nm: 2_000_000,
+        align: Align::Left,
+        style: TextStyle::Value,
+        text: text.into(),
+        unknown: Vec::new(),
+        room_nm,
+    };
+    // Every character is as wide as the text is tall.
+    let measure = |size: i64, text: &str, _: bool| Ok::<_, ()>(size * text.chars().count() as i64);
+    let fit = |t: FrameText| t.fit("…", measure).unwrap();
+    assert_eq!(fit(text("abcd", None)), Fitted { size_nm: 2_000_000, text: "abcd".into(), shortened: false });
+    assert_eq!(fit(text("abcd", Some(8_000_000))), Fitted { size_nm: 2_000_000, text: "abcd".into(), shortened: false });
+    assert_eq!(fit(text("abcde", Some(8_000_000))), Fitted { size_nm: 1_600_000, text: "abcde".into(), shortened: false });
+    // 1.2 mm is the smallest size: 6 characters, the ellipsis one of them.
+    assert_eq!(fit(text("abcd efghij", Some(7_200_000))), Fitted { size_nm: 1_200_000, text: "abcd…".into(), shortened: true });
+    assert_eq!(fit(text("abcdefghijkl", Some(7_200_000))), Fitted { size_nm: 1_200_000, text: "abcde…".into(), shortened: true });
+    assert_eq!(fit(text("abc", Some(0))), Fitted { size_nm: 1_200_000, text: "…".into(), shortened: true });
+}
+
+/// Shortened candidates are measured as the literal characters they print as, not as markup.
+#[test]
+fn fit_measures_shortened_candidates_as_literal_text() {
+    let text = FrameText {
+        at: Point { x_nm: 0, y_nm: 0 },
+        size_nm: 2_000_000,
+        align: Align::Left,
+        style: TextStyle::Value,
+        text: "~{_}{abcdefghij}".into(),
+        unknown: Vec::new(),
+        room_nm: Some(7_200_000),
+    };
+    // Read as markup a character is half as wide as printed literally.
+    let measure = |size: i64, text: &str, literal: bool| Ok::<_, ()>(size * text.chars().count() as i64 / if literal { 1 } else { 2 });
+    let fitted = text.fit("…", measure).unwrap();
+    assert_eq!(fitted, Fitted { size_nm: 1_200_000, text: "_{abc…".into(), shortened: true });
+}
+
+/// Multiline text is measured by its widest line, and shortening cuts only the lines too wide,
+/// dropping the trailing empty lines that print nothing.
+#[test]
+fn fit_shortens_each_line_too_wide() {
+    let text = |text: &str| FrameText {
+        at: Point { x_nm: 0, y_nm: 0 },
+        size_nm: 2_000_000,
+        align: Align::Left,
+        style: TextStyle::Value,
+        text: text.into(),
+        unknown: Vec::new(),
+        room_nm: Some(8_000_000),
+    };
+    let measure = |size: i64, text: &str, _: bool| Ok::<_, ()>(text.lines().map(|line| size * line.chars().count() as i64).max().unwrap_or(0));
+    let fit = |t: FrameText| t.fit("…", measure).unwrap();
+    assert_eq!(fit(text("abcd\nefgh\n\n\n")), Fitted { size_nm: 2_000_000, text: "abcd\nefgh\n\n\n".into(), shortened: false });
+    assert_eq!(fit(text("abcdefghijkl\n\nmn\n\n")), Fitted { size_nm: 1_200_000, text: "abcde…\n\nmn".into(), shortened: true });
 }
 
 /// New sheets get the Default frame; choosing none or Default again is one undo step each, a

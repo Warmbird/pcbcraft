@@ -25,6 +25,22 @@ fn registry_validation_keeps_aliases_out_of_canonical_records() {
     assert_eq!(Quantity::Capacitance.parse("1fF").unwrap().into_parts(), ("0.000000000000001".into(), "F".into()));
 }
 
+/// Alternate spellings of a canonical decimal are refused with the canonical spelling to store,
+/// and an unknown unit is reported separately from the value (#877).
+#[test]
+fn noncanonical_quantity_errors_name_the_rule_and_the_canonical_spelling() {
+    let error = validate_quantity("1.0", "V").unwrap_err();
+    assert!(error.contains("\"1.0\" is not a canonical decimal") && error.contains("write \"1\""), "{error}");
+    assert!(error.contains("no trailing fractional zeros"), "{error}");
+    assert!(validate_quantity("2.50", "V").unwrap_err().contains("write \"2.5\""));
+    assert!(validate_quantity("1e3", "V").unwrap_err().contains("write \"1000\""));
+    let malformed = validate_quantity("NaN", "V").unwrap_err();
+    assert!(malformed.contains("\"NaN\" is not a canonical decimal") && !malformed.contains("write"), "{malformed}");
+    let unit = validate_quantity("1", "volts").unwrap_err();
+    assert!(unit.contains("\"volts\" is not a known base-unit identifier"), "{unit}");
+    assert!(validate_quantity("1", "V").is_ok() && validate_quantity("2.5", "V").is_ok());
+}
+
 /// The Ohm sign (U+2126) and Kelvin sign (U+212A) are Unicode canonical equivalents of Ω and
 /// K. Datasheet text and character pickers produce them, so they parse like the letters,
 /// alone or after an SI prefix and with or without a space.
@@ -69,6 +85,29 @@ fn quantities_display_with_si_prefixes_and_round_trip() {
     assert_eq!(display_quantity("01", "V"), "01 V");
 }
 
+/// Common capacitor and inductor values show as engineers write them, not as base units (#844).
+/// A prefix changes at each power of 1000: 999 pF stays pico, 1000 pF becomes 1 nF.
+#[test]
+fn passive_values_display_with_engineering_prefixes() {
+    use super::display_quantity;
+    for (quantity, value, shown) in [
+        (Quantity::Capacitance, "0.000001", "1 µF"),
+        (Quantity::Capacitance, "0.0000022", "2.2 µF"),
+        (Quantity::Capacitance, "0.0000001", "100 nF"),
+        (Quantity::Capacitance, "0.000000000999", "999 pF"),
+        (Quantity::Capacitance, "0.000000001", "1 nF"),
+        (Quantity::Capacitance, "0.0000000000022", "2.2 pF"),
+        (Quantity::Capacitance, "0.00047", "470 µF"),
+        (Quantity::Inductance, "0.00001", "10 µH"),
+        (Quantity::Resistance, "4700", "4.7 kΩ"),
+        (Quantity::Resistance, "999", "999 Ω"),
+        (Quantity::Ratio, "0.000001", "0.000001"),
+    ] {
+        assert_eq!(display_quantity(value, quantity.unit()), shown);
+        assert_eq!(quantity.parse(shown).unwrap(), CanonicalQuantity::new(value, quantity.unit()).unwrap(), "{shown}");
+    }
+}
+
 /// New prefix boundaries round-trip exactly, including exa next to scientific notation
 /// and base-unit letters that must not be mistaken for case-sensitive prefix aliases.
 #[test]
@@ -80,7 +119,7 @@ fn atto_through_exa_inputs_preserve_precision_and_scientific_notation() {
         (Quantity::Capacitance, "1.001fF", "0.000000000000001001", "1.001 fF"),
         (Quantity::Capacitance, "999.999fF", "0.000000000000999999", "999.999 fF"),
         (Quantity::Capacitance, "1000fF", "0.000000000001", "1 pF"),
-        (Quantity::Capacitance, "-1f", "-0.000000000000001", "-1 fF"),
+        (Quantity::Voltage, "-1f", "-0.000000000000001", "-1 fV"),
         (Quantity::Capacitance, "1F", "1", "1 F"),
         (Quantity::Current, "1A", "1", "1 A"),
         (Quantity::Current, "1aA", "0.000000000000000001", "1 aA"),
@@ -109,4 +148,18 @@ fn atto_through_exa_inputs_preserve_precision_and_scientific_notation() {
     let maximum = CanonicalQuantity::new("999999999999999999999999999999999999", "Hz").unwrap();
     assert_eq!(maximum.display(), "999999999999999999.999999999999999999 EHz");
     assert_eq!(Quantity::Frequency.parse(&maximum.display()).unwrap(), maximum);
+}
+
+/// A part's resistance, capacitance or inductance cannot be negative, so such input is refused;
+/// a negative zero is zero, and signed quantities keep their sign (#1964).
+#[test]
+fn unsigned_quantities_refuse_a_negative_value() {
+    for (quantity, input) in [(Quantity::Resistance, "-5"), (Quantity::Capacitance, "-1k"), (Quantity::Inductance, "-10 µH")] {
+        let refusal = quantity.parse(input).unwrap_err();
+        assert!(refusal.starts_with("The ") && refusal.ends_with("cannot be negative."), "{input}: {refusal}");
+    }
+    assert_eq!(Quantity::Resistance.parse("-0 Ω").unwrap().value(), "0");
+    for (quantity, input) in [(Quantity::Voltage, "-5"), (Quantity::Current, "-1 mA"), (Quantity::Temperature, "-40")] {
+        assert!(quantity.parse(input).unwrap().value().starts_with('-'), "{input}");
+    }
 }
