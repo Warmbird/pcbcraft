@@ -1937,7 +1937,7 @@ fn erc_runner_native_worker_cancels_and_never_publishes_stale_work() {
     assert_eq!(report.footprint().unwrap().total_findings, 64);
 }
 
-/// Dialog rows are built once per published report snapshot via indexed component lookup and
+/// Dialog rows are built once per published report snapshot via `Rows::new` and
 /// reused across repeated redraw frames rather than rescanning project components per frame.
 #[test]
 fn erc_dialog_caches_rows_across_frames_and_avoids_rescanning() {

@@ -390,7 +390,7 @@ impl ErcRunner {
     }
 }
 
-/// Build all dialog rows once for one published ERC report using indexed component lookups.
+/// Build all dialog rows once for one published ERC report using a cached reference map.
 fn build_rows(session: &Session, report: &erc::Report) -> Vec<Row> {
     Rows::new(session.project()).of(report)
 }

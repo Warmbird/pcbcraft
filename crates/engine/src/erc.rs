@@ -544,11 +544,6 @@ pub struct Source {
 }
 
 impl Source {
-    /// Revision of the project snapshot this ERC run evaluates.
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
     /// True only while `session` still holds the exact same opening, project snapshot,
     /// revision, and library catalog identity and generation.
     pub fn is_current(&self, session: &Session) -> bool {

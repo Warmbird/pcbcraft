@@ -10055,12 +10055,6 @@ impl Project {
         Ok(())
     }
 
-    /// Resolve a stable component ID without scanning every component in the project.
-    pub fn component_by_id(&self, id: &str) -> Option<&PartInstance> {
-        let ordinal = schematic::wiring::parse_id(id, "component-")?;
-        self.components.get(&ordinal)
-    }
-
     /// Groups of physical part instances currently sharing the same displayed reference,
     /// ordered by displayed reference and then ascending part ordinal.
     pub fn duplicate_references(&self) -> Vec<annotation::DuplicateReference> {
