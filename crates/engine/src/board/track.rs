@@ -110,6 +110,8 @@ mod straighten;
 mod tune;
 pub use straighten::STRAIGHTEN_TRACKS;
 pub use tune::TUNE_TRACK_LENGTH;
+mod spread;
+pub use spread::SPREAD_TRACKS;
 mod widen;
 pub(crate) use tune::default_tune_track;
 pub use widen::WIDEN_NECKS;

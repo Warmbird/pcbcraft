@@ -1155,6 +1155,7 @@ fn board_cases(coverage: &mut Coverage) {
                 Payload("tune_track_length"),
                 json!({"track":track,"add_length_nm":2_000_000,"amplitude_max_nm":1_500_000,"spacing_nm":250_000,"side":"right","dry_run":true,"expected_revision":null}),
             ),
+            ("pcb.spread_tracks", Payload("spread_tracks"), json!({"tracks":[track],"gap_nm":300_000,"dry_run":true,"expected_revision":null})),
             ("pcb.widen_necks", Payload("widen_necks"), json!({"tracks":[track],"dry_run":true,"expected_revision":null})),
         ],
     );
