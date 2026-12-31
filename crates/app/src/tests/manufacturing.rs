@@ -772,10 +772,7 @@ fn drill_map_menu_controls_are_driven_through_named_handles() {
     prepare_drill_board(&mut h);
     let variant = uuid::Uuid::from_u128(77);
     let revision = h.state().session.revision();
-    h.state_mut()
-        .session
-        .apply(pcbcraft_engine::CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":revision}))
-        .unwrap();
+    h.state_mut().session.apply(pcbcraft_engine::CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":revision})).unwrap();
     click_tab(&mut h, "Manufacture");
     // Name and enabled state of each Drill map handle, in name order.
     let handles = |h: &mut Harness<'_, PcbApp>| {

@@ -124,17 +124,15 @@ pub(super) struct State {
 }
 
 /// Whether the open package's handoff snapshot matches the open project.
-fn source_comparison_status(
-    source: &Handoff,
-    source_match: &Option<SourceMatch>,
-    session: &pcbcraft_engine::Session,
-) -> &'static str {
+fn source_comparison_status(source: &Handoff, source_match: &Option<SourceMatch>, session: &pcbcraft_engine::Session) -> &'static str {
     let revision = session.revision();
     match source_match {
         Some(checked)
             if checked.same
                 && checked.revision == revision
-                && session.snapshot().is_some_and(|current| checked.project.ptr_eq(&Arc::downgrade(&current)) && checked.fill_matches(source, &current)) =>
+                && session
+                    .snapshot()
+                    .is_some_and(|current| checked.project.ptr_eq(&Arc::downgrade(&current)) && checked.fill_matches(source, &current)) =>
         {
             "match"
         }
@@ -757,7 +755,7 @@ mod tests {
     /// pour makes the comparison stale, and pouring identical copper restores the match.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn source_comparison_hashes_copper_once_per_fill_generation() {
+    fn drill_map_source_comparison_hashes_copper_once_per_fill() {
         use pcbcraft_engine::board::fill::{REFILL_ZONES, UNFILL_ZONES};
         let mut h = crate::tests::fill_harness();
         let session = &mut h.state_mut().session;

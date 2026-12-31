@@ -5150,9 +5150,8 @@ fn drill_map_rejects_legend_over_hit_and_accepts_clear_offset() {
     assert!(export(-5.0).unwrap_err().to_string().contains("-1 and 100"));
     assert_eq!(export(-1.0).unwrap(), export(-1.0).unwrap());
     // Direct callers get the same limits, in the same words, as the command.
-    let direct = |drill_chart_offset_nm| {
-        view(&s).fabrication_with_options(FabricationOptions { drill_maps: true, drill_chart_offset_nm, variant: None })
-    };
+    let direct =
+        |drill_chart_offset_nm| view(&s).fabrication_with_options(FabricationOptions { drill_maps: true, drill_chart_offset_nm, variant: None });
     for outside in [-100_000_000, -1_000_001, 100_000_001] {
         assert_eq!(direct(outside).unwrap_err(), "Drill maps require drill output and a chart offset between -1 and 100 mm.");
     }
