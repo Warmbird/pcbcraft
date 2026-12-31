@@ -3331,6 +3331,6 @@ placements. Each setup is limited to 64 KiB and omitted when all settings and
 probes are at their defaults. Solver samples and transient UI state are discarded
 on reopen. Project format 74 retains the source settings and accepts optional
 model storage settings and assets from format 72. Projects with no sheet setup use the earlier applicable
-format. Project formats 75, 76 and 78–86 accept the same document and set `"simulation_setup": true` in
+format. Project formats 75, 76 and 78–90 accept the same document and set `"simulation_setup": true` in
 `project.json` when it exists; otherwise the field is omitted and a `simulation.json` in the
 folder does not belong to the project. Standalone `.pcsim` files remain supported for setup import and export.

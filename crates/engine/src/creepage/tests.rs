@@ -654,7 +654,7 @@ fn insulation_composes_with_review_comments_and_design_rules() {
     assert!(parse_doc(&comment_baseline, ENTRY_POINT).get("comments").is_none());
     assert!(crate::persistence::project_owns_comments(&comment_baseline[ENTRY_POINT]));
 
-    // Adding an insulation requirement upgrades to /86 with explicit comments: true ownership.
+    // Adding an insulation requirement upgrades to /90 with explicit comments: true ownership.
     apply(&mut session, SET_REQUIREMENT, json!({"class_a": a, "class_b": b, "requirement": {"insulation": "reinforced"}}));
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry = parse_doc(&saved, ENTRY_POINT);
@@ -674,7 +674,7 @@ fn insulation_composes_with_review_comments_and_design_rules() {
     assert_eq!(unpacked.project.design_rules().len(), 1);
     assert_eq!(unpacked.project.insulation_requirements().len(), 1);
 
-    // Explicit `comments: false` in /86 and `comments: true` in /79 are rejected.
+    // Explicit `comments: false` in /90 and `comments: true` in /79 are rejected.
     let false_flag = edit_doc(&saved, ENTRY_POINT, |v| v["comments"] = json!(false));
     assert!(!crate::persistence::project_owns_comments(&false_flag[ENTRY_POINT]));
     assert!(decode_documents(&false_flag).is_err());
@@ -682,7 +682,7 @@ fn insulation_composes_with_review_comments_and_design_rules() {
     let comment_flag_in_79 = edit_doc(&comment_baseline, ENTRY_POINT, |v| v["comments"] = json!(true));
     assert!(decode_documents(&comment_flag_in_79).is_err());
 
-    // A /86 entry without `comments: true` does not own comments/ and refuses comment files.
+    // A /90 entry without `comments: true` does not own comments/ and refuses comment files.
     let comment_path = format!("comments/{comment_id}.json");
     let unowned = edit_doc(&saved, ENTRY_POINT, |v| {
         v.as_object_mut().unwrap().remove("comments");
