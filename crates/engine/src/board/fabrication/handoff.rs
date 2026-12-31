@@ -155,6 +155,7 @@ pub(super) fn package(
     let erc = crate::erc::run(project, record.map_or(0, |run| run.revision));
     let mut manifest = Manifest::from_outputs(&fabrication.files, content.is_some());
     manifest.variant = options.variant;
+    manifest.skip_unfitted_paste = options.skip_unfitted_paste;
     manifest.set_fabrication_origin(fabrication.origin.record()?);
     if erc.waived_truncated {
         return Err("The drill-map handoff cannot list all accepted ERC findings.".into());

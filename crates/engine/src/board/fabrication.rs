@@ -142,6 +142,8 @@ pub struct FabricationOptions {
     pub drill_chart_offset_nm: i64,
     /// Assembly build for a complete drill-map package; None selects Base.
     pub variant: Option<Uuid>,
+    /// Leave parts this build does not fit out of the paste layers.
+    pub skip_unfitted_paste: bool,
 }
 
 const OUTLINE_REQUIRED: &str = "Draw a closed Board Outline before generating fabrication outputs.";
@@ -174,6 +176,9 @@ pub struct Manifest {
     /// Named build selected for this export. Base retains the legacy manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<Uuid>,
+    /// The paste layers leave out the parts that build does not fit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_unfitted_paste: bool,
     /// Canonical coordinate origin for the package except the optional test netlist.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::origin::read_record")]
     pub origin_record: Option<OriginRecord>,
@@ -211,6 +216,7 @@ impl Manifest {
             handoff: None,
             selected_outputs,
             variant: None,
+            skip_unfitted_paste: false,
             origin_record: None,
             test_netlist_origin: None,
             files: outputs.iter().map(|output| Artifact::new(output.name.clone(), output.contents.as_bytes())).collect(),
@@ -1501,6 +1507,18 @@ impl BoardView<'_> {
             || layers
                 .iter()
                 .any(|layer| selection.layer(layer.id) && matches!(layer.purpose, LayerPurpose::Copper | LayerPurpose::Mask | LayerPurpose::Paste));
+        // Footprints whose part this build leaves off, when their paste is to be left out. A
+        // placement without a schematic part has no fitted choice and keeps its paste.
+        let project = self.project();
+        let variant = project.selected_variant(&json!({"variant":options.variant})).map_err(|error| error.to_string())?;
+        let without_paste: BTreeSet<String> = if options.skip_unfitted_paste {
+            let unfitted = |placed: &&super::Footprint| {
+                placed.schematic_owner().and_then(|owner| project.components.get(&owner)).is_some_and(|part| !Variant::fits(variant, part))
+            };
+            board.footprints().iter().filter(unfitted).map(|placed| format!("footprint-{}", placed.id)).collect()
+        } else {
+            BTreeSet::new()
+        };
         let pads: Vec<_> = if needs_pads {
             self.footprints()
                 .flat_map(|footprint| {
@@ -1508,11 +1526,12 @@ impl BoardView<'_> {
                     let unconnected: BTreeSet<_> = placement.into_iter().flat_map(|placed| &placed.unconnected_pads).map(String::as_str).collect();
                     let reference = placement.and_then(super::Footprint::schematic_owner).map(|_| footprint.reference);
                     let placed_cardinal = footprint.rotation.is_multiple_of(90);
+                    let pasted = !without_paste.contains(&footprint.id);
                     footprint.pads.into_iter().filter_map(move |pad| {
                         pad.copper?;
                         let has_pin = !unconnected.contains(pad.number.as_str());
                         let net = nets.pad_name(&footprint.id, &pad.number);
-                        Some((pad, placed_cardinal, reference.clone(), has_pin, net))
+                        Some((pad, placed_cardinal, reference.clone(), has_pin, net, pasted))
                     })
                 })
                 .collect()
@@ -1539,6 +1558,12 @@ impl BoardView<'_> {
         } else {
             Vec::new()
         };
+        let fitted_graphics: Vec<_> = if without_paste.is_empty() || process_graphics.is_empty() {
+            Vec::new()
+        } else {
+            self.footprints().filter(|footprint| !without_paste.contains(&footprint.id)).flat_map(|footprint| footprint.user_graphics).collect()
+        };
+        let paste_graphics = if without_paste.is_empty() { &process_graphics } else { &fitted_graphics };
         let arcs_by_layer = if has_copper { group_arcs_by_layer(self.arc_tracks()) } else { BTreeMap::new() };
         let mut files = Vec::new();
 
@@ -1549,7 +1574,7 @@ impl BoardView<'_> {
             let Some(layer) = copper.iter().find(|layer| layer.id == *layer_id) else { continue };
             let mut gerber = Gerber::for_layout(frame, &layout, recording);
             let outer = index == 0 || index + 1 == order.len();
-            for (pad, placed_cardinal, reference, has_pin, net) in &pads {
+            for (pad, placed_cardinal, reference, has_pin, net, _) in &pads {
                 let Some(land) = pad.copper_land_on(layer.id) else { continue };
                 // Plated through-hole lands keep their function on inner copper, but .P describes
                 // part pins on outer copper, not inner plated lands (§5.6.14). The pad-derived
@@ -1650,7 +1675,7 @@ impl BoardView<'_> {
                 continue;
             }
             let mut gerber = Gerber::for_layout(frame, &layout, recording);
-            for (pad, placed_cardinal, ..) in &pads {
+            for (pad, placed_cardinal, ..) in pads.iter().filter(|(.., pasted)| *pasted) {
                 let openings = opening_report::resolved_openings(pad, surface, layer, true)
                     .map_err(|message| format!("Cannot generate fabrication outputs: {message}."))?;
                 for land in openings.lands() {
@@ -1658,7 +1683,7 @@ impl BoardView<'_> {
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection)?;
-            footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Paste, surface, selection);
+            footprint_process_graphics(&mut gerber, paste_graphics, &layers, LayerPurpose::Paste, surface, selection);
             plot::keep(&mut plots, plot::Surface::Paste(surface), &mut gerber);
             files.push(Output {
                 name: format!("{base}-{label}.gbr"),
@@ -1800,7 +1825,6 @@ impl BoardView<'_> {
         if selection.assembly_layers() {
             // Same snapshot, origin and frame identity as the files above, so one package reads
             // back registered; a refusal here discards the whole set.
-            let variant = self.project().selected_variant(&json!({"variant":options.variant})).map_err(|error| error.to_string())?;
             files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header, variant)?.files);
         }
         if panel.is_some() {
@@ -2366,6 +2390,7 @@ impl Project {
         } else {
             let mut manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
             manifest.variant = options.variant;
+            manifest.skip_unfitted_paste = options.skip_unfitted_paste;
             manifest.set_fabrication_origin(fabrication.origin.record().map_err(CommandError::Unavailable)?);
             let archive = match content.as_ref().filter(|content| content.assembly_layers) {
                 Some(_) => Some(review_assembly_archive(&fabrication.files, &manifest).map_err(CommandError::Unavailable)?),
@@ -2622,7 +2647,7 @@ pub(super) fn fabrication_recipe_report(project: &Project, params: &Value, captu
     Ok(report)
 }
 
-/// Parse optional drill-map export settings from command parameters.
+/// Parse the drill-map, build and paste settings of an export request.
 fn parse_options(project: &Project, params: &Value) -> Result<FabricationOptions, CommandError> {
     let drill_maps = match params.get("drill_maps") {
         None => false,
@@ -2636,7 +2661,8 @@ fn parse_options(project: &Project, params: &Value) -> Result<FabricationOptions
         .transpose()?
         .unwrap_or_default();
     let variant = project.selected_variant(params)?.map(|build| build.id);
-    Ok(FabricationOptions { drill_maps, drill_chart_offset_nm, variant })
+    let skip_unfitted_paste = params["skip_unfitted_paste"].as_bool() == Some(true);
+    Ok(FabricationOptions { drill_maps, drill_chart_offset_nm, variant, skip_unfitted_paste })
 }
 
 /// Extract an explicit recipe ID, refusing combinations with an inline configuration.

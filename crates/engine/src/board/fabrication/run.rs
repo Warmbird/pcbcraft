@@ -302,6 +302,7 @@ impl CapturedRun {
         let mut fabrication = view.fabrication_selection(Selection::recipe(recipe, &header, &self.zone_fill), options)?;
         let mut manifest = Manifest::from_outputs(&fabrication.files, true);
         manifest.variant = options.variant;
+        manifest.skip_unfitted_paste = options.skip_unfitted_paste;
         manifest.set_fabrication_origin(fabrication.origin.record()?);
         let recipe_bytes = serde_json::to_vec(recipe).map_err(|error| error.to_string())?;
         let mut record = RunRecord {

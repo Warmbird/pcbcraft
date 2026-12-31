@@ -26,11 +26,7 @@ const KEY_PIN_FLASH_NM: i64 = 360_000;
 /// Whether the X3 assembly layers list `placement`: it has a schematic owner and `variant`, or
 /// Base without one, fits its part. A placement whose part is gone keeps its accepted reference.
 pub(super) fn lists_part(project: &Project, placement: &Footprint, variant: Option<&Variant>) -> bool {
-    placement.schematic_owner().is_some()
-        && project
-            .components
-            .get(&placement.component)
-            .is_none_or(|part| variant.map_or(!part.metadata.attributes.do_not_populate, |build| build.fitted(part)))
+    placement.schematic_owner().is_some() && project.components.get(&placement.component).is_none_or(|part| Variant::fits(variant, part))
 }
 
 impl BoardView<'_> {
