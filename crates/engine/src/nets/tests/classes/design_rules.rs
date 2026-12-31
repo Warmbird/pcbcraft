@@ -673,8 +673,10 @@ fn pinned_profile_preserves_current_floor_preference_conflict() {
         json!({"definition": {"name": "Preferred", "kind": "preferred_track_width_nm", "value_nm": 1_200_000, "scope": {}, "priority": 0, "enabled": {"live": true, "full": true}}}),
     );
 
-    let unpinned_live = s.execute(INSPECT, &json!({"resolve": {"board": board, "net": net, "layer": layer, "kind": "min_track_width_nm", "mode": "live"}})).unwrap();
-    let unpinned_full = s.execute(INSPECT, &json!({"resolve": {"board": board, "net": net, "layer": layer, "kind": "min_track_width_nm", "mode": "full"}})).unwrap();
+    let unpinned_live =
+        s.execute(INSPECT, &json!({"resolve": {"board": board, "net": net, "layer": layer, "kind": "min_track_width_nm", "mode": "live"}})).unwrap();
+    let unpinned_full =
+        s.execute(INSPECT, &json!({"resolve": {"board": board, "net": net, "layer": layer, "kind": "min_track_width_nm", "mode": "full"}})).unwrap();
 
     pin_min_trace_width(&mut s, board, uuid::Uuid::from_u128(0xfab10), 1, 150_000);
 
