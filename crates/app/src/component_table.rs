@@ -1154,7 +1154,7 @@ impl PcbApp {
         table.error = None;
         let revision = self.session.revision();
         let params = json!({"edits": edits, "dry_run": true, "expected_revision": revision});
-        match self.session.execute(SET_FIELDS, &params) {
+        match self.execute_editor_command(SET_FIELDS, &params) {
             Ok(reply) => {
                 let changes = reply["changes"].as_array().cloned().unwrap_or_default();
                 table.preview = Some(Preview { edits: params["edits"].clone(), revision, changes, inputs });

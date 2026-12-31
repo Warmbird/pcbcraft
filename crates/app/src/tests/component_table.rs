@@ -1350,3 +1350,66 @@ fn component_table_preview_and_apply_send_permanent_component_uuids() {
     let (_, apply_params) = committed.iter().find(|(id, _)| id == pcbcraft_engine::part_instances::SET_FIELDS).unwrap();
     assert_eq!(apply_params["edits"][0]["component"], json!(r1_uuid));
 }
+
+/// Spreadsheet-mode dry-run previews (both cell/paste and grouped/bulk) and Apply address parts by permanent UUID.
+#[test]
+fn spreadsheet_preview_and_apply_send_permanent_component_uuids() {
+    let mut h = editor();
+    let (r1_uuid, r2_uuid, r3_uuid) = {
+        let project = h.state().session.project().unwrap();
+        let uuid_of = |reference: &str| {
+            let handle = project.components().find(|part| part.reference() == reference).unwrap().id();
+            handle_uuid(project, pcbcraft_engine::identity::Kind::PartInstance, &handle)
+        };
+        (uuid_of("R1"), uuid_of("R2"), uuid_of("R3"))
+    };
+    let committed = CommittedCommands::attach(h.state_mut());
+    let executed = record_executed_editor_commands(h.state_mut());
+
+    // 1. Cell/paste auto-preview + Apply in Spreadsheet mode.
+    open(&mut h);
+    click(&mut h, "Spreadsheet");
+    row(&mut h, "R1", Modifiers::NONE);
+    h.key_press(Key::ArrowRight);
+    h.run();
+    h.event(egui::Event::Paste("33k".into()));
+    h.run();
+    assert!(h.query_by_label("Apply").is_some());
+    click(&mut h, "Apply");
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+
+    // 2. Grouped/bulk preview + Apply in Spreadsheet mode.
+    click(&mut h, "Group identical parts");
+    row(&mut h, "R2, R3", Modifiers::NONE);
+    field(&mut h, "Part number");
+    value(&mut h, "RC0402-1K");
+    click(&mut h, "Preview change to 2 selected");
+    assert!(h.query_by_label("Apply").is_some());
+    click(&mut h, "Apply");
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+
+    let executed = executed.lock().unwrap().clone();
+    let previews: Vec<&serde_json::Value> = executed
+        .iter()
+        .filter(|(id, params)| id == pcbcraft_engine::part_instances::SET_FIELDS && params["dry_run"] == json!(true))
+        .map(|(_, params)| params)
+        .collect();
+    assert_eq!(previews.len(), 2, "expected both cell-paste and grouped/bulk previews");
+    assert_eq!(previews[0]["edits"][0]["component"], json!(r1_uuid));
+    let mut grouped_preview_ids: Vec<String> =
+        previews[1]["edits"].as_array().unwrap().iter().map(|e| e["component"].as_str().unwrap().to_owned()).collect();
+    grouped_preview_ids.sort();
+    let mut expected_group = vec![r2_uuid.clone(), r3_uuid.clone()];
+    expected_group.sort();
+    assert_eq!(grouped_preview_ids, expected_group);
+
+    let committed = committed.entries();
+    let applies: Vec<&serde_json::Value> =
+        committed.iter().filter(|(id, _)| id == pcbcraft_engine::part_instances::SET_FIELDS).map(|(_, params)| params).collect();
+    assert_eq!(applies.len(), 2);
+    assert_eq!(applies[0]["edits"][0]["component"], json!(r1_uuid));
+    let mut grouped_apply_ids: Vec<String> =
+        applies[1]["edits"].as_array().unwrap().iter().map(|e| e["component"].as_str().unwrap().to_owned()).collect();
+    grouped_apply_ids.sort();
+    assert_eq!(grouped_apply_ids, expected_group);
+}

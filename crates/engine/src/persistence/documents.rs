@@ -43,10 +43,10 @@ pub const MAX_DOCUMENT_BYTES: usize = 18 * 1024 * 1024;
 pub const MAX_DOCUMENTS_BYTES: usize = 48 * 1024 * 1024;
 /// Bound directory metadata as well as payload allocation.
 pub const MAX_DOCUMENTS: usize = 4096;
-/// Project/87 with optional panels and required UUIDs on every component and
-/// sheet schematic object record. The first save of an opened older project upgrades it.
-/// Formats `pcbcraft-project/88` through `pcbcraft-project/90` are reserved for other pending
-/// features and are explicitly refused by this build.
+/// Project/89 with optional BOM-only parts, schematic routing directives, and required UUIDs on
+/// every component and sheet schematic object record. The first save of an opened older project
+/// upgrades it. Format `pcbcraft-project/90` is reserved for another pending feature and is
+/// explicitly refused by this build.
 pub const CURRENT_PROJECT_FORMAT: &str = "pcbcraft-project/91";
 /// The pre-UUID base project entry-point version. Read-only for modern opens (upgraded to
 /// `CURRENT_PROJECT_FORMAT` on save); emitted only by internal pre-UUID helpers.

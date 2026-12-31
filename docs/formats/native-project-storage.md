@@ -51,8 +51,8 @@ to the registry alongside either membership representation. The
 [current instance format](#board-instance-records) accepts these records
 together and keeps the same header when optional records are removed. Current
 `pcbcraft-project/91` records require [object UUIDs](#object-uuid-records) on
-every component and sheet schematic object record (`pcbcraft-project/88` through
-`/90` are reserved for other pending features and refused by this build).
+every component and sheet schematic object record (`pcbcraft-project/90` is
+reserved for another pending feature and refused by this build).
 
 Project/23 adds persistent generated net numbers to the same instance registry,
 using instances/4 in its historical board-owned form. A stored record's positive `generated_number`
@@ -128,13 +128,14 @@ Opening or inspecting a supported older project leaves its files untouched.
 Folder saves and packed exports write `pcbcraft-project/91` for `project.json`.
 This format requires [object UUIDs](#object-uuid-records) on every component and
 sheet schematic object record. It accepts the records of `/68` through `/76` and
-`/78` through `/87`, including optional panel recipes, [alternate parts](#alternate-part-records),
+`/78` through `/89`, including optional panel recipes, [BOM-only parts](#bom-only-part-records),
+[schematic routing directives](#schematic-routing-directives), [alternate parts](#alternate-part-records),
 [page references](../schematic/page-references.md), and
 [current or temperature-rise targets](#authored-electrical-intent). When references
 are shown, `page_references` holds `limit` (1 to 20). The older formats remain
 readable without object UUIDs and upgrade on the first Save, even without an edit.
-`pcbcraft-project/88` through `/90` are reserved for other pending features and
-are explicitly refused by this build.
+`pcbcraft-project/90` is reserved for another pending feature and
+is explicitly refused by this build.
 
 Sheets still use `pcbcraft-sheet/10` or the versions described under
 [current sheet records](#current-sheet-records). A registered board uses
@@ -2063,17 +2064,18 @@ single-file encoding refuses projects with a schematic UUID table.
 
 The project header alone selects the contract, even for an empty schematic.
 `/79` always means review comments and implicitly owns `comments/` even after
-the last deletion. `/80`–`/87` and `/91` own it only with `"comments": true`;
+the last deletion. `/80`–`/89` and `/91` own it only with `"comments": true`;
 opening or upgrading an unowned project leaves an unrelated directory alone.
 An experimental `/79` containing schematic UUIDs is invalid, not an alternative
 encoding. An empty experimental file with no distinguishing fields cannot be
 distinguished from released `/79`; do not use it as a UUID project. `/84` requires
 class hole limits; `/85` requires boardless matching groups; `/86` requires at
-least one current or temperature-rise sizing target; `/87` requires a panel recipe. `/88`–`/90` are reserved for
-other pending features and are explicitly refused by this build (even if they
-carry unknown fields or schematic UUIDs, and they never claim `comments/`,
-`variants/` or `simulation.json`). Experimental `/85`–`/90` UUID records are
-invalid under those contracts. All earlier optional features are optional in `/91`.
+least one current or temperature-rise sizing target; `/87` requires a panel recipe;
+`/88` requires BOM-only parts on at least one component; `/89` requires schematic
+routing directives. `/90` is reserved for another pending feature and is explicitly
+refused by this build (even if it carries unknown fields or schematic UUIDs, and it
+never claims `comments/`, `variants/` or `simulation.json`). Experimental `/85`–`/90`
+UUID records are invalid under those contracts. All earlier optional features are optional in `/91`.
 
 ### Part-group records
 
