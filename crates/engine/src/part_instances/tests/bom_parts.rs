@@ -446,7 +446,7 @@ fn bom_parts_validation_and_persistence_format_88() {
         .unwrap();
     apply(&mut s, crate::page_references::SET, json!({"show":true,"limit":5}));
     run(&mut s, json!([{"component":r1,"alternates":[{"manufacturer":"Vishay","mpn":"CRCW040210K0FKED"}]}]), false).unwrap();
-    let combined = encode_documents(s.snapshot().unwrap()).unwrap();
+    let combined = crate::persistence::encode_without_object_ids(s.project().unwrap());
     assert_eq!(entry(&combined)["format"], BOM_PARTS_PROJECT_FORMAT);
     assert_eq!(entry(&combined)["simulation_setup"], json!(true));
     assert!(crate::persistence::project_owns_simulation_setup(&combined[ENTRY_POINT]));
@@ -458,7 +458,7 @@ fn bom_parts_validation_and_persistence_format_88() {
 
     // Clearing bom_parts returns to earlier format (78 while page_references is set).
     run(&mut s, json!([{"component":r1,"bom_parts":[]}]), false).unwrap();
-    let cleared = encode_documents(s.snapshot().unwrap()).unwrap();
+    let cleared = crate::persistence::encode_without_object_ids(s.project().unwrap());
     assert_eq!(entry(&cleared)["format"], PAGE_REFERENCE_PROJECT_FORMAT);
 }
 

@@ -89,7 +89,9 @@ fn intent_is_undoable_and_follows_identity_not_spelling_or_registry_storage() {
     round_trip(&s, &d);
     set(&mut s, vec![]).unwrap();
     let cleared = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert_eq!(crate::persistence::document_format(&cleared[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/68"));
+    assert_eq!(crate::persistence::document_format(&cleared[ENTRY_POINT]).as_deref(), Some(crate::persistence::CURRENT_PROJECT_FORMAT));
+    let cleared_legacy = crate::persistence::encode_without_object_ids(s.project().unwrap());
+    assert_eq!(crate::persistence::document_format(&cleared_legacy[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/68"));
     assert!(set(&mut s, vec![d]).is_err());
 }
 
