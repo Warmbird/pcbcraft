@@ -1034,18 +1034,6 @@ impl Drc {
                     }
                     return;
                 };
-                // Keep the first electrical finding reachable in short cards. The card body
-                // scrolls, so the lifecycle section can follow the list when space is tight.
-                let lifecycle = |ui: &mut Ui| {
-                    if ran.lifecycle.has_findings() && ran.lifecycle.belongs_to(session, board) {
-                        ui.collapsing(format!("Library lifecycle · {}", ran.lifecycle.summary(session)), |ui| ran.lifecycle.show(ui));
-                        ui.separator();
-                    }
-                };
-                let short = area.height() < 320. && ran.report.total > 0;
-                if !short {
-                    lifecycle(ui);
-                }
                 let report = &ran.report;
                 let filter = &report.review.filter;
                 let count = filter.kinds.len() + filter.nets.len() + filter.severities.len();
@@ -1056,6 +1044,17 @@ impl Drc {
                     action = Action::Rerun;
                 }
                 let Some(ran) = &self.result else { return };
+                // Keep the first electrical finding reachable in short cards. The card body
+                // scrolls, so the lifecycle section can follow the list when space is tight.
+                let lifecycle = |ui: &mut Ui| {
+                    if ran.lifecycle.has_findings() && ran.lifecycle.belongs_to(session, board) {
+                        ui.collapsing(format!("Library lifecycle · {}", ran.lifecycle.summary(session)), |ui| ran.lifecycle.show(ui));
+                        ui.separator();
+                    }
+                };
+                if !short {
+                    lifecycle(ui);
+                }
                 let report = &ran.report;
                 let mut rules = format!(
                     "Clearance {} · track ≥ {} · edge {} · ring ≥ {}",
