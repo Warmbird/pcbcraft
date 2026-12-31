@@ -342,7 +342,7 @@ fn classify_endpoint(
     own_nets: &[usize],
 ) -> EndKind {
     // Check pads, vias and arc tracks on this layer touching `point`.
-    let pin_contour = PadContour::circle(point, track.width_nm as f64 / 2.);
+    let pin_contour = PadContour::capsule(point, point, track.width_nm as f64 / 2.);
     for object in query.objects() {
         if !object.layers.contains(&track.layer) {
             continue;

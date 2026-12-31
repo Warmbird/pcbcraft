@@ -48,8 +48,7 @@ fn three_parallel_tracks() -> (Session, Uuid, [Uuid; 3]) {
     let mut s = routed_fixture();
     let board = s.project().unwrap().board_target().unwrap().board;
     // Set board clearance to 0.15 mm so 0.15 mm initial gap is DRC-clean.
-    let mut rules = s.project().unwrap().board_view(s.project().unwrap().board_target().unwrap()).unwrap().rules().values;
-    rules.clearance_nm = MIN_GAP_NM;
+    let rules = crate::board::rules::Values { clearance_nm: MIN_GAP_NM, ..Default::default() };
     run(&mut s, crate::SET_RULES, json!({"board": board, "rules": rules}));
     let layer = copper_layers(&s)[0];
     let base_x = 40 * MM;
