@@ -336,7 +336,7 @@ fn net_class_lifecycle_guards_referenced_insulation_requirements() {
 }
 
 /// Lazy versioned persistence: projects without insulation requirements stay at project/68 with
-/// identical bytes; adding a requirement writes project/86; folder and packed archive round-trip
+/// identical bytes; adding a requirement writes project/90; folder and packed archive round-trip
 /// identically; corrupted/mismatched headers and unknown/non-canonical fields are rejected.
 #[test]
 fn lazy_native_storage_round_trip_and_strict_validation() {
@@ -472,10 +472,69 @@ fn insulation_preserves_decoupling_format_when_cleared() {
     assert_eq!(parse_doc(&baseline, ENTRY_POINT)["format"], "pcbcraft-project/80");
     apply(&mut session, SET_REQUIREMENT, json!({"class_a":a,"class_b":b,"requirement":{"insulation":"basic"}}));
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(parse_doc(&saved, ENTRY_POINT)["format"], "pcbcraft-project/86");
+    assert_eq!(parse_doc(&saved, ENTRY_POINT)["format"], "pcbcraft-project/90");
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     let collision = edit_doc(&saved, ENTRY_POINT, |v| v["format"] = json!("pcbcraft-project/80"));
     assert!(decode_documents(&collision).unwrap_err().contains("insulation_requirements"));
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a":a,"class_b":b,"requirement":null}));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), baseline);
+}
+
+/// Insulation requirements compose with sizing targets, a panel recipe, BOM-only parts, schematic
+/// directives and a Simulation setup. Clearing them restores the project/89 bytes.
+#[test]
+fn insulation_composes_with_every_record_of_the_preceding_formats() {
+    use crate::directives::{Directive, Entry};
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let a = create_class(&mut session, "Primary");
+    let b = create_class(&mut session, "Secondary");
+    apply(&mut session, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    apply(&mut session, crate::net_labels::ADD, json!({"name":"VIN","style":"local","x_nm":0,"y_nm":10_160_000}));
+    let project = session.project().unwrap();
+    let (id, sheet, board) = (project.id(), project.sheet_target().id(), project.board_target().unwrap().board);
+    let component = project.components().next().unwrap().id();
+    apply(
+        &mut session,
+        crate::nets::intent::SET,
+        json!({"version":1,"target":{"kind":"net_class","project":id,"class":a},"intent":{"allowed_temperature_rise":{"value":"10","unit":"K"}}}),
+    );
+    apply(
+        &mut session,
+        crate::SET_OUTPUT_RECIPE,
+        json!({"recipe":Uuid::from_u128(90),"content":{
+            "name":"Panel","board":board,"units":"mm","file_stem":"panel","gerber_layers":[],"drill":true,
+            "panel":{"rows":1,"columns":2,"spacing_nm":1_000_000}
+        }}),
+    );
+    let screw = json!({"value":"M3 screw","quantity":4});
+    apply(&mut session, crate::part_instances::SET_FIELDS, json!({"edits":[{"component":component,"bom_parts":[screw]}]}));
+    apply(&mut session, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet,"configuration":{"playback_speed":2.0}}));
+    let net = session.project().unwrap().net_registry.records[0].id;
+    let directive = Directive { id: Uuid::from_u128(1), net, entries: vec![Entry::Class { class: a }], topology_changed: false };
+    session.set_schematic_directives(id, session.revision(), vec![directive]).unwrap();
+    let baseline = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(parse_doc(&baseline, ENTRY_POINT)["format"], "pcbcraft-project/89");
+
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a":a,"class_b":b,"requirement":{"insulation":"basic"}}));
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry = parse_doc(&saved, ENTRY_POINT);
+    assert_eq!((&entry["format"], &entry["simulation_setup"]), (&json!("pcbcraft-project/90"), &json!(true)));
+    let reopened = decode_documents(&saved).unwrap();
+    let project = session.project().unwrap();
+    assert_eq!(reopened.insulation_requirements(), project.insulation_requirements());
+    assert_eq!(reopened.schematic_directives(), project.schematic_directives());
+    assert_eq!(reopened.output_recipes(), project.output_recipes());
+    assert_eq!(reopened.net_classes(), project.net_classes());
+    assert_eq!(reopened.components().next().unwrap().bom_parts, project.components().next().unwrap().bom_parts);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    // The preceding header refuses the new list, and the new header requires it.
+    let earlier = edit_doc(&saved, ENTRY_POINT, |v| v["format"] = json!("pcbcraft-project/89"));
+    assert!(decode_documents(&earlier).unwrap_err().contains("insulation_requirements"));
+    let missing = edit_doc(&baseline, ENTRY_POINT, |v| v["format"] = json!(INSULATION_PROJECT_FORMAT));
+    assert!(decode_documents(&missing).unwrap_err().contains("insulation_requirements"));
+
     apply(&mut session, SET_REQUIREMENT, json!({"class_a":a,"class_b":b,"requirement":null}));
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), baseline);
 }
