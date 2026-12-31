@@ -2,8 +2,8 @@
 //! separate wire type so new name or ID fields on a rule set cannot silently enter a template.
 
 use super::{
-    BoardRules, BoardView, CopperFeatures, Draft, Enabled, HoleSpacing, Keyed, MAX_BYTES, MAX_RULES, ParallelRun, Property, Rules, Scope,
-    SolderMask, Thermal, Values, check_json_shape, keyed, keyed_list, net_classes, present_keyed, write_document,
+    BoardRules, BoardView, CopperFeatures, Draft, Enabled, HoleSpacing, Keyed, MAX_BYTES, MAX_RULES, ParallelRun, Property, Rules, Scope, SolderMask,
+    Thermal, Values, check_json_shape, keyed, keyed_list, net_classes, present_keyed, write_document,
 };
 use crate::{board::rules::ParallelLayers, persistence::present};
 use serde::{Deserialize, Serialize};

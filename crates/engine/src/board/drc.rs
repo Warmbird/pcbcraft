@@ -708,6 +708,12 @@ fn tied(a: &Key, b: &Key) -> bool {
     a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3
 }
 
+/// Origin stream of a merged retained finding so cursor construction stays exhaustive.
+enum MergedSource {
+    Listed(Key),
+    Copper(usize, Fingerprint),
+}
+
 /// Count every finding while retaining at most [`Page::retained`] of them: the smallest keys,
 /// or in cursor mode the smallest keys after the cursor. Memory for listed detail is therefore
 /// bounded by [`MAX_RETAINED`] whatever the board's finding count or the requested position.
@@ -879,17 +885,14 @@ impl Findings {
     fn merge_copper(
         listed: BTreeMap<Key, Violation>,
         copper: Vec<(usize, Violation, Fingerprint)>,
-    ) -> impl Iterator<Item = (Option<Key>, usize, Violation, Option<Fingerprint>)> {
+    ) -> impl Iterator<Item = (MergedSource, Violation)> {
         let mut listed = listed.into_iter().peekable();
         let mut copper = copper.into_iter().peekable();
         std::iter::from_fn(move || {
             if copper.peek().is_some_and(|(_, v, _)| listed.peek().is_none_or(|(key, _)| v.kind < key.0)) {
-                copper.next().map(|(index, v, digest)| (None, index, v, Some(digest)))
+                copper.next().map(|(index, v, digest)| (MergedSource::Copper(index, digest), v))
             } else {
-                listed.next().map(|(key, v)| {
-                    let index = key.4;
-                    (Some(key), index, v, None)
-                })
+                listed.next().map(|(key, v)| (MergedSource::Listed(key), v))
             }
         })
     }
@@ -907,32 +910,39 @@ impl Findings {
         let Page { offset, after, limit, fingerprint: requested } = self.page;
         let (offset, skip) = if after.is_some() { (self.before, 0) } else { (offset, offset) };
         let mut merged = Self::merge_copper(self.listed, self.copper);
-        let mut skipped = Vec::with_capacity(skip);
+        let mut last_skipped: Option<(Violation, usize)> = None;
         for _ in 0..skip {
-            let Some(item) = merged.next() else { break };
-            skipped.push(item);
+            let Some((_, item)) = merged.next() else { break };
+            match &mut last_skipped {
+                Some((prev, run)) if prev.kind == item.kind && prev.at == item.at && prev.items == item.items => {
+                    *run += 1;
+                }
+                slot => *slot = Some((item, 1)),
+            }
         }
         let listed: Vec<_> = merged.take(limit).collect();
         let leading_ties = match (listed.first(), &after) {
-            (Some((None, _, _, Some(_))), Some(_)) => usize::from(self.copper_head_tied) * self.before_tied,
-            (Some((Some(key), _, _, None)), Some(cursor)) if tied(key, &cursor.0) => self.before_tied,
-            (Some((_, _, first, _)), None) => {
-                skipped.iter().rev().take_while(|(_, _, v, _)| v.kind == first.kind && v.at == first.at && v.items == first.items).count()
-            }
+            (Some((MergedSource::Copper(_, _), _)), Some(_)) => usize::from(self.copper_head_tied) * self.before_tied,
+            (Some((MergedSource::Listed(key), _)), Some(cursor)) if tied(key, &cursor.0) => self.before_tied,
+            (Some((_, first)), None) => match &last_skipped {
+                Some((prev, run)) if prev.kind == first.kind && prev.at == first.at && prev.items == first.items => *run,
+                _ => 0,
+            },
             _ => 0,
         };
         let end = offset.saturating_add(listed.len());
         let more = !missing_boundary && end < self.total;
-        let next = listed.last().filter(|_| more).map(|(key, index, violation, digest)| match (key, digest) {
-            (_, Some(identity)) => Cursor((violation.kind, violation.at.x_nm, violation.at.y_nm, vec![identity.to_string()], *index)),
-            (Some(key), None) => Cursor::boundary(key, violation),
-            (None, None) => unreachable!("merged finding always carries a key or copper digest"),
+        let next = listed.last().filter(|_| more).map(|(source, violation)| match source {
+            MergedSource::Copper(index, identity) => {
+                Cursor((violation.kind, violation.at.x_nm, violation.at.y_nm, vec![identity.to_string()], *index))
+            }
+            MergedSource::Listed(key) => Cursor::boundary(key, violation),
         });
         let total: usize = self.overall_counts.values().sum();
         let incomplete: Vec<Kind> = self.overall_counts.keys().copied().filter(|kind| kind.is_incomplete()).collect();
         let warnings: usize = self.overall_counts.iter().filter(|(kind, _)| kind.is_incomplete()).map(|(_, n)| n).sum();
         let (mut waived, stale_waivers) = self.waivers.finish(view, &incomplete);
-        let mut violations: Vec<_> = listed.into_iter().map(|(_, _, violation, _)| violation).collect();
+        let mut violations: Vec<_> = listed.into_iter().map(|(_, violation)| violation).collect();
         for finding in violations.iter_mut().chain(waived.iter_mut().map(|entry| &mut entry.finding)) {
             finding.identify(effective.values);
         }
