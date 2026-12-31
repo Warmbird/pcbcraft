@@ -61,6 +61,7 @@ pub(super) fn incomplete_verification_error(report: &Report) -> Option<CommandEr
         Kind::ParallelRunUnavailable => "parallel run limits could not be checked",
         Kind::DecouplingUnavailable => "decoupling ties could not be checked",
         Kind::MatchingGroupUnchecked => "matching group constraints could not be checked",
+        Kind::InvalidLimits => "the board has invalid design limits",
         _ => "design checking was incomplete",
     };
     Some(CommandError::Unavailable(format!("cannot verify stitching vias: {reason}")))
