@@ -10,10 +10,12 @@
 //!
 //! Every changed track is checked with the query that routing uses: copper and hole clearances
 //! by net class, the board edge, and footprint rule areas that forbid tracks. It must keep every
-//! contact it had and make no new one. When a change can reach a zone, the filled zones must
-//! join the same pads and vias as before. Finally the design check must not count more findings
-//! of any kind than it did, which also covers parallel run limits and matching groups. Changes
-//! that fail those last two checks are taken back, and the rest is planned again.
+//! contact it had and make no new one. The area it sweeps on the way must be clear of copper that
+//! stays, holes, rule areas and the board edge too, so it never jumps over them. When a change
+//! can reach a zone, the filled zones must join the same pads and vias as before. Finally the
+//! design check must not count more findings of any kind than it did, which also covers parallel
+//! run limits and matching groups. Changes that fail those last two checks are taken back, and
+//! the rest is planned again.
 //!
 //! Locked tracks, differential pairs, length-matched nets and tracks held by a pad, a via or a
 //! branch never move and are reported with the reason. A preview edits nothing. Applying plans the
@@ -648,7 +650,9 @@ impl<'a> Scene<'a> {
         Ok(placed)
     }
 
-    /// The first rule that `changed` tracks would break in the arrangement `placed`.
+    /// The first rule that `changed` tracks would break in the arrangement `placed`, or on the way
+    /// there from their places on the board. The way is checked against everything that stays;
+    /// other changed tracks are checked at their new places only.
     fn blocked(&self, placed: &Placed, changed: impl Iterator<Item = usize>) -> Result<Option<Limit>, CommandError> {
         let objects = self.query.objects();
         let moved: BTreeMap<usize, usize> = placed.keys().map(|&track| (self.objects[track], track)).collect();
