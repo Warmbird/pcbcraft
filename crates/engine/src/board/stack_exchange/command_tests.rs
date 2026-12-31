@@ -115,6 +115,31 @@ fn exchange_refusal_names_the_via_type_that_loses_its_layer() {
     assert_eq!(session.inspect(), before);
 }
 
+/// Dropping a layer that a placed blind via ends on names the via, and nothing changes.
+#[test]
+fn exchange_refusal_names_the_placed_via_that_loses_its_layer() {
+    let mut session = fixture();
+    let copper: Vec<_> = session.project().unwrap().board_setup().unwrap().copper_stack().map(|c| c.layer).collect();
+    let mut xml = exported(&mut session);
+    let placed = session
+        .execute(
+            crate::ADD_VIA,
+            &json!({"at":{"x_nm":2_000_000,"y_nm":2_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,
+                "span":{"start":copper[0],"end":copper[1]},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let close = "</StackupLayer>";
+    let starts: Vec<_> = xml.match_indices("<StackupLayer ").skip(1).take(4).map(|(start, _)| start).collect();
+    for start in starts.into_iter().rev() {
+        let end = start + xml[start..].find(close).unwrap() + close.len();
+        xml.replace_range(start..end, "");
+    }
+    let before = session.inspect();
+    let error = session.execute(PREVIEW_STACKUP_IPC2581, &json!({"xml":xml,"expected_revision":session.revision()})).unwrap_err().to_string();
+    assert!(error.contains(placed["via_id"].as_str().unwrap()) && error.contains("change or remove those vias first"), "{error}");
+    assert_eq!(session.inspect(), before);
+}
+
 /// A foreign material identity keeps unqualified numeric data in the transient command result,
 /// not in newly authored reports, while the existing sourced catalog record is not rewritten.
 #[test]

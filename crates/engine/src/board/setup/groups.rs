@@ -141,7 +141,43 @@ fn prune_removed_members(layers: &mut Vec<Uuid>, removed: &BTreeSet<Uuid>) -> Re
 /// treat an explicit `[]` as clearing them, and validate submitted memberships before pruning
 /// removed copper. The separate pruning list includes submitted memberships of new groups as well.
 pub(super) fn candidate(project: &crate::Project, value: &Value) -> Result<(BoardSetup, Vec<PrunedGroupMembership>), crate::CommandError> {
+    if let Some(before) = project.board_setup() {
+        refuse_stranded_vias(project, &removed_copper(before, value))?;
+    }
     candidate_from_setup(project.board_setup(), value.clone())
+}
+
+/// The copper layers of `before` that the proposed setup no longer lists.
+fn removed_copper(before: &BoardSetup, value: &Value) -> BTreeSet<Uuid> {
+    let current: BTreeSet<_> = value["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| l["purpose"] == "copper")
+        .filter_map(|l| l["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()))
+        .collect();
+    before.layers.iter().filter(|l| l.purpose == LayerPurpose::Copper && !current.contains(&l.id)).map(|l| l.id).collect()
+}
+
+/// Refuse to remove a copper layer that a placed via starts or ends on, naming the vias.
+fn refuse_stranded_vias(project: &crate::Project, removed: &BTreeSet<Uuid>) -> Result<(), crate::CommandError> {
+    let mut affected: Vec<Uuid> = project
+        .board
+        .vias
+        .iter()
+        .filter(|via| via.span.as_ref().is_some_and(|span| removed.contains(&span.start()) || removed.contains(&span.end())))
+        .map(|via| via.id)
+        .collect();
+    if affected.is_empty() {
+        return Ok(());
+    }
+    affected.sort_unstable();
+    let listed: Vec<String> = affected.iter().take(5).map(Uuid::to_string).collect();
+    let more = if affected.len() > 5 { format!(", and {} more", affected.len() - 5) } else { String::new() };
+    Err(crate::CommandError::InvalidParams(format!(
+        "placed via(s) ({}{more}) would reference a copper layer that is not on the board; change or remove those vias first",
+        listed.join(", ")
+    )))
 }
 
 /// Normalize against the prior setup, retaining evidence for each pruned membership.
@@ -155,33 +191,7 @@ pub(in crate::board) fn candidate_from_setup(
     }
     let mut pruned = Vec::new();
     if let Some(before) = before {
-        let current: BTreeSet<_> = value["layers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|l| l["purpose"] == "copper")
-            .filter_map(|l| l["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()))
-            .collect();
-        let removed: BTreeSet<_> =
-            before.layers.iter().filter(|l| l.purpose == LayerPurpose::Copper && !current.contains(&l.id)).map(|l| l.id).collect();
-        if !removed.is_empty() && !project.board.vias.is_empty() {
-            let mut affected: Vec<Uuid> = project
-                .board
-                .vias
-                .iter()
-                .filter(|via| via.span.as_ref().is_some_and(|span| removed.contains(&span.start()) || removed.contains(&span.end())))
-                .map(|via| via.id)
-                .collect();
-            if !affected.is_empty() {
-                affected.sort_unstable();
-                let listed: Vec<String> = affected.iter().take(5).map(Uuid::to_string).collect();
-                let more = if affected.len() > 5 { format!(", and {} more", affected.len() - 5) } else { String::new() };
-                return Err(crate::CommandError::InvalidParams(format!(
-                    "placed via(s) ({}{more}) would reference a copper layer that is not on the board; change or remove those vias first",
-                    listed.join(", ")
-                )));
-            }
-        }
+        let removed = removed_copper(before, &value);
         if let Some(stackup) = value.get_mut("stackup").and_then(Value::as_object_mut) {
             if let Some(types) = stackup.get("via_types") {
                 if types != &json!(before.stackup.via_types) {
