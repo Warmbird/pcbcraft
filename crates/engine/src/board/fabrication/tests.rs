@@ -5380,11 +5380,11 @@ fn paste_can_leave_out_unfitted_parts() {
     let content = full_recipe(&s, "kit");
     s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe":recipe,"content":content,"expected_revision":s.revision()})).unwrap();
     let saved = json!({"recipe":recipe,"variant":variant,"skip_unfitted_paste":true});
-    assert_eq!(s.fabrication_report(&saved).unwrap()["run"]["skip_unfitted_paste"], true);
+    assert_eq!(s.fabrication_report(&saved).unwrap()["fabrication"]["run"]["skip_unfitted_paste"], true);
     // A ZIP reply names the option only for a saved recipe; a direct one leaves it to the archive.
     let zip = |mut params: Value| {
         params["format"] = json!("zip");
-        s.fabrication_report(&params).unwrap()
+        s.fabrication_report(&params).unwrap()["fabrication"].clone()
     };
     assert_eq!(zip(request.clone()).as_object().unwrap().keys().collect::<Vec<_>>(), ["file"]);
     let recipe_zip = zip(saved.clone());
