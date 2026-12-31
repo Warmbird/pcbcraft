@@ -237,8 +237,8 @@ impl ErcRunner {
 
     /// Capture the current immutable project and catalog snapshots in O(1) and schedule a check.
     /// Any earlier in-flight check is cooperatively canceled and replaced without spawning a second worker.
-    pub(crate) fn start(&mut self, session: &Session, wake: Option<egui::Context>) -> Result<(), String> {
-        let job = session.erc_run_job().map_err(|err| err.to_string())?;
+    pub(crate) fn start(&mut self, session: &Session, strict: bool, wake: Option<egui::Context>) -> Result<(), String> {
+        let job = session.erc_run_job(strict).map_err(|err| err.to_string())?;
         self.generation = self.generation.wrapping_add(1);
         self.notice = None;
         let request = Request { id: self.generation, job };

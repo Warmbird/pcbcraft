@@ -23,7 +23,7 @@ pub const MAX_WAIVERS: usize = 1_000;
 /// Longest reason, in characters.
 pub const MAX_REASON: usize = 500;
 /// Longest finding key, in bytes.
-const MAX_KEY_LEN: usize = 256;
+pub(super) const MAX_KEY_LEN: usize = 256;
 /// Hexadecimal digits of a fingerprint.
 const FINGERPRINT_LEN: usize = 32;
 
@@ -93,6 +93,10 @@ pub enum Finding {
     MultipleNetNames(super::multiple_net_names::Finding),
     /// A net with open-collector or open-emitter pins that lacks a pull resistor or other drive.
     MissingPull(super::missing_pull::Finding),
+    /// A single-pin net (`single_pin_net`) or strict-only passive-only net (`passive_only_net`) finding.
+    NetPopulation(super::net_population::Finding),
+    /// A case-only or local/global label conflict.
+    LabelNames(super::label_names::Finding),
 }
 
 impl From<super::undriven_input::Finding> for Finding {
@@ -110,6 +114,12 @@ impl From<super::multiply_driven::Finding> for Finding {
 impl From<super::missing_pull::Finding> for Finding {
     fn from(finding: super::missing_pull::Finding) -> Self {
         Self::MissingPull(finding)
+    }
+}
+
+impl From<super::net_population::Finding> for Finding {
+    fn from(finding: super::net_population::Finding) -> Self {
+        Self::NetPopulation(finding)
     }
 }
 
@@ -302,7 +312,7 @@ impl Session {
         }
         let mut screen = Screen { probe: Some(finding.clone()), ..Screen::default() };
         for rule in super::rules() {
-            rule.screened(project, &self.libraries, self.revision(), &mut screen);
+            rule.screened(project, &self.libraries, self.revision(), true, &mut screen);
         }
         let Some(circuit) = screen.circuit else {
             let hint = if finding.sheet.is_none() && finding.key.starts_with("bus_") { " A bus finding also needs its sheet." } else { "" };

@@ -31,6 +31,9 @@ fn registry_order_is_fixed_and_runs_follow_it() {
             "capacitor_polarity",
             "multiple_net_names",
             "missing_pull",
+            "single_pin_net",
+            "passive_only_net",
+            "label_names",
             "footprint",
         ]
     );
@@ -42,7 +45,7 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(rules()[7].title, "Capacitor polarity");
     assert_eq!(rules()[8].title, "Nets with several names");
     assert_eq!(rules()[9].title, "Missing pull resistors");
-    assert_eq!(rules()[10].title, "Part footprints");
+    assert_eq!(rules()[13].title, "Part footprints");
     let s = stub();
     let report = run(s.project().unwrap(), s.libraries(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
@@ -75,12 +78,38 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[9].title, rules()[9].title);
     assert_eq!(report.rules[9].total_findings, 0);
     assert!(!report.rules[9].truncated);
-    assert_eq!(report.rules[10].title, rules()[10].title);
-    assert_eq!(report.rules[10].total_findings, 1);
-    assert!(!report.rules[10].truncated);
-    assert_eq!((report.total_findings, report.total_errors()), (3, 1));
+    let single = report.single_pin_net().unwrap();
+    assert_eq!(single.total_findings, 1);
+    let finding = &single.findings[0];
+    assert!(finding.key.starts_with("single_pin_net/"));
+    assert_eq!(finding.pins[0].target.part, s.project().unwrap().symbols()[0].component_id());
+    assert_eq!(finding.pins[0].appearances[0].sheet, s.project().unwrap().sheet_target());
+    assert!(!report.passive_only_net().unwrap().enabled);
+    assert_eq!(report.rules[12].title, "Label name conflicts");
+    assert_eq!(report.rules[12].total_findings, 0);
+    assert!(!report.rules[12].truncated);
+    assert_eq!(report.rules[13].title, rules()[13].title);
+    assert_eq!(report.rules[13].total_findings, 1);
+    assert!(!report.rules[13].truncated);
+    assert_eq!(
+        (report.total_findings, report.total_errors()),
+        (4, 1),
+        "an open pin, a dangling end and a single-pin net are warnings; a missing footprint is an error"
+    );
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
+}
+
+#[test]
+fn connected_marker_does_not_hide_a_single_pin_net_after_reopening() {
+    let mut s = stub();
+    let part = s.project().unwrap().symbols()[0].component_id();
+    s.apply(crate::no_connect::SET, &json!({"target":{"part":part,"terminal":"1"},"marked":true,"expected_revision":s.revision()})).unwrap();
+    let reopened = crate::persistence::decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap();
+    let report = run_with_strict(&reopened, s.libraries(), 42, true);
+    assert!(report.no_connect().unwrap().findings.iter().any(|item| item.rule == "no_connect_connected"));
+    assert_eq!(report.single_pin_net().unwrap().total_findings, 1);
+    assert_eq!(report.passive_only_net().unwrap().total_findings, 0);
 }
 
 /// Two runs on one revision give byte-identical JSON, through the function and the command.
@@ -109,7 +138,7 @@ fn erc_budget_counts_escaped_strings_and_retains_totals_across_detail_lists() {
     let check = report.no_connect().unwrap();
     assert!(check.truncated && report.rules[0].truncated);
     assert!(check.findings.is_empty() && check.wire_findings.is_empty());
-    assert_eq!((check.total_findings, report.rules[0].total_findings, report.total_findings), (2, 2, 3));
+    assert_eq!((check.total_findings, report.rules[0].total_findings, report.total_findings), (2, 2, 4));
     let frame = json!({"result": budget::current(&report)});
     assert!(serde_json::to_vec(&frame).unwrap().len() <= budget::MAX_FRAME_BYTES);
 }
@@ -196,7 +225,7 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     let ran = s.execute(RUN, &json!({})).unwrap();
     assert_eq!(ran["status"], "current");
     assert_eq!(ran["erc_report"]["revision"], revision);
-    assert_eq!(ran["erc_report"]["total_findings"], 3);
+    assert_eq!(ran["erc_report"]["total_findings"], 4);
     assert_eq!(s.revision(), revision);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
@@ -205,7 +234,8 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     assert_eq!(s.erc_report().unwrap().1, Status::Current);
 
     s.apply("project.rename", &json!({"name":"Changed"})).unwrap();
-    let stale = json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":RUN});
+    let stale =
+        json!({"revision":s.revision(),"status":"stale","report_revision":revision,"strict":false,"rerun":RUN,"rerun_params":{"strict":false}});
     assert_eq!(s.execute(REPORT, &json!({})).unwrap(), stale);
     assert_eq!(s.erc_report().unwrap().1, Status::Stale);
     assert!(s.execute(REPORT, &json!({})).unwrap().get("erc_report").is_none());
@@ -225,13 +255,60 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     assert_ne!(s.revision(), after_edit, "Redo must not reuse the original edit revision");
     assert_eq!(
         s.execute(REPORT, &json!({})).unwrap(),
-        json!({"revision":s.revision(),"status":"stale","report_revision":after_undo,"rerun":RUN}),
+        json!({"revision":s.revision(),"status":"stale","report_revision":after_undo,"strict":false,"rerun":RUN,"rerun_params":{"strict":false}}),
         "Redo keeps the last run but no longer exposes its findings"
     );
 
     s.open_snapshot(before);
     assert!(s.erc_report().is_none());
     assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "not_run");
+}
+
+/// A strict run that becomes stale reports `strict: true` and `rerun_params: {"strict": true}`
+/// so a caller following the stale handoff preserves passive-only checking on rerun.
+#[test]
+fn stale_strict_report_preserves_strict_mode_for_rerun() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|sym| sym.id()).collect();
+    s.apply(
+        crate::CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    let strict_rev = s.revision();
+    let ran = s.execute(RUN, &json!({"strict": true})).unwrap();
+    assert_eq!(ran["status"], "current");
+    assert_eq!(ran["erc_report"]["strict"], true);
+    assert_eq!(s.erc_report().unwrap().0.passive_only_net().unwrap().total_findings, 1);
+
+    s.apply("project.rename", &json!({"name":"Edited"})).unwrap();
+    let stale = s.execute(REPORT, &json!({})).unwrap();
+    assert_eq!(
+        stale,
+        json!({
+            "revision": s.revision(),
+            "status": "stale",
+            "report_revision": strict_rev,
+            "strict": true,
+            "rerun": RUN,
+            "rerun_params": {"strict": true},
+        })
+    );
+    assert!(stale.get("erc_report").is_none());
+
+    let rerun_cmd = stale["rerun"].as_str().unwrap();
+    let rerun_params = &stale["rerun_params"];
+    let refreshed = s.execute(rerun_cmd, rerun_params).unwrap();
+    assert_eq!(refreshed["status"], "current");
+    assert_eq!(refreshed["erc_report"]["revision"], s.revision());
+    assert_eq!(refreshed["erc_report"]["strict"], true);
+    let passive = s.erc_report().unwrap().0.passive_only_net().unwrap().clone();
+    assert!(passive.enabled);
+    assert_eq!(passive.total_findings, 1);
 }
 
 /// Closing a project discards its stored ERC report so a subsequent `project.new` starts in `not_run`.
@@ -296,14 +373,17 @@ fn undo_across_project_replacement_hides_other_projects_erc_report() -> Result<(
 
     s.apply("edit.redo", &json!({}))?;
     assert_eq!(s.project().unwrap().id(), second_id);
-    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"stale","report_revision":second_rev,"rerun":RUN}));
+    assert_eq!(
+        s.execute(REPORT, &json!({}))?,
+        json!({"revision":s.revision(),"status":"stale","report_revision":second_rev,"strict":false,"rerun":RUN,"rerun_params":{"strict":false}})
+    );
     Ok(())
 }
 
-/// Both commands need an open project and refuse parameters, like the focused check, and a
+/// Both commands need an open project and refuse unknown parameters. A
 /// refused run leaves the kept report exactly as it was.
 #[test]
-fn erc_commands_need_a_project_and_take_no_parameters() {
+fn erc_commands_need_a_project_and_validate_parameters() {
     let mut s = Session::default();
     for id in [RUN, REPORT] {
         let err = s.execute(id, &json!({})).unwrap_err();
@@ -314,6 +394,8 @@ fn erc_commands_need_a_project_and_take_no_parameters() {
         let err = s.execute(id, &json!({"extra":true})).unwrap_err();
         assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("has no parameter `extra`")), "{id}: {err:?}");
     }
+    assert!(s.execute(RUN, &json!({"strict":1})).is_err());
+    assert!(s.execute(REPORT, &json!({"strict":true})).is_err());
     assert!(s.erc_report().is_none(), "a refused run keeps no report");
     s.execute(RUN, &json!({})).unwrap();
     let (kept, _) = s.erc_report().unwrap();
@@ -441,7 +523,7 @@ fn missing_and_unknown_footprints_report_errors_and_fixing_clears_both() {
     assert_eq!(fp.findings[1].appearances.len(), 1);
 
     // Stepped RunJob matches sync run byte-for-byte on the unpinned state.
-    let mut job = s.erc_run_job().unwrap();
+    let mut job = s.erc_run_job(false).unwrap();
     while !job.step(16) {}
     assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), serde_json::to_vec(&*report).unwrap());
 
@@ -648,7 +730,7 @@ fn footprint_findings_truncate_at_256_and_keep_exact_totals() {
     assert!(fp_over.truncated);
 
     // Stepped RunJob produces byte-identical JSON across the truncation boundary.
-    let mut job = s.erc_run_job().unwrap();
+    let mut job = s.erc_run_job(false).unwrap();
     let mut steps = 0;
     while !job.step(32) {
         steps += 1;
@@ -715,7 +797,7 @@ fn run_job_steps_boundedly_across_64_sheets_matches_sync_run_and_guards_publicat
     let expected = run(s.project().unwrap(), s.libraries(), s.revision());
     let before = s.snapshot().unwrap();
     let revision = s.revision();
-    let mut job = s.erc_run_job().unwrap();
+    let mut job = s.erc_run_job(false).unwrap();
     assert!(job.source().is_current(&s));
     let mut steps = 0usize;
     let mut prev_completed = 0usize;
@@ -739,7 +821,7 @@ fn run_job_steps_boundedly_across_64_sheets_matches_sync_run_and_guards_publicat
     assert_eq!(status, Status::Current);
 
     // An intervening edit makes the captured source stale and prevents publication.
-    let mut edited_job = s.erc_run_job().unwrap();
+    let mut edited_job = s.erc_run_job(false).unwrap();
     while !edited_job.step(64) {}
     let edited_report = edited_job.take_report().unwrap();
     s.apply("project.rename", &json!({"name":"Edited"})).unwrap();
@@ -749,7 +831,7 @@ fn run_job_steps_boundedly_across_64_sheets_matches_sync_run_and_guards_publicat
     assert_eq!(s.erc_report().unwrap().1, Status::Stale);
 
     // An intervening library change also refuses publication.
-    let mut lib_job = s.erc_run_job().unwrap();
+    let mut lib_job = s.erc_run_job(false).unwrap();
     while !lib_job.step(64) {}
     let lib_report = lib_job.take_report().unwrap();
     s.execute(sources::LOAD, &custom_footprint_source()).unwrap();
@@ -758,7 +840,7 @@ fn run_job_steps_boundedly_across_64_sheets_matches_sync_run_and_guards_publicat
     assert!(Arc::ptr_eq(&published, &s.erc_report().unwrap().0));
 
     // Reopening a project snapshot and a foreign session both refuse publication.
-    let mut reopen_job = s.erc_run_job().unwrap();
+    let mut reopen_job = s.erc_run_job(false).unwrap();
     while !reopen_job.step(64) {}
     let reopen_report = reopen_job.take_report().unwrap();
     let cloned = Arc::new((*s.snapshot().unwrap()).clone());
@@ -849,7 +931,7 @@ fn run_job_cold_named_connectivity_and_hierarchy_matches_sync_run() {
         assert!(s.project().unwrap().cached_electrical_connectivity().is_none(), "named_graph must start cold");
         let expected = run(&snapshot, s.libraries(), s.revision());
         let expected_bytes = serde_json::to_vec(&expected).unwrap();
-        let mut job = s.erc_run_job().unwrap();
+        let mut job = s.erc_run_job(false).unwrap();
         let mut steps = 0usize;
         while !job.step(budget) {
             steps += 1;
@@ -864,7 +946,7 @@ fn run_job_cold_named_connectivity_and_hierarchy_matches_sync_run() {
         let stepped = job.take_report().unwrap();
         assert_eq!(serde_json::to_vec(&stepped).unwrap(), expected_bytes, "cold budget={budget} must match sync run");
 
-        let mut warm_job = s.erc_run_job().unwrap();
+        let mut warm_job = s.erc_run_job(false).unwrap();
         while !warm_job.step(budget) {}
         assert_eq!(serde_json::to_vec(&warm_job.take_report().unwrap()).unwrap(), expected_bytes);
     }
@@ -925,7 +1007,7 @@ fn run_job_cold_port_wire_segment_and_sheet_variable_match_sync_run() {
         assert!(s.project().unwrap().cached_electrical_connectivity().is_none());
         let expected = run(&snapshot, s.libraries(), s.revision());
         let expected_bytes = serde_json::to_vec(&expected).unwrap();
-        let mut job = s.erc_run_job().unwrap();
+        let mut job = s.erc_run_job(false).unwrap();
         let mut steps = 0usize;
         while !job.step(budget) {
             steps += 1;
@@ -963,7 +1045,7 @@ fn run_job_yields_before_synchronous_bus_and_hierarchy_finalization() {
     assert!(expected.bus().unwrap().total_findings > 0);
     assert_eq!(expected.hierarchy_pairing().unwrap().total_findings, 60);
     for cancel in [true, false] {
-        let mut job = cold.erc_run_job().unwrap();
+        let mut job = cold.erc_run_job(false).unwrap();
         let mut steps = 0;
         while job.progress().stage != "Finishing electrical rules check" {
             assert!(!job.step(1));
@@ -997,7 +1079,7 @@ fn run_job_wire_ends_phase_yields_per_element_on_single_dense_sheet() {
     }
     assert_eq!(s.project().unwrap().sheets.len(), 1);
     let expected = run(s.project().unwrap(), s.libraries(), s.revision());
-    let mut job = s.erc_run_job().unwrap();
+    let mut job = s.erc_run_job(false).unwrap();
     let mut no_connect_steps = 0usize;
     let mut total_steps = 0usize;
     while !job.step(256) {
@@ -1131,9 +1213,15 @@ fn run_at_schematic_limits_preserves_exact_totals_and_determinism() {
     let second = run(&project, s.libraries(), revision);
     assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
     assert_eq!(first.total_findings, 8192);
-    assert_eq!(first.total_errors(), 4096);
     assert_eq!(first.footprint().unwrap().total_findings, 4096);
     assert!(first.footprint().unwrap().truncated);
+    let strict = run_with_strict(&project, s.libraries(), revision, true);
+    let passive = strict.passive_only_net().unwrap();
+    assert_eq!(passive.total_findings, 1);
+    assert_eq!(passive.findings[0].total_pins, 4096);
+    assert_eq!(passive.findings[0].pins.len(), 64);
+    assert!(passive.findings[0].pins_truncated);
+    assert_eq!(first.total_errors(), 4096);
     assert_eq!(first.rules.len(), rules().len());
     assert_eq!(first.rules[0].rule, "no_connect");
     assert_eq!(first.rules[0].total_findings, 4096);
@@ -1162,7 +1250,7 @@ fn run_job_handles_usize_max_budget_after_partial_slice() {
     let expected = serde_json::to_vec(&run(s.project().unwrap(), s.libraries(), s.revision())).unwrap();
 
     // Switch from budget 1 to usize::MAX mid-slice during the no-connect stage.
-    let mut job = s.erc_run_job().unwrap();
+    let mut job = s.erc_run_job(false).unwrap();
     assert!(!job.step(1));
     let mut steps = 0;
     while !job.step(usize::MAX) {
@@ -1172,7 +1260,7 @@ fn run_job_handles_usize_max_budget_after_partial_slice() {
     assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), expected);
 
     // Advance to the footprint stage, step once into the two-symbol slice, then finish with usize::MAX.
-    let mut job = s.erc_run_job().unwrap();
+    let mut job = s.erc_run_job(false).unwrap();
     let mut steps = 0;
     while job.progress().stage != FOOTPRINT.title {
         assert!(!job.step(usize::MAX));
