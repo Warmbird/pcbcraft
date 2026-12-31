@@ -95,6 +95,26 @@ fn exchange_review_reports_retired_group_members_and_applies_normalized_setup() 
     assert_eq!(json!(session.project().unwrap().board_setup().unwrap().stackup().layer_groups[0].layers), json!([kept, retired]));
 }
 
+/// Dropping a via type's end layer names the type and the command that fixes it.
+#[test]
+fn exchange_refusal_names_the_via_type_that_loses_its_layer() {
+    let mut session = fixture();
+    let copper: Vec<_> = session.project().unwrap().board_setup().unwrap().copper_stack().map(|c| c.layer).collect();
+    let mut xml = exported(&mut session);
+    let types = json!([{"id":uuid::Uuid::from_u128(1),"name":"Front escape","kind":"blind","start":copper[0],"end":copper[1],"diameter_nm":600_000,"drill_nm":300_000}]);
+    session.apply(crate::SET_VIA_TYPES, &json!({"via_types":types,"expected_revision":session.revision()})).unwrap();
+    let close = "</StackupLayer>";
+    let starts: Vec<_> = xml.match_indices("<StackupLayer ").skip(1).take(4).map(|(start, _)| start).collect();
+    for start in starts.into_iter().rev() {
+        let end = start + xml[start..].find(close).unwrap() + close.len();
+        xml.replace_range(start..end, "");
+    }
+    let before = session.inspect();
+    let error = session.execute(PREVIEW_STACKUP_IPC2581, &json!({"xml":xml,"expected_revision":session.revision()})).unwrap_err().to_string();
+    assert!(error.contains("Front escape") && error.contains("pcb.set_via_types"), "{error}");
+    assert_eq!(session.inspect(), before);
+}
+
 /// A foreign material identity keeps unqualified numeric data in the transient command result,
 /// not in newly authored reports, while the existing sourced catalog record is not rewritten.
 #[test]

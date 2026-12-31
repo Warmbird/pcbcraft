@@ -2068,48 +2068,92 @@ fn ipc2581_stackup_selector_preserves_edge_spaces_matching_engine() {
     click(&mut h, "Cancel");
 }
 
+/// Every via type control has its own live target. Targets are published only while visible.
 #[test]
-fn apply_via_types_keeps_ipc_export_enabled_and_publishes_unique_row_handles() {
+fn via_type_controls_publish_unique_live_handles() {
     let mut h = harness(1200.);
     click(&mut h, "Board setup");
     click(&mut h, "Apply board setup");
-
     click(&mut h, "Board setup");
     page(&mut h, "Via types");
     click(&mut h, "Add via type");
+    h.get_by_label("Add via type").scroll_to_me();
+    h.run();
     click(&mut h, "Add via type");
-    let ids: Vec<_> = {
-        let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
-        edit.candidate.setup.stackup().via_types.iter().map(|t| t.id).collect()
-    };
-    assert!(ids.is_empty());
-
     h.state_mut().automation.observing = true;
-    h.run();
-    let ctx = h.ctx.clone();
-    let handles_reply = pcbcraft_mcp::live::call_editor(
-        &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
-        &json!({"method":"engine.execute","params":{"command":"ui.handles","params":{"window":0,"prefix":"board_setup:via_types"}}}),
-    )
-    .unwrap();
-    let handles: Vec<String> =
-        handles_reply["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str().map(str::to_owned)).collect();
-    assert!(handles.iter().any(|name| name == "board_setup:via_types:add"));
-    assert!(handles.iter().any(|name| name == "board_setup:via_types:enforce"));
-    let remove_handles: Vec<_> = handles.iter().filter(|name| name.ends_with(":remove")).collect();
-    assert_eq!(remove_handles.len(), 2);
-    assert_ne!(remove_handles[0], remove_handles[1]);
+    let mut names = BTreeSet::new();
+    let mut collect = |h: &mut Harness<'_, PcbApp>| {
+        h.run();
+        let ctx = h.ctx.clone();
+        let reply = pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":"ui.handles","params":{"window":0,"prefix":"board_setup:via_types:"}}}),
+        )
+        .unwrap();
+        let mut seen = BTreeSet::new();
+        for row in reply["handles"].as_array().unwrap() {
+            let name = row["name"].as_str().unwrap().to_owned();
+            assert!(seen.insert(name.clone()), "duplicate {name}");
+            names.insert(name);
+        }
+    };
+    for (role, label) in [(egui::Role::Button, "Remove"), (egui::Role::TextInput, "Manufacturing requirements")] {
+        for row in 0..2 {
+            h.get_all_by_role_and_label(role, label).nth(row).unwrap().scroll_to_me();
+            collect(&mut h);
+        }
+    }
+    for label in ["Add via type", "Enforce supplied processes for this edit"] {
+        h.get_by_label(label).scroll_to_me();
+        collect(&mut h);
+    }
+    for name in ["add", "enforce"] {
+        assert!(names.contains(&format!("board_setup:via_types:{name}")), "{name}: {names:?}");
+    }
+    for field in ["name", "remove", "kind:through", "kind:blind", "kind:buried", "start", "end", "diameter_nm", "drill_nm", "requirements"] {
+        let suffix = format!(":{field}");
+        assert_eq!(names.iter().filter(|name| name.ends_with(&suffix)).count(), 2, "{field}: {names:?}");
+    }
+}
 
-    // Remove the duplicate second row so Preview/Apply succeeds with one valid via type.
-    h.get_all_by_role_and_label(egui::accesskit::Role::Button, "Remove").nth(1).unwrap().click();
-    h.run();
-    click(&mut h, "Preview via types");
-    click(&mut h, "Apply via types");
-    {
+/// Applying via types keeps IPC-2581 available and refreshes a staged import, which can then
+/// be applied without losing the types.
+#[test]
+fn applying_via_types_keeps_ipc_exchange_and_staged_import_usable() {
+    let (mut h, xml) = exportable_ipc_harness(1200.);
+    let foreign = modified_foreign_ipc_xml(&h, &xml);
+    let apply = |h: &mut Harness<'_, PcbApp>| {
+        h.get_by_label("Preview via types").scroll_to_me();
+        h.run();
+        click(h, "Preview via types");
+        click(h, "Apply via types");
         let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
         assert_eq!(edit.error, None);
+    };
+    click(&mut h, "Board setup");
+    page(&mut h, "Via types");
+    click(&mut h, "Add via type");
+    apply(&mut h);
+    page(&mut h, "Profiles");
+    for label in ["Import IPC-2581…", "Export IPC-2581…"] {
+        assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, label).accesskit_node().is_disabled(), "{label}");
+    }
+
+    h.state_mut().deliver_ipc2581_import_for_test(foreign);
+    h.run();
+    page(&mut h, "Via types");
+    replace(&mut h, "Name", "Renamed via");
+    apply(&mut h);
+    {
+        let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+        assert!(edit.ipc_preview.as_ref().expect("staged import").can_apply);
+        assert!(edit.ipc_review_current(&h.state().session));
+        assert_eq!(edit.candidate.setup.stackup().strata[0].thickness_nm(), Some(36_001));
     }
     page(&mut h, "Profiles");
-    let export_btn = h.get_by_role_and_label(egui::accesskit::Role::Button, "Export IPC-2581…");
-    assert!(!export_btn.accesskit_node().is_disabled());
+    click(&mut h, "Apply board setup");
+    assert_eq!(h.state().message, None);
+    let stackup = h.state().session.project().unwrap().board_setup().unwrap().stackup();
+    assert_eq!(stackup.strata[0].thickness_nm(), Some(36_001));
+    assert_eq!(stackup.via_types[0].name, "Renamed via");
 }

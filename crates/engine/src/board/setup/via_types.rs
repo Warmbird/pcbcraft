@@ -308,7 +308,9 @@ impl Session {
             None => types.iter().map(|t| t.id).collect(),
         };
         let mut portable = Vec::new();
-        let candidates = types;
+        // A reorder alone is not an edit: review and return the saved order.
+        let reordered = types.len() == before.len() && types.iter().all(|t| before.contains(t));
+        let candidates = if reordered { before.clone() } else { types };
         let mut types = Vec::new();
         for t in candidates {
             match t.endpoints(&layers) {
@@ -340,12 +342,11 @@ impl Session {
             }
         }
         let removed: Vec<_> = before.iter().filter(|old| !requested.contains(&old.id)).collect();
-        let changed = !added.is_empty() || !edited.is_empty() || !removed.is_empty();
-        let mut result = json!({"dry_run":dry,"allowed":allowed,"review":review,"added":added,"edited":edited,"removed":removed,"via_types": if changed { &types } else { before }});
+        let mut result = json!({"dry_run":dry,"allowed":allowed,"review":review,"added":added,"edited":edited,"removed":removed,"via_types":types});
         if review.errors.is_empty() {
             result["portable_via_types"] = json!(portable);
         }
-        if allowed && changed {
+        if allowed && before != &types {
             let mut next = project.clone();
             let mut updated = setup.clone();
             updated.stackup.via_types = types;

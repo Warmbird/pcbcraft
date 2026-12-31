@@ -2,6 +2,11 @@
 use super::{BoardSetup, FabricationProfile, Kind, Review, ViaType};
 use crate::board::fabrication_profile::ViaLayerSpan;
 
+/// Name the limits that the profile does not state.
+fn list_omitted(limits: &[(&str, bool)]) -> String {
+    limits.iter().filter(|(_, stated)| !stated).map(|(name, _)| *name).collect::<Vec<_>>().join(", ")
+}
+
 impl Review {
     pub(super) fn check(&mut self, t: &ViaType, p: &FabricationProfile, setup: &BoardSetup, start: usize, end: usize) {
         let label = format!("{} ({} revision {}), {}", p.name, p.id, p.revision, t.name);
@@ -16,7 +21,17 @@ impl Review {
             }
         };
         let ring = (t.diameter_nm - t.drill_nm) / 2;
-        if let Some(h) = &p.constraints.holes {
+        let holes = p.constraints.holes.as_ref();
+        let omitted = list_omitted(&[
+            ("holes.min_finished_plated_hole_nm", holes.is_some_and(|h| h.min_finished_plated_hole_nm.is_some())),
+            ("holes.min_tool_drill_plated_nm", holes.is_some_and(|h| h.min_tool_drill_plated_nm.is_some())),
+            ("holes.min_via_land_diameter_nm", holes.is_some_and(|h| h.min_via_land_diameter_nm.is_some())),
+            ("holes.min_annular_ring_nm", holes.is_some_and(|h| h.min_annular_ring_nm.is_some())),
+        ]);
+        if !omitted.is_empty() {
+            self.not_checked.push(format!("{label}: profile omits {omitted}"));
+        }
+        if let Some(h) = holes {
             minimum("finished plated hole", t.drill_nm, h.min_finished_plated_hole_nm);
             minimum("via land", t.diameter_nm, h.min_via_land_diameter_nm);
             minimum("annular ring", ring, h.min_annular_ring_nm);
@@ -54,24 +69,16 @@ impl Review {
             self.conflicts.push(format!("{label}: {:?} vias not supported", t.kind));
             return;
         }
-        let mut omitted = Vec::new();
-        if hole.is_none() {
-            omitted.push("min_finished_hole_nm");
-        }
-        if land.is_none() {
-            omitted.push("min_land_diameter_nm");
-        }
-        if annular.is_none() {
-            omitted.push("min_annular_ring_nm");
-        }
-        if tool.is_none() {
-            omitted.push("min_drill_nm");
-        }
-        if ratio.is_none() {
-            omitted.push("max_aspect_ratio");
-        }
+        let omitted = list_omitted(&[
+            ("min_finished_hole_nm", hole.is_some()),
+            ("min_land_diameter_nm", land.is_some()),
+            ("min_annular_ring_nm", annular.is_some()),
+            ("min_drill_nm", tool.is_some()),
+            ("max_aspect_ratio", ratio.is_some()),
+        ]);
         if !omitted.is_empty() {
-            self.not_checked.push(format!("{label}: profile omits {}", omitted.join(", ")));
+            let entry = if through { "through" } else { "blind_buried" };
+            self.not_checked.push(format!("{label}: profile's {entry} via capability omits {omitted}"));
         }
         minimum("finished via hole", t.drill_nm, hole);
         minimum("via land", t.diameter_nm, land);
@@ -91,8 +98,10 @@ impl Review {
                 self.unverified.push(format!("{label}: blind/buried drill depth unknown for {raw_ratio}:1 aspect ratio limit"));
             } else if let Ok(max) = raw_ratio.parse::<f64>() {
                 match setup.stackup().finished_thickness_nm {
+                    // The tool is at least as large as the finished hole, so the finished hole can
+                    // prove this limit but cannot demonstrate a violation.
                     Some(depth) if depth as f64 / t.drill_nm as f64 > max * (1. + 1e-12) => {
-                        self.conflicts.push(format!("{label}: aspect ratio exceeds {max}:1 maximum"))
+                        self.unverified.push(format!("{label}: finished hole exceeds the {max}:1 maximum aspect ratio; drill size unspecified"))
                     }
                     None => self.unverified.push(format!("{label}: missing board thickness for aspect ratio")),
                     _ => {}

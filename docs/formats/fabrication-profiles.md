@@ -93,7 +93,8 @@ indices 1–62), or `{"role":"signal"}` for a unique matching role. Do not put b
 or coincident endpoints and incompatible kinds prevent import. Comparison reports process
 conflicts; explicit enforcement blocks them. An unspecified capability remains unverified.
 A finished hole at least as large as a plated tool minimum proves that minimum; a smaller hole
-leaves the tool size unverified. Import replaces definitions, not engineering rules or placed vias.
+leaves the tool size unverified. Limits the profile omits are listed under `not_checked`. A through
+aspect ratio above the limit is unverified without a drill size, as is any blind or buried ratio. Import replaces definitions, not engineering rules or placed vias.
 
 ## Constraint groups
 

@@ -40,7 +40,9 @@ endpoint. A physical setup profile does not carry the board's via definitions.
 record has a unique `id` (UUID), `name`, `kind` (`through`, `blind` or `buried`),
 `start` and `end` copper UUIDs in physical order, `diameter_nm`, `drill_nm`
 (finished hole), and optional `requirements` text. The board stores these under
-`setup.stackup.via_types`; an empty list is omitted. Boards with via types use format 103, which earlier readers refuse as newer rather than dropping definitions.
+`setup.stackup.via_types`; an empty list is omitted. Boards with via
+types use format 103, which earlier readers refuse as newer rather than dropping
+definitions.
 
 For reuse, copy the preview's `portable_via_types` array into `via_types` in a
 fabrication profile. This uses physical selectors instead of board layer UUIDs.
@@ -59,8 +61,12 @@ instead of `via_types`. Review candidate IDs and missing, ambiguous or incompati
 mappings. A failed mapping blocks the entire replacement. **Process JSON**
 (`profile`) checks an independent process. Supplied profiles are compared by
 default; `enforce: true` blocks explicit conflicts for this operation. Unknown
-capabilities and requirements needing confirmation are unverified. No profile
-is attached or changed, and no board rule is imported.
+capabilities and requirements needing confirmation are `unverified`. Limits the
+profile omits are listed under `not_checked`, not counted as passed. A finished
+hole can prove an aspect ratio but not a violation, and blind or buried depth is
+unknown, so those ratios stay unverified. Saving types does not certify them for
+manufacture. Reordering unchanged types is not an edit. No profile is attached or
+changed, and no board rule is imported.
 
 ### Physical stackup view
 
