@@ -488,7 +488,7 @@ fn erc_worker_preserves_typed_value_net_names() {
         let pin = |index: usize, number: &str| {
             session.project().unwrap().symbols()[index].terminals().into_iter().find(|pin| pin.number() == number).unwrap()
         };
-        let (out, input, other) = (pin(1, "OUT"), pin(2, "+"), pin(2, "-"));
+        let (power_pin, out, input, other) = (pin(0, "1"), pin(1, "OUT"), pin(2, "+"), pin(2, "-"));
         let mut labels = vec![(out, literal), (input, "${R1:VALUE}")];
         if power {
             labels.push((other, "4700 Ohm"));
@@ -512,7 +512,7 @@ fn erc_worker_preserves_typed_value_net_names() {
             assert_eq!(check.findings[0].net_names, ["4.7 kΩ"]);
         } else {
             if power {
-                assert_eq!(id(other), id(pin(0, "1")), "power symbol names its terminal with the stored value and supplies the input");
+                assert_eq!(id(other), id(power_pin), "power symbol names its terminal with the stored value and supplies the input");
             }
             assert_eq!(check.total_findings, 0);
         }
