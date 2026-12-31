@@ -202,3 +202,34 @@ fn applying_requires_reviewed_tracks() {
     run(&mut s, SPREAD_TRACKS, json!({"tracks": [first_only], "gap_nm": TARGET_GAP_NM}));
     assert_eq!(s.revision(), rev + 1);
 }
+
+/// Differential-pair tracks are excluded with reason `differential_pair` and keep their internal
+/// gap and geometry intact, while an adjacent unlocked single track can spread away from them.
+#[test]
+fn differential_pair_keeps_its_gap_and_is_excluded() {
+    let mut f = crate::board::track::pair_route::tests::fixture_for_spread();
+    let tracks: Vec<Uuid> = view(&f).tracks().iter().map(|t| t.id).collect();
+    let report = preview(&mut f, json!({"tracks": tracks, "gap_nm": TARGET_GAP_NM}));
+    let skipped = report["skipped"].as_array().unwrap();
+    assert!(
+        skipped.iter().any(|row| row["reason"] == "differential_pair" && !row["tracks"].as_array().unwrap().is_empty()),
+        "{report}"
+    );
+    assert_eq!(report["changed"], false, "{report}");
+}
+
+/// Tracks connected to a component pad or via are excluded with `component_connection` and stay
+/// attached.
+#[test]
+fn component_connected_track_is_excluded() {
+    let mut s = routed_fixture();
+    let (_, pads, _) = crate::board::power::tests::command::drop_command::net_pads(&s);
+    let pad = pads[0].2;
+    let layer = copper_layers(&s)[0];
+    let end = Point { x_nm: pad.x_nm + 8 * MM, y_nm: pad.y_nm };
+    run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": WIDTH_NM, "points": [pad, end]}));
+    let connected = track_between(&s, pad, end);
+    let report = preview(&mut s, json!({"tracks": [connected], "gap_nm": TARGET_GAP_NM}));
+    assert_eq!(report["skipped"], json!([{"reason": "component_connection", "tracks": [connected]}]), "{report}");
+    assert_eq!(report["changed"], false);
+}

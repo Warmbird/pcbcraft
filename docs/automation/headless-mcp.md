@@ -320,6 +320,16 @@ reports. The result is `revision` plus `straighten_tracks`: `nets`, one entry pe
 `dry_run`. A dry run leaves `added` empty and gives new tracks no `id`. See
 [Straighten tracks](../pcb/straighten-tracks.md).
 
+`pcb.spread_tracks` takes a required `gap_nm` (target edge-to-edge gap in
+nanometres), an optional `board`, `expected_revision`, and at most one of
+`tracks` (unique UUIDs) or `target` (a net class target); without either, a
+preview covers the whole board. With `dry_run` true it reports proposed shifts,
+old and proposed gaps with any limiting constraint, selectable `spread` track
+IDs, and `skipped` exclusions. Applying requires `tracks` and refuses the whole
+edit with `invalid_params` when any listed track can no longer spread. The
+result is `revision` plus `spread_tracks`. See
+[Spread tracks](../pcb/spread-tracks.md).
+
 `pcb.widen_necks` takes an optional `board`, `expected_revision`, and at most one of
 `tracks` (unique UUIDs) or `target` (a net class target); without either, a preview
 covers the whole board. With `dry_run` true it reports which straight segments

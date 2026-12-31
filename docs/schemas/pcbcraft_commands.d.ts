@@ -5726,6 +5726,39 @@ export interface CommandSignatures {
     "by_layer": true;
     "line"?: never;
   }))): unknown;
+  "pcb.spread_tracks"(options: {
+    "board"?: string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "gap_nm": number;
+    "target"?: ({
+      "anchor"?: never;
+      "kind": "persistent";
+      "net": string;
+      "project": string;
+      "scope": {
+        "id": string;
+        "kind": ("schematic" | "board");
+      };
+    } | {
+      "anchor": {
+        "kind": ("label" | "port" | "terminal");
+        "object": number;
+        "occurrence": string;
+        "project": string;
+        "scope": {
+          "id": string;
+          "kind": ("board" | "schematic");
+        };
+        "terminal": string;
+      };
+      "kind": "derived";
+      "net"?: never;
+      "project"?: never;
+      "scope"?: never;
+    });
+    "tracks"?: Array<string>;
+  }): unknown;
   "pcb.stitch_zones"(options: {
     "board": string;
     "dry_run"?: boolean;

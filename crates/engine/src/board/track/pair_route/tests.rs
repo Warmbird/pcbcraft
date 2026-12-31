@@ -826,6 +826,14 @@ fn refuses_a_track_inside_its_net_class_edge_clearance() {
     assert_eq!(f.s.revision(), revision);
 }
 
+/// A routed differential pair fixture for spread tests.
+pub(in crate::board::track) fn fixture_for_spread() -> Session {
+    let mut f = fixture();
+    let params = request(&f, &[p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(14 * MM, 8 * MM), p(20 * MM, 8 * MM)]);
+    route(&mut f.s, params).unwrap();
+    f.s
+}
+
 /// Straightening leaves both nets of a pair as routed and names the reason.
 #[test]
 fn straightening_leaves_a_differential_pair_alone() {
