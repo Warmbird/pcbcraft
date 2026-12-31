@@ -264,9 +264,9 @@ fn geometry_checks_count_saved_directive_bytes_against_the_document_limits() {
     pad(&mut solo, MAX_DOCUMENT_BYTES - directive_bytes);
     assert_eq!(encode_documents(Arc::new(solo.clone())).unwrap()[ENTRY_POINT].len(), MAX_DOCUMENT_BYTES - directive_bytes);
     solo.schematic_directives = Arc::new(vec![directive.clone()]);
-    assert!(crate::clipboard::validate_candidate(solo.clone()).is_ok());
+    assert!(crate::clipboard::validate_candidate(solo.clone(), &base).is_ok());
     add_one_byte(&mut solo);
-    let error = crate::clipboard::validate_candidate(solo).unwrap_err();
+    let error = crate::clipboard::validate_candidate(solo, &base).unwrap_err();
     assert!(matches!(&error, CommandError::InvalidParams(message) if crate::limits::reports_document_overflow(message)), "{error:?}");
 
     // Directives and design rules sum together against MAX_DOCUMENT_BYTES.
@@ -274,9 +274,10 @@ fn geometry_checks_count_saved_directive_bytes_against_the_document_limits() {
     pad(&mut combined, MAX_DOCUMENT_BYTES - rule_bytes - directive_bytes);
     combined.design_rules = Arc::new(vec![rule]);
     combined.schematic_directives = Arc::new(vec![directive]);
-    assert!(crate::clipboard::validate_candidate(combined.clone()).is_ok());
+    let previous = combined.clone();
+    assert!(crate::clipboard::validate_candidate(combined.clone(), &previous).is_ok());
     add_one_byte(&mut combined);
-    let error = crate::clipboard::validate_candidate(combined).unwrap_err();
+    let error = crate::clipboard::validate_candidate(combined, &previous).unwrap_err();
     assert!(matches!(&error, CommandError::InvalidParams(message) if crate::limits::reports_document_overflow(message)), "{error:?}");
 }
 

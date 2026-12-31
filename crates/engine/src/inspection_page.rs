@@ -137,10 +137,12 @@ impl Session {
                 result["next_cursor"] = json!(chunk.next.map(|offset| Cursor { offset, summary_sha256: Some(chunk.sha256), ..position }));
                 return Ok(result);
             }
-            Kind::Terminal => collect(terminals(project), position.offset, count, |(sheet, symbol, pin)| {
-                let id = project.object_uuid(crate::identity::Kind::Symbol, symbol.ordinal).map_or_else(|| symbol.id(), |uuid| uuid.to_string());
-                json!({"sheet": sheet, "endpoint": {"symbol": id, "terminal": pin}})
-            }),
+            Kind::Terminal => collect(
+                terminals(project),
+                position.offset,
+                count,
+                |(sheet, symbol, pin)| json!({"sheet": sheet, "endpoint": {"symbol": symbol.id(), "terminal": pin}}),
+            ),
             Kind::Track | Kind::Via => {
                 let routed = project.boards().next().map(|board| board.inspect_routed()).unwrap_or_default();
                 let rows = if position.kind == Kind::Track { routed.tracks } else { routed.vias };

@@ -1941,8 +1941,8 @@ impl PcbApp {
         }
         if reveal_component && let Some(first) = targets.first() {
             match locate_component(&project, &first.component) {
-                Some(dest) => match self.open_search_destination(ctx, table.source, &dest, true) {
-                    Ok(()) => table.error = None,
+                Some(dest) => match self.open_search_destination(ctx, table.source, &dest, true, true) {
+                    Ok(_) => table.error = None,
                     Err(err) => table.error = Some(err),
                 },
                 None => table.error = Some(format!("{}: no placed schematic symbol to locate.", first.reference)),
@@ -2036,6 +2036,7 @@ mod unit_tests {
                 units: 1,
                 fields: BTreeMap::new(),
                 alternates: Vec::new(),
+                bom_parts: Vec::new(),
                 footprint: None,
             })
             .collect();
@@ -2082,6 +2083,7 @@ mod unit_tests {
                 units: 1,
                 fields,
                 alternates: Vec::new(),
+                bom_parts: Vec::new(),
                 footprint: None,
             });
         }
