@@ -215,6 +215,7 @@ fn sheet_at_the_net_label_limit_saves_and_reloads() {
     label.at = Point { x_nm: -20 * GRID_NM, y_nm: 0 };
     Arc::make_mut(&mut over.sheet_mut().net_labels).push(label);
     over.numeric_id_high_water = Some(over.allocation_high_water());
+    over.assign_object_ids(Some(&project)).unwrap();
     let oversized = encode_documents(Arc::new(over)).unwrap();
     assert_eq!(decode_documents(&oversized).unwrap_err(), reason(MAX_LABELS + 1));
 

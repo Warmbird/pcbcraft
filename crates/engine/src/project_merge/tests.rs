@@ -976,7 +976,7 @@ fn schematic_directives_select_the_merged_project_format() {
     for (ours, theirs) in [(&comments, &directed), (&directed, &comments)] {
         let merged = merge(&plain, ours, theirs, None).unwrap().documents;
         let entry = &parse(&merged).unwrap()[ENTRY_POINT];
-        assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/89"), &json!(true)));
+        assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/91"), &json!(true)));
         let session = open(&merged);
         assert_eq!(session.project().unwrap().review_comments().len(), 1);
         assert_eq!(session.project().unwrap().schematic_directives(), std::slice::from_ref(&d1));
@@ -987,7 +987,7 @@ fn schematic_directives_select_the_merged_project_format() {
     let ours = edited(&both, |session| set(session, vec![d2.clone()]));
     let theirs = edited(&both, |session| set(session, vec![d1.clone()]));
     let merged = merge(&both, &ours, &theirs, None).unwrap().documents;
-    assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/68");
+    assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/91");
     assert!(parse(&merged).unwrap()[ENTRY_POINT].get("schematic_directives").is_none());
     assert_eq!(merged, plain);
     assert_eq!(save(&open(&merged)), merged);

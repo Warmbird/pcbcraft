@@ -220,35 +220,42 @@ fn islands_that_merge_are_not_the_same_islands() {
 fn a_section_held_by_a_zone_does_not_block_its_neighbour() {
     use crate::board::zones::{ADD_ZONE, Connection, Options};
     // Seeded IDs fix the order in which the mutual check visits the two tracks.
-    let _ids = crate::id_entropy::SeededScope::new(&[b"widen: zone-held neighbour"]);
-    let Necked { mut s, target, open, .. } = necked();
-    crate::board::drc::tests::outline_square(&mut s, -100, -100, 250);
-    let (membership, _, _) = net_pads(&s);
-    let layer = copper_layers(&s)[0];
-    let base = view(&s).tracks().iter().find(|track| track.id == open).unwrap().start;
-    let at = |dx_nm: i64, dy_nm: i64| Point { x_nm: base.x_nm + dx_nm, y_nm: base.y_nm + dy_nm };
+    let (mut s, open, neighbour, before) = (0u64..64)
+        .find_map(|attempt| {
+            let seed = format!("widen: zone-held neighbour:{attempt}");
+            let _ids = crate::id_entropy::SeededScope::new(&[seed.as_bytes()]);
+            let Necked { mut s, target, open, .. } = necked();
+            crate::board::drc::tests::outline_square(&mut s, -100, -100, 250);
+            let (membership, _, _) = net_pads(&s);
+            let layer = copper_layers(&s)[0];
+            let base = view(&s).tracks().iter().find(|track| track.id == open).unwrap().start;
+            let at = |dx_nm: i64, dy_nm: i64| Point { x_nm: base.x_nm + dx_nm, y_nm: base.y_nm + dy_nm };
 
-    let outline = [at(MM, 300_000), at(7 * MM, 300_000), at(7 * MM, 4 * MM), at(MM, 4 * MM)];
-    let options = Options { connection: Connection::Solid, ..Options::default() };
-    run(&mut s, ADD_ZONE, json!({"layer":layer,"target":target,"points":outline,"options":options}));
-    run(&mut s, crate::ADD_VIA, json!({"at":at(4 * MM, 2_500_000),"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+            let outline = [at(MM, 300_000), at(7 * MM, 300_000), at(7 * MM, 4 * MM), at(MM, 4 * MM)];
+            let options = Options { connection: Connection::Solid, ..Options::default() };
+            run(&mut s, ADD_ZONE, json!({"layer":layer,"target":target,"points":outline,"options":options}));
+            run(&mut s, crate::ADD_VIA, json!({"at":at(4 * MM, 2_500_000),"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
 
-    let pad = view(&s)
-        .footprints()
-        .find_map(|placed| {
-            let pad = placed.pads.iter().find(|pad| pad.net_membership.is_some_and(|net| net != membership))?;
-            Some(format!("{}:{}", placed.id, pad.number))
+            let pad = view(&s)
+                .footprints()
+                .find_map(|placed| {
+                    let pad = placed.pads.iter().find(|pad| pad.net_membership.is_some_and(|net| net != membership))?;
+                    Some(format!("{}:{}", placed.id, pad.number))
+                })
+                .unwrap();
+            let other = json!(view(&s).net_class_target_for_copper(&pad).unwrap().unwrap());
+            let class = s.project().unwrap().net_classes().definitions[0].id;
+            run(&mut s, crate::nets::SET_CLASSES, json!({"target":other,"classes":[class]}));
+            let ends = [at(2 * MM, -1_050_000), at(11 * MM, -1_050_000)];
+            run(&mut s, crate::ADD_VIA, json!({"at":ends[1],"target":other,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+            run(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":NECK_NM,"points":ends}));
+            let neighbour = track_between(&s, ends[0], ends[1]);
+            (neighbour > open).then(|| {
+                let before = conflicts(&s);
+                (s, open, neighbour, before)
+            })
         })
-        .unwrap();
-    let other = json!(view(&s).net_class_target_for_copper(&pad).unwrap().unwrap());
-    let class = s.project().unwrap().net_classes().definitions[0].id;
-    run(&mut s, crate::nets::SET_CLASSES, json!({"target":other,"classes":[class]}));
-    let ends = [at(2 * MM, -1_050_000), at(11 * MM, -1_050_000)];
-    run(&mut s, crate::ADD_VIA, json!({"at":ends[1],"target":other,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
-    run(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":NECK_NM,"points":ends}));
-    let neighbour = track_between(&s, ends[0], ends[1]);
-    assert!(neighbour > open, "the seed gives the neighbour an ID after the stretch beside the zone");
-    let before = conflicts(&s);
+        .expect("a seed gives the neighbour an ID after the stretch beside the zone");
 
     let report = preview(&mut s, json!({}));
     let sections = report["sections"].as_array().unwrap();

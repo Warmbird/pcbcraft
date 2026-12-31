@@ -392,8 +392,8 @@ fn bom_parts_validation_and_persistence_format_88() {
     assert_eq!(s.revision(), revision);
     assert_eq!(listed(&mut s, &r1), before);
 
-    // Save uses pcbcraft-project/88 and round-trips cleanly.
-    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    // Save uses pcbcraft-project/88 for pre-UUID projects and round-trips cleanly.
+    let saved = crate::persistence::encode_without_object_ids(s.project().unwrap());
     assert_eq!(entry(&saved)["format"], BOM_PARTS_PROJECT_FORMAT);
     let mut reopened = Session::default();
     reopened.open_snapshot(decode_documents(&saved).unwrap());
@@ -419,10 +419,10 @@ fn bom_parts_validation_and_persistence_format_88() {
     refused(
         &saved,
         |v| {
-            v["format"] = json!("pcbcraft-project/90");
+            v["format"] = json!("pcbcraft-project/92");
             v["components"][0]["bom_parts"][0]["future"] = json!(true);
         },
-        "saved by a newer PCBCraft in format pcbcraft-project/90; this version reads formats up to pcbcraft-project/89",
+        "saved by a newer PCBCraft in format pcbcraft-project/92; this version reads formats up to pcbcraft-project/91",
     );
 
     // Comments and decoupling remain optional and round-trip under the BOM-only header.

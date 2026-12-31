@@ -17948,9 +17948,20 @@
                         "type": "string"
                       },
                       "object": {
-                        "maximum": 9223372036854775807,
-                        "minimum": 1,
-                        "type": "integer"
+                        "anyOf": [
+                          {
+                            "maximum": 9223372036854775807,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          {
+                            "format": "uuid",
+                            "maxLength": 36,
+                            "minLength": 36,
+                            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                            "type": "string"
+                          }
+                        ]
                       },
                       "occurrence": {
                         "format": "uuid",
@@ -25679,9 +25690,20 @@
                         "type": "string"
                       },
                       "object": {
-                        "maximum": 9223372036854775807,
-                        "minimum": 1,
-                        "type": "integer"
+                        "anyOf": [
+                          {
+                            "maximum": 9223372036854775807,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          {
+                            "format": "uuid",
+                            "maxLength": 36,
+                            "minLength": 36,
+                            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                            "type": "string"
+                          }
+                        ]
                       },
                       "occurrence": {
                         "format": "uuid",
@@ -25800,9 +25822,20 @@
                           "type": "string"
                         },
                         "object": {
-                          "maximum": 9223372036854775807,
-                          "minimum": 1,
-                          "type": "integer"
+                          "anyOf": [
+                            {
+                              "maximum": 9223372036854775807,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            {
+                              "format": "uuid",
+                              "maxLength": 36,
+                              "minLength": 36,
+                              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                              "type": "string"
+                            }
+                          ]
                         },
                         "occurrence": {
                           "format": "uuid",
@@ -26317,17 +26350,79 @@
       "params": {
         "additionalProperties": false,
         "properties": {
-          "board": {"format": "uuid", "type": "string"},
-          "expected_revision": {"minimum": 0, "type": "integer"},
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "target": {
             "oneOf": [
-              {"additionalProperties": false, "properties": {"index": {"maximum": 4294967295, "minimum": 0, "type": "integer"}, "kind": {"const": "net"}}, "required": ["kind", "index"], "type": "object"},
-              {"additionalProperties": false, "properties": {"footprint": {"maxLength": 64, "type": "string"}, "kind": {"const": "pad"}, "pad": {"maxLength": 64, "type": "string"}}, "required": ["kind", "footprint", "pad"], "type": "object"},
-              {"additionalProperties": false, "properties": {"id": {"format": "uuid", "type": "string"}, "kind": {"const": "copper"}}, "required": ["kind", "id"], "type": "object"}
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "index": {
+                    "maximum": 4294967295,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "net"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "index"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "footprint": {
+                    "maxLength": 64,
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "pad"
+                  },
+                  "pad": {
+                    "maxLength": 64,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "footprint",
+                  "pad"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "copper"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
             ]
           }
         },
-        "required": ["target"],
+        "required": [
+          "target"
+        ],
         "type": "object"
       }
     },
@@ -36513,9 +36608,20 @@
                         "type": "string"
                       },
                       "object": {
-                        "maximum": 9223372036854775807,
-                        "minimum": 1,
-                        "type": "integer"
+                        "anyOf": [
+                          {
+                            "maximum": 9223372036854775807,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          {
+                            "format": "uuid",
+                            "maxLength": 36,
+                            "minLength": 36,
+                            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                            "type": "string"
+                          }
+                        ]
                       },
                       "occurrence": {
                         "format": "uuid",
@@ -36670,7 +36776,7 @@
                     "label": {
                       "maxLength": 256,
                       "minLength": 1,
-                      "pattern": "^[^\\s﻿\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s﻿\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
+                      "pattern": "^[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
                       "type": "string"
                     }
                   },
@@ -50310,18 +50416,90 @@
       "params": {
         "additionalProperties": false,
         "properties": {
-          "expected_revision": {"maximum": 9223372036854775807, "minimum": 0, "multipleOf": 1, "type": "integer"},
-          "history_root_revision": {"maximum": 9223372036854775807, "minimum": 0, "multipleOf": 1, "type": "integer"},
+          "expected_revision": {
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "integer"
+          },
+          "history_root_revision": {
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "integer"
+          },
           "target": {
             "oneOf": [
-              {"additionalProperties": false, "properties": {"index": {"maximum": 4294967295, "minimum": 0, "type": "integer"}, "kind": {"const": "net"}}, "required": ["kind", "index"], "type": "object"},
-              {"additionalProperties": false, "properties": {"footprint": {"maxLength": 64, "type": "string"}, "kind": {"const": "pad"}, "pad": {"maxLength": 64, "type": "string"}}, "required": ["kind", "footprint", "pad"], "type": "object"},
-              {"additionalProperties": false, "properties": {"id": {"format": "uuid", "type": "string"}, "kind": {"const": "copper"}}, "required": ["kind", "id"], "type": "object"}
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "index": {
+                    "maximum": 4294967295,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "net"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "index"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "footprint": {
+                    "maxLength": 64,
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "pad"
+                  },
+                  "pad": {
+                    "maxLength": 64,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "footprint",
+                  "pad"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "copper"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
             ]
           },
-          "view": {"minimum": 0, "type": "integer"}
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
         },
-        "required": ["view", "target", "expected_revision", "history_root_revision"],
+        "required": [
+          "view",
+          "target",
+          "expected_revision",
+          "history_root_revision"
+        ],
         "type": "object"
       },
       "scope": "window"

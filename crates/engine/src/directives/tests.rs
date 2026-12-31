@@ -47,7 +47,9 @@ fn set(s: &mut Session, list: Vec<Directive>) -> Result<(), CommandError> {
 fn round_trip(s: &Session, directive: &Directive) {
     let snapshot = s.snapshot().unwrap();
     let documents = encode_documents(snapshot.clone()).unwrap();
-    assert_eq!(crate::persistence::document_format(&documents[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/89"));
+    assert_eq!(crate::persistence::document_format(&documents[ENTRY_POINT]).as_deref(), Some(crate::persistence::CURRENT_PROJECT_FORMAT));
+    let legacy = crate::persistence::encode_without_object_ids(&snapshot);
+    assert_eq!(crate::persistence::document_format(&legacy[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/89"));
     let reopened = decode_documents(&documents).unwrap();
     assert!(crate::persistence::has_current_write_formats(&documents, &reopened));
     assert_eq!(reopened.schematic_directives(), std::slice::from_ref(directive));
@@ -155,7 +157,7 @@ fn command_checks_authority_and_reports_registry_disagreements_after_reopen() {
 fn malformed_or_dangling_native_records_are_refused() {
     let (mut s, d, _) = fixture();
     set(&mut s, vec![d.clone()]).unwrap();
-    let mut docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut docs = crate::persistence::encode_without_object_ids(s.project().unwrap());
     let stored: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
     assert_eq!(stored["format"], "pcbcraft-project/89");
     for earlier in ["pcbcraft-project/68", "pcbcraft-project/79", "pcbcraft-project/86", "pcbcraft-project/87", "pcbcraft-project/88"] {
@@ -296,7 +298,8 @@ fn directives_keep_the_records_of_earlier_project_formats_and_account_for_flag_d
     };
     let check = |session: &mut Session, format: &str, comments: bool, setup: bool| {
         let before = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&before[ENTRY_POINT]).unwrap()["format"], format);
+        let before_legacy = crate::persistence::encode_without_object_ids(session.project().unwrap());
+        assert_eq!(serde_json::from_slice::<Value>(&before_legacy[ENTRY_POINT]).unwrap()["format"], format);
         set(session, vec![directive.clone()]).unwrap();
         let saved = encode_documents(session.snapshot().unwrap()).unwrap();
         let project = session.snapshot().unwrap();
@@ -309,7 +312,9 @@ fn directives_keep_the_records_of_earlier_project_formats_and_account_for_flag_d
         let stripped_docs = encode_documents(Arc::new(stripped)).unwrap();
         assert_eq!(entry_bytes + registry_bytes, saved[ENTRY_POINT].len() - stripped_docs[ENTRY_POINT].len(), "{format}");
         let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], "pcbcraft-project/89");
+        assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        let saved_legacy = crate::persistence::encode_without_object_ids(&project);
+        assert_eq!(serde_json::from_slice::<Value>(&saved_legacy[ENTRY_POINT]).unwrap()["format"], "pcbcraft-project/89");
         assert_eq!(entry["comments"], if comments { json!(true) } else { Value::Null });
         assert_eq!(entry["simulation_setup"], if setup { json!(true) } else { Value::Null });
         assert_eq!(project_owns_comments(&saved[ENTRY_POINT]), comments);

@@ -832,14 +832,14 @@ fn project_with_sizing_target_and_panel_round_trips_and_keeps_format_86_readable
         topology_changed: false,
     };
     s.set_schematic_directives(id, s.revision(), vec![directive]).unwrap();
-    let with_directives = documents(&s);
+    let with_directives = super::encode_without_object_ids(s.project().unwrap());
     assert_eq!(document_format(&with_directives[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/89"));
     let reopened = decode_documents(&with_directives).unwrap();
     assert_eq!(reopened.output_recipes(), s.project().unwrap().output_recipes());
     assert_eq!(reopened.schematic_directives(), s.project().unwrap().schematic_directives());
     assert_eq!(encode_documents(reopened).unwrap(), with_directives);
     s.set_schematic_directives(id, s.revision(), vec![]).unwrap();
-    assert_eq!(documents(&s), combined);
+    assert_eq!(super::encode_without_object_ids(s.project().unwrap()), combined);
 
     apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":Value::Null}));
     let without_panel = super::encode_without_object_ids(s.project().unwrap());
@@ -875,7 +875,7 @@ fn project_with_sizing_panel_and_bom_only_parts_round_trips_format_88() {
     let net_intent = json!({"maximum_continuous_current":{"value":"3","unit":"A"}});
     apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":class_target,"intent":class_intent}));
     apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":net_target,"intent":net_intent}));
-    let sizing_only = documents(&s);
+    let sizing_only = super::encode_without_object_ids(s.project().unwrap());
     assert_eq!(document_format(&sizing_only[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/86"));
 
     // Adding a panel recipe advances to project/87 without using /88.
@@ -889,7 +889,7 @@ fn project_with_sizing_panel_and_bom_only_parts_round_trips_format_88() {
         }
     });
     apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":panel_content}));
-    let sizing_and_panel = documents(&s);
+    let sizing_and_panel = super::encode_without_object_ids(s.project().unwrap());
     assert_eq!(document_format(&sizing_and_panel[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/87"));
 
     // Attaching BOM-only parts advances to project/88 while keeping sizing targets and panel recipe.
@@ -902,12 +902,13 @@ fn project_with_sizing_panel_and_bom_only_parts_round_trips_format_88() {
         "fields":{"Cost":"$0.05"}
     });
     apply(&mut s, crate::part_instances::SET_FIELDS, json!({"edits":[{"component":component_id,"bom_parts":[screw]}]}));
-    let combined = documents(&s);
+    let combined = super::encode_without_object_ids(s.project().unwrap());
     assert_eq!(document_format(&combined[ENTRY_POINT]).as_deref(), Some(BOM_PARTS_PROJECT_FORMAT));
     assert_eq!(BOM_PARTS_PROJECT_FORMAT, "pcbcraft-project/88");
 
+    let current_docs = documents(&s);
+    assert!(has_current_write_formats(&current_docs, &decode_documents(&current_docs).unwrap()));
     let reopened = decode_documents(&combined).unwrap();
-    assert!(has_current_write_formats(&combined, &reopened));
     assert_eq!(reopened.net_classes(), s.project().unwrap().net_classes());
     assert_eq!(reopened.net_registry, s.project().unwrap().net_registry);
     assert_eq!(reopened.output_recipes(), s.project().unwrap().output_recipes());
@@ -941,21 +942,21 @@ fn project_with_sizing_panel_and_bom_only_parts_round_trips_format_88() {
 
     // Panel recipes and sizing targets are each independently optional inside project/88.
     apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":Value::Null}));
-    let sizing_and_bom = documents(&s);
+    let sizing_and_bom = super::encode_without_object_ids(s.project().unwrap());
     assert_eq!(document_format(&sizing_and_bom[ENTRY_POINT]).as_deref(), Some(BOM_PARTS_PROJECT_FORMAT));
     assert_eq!(encode_documents(decode_documents(&sizing_and_bom).unwrap()).unwrap(), sizing_and_bom);
     apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":panel_content}));
-    assert_eq!(documents(&s), combined);
+    assert_eq!(super::encode_without_object_ids(s.project().unwrap()), combined);
 
     // Clearing BOM-only parts returns to project/87 with sizing + panel bytes unchanged.
     apply(&mut s, crate::part_instances::SET_FIELDS, json!({"edits":[{"component":component_id,"bom_parts":[]}]}));
-    let after_clearing_bom = documents(&s);
+    let after_clearing_bom = super::encode_without_object_ids(s.project().unwrap());
     assert_eq!(document_format(&after_clearing_bom[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/87"));
     assert_eq!(after_clearing_bom, sizing_and_panel);
 
     // Removing the panel recipe returns to project/86 with sizing bytes unchanged.
     apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":Value::Null}));
-    let after_clearing_panel = documents(&s);
+    let after_clearing_panel = super::encode_without_object_ids(s.project().unwrap());
     assert_eq!(document_format(&after_clearing_panel[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/86"));
     assert_eq!(after_clearing_panel, sizing_only);
 }
@@ -1090,7 +1091,7 @@ fn schematic_directives_signal_a_newer_project_to_readers_up_to_88() {
         entries: vec![Entry::Rule { property: Property::ClearanceNm, value_nm: 150_000, priority: 1 }],
     };
     s.set_schematic_directives(project.id(), s.revision(), vec![directive]).unwrap();
-    let format = document_format(&documents(&s)[ENTRY_POINT]).unwrap();
+    let format = document_format(&super::encode_without_object_ids(s.project().unwrap())[ENTRY_POINT]).unwrap();
     assert_eq!(format, "pcbcraft-project/89");
     for newest in [SIZING_PROJECT_FORMAT, PANEL_PROJECT_FORMAT, BOM_PARTS_PROJECT_FORMAT] {
         let refused = refuse_newer_format(ENTRY_POINT, &format, newest).unwrap_err();

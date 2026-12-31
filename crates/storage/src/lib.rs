@@ -523,7 +523,7 @@ mod tests {
             .unwrap();
         let sizing_only = encode_documents(session.snapshot().unwrap()).unwrap();
         let entry: Value = serde_json::from_slice(&sizing_only[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], "pcbcraft-project/86");
+        assert_eq!(entry["format"], "pcbcraft-project/91");
         save(&root, None, &sizing_only, &mut |_| Ok(())).unwrap();
 
         let id = "00000000-0000-0000-0000-000000000188";
@@ -540,7 +540,7 @@ mod tests {
             .unwrap();
         let sizing_and_panel = encode_documents(session.snapshot().unwrap()).unwrap();
         let entry: Value = serde_json::from_slice(&sizing_and_panel[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], "pcbcraft-project/87");
+        assert_eq!(entry["format"], "pcbcraft-project/91");
         save(&root, Some(&sizing_only), &sizing_and_panel, &mut |_| Ok(())).unwrap();
 
         session
@@ -562,7 +562,7 @@ mod tests {
             .unwrap();
         let combined = encode_documents(session.snapshot().unwrap()).unwrap();
         let entry: Value = serde_json::from_slice(&combined[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], "pcbcraft-project/88");
+        assert_eq!(entry["format"], "pcbcraft-project/91");
         save(&root, Some(&sizing_and_panel), &combined, &mut |_| Ok(())).unwrap();
 
         let reopened_folder = open(&root.join(ENTRY_POINT)).unwrap();
@@ -784,8 +784,8 @@ mod tests {
         assert_eq!(document_format(&reopened_archive_docs[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
         assert_eq!(reopened_archive_docs, encode_documents(saved_archive).unwrap());
 
-        // Reserved formats /88-/90 are refused without touching files on disk.
-        for reserved in ["pcbcraft-project/88", "pcbcraft-project/89", "pcbcraft-project/90"] {
+        // Reserved format /90 is refused without touching files on disk.
+        for reserved in ["pcbcraft-project/90"] {
             let mut entry: Value = serde_json::from_slice(&legacy[ENTRY_POINT]).unwrap();
             entry["format"] = json!(reserved);
             fs::write(root.join(ENTRY_POINT), serde_json::to_vec(&entry).unwrap()).unwrap();

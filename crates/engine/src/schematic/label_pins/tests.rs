@@ -323,6 +323,7 @@ fn stub_wire_overflow_reports_named_wire_limit() {
     sheet.connectivity = Arc::default();
     project.named_graph = Arc::default();
     project.numeric_id_high_water = Some(high);
+    project.assign_object_ids(Some(s.project().unwrap())).unwrap();
     s.open_snapshot(Arc::new(project));
 
     let before = s.snapshot().unwrap();
