@@ -258,6 +258,32 @@ impl Scope {
     }
 }
 
+/// One neighbour leg reshaped when a parallel track shifts sideways.
+#[derive(Clone, Copy, Debug)]
+struct ReshapedLeg {
+    index: usize,
+    id: Uuid,
+    start: Point,
+    end: Point,
+}
+
+/// Proposed geometry for a shifted track and its reshaped neighbour legs.
+struct ShiftGeometry {
+    start: Point,
+    end: Point,
+    reshaped: Vec<ReshapedLeg>,
+}
+
+/// An already-placed moved track used for mutual clearance checks.
+struct PlacedTrack {
+    index: usize,
+    id: Uuid,
+    nets: Vec<usize>,
+    net: Option<String>,
+    before: PadContour,
+    after: PadContour,
+}
+
 /// One candidate straight track being considered for spreading.
 struct Candidate {
     index: usize,
@@ -271,8 +297,7 @@ struct Candidate {
     shift_nm: i64,
     proposed_start: Point,
     proposed_end: Point,
-    /// Reshaped neighbour legs: `(neighbour_index, neighbour_id, new_start, new_end)`.
-    reshaped_neighbours: Vec<(usize, Uuid, Point, Point)>,
+    reshaped_neighbours: Vec<ReshapedLeg>,
     old_gap_nm: Option<i64>,
     proposed_gap_nm: Option<i64>,
     limit: Option<Limit>,
@@ -419,7 +444,7 @@ fn compute_shift(
     start_kind: EndKind,
     end_kind: EndKind,
     shift_nm: i64,
-) -> Option<(Point, Point, Vec<(usize, Uuid, Point, Point)>)> {
+) -> Option<ShiftGeometry> {
     let (ox, oy) = dir.normal_offset(shift_nm);
     let shifted_start_ref = Point { x_nm: track.start.x_nm.checked_add(ox)?, y_nm: track.start.y_nm.checked_add(oy)? };
     let shifted_end_ref = Point { x_nm: track.end.x_nm.checked_add(ox)?, y_nm: track.end.y_nm.checked_add(oy)? };
@@ -434,7 +459,7 @@ fn compute_shift(
             let pos = view.tracks().binary_search_by_key(&neighbour_id, |t| t.id).ok()?;
             let nb = &view.tracks()[pos];
             let (ns, ne) = if nb.start == track.start { (corner, nb.end) } else { (nb.start, corner) };
-            reshaped.push((neighbour_index, neighbour_id, ns, ne));
+            reshaped.push(ReshapedLeg { index: neighbour_index, id: neighbour_id, start: ns, end: ne });
             corner
         }
         EndKind::Pinned => return None,
@@ -449,7 +474,7 @@ fn compute_shift(
             let pos = view.tracks().binary_search_by_key(&neighbour_id, |t| t.id).ok()?;
             let nb = &view.tracks()[pos];
             let (ns, ne) = if nb.start == track.end { (corner, nb.end) } else { (nb.start, corner) };
-            reshaped.push((neighbour_index, neighbour_id, ns, ne));
+            reshaped.push(ReshapedLeg { index: neighbour_index, id: neighbour_id, start: ns, end: ne });
             corner
         }
         EndKind::Pinned => return None,
@@ -457,7 +482,7 @@ fn compute_shift(
     if new_start == new_end {
         return None;
     }
-    Some((new_start, new_end, reshaped))
+    Some(ShiftGeometry { start: new_start, end: new_end, reshaped })
 }
 
 /// Probe one moved contour against stationary copper, rule areas, and board edge.
@@ -534,47 +559,50 @@ fn check_candidate_shift(
     cand: &Candidate,
     shift_nm: i64,
     all_moving: &BTreeSet<usize>,
-    other_placed: &[(usize, Uuid, Vec<usize>, Option<String>, PadContour, PadContour)],
-) -> Result<Result<(Point, Point, Vec<(usize, Uuid, Point, Point)>), Limit>, CommandError> {
-    let Some((ns, ne, reshaped)) = compute_shift(view, &cand.track, cand.dir, cand.start_kind, cand.end_kind, shift_nm) else {
+    other_placed: &[PlacedTrack],
+) -> Result<Result<ShiftGeometry, Limit>, CommandError> {
+    let Some(geom) = compute_shift(view, &cand.track, cand.dir, cand.start_kind, cand.end_kind, shift_nm) else {
         return Ok(Err(Limit::NoRoom));
     };
-    let moved_contour = PadContour::capsule(ns, ne, cand.track.width_nm as f64 / 2.);
+    let moved_contour = PadContour::capsule(geom.start, geom.end, cand.track.width_nm as f64 / 2.);
     if let Some(limit) = probe_contour(query, outline, cand.track.layer, &moved_contour, cand.index, all_moving)? {
         return Ok(Err(limit));
     }
-    for &(nb_idx, nb_id, nbs, nbe) in &reshaped {
-        let nb_track = &view.tracks()[view.tracks().binary_search_by_key(&nb_id, |t| t.id).unwrap()];
-        let nb_contour = PadContour::capsule(nbs, nbe, nb_track.width_nm as f64 / 2.);
-        if let Some(limit) = probe_contour(query, outline, cand.track.layer, &nb_contour, nb_idx, all_moving)? {
+    for nb in &geom.reshaped {
+        let Ok(pos) = view.tracks().binary_search_by_key(&nb.id, |t| t.id) else {
+            return Ok(Err(Limit::NoRoom));
+        };
+        let nb_track = &view.tracks()[pos];
+        let nb_contour = PadContour::capsule(nb.start, nb.end, nb_track.width_nm as f64 / 2.);
+        if let Some(limit) = probe_contour(query, outline, cand.track.layer, &nb_contour, nb.index, all_moving)? {
             return Ok(Err(limit));
         }
     }
     // Check against other already-placed moved tracks on the same layer.
-    for (other_idx, other_id, other_nets, other_net, other_before, other_after) in other_placed {
-        if *other_idx == cand.index {
+    for other in other_placed {
+        if other.index == cand.index {
             continue;
         }
-        let gap = moved_contour.gap(other_after);
-        if cand.nets == *other_nets && !cand.nets.is_empty() {
-            let before = query.objects()[cand.index].contour.gap(other_before);
+        let gap = moved_contour.gap(&other.after);
+        if cand.nets == other.nets && !cand.nets.is_empty() {
+            let before = query.objects()[cand.index].contour.gap(&other.before);
             if gap <= 0. && before > 0. {
-                return Ok(Err(Limit::NewContact { object: other_id.to_string(), kind: "track" }));
+                return Ok(Err(Limit::NewContact { object: other.id.to_string(), kind: "track" }));
             }
         } else {
-            let required_nm = query.membership_clearance(&cand.nets, other_nets);
+            let required_nm = query.membership_clearance(&cand.nets, &other.nets);
             if gap < required_nm as f64 || gap <= 0. {
                 return Ok(Err(Limit::Clearance {
-                    object: other_id.to_string(),
+                    object: other.id.to_string(),
                     kind: "track",
-                    net: other_net.clone(),
+                    net: other.net.clone(),
                     gap_nm: gap.round() as i64,
                     required_nm,
                 }));
             }
         }
     }
-    Ok(Ok((ns, ne, reshaped)))
+    Ok(Ok(geom))
 }
 
 /// Build the candidate `Project` with all accepted shifts applied; `None` if nothing moves.
@@ -583,8 +611,8 @@ fn applied_project(project: &Project, candidates: &[Candidate]) -> Result<Option
     for cand in candidates {
         if cand.moves() {
             updates.insert(cand.track.id, (cand.proposed_start, cand.proposed_end));
-            for &(_, nb_id, ns, ne) in &cand.reshaped_neighbours {
-                updates.insert(nb_id, (ns, ne));
+            for nb in &cand.reshaped_neighbours {
+                updates.insert(nb.id, (nb.start, nb.end));
             }
         }
     }
@@ -680,14 +708,13 @@ fn plan(project: &Project, view: BoardView<'_>, target: BoardTarget, query: &Cle
 
     let mut skipped: BTreeMap<Excluded, Vec<Uuid>> = BTreeMap::new();
     let mut candidates: Vec<Candidate> = Vec::new();
-    let mut all_parallel_tracks: BTreeMap<(Uuid, Dir), Vec<(Uuid, usize, bool)>> = BTreeMap::new();
+    let mut all_parallel_tracks: BTreeMap<(Uuid, Dir), Vec<Uuid>> = BTreeMap::new();
 
     for track in view.tracks() {
         let Some(&index) = objects.get(&track.id) else { continue };
         let object = &query.objects()[index];
         if let Some(dir) = Dir::from_points(track.start, track.end) {
-            let in_scope = scope.includes(track.id, object);
-            all_parallel_tracks.entry((track.layer, dir)).or_default().push((track.id, index, in_scope));
+            all_parallel_tracks.entry((track.layer, dir)).or_default().push(track.id);
         }
         if !scope.includes(track.id, object) {
             continue;
@@ -767,13 +794,11 @@ fn plan(project: &Project, view: BoardView<'_>, target: BoardTarget, query: &Cle
             continue;
         }
         // Only consider groups where at least one track is a movable candidate.
-        if !group.iter().any(|(id, _, _)| cand_by_id.contains_key(id)) {
+        if !group.iter().any(|id| cand_by_id.contains_key(id)) {
             continue;
         }
-        let tracks_in_group: Vec<&Track> = group
-            .iter()
-            .filter_map(|(id, _, _)| view.tracks().binary_search_by_key(id, |t| t.id).ok().map(|pos| &view.tracks()[pos]))
-            .collect();
+        let tracks_in_group: Vec<&Track> =
+            group.iter().filter_map(|id| view.tracks().binary_search_by_key(id, |t| t.id).ok().map(|pos| &view.tracks()[pos])).collect();
         let mids: Vec<Point> = tracks_in_group.iter().map(|t| midpoint(t)).collect();
         let across = places_across(&mids, dir.unit());
         let mut order: Vec<usize> = (0..tracks_in_group.len()).collect();
@@ -831,15 +856,12 @@ fn plan(project: &Project, view: BoardView<'_>, target: BoardTarget, query: &Cle
         let mut eval_order: Vec<usize> = (0..n).filter(|&w| movable[w] && ideal_shifts[w] != 0).collect();
         eval_order.sort_by(|&a, &b| ideal_shifts[b].abs().cmp(&ideal_shifts[a].abs()).then_with(|| a.cmp(&b)));
 
-        let mut placed: Vec<(usize, Uuid, Vec<usize>, Option<String>, PadContour, PadContour)> = Vec::new();
-        // Include stationary tracks in this group that are NOT in `all_moving`? They are already
-        // probed via `query.probe_membership_excluding(..., all_moving)`.
-        // Include unmoved candidates in `placed` as they settle.
+        let mut placed: Vec<PlacedTrack> = Vec::new();
         for &w in &eval_order {
             let track_id = tracks_in_group[order[w]].id;
             let ci = cand_by_id[&track_id];
             let desired = ideal_shifts[w];
-            let mut accepted_move: Option<(i64, Point, Point, Vec<(usize, Uuid, Point, Point)>)> = None;
+            let mut accepted_move: Option<(i64, ShiftGeometry)> = None;
             let mut last_limit: Option<Limit> = None;
             let mut try_shift = desired;
             for _ in 0..MAX_BACKOFF_STEPS {
@@ -848,8 +870,8 @@ fn plan(project: &Project, view: BoardView<'_>, target: BoardTarget, query: &Cle
                     break;
                 }
                 match check_candidate_shift(view, query, &outline, &candidates[ci], try_shift, &all_moving, &placed)? {
-                    Ok((ns, ne, reshaped)) => {
-                        accepted_move = Some((actual, ns, ne, reshaped));
+                    Ok(geom) => {
+                        accepted_move = Some((actual, geom));
                         break;
                     }
                     Err(limit) => {
@@ -860,20 +882,32 @@ fn plan(project: &Project, view: BoardView<'_>, target: BoardTarget, query: &Cle
                     }
                 }
             }
-            if let Some((actual, ns, ne, reshaped)) = accepted_move {
+            if let Some((actual, geom)) = accepted_move {
                 candidates[ci].shift_nm = actual;
-                candidates[ci].proposed_start = ns;
-                candidates[ci].proposed_end = ne;
-                candidates[ci].reshaped_neighbours = reshaped;
-                // If we had to back off from the desired shift, record the limit only if we couldn't move at all;
-                // partial moves are valid improvements and the gap row records whether target was reached.
-                let before_c = query.objects()[candidates[ci].index].contour.clone();
-                let after_c = candidates[ci].proposed_contour();
-                placed.push((candidates[ci].index, candidates[ci].track.id, candidates[ci].nets.clone(), candidates[ci].net.clone(), before_c, after_c));
+                candidates[ci].proposed_start = geom.start;
+                candidates[ci].proposed_end = geom.end;
+                candidates[ci].reshaped_neighbours = geom.reshaped;
+                let before = query.objects()[candidates[ci].index].contour.clone();
+                let after = candidates[ci].proposed_contour();
+                placed.push(PlacedTrack {
+                    index: candidates[ci].index,
+                    id: candidates[ci].track.id,
+                    nets: candidates[ci].nets.clone(),
+                    net: candidates[ci].net.clone(),
+                    before,
+                    after,
+                });
             } else {
                 candidates[ci].limit = last_limit.or(Some(Limit::NoRoom));
-                let before_c = query.objects()[candidates[ci].index].contour.clone();
-                placed.push((candidates[ci].index, candidates[ci].track.id, candidates[ci].nets.clone(), candidates[ci].net.clone(), before_c.clone(), before_c));
+                let before = query.objects()[candidates[ci].index].contour.clone();
+                placed.push(PlacedTrack {
+                    index: candidates[ci].index,
+                    id: candidates[ci].track.id,
+                    nets: candidates[ci].nets.clone(),
+                    net: candidates[ci].net.clone(),
+                    before: before.clone(),
+                    after: before,
+                });
             }
         }
 
