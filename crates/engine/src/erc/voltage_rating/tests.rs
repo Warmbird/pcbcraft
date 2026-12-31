@@ -27,6 +27,18 @@ fn apply(session: &mut Session, command: &str, mut params: Json) -> Result<u64, 
 
 /// A project whose library has the capacitors `unrated` and `rated`, the second fixed at 6.3 V.
 fn session() -> Session {
+    with_parts(&[("unrated", None), ("rated", Some("6.3"))])
+}
+
+mod chain_timing;
+mod links;
+mod polarity;
+
+/// Build a test session with capacitor definitions in `LIBRARY`, using bundled
+/// `capacitor-polarized` r1 for `"electrolytic"` and custom `pcbcraft-part/8` roles for
+/// `"tantalum"` and `"ambiguous"`.
+fn with_parts(parts: &[(&str, Option<&str>)]) -> Session {
+    use crate::library::parts::CapacitorPolarity;
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":false})).unwrap();
     let field = |name: &str, quantity, unit: &str| Field { name: name.into(), value_type: FieldType::Quantity { quantity, unit: unit.into() } };
@@ -47,11 +59,18 @@ fn session() -> Session {
         ("categories/capacitor.json".into(), category.encode().unwrap()),
     ]);
     session.execute(sources::LOAD, &json!({"source":LIBRARY,"documents":documents})).unwrap();
-    for (id, rating) in [("unrated", None), ("rated", Some("6.3"))] {
-        let mut draft = Draft::new_part(Reference { library: "basic-components".into(), id: "capacitor".into(), revision: 3 }).unwrap();
+    for &(id, rating) in parts {
+        let (symbol, revision) = if id == "electrolytic" { ("capacitor-polarized", 1) } else { ("capacitor", 3) };
+        let mut draft = Draft::new_part(Reference { library: "basic-components".into(), id: symbol.into(), revision }).unwrap();
         let Draft::Part(part) = &mut draft else { panic!("expected a generic part") };
         part.id = id.into();
         part.name = format!("Capacitor {id}");
+        part.capacitor_polarity = match id {
+            "tantalum" => Some(CapacitorPolarity::Terminals { positive: "2".into(), negative: "1".into() }),
+            "ambiguous" => Some(CapacitorPolarity::Unknown {}),
+            _ => None,
+        };
+        part.use_authored_format();
         part.category = Some(CategoryBinding { definition: category.reference(), primary_value: None });
         if let Some(volts) = rating {
             part.fixed_parameters.insert(FIELD.into(), Value::Quantity { value: volts.into(), unit: "V".into() });
@@ -69,9 +88,14 @@ fn session() -> Session {
 
 /// Place a capacitor with its pins on two named nets, and return its component ID.
 fn place(session: &mut Session, definition: &str, x_nm: i64, nets: [&str; 2]) -> String {
+    place_at(session, definition, [x_nm, 0], nets)
+}
+
+/// [`place`] at any point of the sheet.
+fn place_at(session: &mut Session, definition: &str, [x_nm, y_nm]: [i64; 2], nets: [&str; 2]) -> String {
     let resolved = session.execute(sources::RESOLVE_PART, &json!({"library":LIBRARY,"definition":definition,"definition_revision":1})).unwrap();
     let params =
-        json!({"library":LIBRARY,"definition":definition,"definition_revision":1,"definition_digest":resolved["digest"],"x_nm":x_nm,"y_nm":0});
+        json!({"library":LIBRARY,"definition":definition,"definition_revision":1,"definition_digest":resolved["digest"],"x_nm":x_nm,"y_nm":y_nm});
     apply(session, PLACE_PART, params).unwrap();
     let symbol = session.project().unwrap().symbols().last().unwrap();
     let (component, pins): (_, Vec<Point>) = (format!("component-{}", symbol.component), symbol.pins().to_vec());
@@ -307,9 +331,7 @@ fn rules_are_validated_saved_and_undone() {
 
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let text = String::from_utf8(saved[ENTRY_POINT].to_vec()).unwrap();
-    assert!(text.contains(crate::persistence::CURRENT_PROJECT_FORMAT), "{text}");
-    let legacy = crate::persistence::encode_without_object_ids(session.project().unwrap());
-    assert!(String::from_utf8_lossy(&legacy[ENTRY_POINT]).contains("pcbcraft-project/81"));
+    assert!(text.contains("\"format\": \"pcbcraft-project/91\""), "{text}");
     assert_eq!(text.lines().filter(|line| line.contains("\"percent\":50")).count(), 1);
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.rating_rules(), session.project().unwrap().rating_rules());
@@ -325,6 +347,54 @@ fn quanta_are_exact() {
         assert_eq!(decimal(quanta(text).unwrap()), text);
     }
     assert_eq!(quanta(&"9".repeat(36)), None);
+}
+
+/// Class hole overrides take precedence over ratings and ERC waivers without replacing either.
+#[test]
+fn class_hole_limits_preserve_ratings_and_erc_waivers() {
+    let mut session = session();
+    place(&mut session, "rated", 0, ["VCC", "GND"]);
+    declare(&mut session, "VCC", "5", "dc", Some("GND"));
+    apply(&mut session, SET, rules(50)).unwrap();
+    let check = |session: &Session, format: &str, ratings: bool, waivers: bool| {
+        crate::identity_tests::check_legacy_upgrade(session, format);
+        let saved = crate::persistence::encode_without_object_ids(session.project().unwrap());
+        let entry: Json = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], format);
+        assert_eq!(entry.get("rating_rules").is_some(), ratings);
+        assert_eq!(entry.get("erc_waivers").is_some(), waivers);
+        let opened = decode_documents(&saved).unwrap();
+        assert!(!crate::persistence::has_current_write_formats(&saved, &opened));
+        assert_eq!(encode_documents(opened).unwrap(), saved);
+        if format == "pcbcraft-project/84" && ratings {
+            let mut older = entry;
+            older["format"] = json!(if waivers { "pcbcraft-project/82" } else { "pcbcraft-project/81" });
+            let mut invalid = saved;
+            invalid.insert(ENTRY_POINT.into(), serde_json::to_vec_pretty(&older).unwrap());
+            assert!(decode_documents(&invalid).unwrap_err().contains("Class drill and slot limits require"));
+        }
+    };
+    check(&session, "pcbcraft-project/81", true, false);
+    let holes = json!({"min_plated_drill_nm":500_000});
+    apply(&mut session, net_classes::CREATE, json!({"name":"Power","rules":holes})).unwrap();
+    let id = session.project().unwrap().net_classes().definitions.iter().find(|class| class.name == "Power").unwrap().id;
+    let update = |session: &mut Session, limits: Json| {
+        apply(session, net_classes::UPDATE, json!({"class":id,"name":"Power","rules":limits})).unwrap();
+    };
+    check(&session, "pcbcraft-project/84", true, false);
+    update(&mut session, json!({}));
+    check(&session, "pcbcraft-project/81", true, false);
+    update(&mut session, holes);
+    apply(&mut session, SET, json!({"rules":[]})).unwrap();
+    check(&session, "pcbcraft-project/84", false, false);
+    apply(&mut session, SET, rules(50)).unwrap();
+    let key = report(&session).findings[0].key.clone();
+    apply(&mut session, erc::waivers::WAIVE, json!({"finding":{"key":key},"reason":"Short pulses only"})).unwrap();
+    check(&session, "pcbcraft-project/84", true, true);
+    apply(&mut session, SET, json!({"rules":[]})).unwrap();
+    check(&session, "pcbcraft-project/84", false, true);
+    update(&mut session, json!({}));
+    check(&session, "pcbcraft-project/82", false, true);
 }
 
 /// A waived part is neither over nor within its limit. A higher voltage counts it again.
@@ -347,6 +417,30 @@ fn a_waiver_accepts_the_compared_voltages() {
     assert_eq!(higher.stale_waivers[0].status, erc::waivers::Stale::Changed);
 }
 
+/// The power tree lists the findings of this rule and nothing else: none without a rule, the same
+/// values as the check with one, and none once the finding is waived.
+#[test]
+fn the_power_tree_lists_the_unwaived_findings() {
+    let mut session = session();
+    let part = place(&mut session, "rated", 0, ["VCC", "GND"]);
+    declare(&mut session, "VCC", "5", "dc", Some("GND"));
+    let tree = |session: &Session| session.project().unwrap().power_tree(session.revision()).unwrap();
+    assert_eq!((tree(&session).summary.voltage_warnings, tree(&session).voltage_warnings.len()), (0, 0));
+
+    apply(&mut session, SET, rules(50)).unwrap();
+    let (listed, checked) = (tree(&session), report(&session));
+    assert_eq!((listed.summary.voltage_warnings, listed.voltage_warnings.len()), (1, 1));
+    let (warning, finding) = (&listed.voltage_warnings[0], &checked.findings[0]);
+    assert_eq!((&warning.component, warning.severity, &warning.key), (&part, "warning", &finding.key));
+    assert_eq!([&warning.rating_volts, &warning.limit_volts, &warning.applied_volts], ["6.3", "3.15", "5"]);
+    assert_eq!((&warning.nets, &warning.message), (&finding.nets, &finding.message));
+    assert_eq!(serde_json::to_vec(&listed).unwrap(), serde_json::to_vec(&tree(&session)).unwrap());
+
+    let key = finding.key.clone();
+    apply(&mut session, erc::waivers::WAIVE, json!({"finding":{"key":key},"reason":"Short pulses only"})).unwrap();
+    assert_eq!((tree(&session).summary.voltage_warnings, tree(&session).voltage_warnings.len()), (0, 0));
+}
+
 /// A part over its limit keeps the pair of nets it could not compare, so a waiver of the finding
 /// does not hide that the part was only partly checked. Without a voltage over the limit, the
 /// unknown pair leaves the part unchecked as before.
@@ -359,13 +453,14 @@ fn a_part_over_its_limit_keeps_its_unknown_pair() {
         circular: false,
     };
     let (high, ground, floating) = (net(1, Some("10")), net(2, Some("0")), net(3, None));
-    let over = compare(volts("6.3"), 100, &[(0, &high), (1, &ground), (2, &floating)]).unwrap();
+    let highest = |chain: &&Chain, other: &&Chain| chain.highest_to(other);
+    let over = compare(volts("6.3"), 100, &[(0, &high), (1, &ground), (2, &floating)], highest).unwrap();
     assert!(over.over);
     assert_eq!((over.nets, over.applied), ([0, 1], volts("10")));
     assert_eq!(over.unknown, Some((Reason::VoltageUnknown, vec![0, 2])));
-    let within = compare(volts("63"), 100, &[(0, &high), (1, &ground), (2, &floating)]).unwrap_err();
+    let within = compare(volts("63"), 100, &[(0, &high), (1, &ground), (2, &floating)], highest).unwrap_err();
     assert_eq!(within, (Reason::VoltageUnknown, vec![0, 2]));
-    assert!(compare(volts("6.3"), 100, &[(0, &high), (1, &ground)]).unwrap().unknown.is_none());
+    assert!(compare(volts("6.3"), 100, &[(0, &high), (1, &ground)], highest).unwrap().unknown.is_none());
 }
 
 /// A derated limit keeps the fraction of a quantum that the percentage leaves, and a whole limit
@@ -380,7 +475,7 @@ fn a_derated_limit_is_exact() {
 
 /// Review comments beside voltage rating rules are owned through the `comments` field of the entry point, which
 /// stays after the last comment is deleted. `false` is refused, and so are comments without the
-/// field. In pre-UUID projects removing the rules restores implicit comment ownership.
+/// field. Once the voltage rating rules are gone, the ownership flag remains set.
 #[test]
 fn rules_and_review_comments_are_saved_together() {
     use crate::{
@@ -393,13 +488,15 @@ fn rules_and_review_comments_are_saved_together() {
     place(&mut session, "rated", 0, ["VCC", "GND"]);
     apply(&mut session, SET, rules(50)).unwrap();
     let alone = save(&session);
+    crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/81");
     assert!(header(&alone).get("comments").is_none() && !project_owns_comments(&alone[ENTRY_POINT]));
 
     let params = json!({"at":{"x_nm":0,"y_nm":0},"text":"Check","author":"Ada","expected_revision":session.revision()});
     let id = session.execute(ADD, &params).unwrap()["comment"].as_str().unwrap().to_owned();
     let path = format!("comments/{id}.json");
     let saved = save(&session);
-    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!(crate::persistence::CURRENT_PROJECT_FORMAT), &json!(true)));
+    crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/81");
+    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!("pcbcraft-project/91"), &json!(true)));
     assert!(saved.contains_key(&path) && project_owns_comments(&saved[ENTRY_POINT]));
     let opened = decode_documents(&saved).unwrap();
     assert!(has_current_write_formats(&saved, &opened));
@@ -431,14 +528,14 @@ fn rules_and_review_comments_are_saved_together() {
     let params = json!({"comment":id,"expected_revision":session.revision()});
     session.execute(DELETE, &params).unwrap();
     let emptied = save(&session);
+    crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/81");
     assert!(!emptied.contains_key(&path) && project_owns_comments(&emptied[ENTRY_POINT]));
     assert_eq!(emptied[ENTRY_POINT], saved[ENTRY_POINT]);
     assert_eq!(encode_documents(decode_documents(&emptied).unwrap()).unwrap(), emptied);
 
     apply(&mut session, SET, json!({"rules":[]})).unwrap();
-    assert_eq!(header(&save(&session))["comments"], true);
-    let left = crate::persistence::encode_without_object_ids(session.project().unwrap());
-    assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/79"), None));
+    let left = save(&session);
+    assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/91"), Some(&json!(true))));
     assert!(project_owns_comments(&left[ENTRY_POINT]));
 }
 
@@ -455,7 +552,7 @@ fn rules_and_decoupling_are_saved_together() {
     apply(&mut session, SET, rules(50)).unwrap();
     let saved = save(&session);
     let entry: Json = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], json!(crate::persistence::CURRENT_PROJECT_FORMAT));
+    assert_eq!(entry["format"], json!("pcbcraft-project/91"));
     assert_eq!(entry["decoupling"], json!({"max_distance_nm":3_000_000}));
     let opened = decode_documents(&saved).unwrap();
     assert!(has_current_write_formats(&saved, &opened));
@@ -463,7 +560,5 @@ fn rules_and_decoupling_are_saved_together() {
     assert_eq!(encode_documents(opened).unwrap(), saved);
     apply(&mut session, SET, json!({"rules":[]})).unwrap();
     let header = |documents: &crate::persistence::Documents| serde_json::from_slice::<Json>(&documents[ENTRY_POINT]).unwrap()["format"].clone();
-    assert_eq!(header(&alone), json!(crate::persistence::CURRENT_PROJECT_FORMAT));
-    assert_eq!(header(&save(&session)), header(&alone));
-    assert_eq!(header(&crate::persistence::encode_without_object_ids(session.project().unwrap())), "pcbcraft-project/80");
+    assert_eq!((header(&alone), header(&save(&session))), (json!("pcbcraft-project/91"), json!("pcbcraft-project/91")));
 }

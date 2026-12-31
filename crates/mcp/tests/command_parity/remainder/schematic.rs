@@ -102,33 +102,37 @@ fn nets(cases: &mut Cases) {
     for index in 0..6 {
         seed(&mut s, "schematic.place_resistor", json!({"x_nm":index*25_400_000,"y_nm":0}));
     }
-    let inspected = s.inspect();
-    let pins = &inspected["project"]["schematic"]["symbols"];
-    let connection = |a: usize, b: usize| json!({"from":{"symbol":pins[a]["uuid"],"terminal":"1"},"to":{"symbol":pins[b]["uuid"],"terminal":"1"},"expected_revision":null});
+    let connection = |a, b| json!({"from":{"symbol":format!("symbol-{a}"),"terminal":"1"},"to":{"symbol":format!("symbol-{b}"),"terminal":"1"},"expected_revision":null});
     let normalize_single_net = |before: &Value, after: &Value| {
         let mut ids = FreshIds::new(before);
         ids.bind(&after["project"]["net_registry"]["records"][0]["id"]);
         ids.canonical(after)
     };
-    cases.edit(&s, "schematic.connect_pins", connection(0, 1), normalize_single_net);
+    cases.edit(&s, "schematic.connect_pins", connection(2, 3), normalize_single_net);
 
     // The existing two-resistor migration fixture predates eager net numbering.
     let legacy = pcbcraft_engine::persistence::decode(include_bytes!("../../../../app/tests/fixtures/two-resistors.pc")).unwrap();
     let mut legacy_session = Session::default();
     let legacy = std::sync::Arc::new(legacy.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap());
     legacy_session.open_snapshot(pcbcraft_engine::persistence::adopt_object_ids(legacy).unwrap());
-    let first = &legacy_session.inspect()["project"]["schematic"]["symbols"][0]["uuid"];
-    cases.edit(&legacy_session, "nets.promote", json!({"anchor":{"symbol":first,"terminal":"2"},"expected_revision":null}), normalize_single_net);
+    cases.edit(
+        &legacy_session,
+        "nets.promote",
+        json!({"anchor":{"symbol":"symbol-2","terminal":"2"},"expected_revision":null}),
+        normalize_single_net,
+    );
 
-    let state = seed(&mut s, "schematic.connect_pins", connection(0, 1));
+    let state = seed(&mut s, "schematic.connect_pins", connection(2, 3));
     let source = &state["project"]["net_registry"]["records"][0]["id"];
-    for (a, b) in [(0, 2), (2, 3), (0, 4), (4, 5)] {
+    for (a, b) in [(2, 4), (4, 5), (2, 6), (6, 7)] {
         seed(&mut s, "schematic.connect_pins", connection(a, b));
     }
-    let state = seed(&mut s, "schematic.delete_items", json!({"items":{"symbols":[pins[0]["uuid"],pins[1]["uuid"]],"wires":[]}}));
+    let state = seed(&mut s, "schematic.delete_items", json!({"items":{"symbols":["symbol-2","symbol-3"],"wires":[]}}));
     let registry = &state["project"]["net_registry"];
-    let component = &inspected["project"]["components"][2];
-    let branch = registry["nets"].as_array().unwrap().iter().find(|net| net["anchor"]["object"] == component["uuid"]).unwrap();
+    // Terminal anchors belong to the physical part, not its symbol appearance.
+    let components = state["project"]["components"].as_array().unwrap();
+    let owner = &components.iter().find(|part| part["id"] == "component-4").unwrap()["uuid"];
+    let branch = registry["nets"].as_array().unwrap().iter().find(|net| net["anchor"]["object"] == *owner).unwrap();
     let resolved =
         cases.edit(&s, "nets.resolve_ambiguity", json!({"net":source,"anchor":branch["anchor"],"expected_revision":null}), |before, after| {
             let retired = after["project"]["net_registry"]["records"].as_array().unwrap().iter().find(|record| record["id"] == branch["id"]).unwrap();

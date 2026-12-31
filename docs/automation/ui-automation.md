@@ -108,8 +108,8 @@ Each pane's navigation bar publishes `canvas_navigation:VIEW_ID:ACTION`, where
 `ACTION` is `zoom_out`, `zoom_in`, `fit` or `zoom_selection`; a button folded
 into **More** keeps its name and appears once **More**
 (`canvas_navigation:VIEW_ID:more`) is open. **Zoom to selection** exists only on
-schematic and PCB canvases and is reported as disabled while the view has no
-selection. A click acts on that view's camera without focusing its pane.
+schematic, PCB and 3D Render canvases and is reported as disabled while the view
+has no selection; a 3D Render pane counts the parts it outlines. A click acts on that view's camera without focusing its pane.
 
 In PCB Layout, `board_layer:VIEW_ID:LAYER_ID:activate` sets the active layer,
 `board_layer:VIEW_ID:LAYER_ID:visibility` toggles its visibility, and
@@ -117,7 +117,8 @@ In PCB Layout, `board_layer:VIEW_ID:LAYER_ID:activate` sets the active layer,
 Use the physical layer ID from board inspection, including when two layers
 have similar display names. The Layers card also publishes
 `board_layers:VIEW_ID:setup`, `net_names`, `net_colors`, `show_all`,
-`isolate_active`, `dim_inactive`, and `ratsnest` when accepted connectivity is available.
+`isolate_active`, `dim_inactive`, and `ratsnest` and `force_vectors` when accepted
+connectivity is available.
 Groups expose `board_layers:VIEW_ID:group:KEY`, for example `group:copper`.
 
 In Board Setup, use `board_setup:page:KEY` to open a page. Open
@@ -200,7 +201,7 @@ A net key is its saved UUID or its JSON derived target. Choose
 `button:Use net` to confirm. With no choice selected, the action is disabled.
 
 New Zone exposes `new_zone:net` with choices under `new_zone:net:NET_KEY`,
-`new_zone:rectangle`, and `button:Draw`. Selected zones use
+`new_zone:rectangle`, and `new_zone:draw`. Selected zones use
 `zone_properties:VIEW_ID:ZONE_ID:KEY`. Discover visible fields with
 `ui.handles`. Examples include `priority`, `layers`, `connection`,
 `clearance_override`, `remove_unconnected_islands`, and
@@ -259,8 +260,17 @@ In schematic Properties, use `properties:VIEW_ID:KIND:OBJECT_ID` to discover
 fields for a symbol, text note, net label, or sheet. Sheet parameter fields
 include `:parameter:sheet:value:NAME` or `:parameter:project:value:NAME`
 under the sheet prefix.
+Dismissible workspace cards publish `panel:TITLE:close` on the header ×, including
+when collapsed. Use the displayed title, such as `panel:Browser:close` or
+`panel:Net Inspector:close`. This leaves existing body actions available when expanded.
 Shared workspace card headers have `panel:TITLE:collapse`,
 `:position`, and `:drag` targets. Open Position to discover its docking actions.
+Browser uses these controls and retains `browser:VIEW_ID:collapse` for compatibility.
+Net Inspector, Comments and Pour Inspector use these too. Pour Inspector
+collapses through `panel:Pour Inspector:collapse` or the legacy
+`pour_inspector:VIEW_ID:collapse` handle and keeps its rows, overview
+and close under `pour_inspector:VIEW_ID:`. Resizable panels add `:expand` and
+`:reset_size` to the Position menu where they apply.
 Wire appearance and bulk class edits use `net_properties:VIEW_ID:` followed
 by the typed net selection. Discover the current prefix with `ui.handles`
 after selecting the nets. Definition editors use
@@ -521,7 +531,9 @@ A direct live connection receives the same fields with the PNG as `png_base64`
 and its `mime_type`.
 
 Requests are refused at once for an unknown or detached window, a minimized
-window, a view that is not visible in the window or has no model canvas (Parts
+window, a view that is closed or never existed (`There is no open view N.
+Inspect the editor for the current view IDs.`, as the `view.*` commands reply),
+a view that is not visible in the window or has no model canvas (Parts
 Library browsing, a 3D render pane or a Manufacturing pane: capture the whole
 window instead), and a `max_side` out of range. Up to four screenshots can be
 in progress at once, counting pictures still being encoded for callers that have

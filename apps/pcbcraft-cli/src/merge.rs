@@ -11,8 +11,8 @@ use std::{
 use pcbcraft_engine::{
     Project,
     persistence::{
-        Documents, Encoding, decode_documents, decode_packed, encode_deflated_packed_documents, encode_documents, encode_packed_documents,
-        prepare_opened, read_bytes,
+        Documents, Encoding, adopt_object_ids, adopt_paper, decode_documents, decode_packed, encode_deflated_packed_documents, encode_documents,
+        encode_packed_documents, migrate_bundled_libraries, read_bytes,
     },
     project_merge::{self, Refusal, Side},
 };
@@ -70,8 +70,8 @@ pub fn merge([base, ours, theirs]: [&Path; 3], output: &Path, prefer: Option<Sid
         // Nothing to take over: the file stays byte for byte, whichever format it is in, but is
         // still checked under its writer lock, so a stale merge is refused as a real one is.
         Some(package) if merged.documents == our_documents => package.keep()?,
-        Some(package) => package.replace(merged.documents)?,
-        None => create(decode_documents(&merged.documents)?, &destination)?,
+        Some(package) => package.replace(with_object_ids(merged.documents)?)?,
+        None => create(adopt_object_ids(decode_documents(&merged.documents)?)?, &destination)?,
     }
     let side = if prefer == Some(Side::Theirs) { "theirs" } else { "ours" };
     let mut notes: Vec<_> = merged.settled.iter().map(|conflict| format!("settled for {side}: {conflict}")).collect();
@@ -90,9 +90,11 @@ fn read(path: &Path) -> Result<(Documents, Option<PathBuf>), String> {
     Ok((documents(path, project)?, folder))
 }
 
-/// Read the project at `path` without a lock, with the resolved folder that holds it, as for [`read`].
+/// Read the project at `path` without a lock or opening upgrades, with the resolved folder that
+/// holds it, as for [`read`].
 pub(crate) fn open(path: &Path) -> Result<(Arc<Project>, Option<PathBuf>), String> {
-    let (project, split) = pcbcraft_storage::preview_with_folder_root(path).map_err(|error| format!("could not open {}: {error}", path.display()))?;
+    let (project, split) =
+        pcbcraft_storage::preview_raw_with_folder_root(path).map_err(|error| format!("could not open {}: {error}", path.display()))?;
     let folder = split.map(|_| resolve(if path.is_dir() { path } else { parent(path) })).transpose()?;
     Ok((project, folder))
 }
@@ -116,9 +118,22 @@ fn resolve(path: &Path) -> Result<PathBuf, String> {
     fs::canonicalize(path).map_err(|error| format!("could not open {}: {error}", path.display()))
 }
 
-/// `project`, read from `path`, in the current document formats.
+/// `project`, read from `path`, normalized for merge comparison: deterministic library and paper
+/// migrations run so copies saved by different versions compare equal where nothing was edited,
+/// while unsaved schematic UUID allocation stays out of comparison so legacy copies do not
+/// manufacture spurious conflicts. Already-saved UUIDs remain intact.
 fn documents(path: &Path, project: Arc<Project>) -> Result<Documents, String> {
-    prepare_opened(project).and_then(encode_documents).map_err(|error| format!("could not read {}: {error}", path.display()))
+    migrate_bundled_libraries(project)
+        .map(adopt_paper)
+        .and_then(encode_documents)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))
+}
+
+/// Ensure a newly saved merge result records permanent schematic object IDs. Projects that
+/// already carried saved IDs keep them unchanged; legacy merge results adopt one fresh set.
+fn with_object_ids(documents: Documents) -> Result<Documents, String> {
+    let project = decode_documents(&documents)?;
+    if project.saves_object_ids() { Ok(documents) } else { encode_documents(adopt_object_ids(project)?) }
 }
 
 /// Refuse a new `output` inside the resolved project folder of any input, where the next open of

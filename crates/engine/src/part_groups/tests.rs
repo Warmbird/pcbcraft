@@ -9,11 +9,13 @@ use crate::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+mod bulk;
+
 mod candidates;
 
 /// Apply a revision-checked command exactly as GUI and MCP callers do.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
-    if !matches!(command, "project.new" | "edit.undo" | "edit.redo") {
+    if !matches!(command, "project.new" | "project.rename" | "edit.undo" | "edit.redo") {
         params["expected_revision"] = json!(session.revision());
     }
     session.apply_fixture(command, &params).unwrap();
@@ -92,7 +94,6 @@ fn edited(docs: &crate::persistence::Documents, path: &str, edit: impl FnOnce(&m
 
 /// Save and reopen through folders and the packed archive, returning the folder documents.
 fn round_trip(session: &Session) -> crate::persistence::Documents {
-    // Compare without the optional object UUIDs, which the first edit initializes.
     round_trip_project(session.project().unwrap().without_held_ids())
 }
 

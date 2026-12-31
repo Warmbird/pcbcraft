@@ -1,13 +1,15 @@
 //! Scoped dimensional assignments share registry ownership and retain their originating net IDs.
-use super::{Anchor, Registry, Scope, State, graph::Graph, reconcile::allocate};
+use super::{Anchor, Registry, Scope, State, graph::Graph};
 use crate::{CommandError, Project, Session, net_classes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
-/// Replace the complete classification set on one current net, promoting eligible derived intent.
+/// Replace complete class sets on current nets, promoting eligible derived intent.
 pub const SET_CLASSES: &str = "nets.set_classes";
+/// Replace complete class sets on multiple registered nets in one transaction.
+pub const SET_CLASSES_BULK: &str = "nets.set_classes_bulk";
 /// Inspect current or historical assignments and their effective/conflicting dimensional intent.
 pub const INSPECT_CLASSES: &str = "nets.inspect_classes";
 /// Bound accumulated split/merge origins independently of connectivity membership.
@@ -52,7 +54,7 @@ impl ClassTarget {
 
     /// Validate the typed envelope independently of current project membership.
     pub(crate) fn parse(value: &Value) -> Result<Self, CommandError> {
-        let target: Self = serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+        let target = Self::deserialize(value).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
         match &target {
             Self::Persistent { project, scope, net } if project.is_nil() || scope.id.is_nil() || net.is_nil() => {
                 return Err(CommandError::InvalidParams("Net addresses require non-nil project, scope and net identities.".into()));
@@ -98,21 +100,41 @@ impl Registry {
         self.records.iter().any(|record| !record.class_bindings.is_empty())
     }
 }
+/// Current classified schematic anchors projected in one graph pass without saved membership.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClassifiedAnchors {
+    pub terminals: std::collections::BTreeMap<(u64, String), Uuid>,
+    pub labels: std::collections::BTreeMap<u64, Uuid>,
+    pub ports: std::collections::BTreeMap<u64, Uuid>,
+}
+
+impl ClassifiedAnchors {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.terminals.is_empty() && self.labels.is_empty() && self.ports.is_empty()
+    }
+}
+
 impl Project {
     /// Project current classified terminals onto stable component/pin keys without saved
     /// membership. Unclassified projects skip graph construction entirely; names are unused.
     pub(crate) fn classified_terminals(&self) -> Result<std::collections::BTreeMap<(u64, String), Uuid>, CommandError> {
-        self.terminal_net_ids(true)
+        Ok(self.anchor_net_ids(true, false)?.terminals)
+    }
+
+    /// Project current classified terminals, net labels, and hierarchical ports in one graph
+    /// pass without saved membership. Unclassified projects skip graph construction entirely.
+    pub(crate) fn classified_anchors(&self) -> Result<ClassifiedAnchors, CommandError> {
+        self.anchor_net_ids(true, true)
     }
 
     /// Resolve all current persistent net terminals for physical zone projection. Display
     /// names never provide identity, and historical bindings are omitted rather than reused.
     pub(crate) fn persistent_terminal_nets(&self) -> Result<std::collections::BTreeMap<(u64, String), Uuid>, CommandError> {
-        self.terminal_net_ids(false)
+        Ok(self.anchor_net_ids(false, false)?.terminals)
     }
 
-    /// Share one graph projection between classified and all-persistent terminal consumers.
-    fn terminal_net_ids(&self, classified_only: bool) -> Result<std::collections::BTreeMap<(u64, String), Uuid>, CommandError> {
+    /// Share one graph projection between classified and all-persistent anchor consumers.
+    fn anchor_net_ids(&self, classified_only: bool, include_interfaces: bool) -> Result<ClassifiedAnchors, CommandError> {
         let records: Vec<_> = self
             .net_registry
             .records
@@ -120,15 +142,24 @@ impl Project {
             .filter(|record| matches!(record.state, State::Active {}) && (!classified_only || !record.class_bindings.is_empty()))
             .collect();
         if records.is_empty() {
-            return Ok(Default::default());
+            return Ok(ClassifiedAnchors::default());
         }
         let graph = Graph::build(self).map_err(CommandError::InvalidParams)?;
-        let mut result = std::collections::BTreeMap::new();
+        let mut result = ClassifiedAnchors::default();
         for record in records {
             let network = graph.network(&record.primary).ok_or_else(|| CommandError::InvalidParams("Missing classified net primary.".into()))?;
             for anchor in &graph.networks[network].anchors {
-                if anchor.kind == super::AnchorKind::Terminal {
-                    result.insert((anchor.object, anchor.terminal.clone()), record.id);
+                match anchor.kind {
+                    super::AnchorKind::Terminal => {
+                        result.terminals.insert((anchor.object, anchor.terminal.clone()), record.id);
+                    }
+                    super::AnchorKind::Label if include_interfaces => {
+                        result.labels.insert(anchor.object, record.id);
+                    }
+                    super::AnchorKind::Port if include_interfaces => {
+                        result.ports.insert(anchor.object, record.id);
+                    }
+                    super::AnchorKind::Label | super::AnchorKind::Port | super::AnchorKind::Junction => {}
                 }
             }
         }
@@ -138,31 +169,10 @@ impl Project {
     /// Resolve a scoped target without allocating identities. Historical targets may be inspected
     /// but must not be assigned or consumed as current dimensional authority.
     pub(super) fn class_target(&self, target: &ClassTarget) -> Result<(Option<Uuid>, Option<usize>), CommandError> {
-        match target {
-            ClassTarget::Persistent { project, scope, net } => {
-                if *project != self.id || *scope != self.net_scope() || self.net_registry.record(*net).is_none() {
-                    return Err(CommandError::NotFound("Unknown or foreign scoped net identity.".into()));
-                }
-                Ok((Some(*net), None))
-            }
-            ClassTarget::Derived { anchor } => {
-                if anchor.project != self.id || anchor.scope != self.net_scope() {
-                    return Err(CommandError::InvalidParams("Foreign derived net owner.".into()));
-                }
-                let graph = Graph::build(self).map_err(CommandError::InvalidParams)?;
-                let index = graph
-                    .network(anchor)
-                    .filter(|index| graph.networks[*index].meaningful())
-                    .ok_or_else(|| CommandError::InvalidParams("Class assignment requires a current meaningful net.".into()))?;
-                let id = self
-                    .net_registry
-                    .records
-                    .iter()
-                    .find(|record| matches!(record.state, State::Active {}) && graph.network(&record.primary) == Some(index))
-                    .map(|record| record.id);
-                Ok((id, Some(index)))
-            }
-        }
+        use super::bulk_classes::TargetLookup;
+        let lookup = TargetLookup::for_targets(self, std::iter::once(target))?;
+        let (slot, network) = lookup.resolve(target)?;
+        Ok((slot.map(|slot| self.net_registry.records[slot].id), network))
     }
 
     /// Resolve active saved assignments against their exact owner's defaults, preserving binding
@@ -227,67 +237,20 @@ impl Project {
 }
 
 impl Session {
-    /// Replace one complete class set atomically. New meaningful targets are promoted in the same
-    /// history step; empty derived assignments/no-ops never allocate or rewrite identity records.
+    /// Replace complete class sets in one transaction, preserving unchanged origins. New
+    /// meaningful single targets are promoted in the same history step; empty derived
+    /// assignments and no-ops never allocate or rewrite identity records. Validation is shared
+    /// by single-target, bulk and dry-run callers.
     pub(crate) fn set_net_classes(&mut self, params: &Value) -> Result<(), CommandError> {
-        self.check_revision(params)?;
-        let original = self.open_project()?;
-        let target = ClassTarget::parse(&params["target"])?;
-        let classes = net_classes::parse_set(&params["classes"])?;
-        for id in &classes {
-            if original.net_classes.get(*id).is_none() {
-                return Err(CommandError::NotFound("Unknown net class.".into()));
+        let (candidate, _) = self.prepare_net_class_assignments(params, false)?;
+        if let Some(candidate) = candidate {
+            if params["dry_run"].as_bool() == Some(true) {
+                self.prepare_change(candidate)?;
+            } else {
+                self.change(candidate)?;
             }
         }
-        let (existing, index) = original.class_target(&target)?;
-        if let Some(id) = existing {
-            let record = original.net_registry.record(id).ok_or_else(|| CommandError::NotFound("Unknown net identity.".into()))?;
-            if !matches!(record.state, State::Active {}) {
-                return Err(CommandError::InvalidParams("Class assignment requires an active net identity.".into()));
-            }
-            if record.class_bindings.iter().map(|binding| binding.class).collect::<BTreeSet<_>>() == classes.iter().copied().collect() {
-                return Ok(());
-            }
-        } else if classes.is_empty() {
-            return Ok(());
-        }
-        let mut candidate =
-            if original.layout.is_none() { original.with_board_folders(".").map_err(CommandError::InvalidParams)? } else { original.clone() };
-        if !candidate.has_sheet_occurrences() {
-            candidate = candidate.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
-        }
-        let mut registry = (*candidate.net_registry).clone();
-        let id = if let Some(id) = existing {
-            id
-        } else {
-            let ClassTarget::Derived { anchor } = target else {
-                return Err(CommandError::InvalidParams("A derived net needs a current anchor.".into()));
-            };
-            let graph = Graph::build(original).map_err(CommandError::InvalidParams)?;
-            let mut ids = registry.reserved_ids();
-            let id = allocate(registry.records.len(), &mut ids)?;
-            Arc::make_mut(&mut registry.records).push(
-                graph.networks[index.ok_or_else(|| CommandError::InvalidParams("Missing derived network.".into()))?]
-                    .record(id, Some(&anchor))
-                    .map_err(CommandError::InvalidParams)?,
-            );
-            id
-        };
-        let records = Arc::make_mut(&mut registry.records);
-        let record =
-            records.iter_mut().find(|record| record.id == id).ok_or_else(|| CommandError::InvalidParams("Missing assignment identity.".into()))?;
-        let wanted: BTreeSet<_> = classes.into_iter().collect();
-        record.class_bindings.retain(|binding| wanted.contains(&binding.class));
-        for class in wanted {
-            if !record.class_bindings.iter().any(|binding| binding.class == class) {
-                record.class_bindings.push(ClassBinding { class, origin: id });
-            }
-        }
-        record.class_bindings.sort();
-        records.sort_by_key(|record| record.id);
-        candidate.net_registry = Arc::new(registry);
-        candidate.net_registry.validate(&candidate).map_err(CommandError::InvalidParams)?;
-        self.change(candidate)
+        Ok(())
     }
     /// Queries return binding status even when full project inspection is suppressed by MCP.
     pub(crate) fn inspect_net_class_target(&self, params: &Value) -> Result<Value, CommandError> {

@@ -66,7 +66,10 @@ named contact at an unmarked endpoint already supplies an electrical termination
 `schematic.set_no_connect` takes `target: {part, terminal}` (with the part's
 permanent UUID) or `target: {junction: "<junction UUID>"}`, plus `marked` and
 `expected_revision` (current and unversioned requests also accept
-`component-N` and `junction-N` display handles).
+`component-N` and `junction-N` display handles). A `targets` list of the same
+objects replaces `target` for a bulk edit: it is all or nothing and one Undo
+step (see [board and schematic
+commands](../automation/board-commands.md#intentional-no-connect-targets)).
 `schematic.check_no_connects` is a read-only project query,
 including when MCP requests `inspect:false`; both commands use project-owned
 terminal or junction addresses. GUI and MCP share the same engine edits and
@@ -111,7 +114,9 @@ the session's ERC report, the same one MCP reads, and hides its rows once the
 schematic changes until it is rerun. It does not claim the complete type-conflict or
 power-driver checks tracked by #47, or incremental scheduling under #245/#243.
 Marking a wire end suppresses only that endpoint's `dangling_wire` warning;
-`no_connect_not_dangling` reports retained connected ends from older projects. Normal netlist inspection
+`no_connect_not_dangling` reports a marked end that is connected anyway: retained ends from older
+projects that gained another wire, and ends a label, power port or sheet pin sits exactly on.
+The canvas draws those marks in the conflict colour from the same decision. Normal netlist inspection
 and physical board DRC continue to describe the actual connectivity.
 There are at most 1,024 marker records per part and 4,096 per project. All
 transactions, including compound pastes, validate these limits before publication.

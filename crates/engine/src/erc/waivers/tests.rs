@@ -202,9 +202,7 @@ fn waivers_are_saved_with_the_project() {
     waive(&mut session, &wire, "Open on purpose").unwrap();
     let saved = encoded(&session);
     let entry = String::from_utf8(saved[ENTRY_POINT].to_vec()).unwrap();
-    assert!(entry.contains(crate::persistence::CURRENT_PROJECT_FORMAT), "{entry}");
-    let legacy = crate::persistence::encode_without_object_ids(session.project().unwrap());
-    assert!(String::from_utf8_lossy(&legacy[ENTRY_POINT]).contains("pcbcraft-project/82"));
+    assert!(entry.contains("\"format\": \"pcbcraft-project/91\""), "{entry}");
     assert_eq!(entry.lines().filter(|line| line.contains("\"circuit\"")).count(), 2);
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.erc_waivers(), session.project().unwrap().erc_waivers());
@@ -242,7 +240,7 @@ fn fingerprints_keep_the_parts_apart() {
 
 /// Review comments beside ERC waivers are owned through the `comments` field of the entry point, which
 /// stays after the last comment is deleted. `false` is refused, and so are comments without the
-/// field. In pre-UUID projects removing the waivers restores implicit comment ownership.
+/// field. Once the ERC waivers are gone, the ownership flag remains set.
 #[test]
 fn waivers_and_review_comments_are_saved_together() {
     use crate::{
@@ -255,13 +253,15 @@ fn waivers_and_review_comments_are_saved_together() {
     let [pin, _] = keys(&session);
     waive(&mut session, &pin, "Not used").unwrap();
     let alone = save(&session);
+    crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/82");
     assert!(header(&alone).get("comments").is_none() && !project_owns_comments(&alone[ENTRY_POINT]));
 
     let params = json!({"at":{"x_nm":0,"y_nm":0},"text":"Check","author":"Ada","expected_revision":session.revision()});
     let id = session.execute(ADD, &params).unwrap()["comment"].as_str().unwrap().to_owned();
     let path = format!("comments/{id}.json");
     let saved = save(&session);
-    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!(crate::persistence::CURRENT_PROJECT_FORMAT), &json!(true)));
+    crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/82");
+    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!("pcbcraft-project/91"), &json!(true)));
     assert!(saved.contains_key(&path) && project_owns_comments(&saved[ENTRY_POINT]));
     let opened = decode_documents(&saved).unwrap();
     assert!(has_current_write_formats(&saved, &opened));
@@ -293,13 +293,13 @@ fn waivers_and_review_comments_are_saved_together() {
     let params = json!({"comment":id,"expected_revision":session.revision()});
     session.execute(DELETE, &params).unwrap();
     let emptied = save(&session);
+    crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/82");
     assert!(!emptied.contains_key(&path) && project_owns_comments(&emptied[ENTRY_POINT]));
     assert_eq!(emptied[ENTRY_POINT], saved[ENTRY_POINT]);
     assert_eq!(encode_documents(decode_documents(&emptied).unwrap()).unwrap(), emptied);
 
     apply(&mut session, REMOVE, json!({"finding":{"key":pin}})).unwrap();
-    assert_eq!(header(&save(&session))["comments"], true);
-    let left = crate::persistence::encode_without_object_ids(session.project().unwrap());
-    assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/79"), None));
+    let left = save(&session);
+    assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/91"), Some(&json!(true))));
     assert!(project_owns_comments(&left[ENTRY_POINT]));
 }

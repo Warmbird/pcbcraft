@@ -41,7 +41,7 @@ use base64::Engine as _;
 use pcbcraft_engine::{
     Project, Session,
     edits::{CommittedEdit, EditObserver},
-    persistence::{Documents, decode_documents, encode_deflated_packed_documents, encode_documents},
+    persistence::{Documents, adopt_object_ids, decode_documents, encode_deflated_packed_documents, encode_documents},
     recovery_journal::{self as journal, Header, Stop},
 };
 
@@ -678,6 +678,8 @@ pub(crate) struct Entry {
 #[derive(Debug)]
 pub(crate) struct Recovered {
     pub(crate) project: Arc<Project>,
+    /// Whether the replayed documents predate permanent schematic IDs.
+    pub(crate) needs_object_id_upgrade: bool,
     /// Why replay ended early, if it did.
     pub(crate) stop: Option<Stop>,
 }
@@ -785,8 +787,12 @@ pub(crate) fn recover(store: &Shared, id: &str, held: &dyn Fn(&str) -> bool) -> 
             journal::replay(&mut bytes.as_slice(), &header.generation, &mut documents, &mut sha256, &mut commands)?.or(damaged)
         }
     };
-    let project = decode_documents(&documents)?;
-    Ok((claim, Recovered { project, stop }))
+    // Journal hashes cover the original documents. Adopt IDs only on the final editor
+    // snapshot, before inspection or a Download without further edits.
+    let replayed = decode_documents(&documents)?;
+    let needs_object_id_upgrade = !replayed.saves_object_ids();
+    let project = adopt_object_ids(replayed)?;
+    Ok((claim, Recovered { project, needs_object_id_upgrade, stop }))
 }
 
 /// Remove entry `id` without reading it, unless another tab holds it.
@@ -1132,5 +1138,7 @@ export function recoveryHeld() {
     }
 }
 
+#[cfg(test)]
+pub(crate) use tests::recover_snapshot;
 #[cfg(test)]
 mod tests;

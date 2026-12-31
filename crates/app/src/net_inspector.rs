@@ -137,6 +137,35 @@ fn sheet_line(page: usize, name: &str, via: &[Via]) -> String {
         format!("{page} · {name} — {}", via.iter().map(|via| via.label()).collect::<Vec<_>>().join(", "))
     }
 }
+/// The longest search text the Net Inspector keeps, in UTF-8 bytes: the limit
+/// `window.set_net_inspector_query` accepts.
+const MAX_QUERY_BYTES: usize = 512;
+
+/// Cut search text typed or pasted into the card's field to `MAX_QUERY_BYTES` at a whole
+/// character, so the text `inspect_editor` reports for each window stays small and the command
+/// accepts it back as it is.
+fn bound_query(query: &mut String) {
+    if query.len() > MAX_QUERY_BYTES {
+        query.truncate(query.floor_char_boundary(MAX_QUERY_BYTES));
+    }
+}
+
+impl NetInspector {
+    /// The search text both forms of the card show, kept while the card is closed or folded.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Replace the search text as typing in the card's search field does. Rows folded by hand
+    /// stay recorded: a search opens the nets it matches, and an empty text shows them folded
+    /// again. Keyboard focus, the highlighted net and the project are never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_query(&mut self, query: &str) {
+        query.clone_into(&mut self.query);
+    }
+}
+
 impl NetInspector {
     /// Read the inter-sheet overview of a changed snapshot. Edits that keep every connection,
     /// such as moves, leave the basis equal and skip resolving net anchors again.
@@ -159,7 +188,14 @@ impl NetInspector {
     /// footprint without resizing the canvas or changing document history. Returns the net a
     /// row click asks to highlight: an endpoint and the sheet it is drawn on, which is the
     /// active sheet for a connected net and the clicked sheet for a sheet under Across sheets.
-    pub(super) fn show(&mut self, ui: &Ui, project: Option<Arc<Project>>, area: Rect) -> Option<(SheetTarget, WireEndpoint)> {
+    pub(super) fn show(
+        &mut self,
+        ui: &Ui,
+        project: Option<Arc<Project>>,
+        panel: &mut workspace::panels::Panel,
+        canvas: Rect,
+        dock: Rect,
+    ) -> Option<(SheetTarget, WireEndpoint)> {
         if !self.open {
             self.rect = Rect::NOTHING;
             return None;
@@ -183,10 +219,10 @@ impl NetInspector {
             self.overview_basis = None;
             self.overview = None;
         }
-        let width = if area.width() < 600. { area.width() } else { 260. };
+        let width = workspace::panels::card_width(canvas, true);
         let mut picked = None;
-        let (rect, collapse) =
-            workspace::floating_card_width(ui, ui.scope_id().with("net_inspector"), "Net Inspector", area, self.collapsed, true, width, |ui| {
+        let (rect, collapse, close) =
+            panel.show_resizable(ui, ui.scope_id().with("net_inspector"), "Net Inspector", canvas, dock, self.collapsed, width, |ui| {
                 properties::inspector_body(ui);
                 pcbcraft_chrome::controls::search(
                     ui,
@@ -195,6 +231,7 @@ impl NetInspector {
                     "Search nets or pins",
                     "Search nets or pins",
                 );
+                bound_query(&mut self.query);
                 let Some(snapshot) = &self.snapshot else {
                     ui.label(shell::dim("No project open"));
                     return;
@@ -290,6 +327,9 @@ impl NetInspector {
                 }
             });
         self.rect = rect;
+        if close {
+            self.open = false;
+        }
         if collapse {
             self.collapsed = !self.collapsed;
         }

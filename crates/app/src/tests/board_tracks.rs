@@ -442,9 +442,8 @@ fn canvas_routes_past_fixed_circular_copper() {
     }
 }
 
-/// The canvas names the teardrop recovery command and returns after the last intent is removed.
-#[test]
-fn teardrop_copper_explains_how_to_resume_board_editing() {
+/// A board with probeable pads, an outline and one unsupported via teardrop.
+fn teardrop_board<'a>() -> (Harness<'a, PcbApp>, Uuid) {
     use pcbcraft_engine::{
         ADD_DRAWING, ADD_TRACKS, ADD_VIA,
         board::{setup::LayerPurpose, teardrop::EDIT_TEARDROPS},
@@ -478,6 +477,56 @@ fn teardrop_copper_explains_how_to_resume_board_editing() {
         .unwrap();
     assert_eq!(report["teardrops"]["added"].as_array().unwrap().len(), 1, "{report}");
 
+    (h, id)
+}
+
+/// Live inspection distinguishes a valid pad probe from the emphasis actually rendered.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn render_workspace_reports_net_emphasis_separately_from_preview_readiness() {
+    use pcbcraft_engine::board::teardrop::EDIT_TEARDROPS;
+    for (keep_teardrop, expected) in [(true, "unavailable"), (false, "applied")] {
+        let (mut h, id) = teardrop_board();
+        let ctx = h.ctx.clone();
+        let session = &mut h.state_mut().session;
+        let target = session.project().unwrap().board_target().unwrap();
+        if !keep_teardrop {
+            session
+                .execute(EDIT_TEARDROPS, &json!({"board":target.board,"expected_revision":session.revision(),"edits":{"add":[],"remove":[id]}}))
+                .unwrap();
+        }
+        let footprint = session.project().unwrap().board_view(target).unwrap().footprints().next().unwrap();
+        let pad = footprint.pads.iter().find(|pad| pad.net_membership.is_some()).unwrap();
+        let probe = json!({"kind":"pad","footprint":footprint.id,"pad":pad.number});
+        let revision = session.revision();
+        let opening = session.history_root_revision();
+        h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+        let render = h.state().views.active.id();
+        let inspect = |app: &PcbApp| app.inspect_render(render, app.views.active.render.as_ref().unwrap());
+        let command = |target| json!({"view":render.0,"target":target,"expected_revision":revision,"history_root_revision":opening});
+        assert_eq!(inspect(h.state())["net_emphasis"], "off");
+        h.state_mut().run_window_command(&ctx, "view.highlight_net", &command(probe)).unwrap();
+        assert_eq!(inspect(h.state())["net_emphasis"], "pending");
+        crate::render_workspace::wait_for_preview(&mut h);
+        let state = inspect(h.state());
+        assert_eq!(state["status"], "ready", "{state}");
+        assert!(state["error"].is_null());
+        assert_eq!(state["inspection"]["net"], json!(pad.net_membership));
+        assert_eq!(state["net_emphasis"], expected);
+        if keep_teardrop {
+            h.get_by_label("3D net highlighting unavailable");
+        }
+        h.state_mut().run_window_command(&ctx, "view.highlight_net", &command(json!({"kind":"clear"}))).unwrap();
+        assert_eq!(inspect(h.state())["net_emphasis"], "off");
+    }
+}
+
+/// The canvas names the teardrop recovery command and returns after the last intent is removed.
+#[test]
+fn teardrop_copper_explains_how_to_resume_board_editing() {
+    use pcbcraft_engine::board::teardrop::EDIT_TEARDROPS;
+    let (mut h, id) = teardrop_board();
+    let target = h.state().session.project().unwrap().board_target().unwrap();
     let notice = "Remove the saved teardrop intents with pcb.edit_teardrops to resume board editing.";
     h.run();
     h.get_by_label(notice);
@@ -1980,7 +2029,9 @@ fn via_track_board<'a>() -> (Harness<'a, PcbApp>, Uuid, Uuid, Point, Point) {
 /// Run frames until the released copper edit publishes or is refused, and return whether the
 /// release handed a new edit to copper preparation. A small board's job can start and finish
 /// within one frame, so the view's request count is compared rather than its busy state.
-fn settle_copper_release(h: &mut Harness<'_, PcbApp>, revision: u64) -> bool {
+/// Step until publication or refusal, panicking after 30 seconds. Return whether the
+/// release started another copper request while settling.
+pub(super) fn settle_copper_release(h: &mut Harness<'_, PcbApp>, revision: u64) -> bool {
     let requests = h.state().views.active.board.tracks.copper_requests();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -3622,7 +3673,9 @@ fn drc_finding_selects_and_frames_its_objects_in_the_owning_view_only() {
     assert!(footprints.iter().all(|(_, at)| !camera_shows(&h.state().views.active.camera, *at)), "start away from the finding");
     let peer_camera = |h: &Harness<'_, PcbApp>| {
         let camera = &h.state().views.view(peer).unwrap().camera;
-        (camera.center(), camera.zoom())
+        // Where the origin is drawn, not `center()`: that follows the clear area beside the cards,
+        // which changes with the height of the Properties card while the camera stays put.
+        (camera.screen(Point { x_nm: 0, y_nm: 0 }, egui::Rect::ZERO), camera.zoom())
     };
     let peer_before = peer_camera(&h);
     let state = |h: &Harness<'_, PcbApp>| {
@@ -3736,7 +3789,10 @@ fn drc_shows_and_focuses_an_existing_short() {
     assert_eq!(app.views.highlight_for(schematic, &app.session).symbols, project.symbols().iter().map(|symbol| symbol.id()).collect());
     assert_eq!(app.views.active.board.selection, project.board_view(board).unwrap().footprint_ids().collect());
     assert!(app.views.view(schematic).unwrap().schematic.selection.is_empty());
-    h.get_all_by_label_contains("No outline · The board has no closed Board Outline").next().unwrap().click();
+    let outline = "No outline · The board has no closed Board Outline";
+    h.get_all_by_label_contains(outline).next().unwrap().scroll_to_me();
+    h.run();
+    h.get_all_by_label_contains(outline).next().unwrap().click();
     h.run();
     let app = h.state();
     assert!(app.views.board_highlight_for(pcb, &app.session).is_empty());
@@ -6408,6 +6464,34 @@ fn properties_summarize_the_board_when_nothing_is_selected() {
     h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":path,"expected_revision":revision}));
     h.run();
     assert!(in_row(&h, "Unrouted", "0"), "the next frame uses the new connectivity revision");
+}
+
+/// The PCB canvas heading names the board and leaves the footprint count to Properties, which
+/// shows it beside the canvas. A schematic heading keeps its sheet position.
+#[test]
+fn board_heading_leaves_the_footprint_count_to_properties() {
+    let mut h = routable();
+    h.run();
+    let painted = |h: &Harness<'_, PcbApp>| -> Vec<String> {
+        h.output().shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_owned()) } else { None }).collect()
+    };
+    let path = h.state().views.active.sheet_path(&h.state().session).unwrap();
+    let texts = painted(&h);
+    assert!(texts.contains(&path), "the board path stays in the heading: {texts:?}");
+    let count = h.query_all_by_label("Footprints").any(|label| {
+        let row = label.rect();
+        h.query_all_by_label("2").any(|value| (value.rect().center().y - row.center().y).abs() < 2. && value.rect().left() > row.right())
+    });
+    assert!(count, "Properties shows the footprint count");
+    assert!(!texts.iter().any(|text| text.ends_with("footprints")), "the heading doesn't repeat the count: {texts:?}");
+    let view = h.state().views.active.id();
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(view, crate::editor_view::Workspace::Schematic, &app.session);
+    }
+    h.run();
+    let texts = painted(&h);
+    assert!(texts.iter().any(|text| text == "1 / 1"), "a schematic heading keeps the sheet position: {texts:?}");
 }
 
 /// Independent track and via filters apply to clicking, marquee and connected selection.
@@ -9489,7 +9573,13 @@ fn place_next_section_handles_single_section_refusals_and_keeps_left_click_uncha
 #[test]
 fn place_next_section_shortcut_is_listed_and_context_menu_works() {
     let mut h = routable();
-    let listed = crate::preferences::supplementary_shortcut_rows(&h.ctx, crate::Navigation::default(), &h.state().keymap, "Board");
+    let listed = crate::preferences::supplementary_shortcut_rows(
+        &h.ctx,
+        crate::Navigation::default(),
+        h.state().preferences.routing,
+        &h.state().keymap,
+        "Board",
+    );
     assert!(
         listed.iter().any(|(action, keys)| *action == "Place next section" && keys == "Shift+Click"),
         "expected Place next section (Shift+Click) in the Board shortcut rows"
@@ -10400,4 +10490,48 @@ fn opposite_silk_precedes_active_track() {
     };
     let silk = order(Point { x_nm: -400_000, y_nm: 650_000 }, Point { x_nm: 400_000, y_nm: 650_000 });
     assert!(silk < order(path[0], path[1]));
+}
+
+/// Check cross-probing and follow preferences across editors and a four-layer render without edits.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn render_workspace_cross_probes_four_layer_net_without_editing() {
+    let mut h = routable_connected("resistor-0402", 10_160_000, &["1"], 4);
+    let ctx = h.ctx.clone();
+    let pcb = h.state().views.active.id();
+    let a = airwires(&h)[0].from.position;
+    let b = Point { x_nm: a.x_nm, y_nm: a.y_nm - 2_540_000 };
+    let layer = layer_named(&h, "Top");
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":250_000,"points":[a,b],"expected_revision":revision}));
+    h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+    h.run_steps(3);
+    let render = h.state().views.active.id();
+    let revision = h.state().session.revision();
+    let opening = h.state().session.history_root_revision();
+    let track = h.state().session.project().unwrap().boards().next().unwrap().tracks()[0].id;
+    let probe = |view, target| json!({"view":view,"target":target,"expected_revision":revision,"history_root_revision":opening});
+    let inspect = |h: &Harness<'_, PcbApp>| {
+        crate::window_commands::inspect_editor(h.state())["views"].as_array().unwrap().iter().find(|v| v["id"] == render.0).unwrap().clone()
+    };
+    assert_eq!(inspect(&h)["render"]["visible_copper_layers"].as_array().unwrap().len(), 2);
+    for source in [pcb, render] {
+        h.state_mut().run_window_command(&ctx, "view.highlight_net", &probe(source.0, json!({"kind":"copper","id":track}))).unwrap();
+        h.run_steps(3);
+        let state = inspect(&h);
+        assert_eq!(state["highlighted_net"]["source_view"], source.0);
+        assert!(state["render"]["inspection"]["net"].is_number());
+        assert_eq!(state["render"]["visible_copper_layers"].as_array().unwrap().len(), 4);
+        assert!(h.state().views.net_probe_for(pcb, &h.state().session).is_some());
+    }
+    h.state_mut().run_window_command(&ctx, "view.set_render_opacity", &json!({"view":render.0,"layer":layer,"percent":50})).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.set_render_opacity", &json!({"view":render.0,"filter":"tracks","percent":40})).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.highlight_net", &probe(render.0, json!({"kind":"clear"}))).unwrap();
+    h.run_steps(3);
+    let state = inspect(&h);
+    assert!(state["highlighted_net"].is_null());
+    assert_eq!(state["render"]["visible_copper_layers"].as_array().unwrap().len(), 2);
+    assert_eq!(state["render"]["inspection"]["opacity"]["tracks"], 40);
+    assert_eq!(state["render"]["inspection"]["layers"][layer.to_string()], 50);
+    assert_eq!(h.state().session.revision(), revision);
 }

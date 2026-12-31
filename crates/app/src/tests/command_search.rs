@@ -587,3 +587,141 @@ fn command_search_refuses_unknown_archive_options_before_saving() {
     assert!(field(&h).is_some());
     assert!(h.state().fabrication_exports.captured.is_none());
 }
+
+/// Window reveal commands declare `view` as a decimal string (`Kind::RevealId`) rather than a JSON
+/// integer; command search fills in the focused view in its declared schema type so both reveal
+/// commands run without an explicit `view` parameter.
+#[test]
+fn command_search_runs_string_view_reveal_commands_with_focused_view() {
+    use crate::editor_view::DocumentTarget;
+
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+    let root = h.state().session.project().unwrap().sheet_target();
+    let rev = h.state().session.revision();
+    h.state_mut().session.apply(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name": "Power", "expected_revision": rev})).unwrap();
+    let power = h.state().session.project().unwrap().sheets().find(|s| s.name == "Power").unwrap().target;
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(PLACE_SYMBOL, &json!({"sheet": power.id(), "definition": "resistor", "x_nm": 12_700_000, "y_nm": 5_080_000, "expected_revision": rev}))
+        .unwrap();
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::sheet_text::ADD,
+            &json!({"sheet": power.id(), "text": "Power rail note", "x_nm": 25_400_000, "y_nm": -5_080_000, "expected_revision": rev}),
+        )
+        .unwrap();
+    h.run();
+
+    let project_id = h.state().session.project().unwrap().id();
+    let (symbol_id, symbol_uuid, note_id) = {
+        let project = h.state().session.project().unwrap();
+        let proj = project.for_sheet(power).unwrap();
+        let symbol = &proj.symbols()[0];
+        let uuid = proj.inspect_schematic()["symbols"][0]["uuid"].as_str().unwrap().to_owned();
+        let note = proj.texts()[0].object_id();
+        (symbol.id(), uuid, note)
+    };
+    let revision = h.state().session.revision().to_string();
+
+    // Run `view.reveal_schematic_object` from Command Search without passing `view`.
+    let object_line = format!(r#"view.reveal_schematic_object {{"uuid":"{symbol_uuid}","expected_revision":"{revision}"}}"#);
+    search(&mut h, &object_line);
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "reveal_schematic_object failed: {:?}", h.state().message);
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(power)));
+    assert_eq!(h.state().views.active.schematic.selection.symbols, std::collections::BTreeSet::from([symbol_id]));
+
+    // Return to root sheet and run `view.reveal_schematic_note` without passing `view`.
+    let source = h.state().views.active.id();
+    let app = h.state_mut();
+    app.views.open_document(source, DocumentTarget::Sheet(root), &app.session).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(root)));
+
+    let note_line = format!(
+        r#"view.reveal_schematic_note {{"project":"{project_id}","sheet":"{}","object_id":"{note_id}","expected_revision":"{revision}"}}"#,
+        power.id()
+    );
+    search(&mut h, &note_line);
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "reveal_schematic_note failed: {:?}", h.state().message);
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(power)));
+    assert_eq!(h.state().views.active.schematic.selection.texts, std::collections::BTreeSet::from([note_id]));
+}
+
+/// Plot Test Points saves the engine's PDF for a board of any size: a plot that live MCP refuses
+/// with `cap_exceeded` is still saved here, which is what that refusal tells the user to do. An
+/// open dialog and a running export still refuse it, and nothing edits the project.
+#[test]
+fn command_search_saves_a_test_point_plot_above_the_live_reply_limit() {
+    use base64::Engine as _;
+    use pcbcraft_mcp::live::{MAX_REPLY_BYTES, call_editor};
+
+    let id = pcbcraft_engine::EXPORT_TEST_POINT_PLOT;
+    let mut h = super::board_test_points::open_board();
+    let (board, footprint) = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        (board.target.board, board.footprints().next().unwrap().id)
+    };
+    super::board_test_points::set_mark(&mut h, &json!({"kind":"pad","footprint":footprint,"pad":"2"}), json!("both"));
+    let params = json!({"board":board,"purpose":"assembly"});
+
+    // Pick the command as Enter does, without a frame that would lay out the long name below.
+    search(&mut h, &format!("{id} {params}"));
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let Dialog::CommandSearch(picked) = std::mem::replace(&mut app.dialog, Dialog::None) else { panic!("the box is open") };
+
+    // Each page prints the project name as two hexadecimal digits per character, so a saved name
+    // this long makes a PDF over the limit from a small board.
+    let before = app.session.snapshot().unwrap();
+    let mut long = pcbcraft_engine::Project::clone(&before);
+    long.name = "A".repeat(3_300_000);
+    assert!(app.session.adopt_saved_name(&before, &Arc::new(long)));
+    let before = app.session.snapshot().unwrap();
+    let revision = app.session.revision();
+
+    let request = json!({"method":"engine.execute","params":{"command":id,"params":params}});
+    let refused = call_editor(&mut crate::live_editor::LiveEditor { app: &mut *app, ctx: &ctx }, &request).unwrap_err();
+    assert_eq!(refused.code(), "cap_exceeded");
+    assert!(refused.message().contains("Plot Test Points in the desktop editor"), "{refused}");
+
+    // An open dialog holds the command, as it does for live MCP.
+    app.dialog = Dialog::About;
+    app.pick_command(&ctx, picked, 0, false);
+    assert!(app.message.as_ref().is_some_and(|reason| reason.contains(id)), "{:?}", app.message);
+    assert!(app.fabrication_exports.captured_file.is_none());
+
+    app.dialog = Dialog::None;
+    app.open_command_search(&ctx);
+    let Dialog::CommandSearch(mut picked) = std::mem::replace(&mut app.dialog, Dialog::None) else { panic!("the box is open") };
+    picked.set_query(format!("{id} {params}"));
+    app.pick_command(&ctx, picked, 0, false);
+    assert!(matches!(app.dialog, Dialog::None), "the save closes the box");
+    assert_eq!(app.message, None);
+    let reply = app.session.execute(id, &params).unwrap();
+    let contents = reply["file"]["contents"].as_str().unwrap();
+    assert!(contents.len() > MAX_REPLY_BYTES);
+    let (name, bytes) = app.fabrication_exports.captured_file.take().unwrap();
+    assert_eq!(name, reply["file"]["name"].as_str().unwrap());
+    assert!(bytes == base64::engine::general_purpose::STANDARD.decode(contents).unwrap(), "the saved file is the engine's PDF");
+
+    // The save above still holds the export slot, so a second one is refused with the reason.
+    app.open_command_search(&ctx);
+    let Dialog::CommandSearch(mut picked) = std::mem::replace(&mut app.dialog, Dialog::None) else { panic!("the box is open") };
+    picked.set_query(format!("{id} {params}"));
+    app.pick_command(&ctx, picked, 0, false);
+    let Dialog::CommandSearch(kept) = &mut app.dialog else { panic!("a refusal keeps the box open") };
+    assert_eq!(kept.error().as_deref(), Some("Finish the current test-point plot export first."));
+    assert!(app.fabrication_exports.captured_file.is_none());
+    assert_eq!(app.session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+}

@@ -64,9 +64,34 @@ fn desktop_recover_dispatch_opens_an_unsaved_copy() {
     app.recovery.job = Some(Job::Recover { reply: completed(reply), revision, cancelled });
     app.poll_startup_recovery(&ctx);
     assert_eq!(app.session.project().unwrap().name, "Recovered");
+    assert_eq!(app.file_notice.as_deref(), Some("Recovered project · Not saved"));
     assert!(app.files.dirty(&app.session));
     assert!(!app.files.has_location(&app.session));
     assert!(store.path().join(format!("{id}.pc")).is_file());
+}
+
+/// The format warning must not replace the warning about an incomplete journal.
+#[test]
+fn legacy_recovery_notice_preserves_the_replay_result() {
+    use std::io::Write as _;
+
+    let project = pcbcraft_engine::persistence::decode(include_bytes!("../../tests/fixtures/two-resistors.pc")).unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let id = new_entry_id(&project);
+    drop(EditJournal::create(store.path(), &id, encode_documents(project).unwrap()).unwrap());
+    for partial in [false, true] {
+        if partial {
+            let path = store.path().join(format!("{id}.journal"));
+            std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(b"x").unwrap();
+        }
+        let mut app = PcbApp { home: true, dialog: Dialog::Recovery, ..PcbApp::default() };
+        completed_replay(&mut app, store.path(), &id, false);
+        app.poll_startup_recovery(&egui::Context::default());
+        let notice = app.file_notice.as_deref().unwrap();
+        assert_eq!(notice.contains("Some later changes could not be recovered"), partial);
+        assert!(notice.contains("Save will upgrade the project format to record permanent object IDs"));
+        assert!(notice.contains("the saved file will require a newer build"));
+    }
 }
 
 /// Desktop discard refuses a different confirmation and removes only the confirmed entry.

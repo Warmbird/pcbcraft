@@ -11,8 +11,9 @@ use std::{
 };
 
 mod bound;
-pub use bound::{ExternalOutput, PreviewFolder, output_filename};
+pub use bound::{ExternalOutput, PreviewFolder, SessionFolder, output_filename};
 pub mod conversion;
+pub mod easyeda;
 mod folder;
 pub mod history;
 pub mod in_place;
@@ -215,21 +216,34 @@ pub fn open_archive_save_lock(path: &Path) -> std::io::Result<File> {
 pub fn open(path: &Path) -> Result<Arc<Project>, String> {
     let (project, folder) = read_project_with(path, |root| Ok((load(root)?, root.to_owned())))?;
     let mut project = pcbcraft_engine::persistence::prepare_opened(project)?;
-    kicad::restore_links(&mut project, folder.as_deref().unwrap_or(path), None);
+    kicad::restore_links(&mut project, folder.as_deref().unwrap_or(path), &[]);
     Ok(project)
 }
 
 /// Read a disposable preview without creating locks, recovering interrupted saves, or writing
 /// project data. Busy, invalid or recovery-pending projects return an error for a placeholder.
 pub fn preview(path: &Path) -> Result<Arc<Project>, String> {
+    pcbcraft_engine::persistence::prepare_opened(preview_saved(path)?)
+}
+
+/// Read with the same nonrecovering policy as [`preview`], retaining saved library
+/// addresses before editor migrations for exact revision comparisons.
+pub fn preview_saved(path: &Path) -> Result<Arc<Project>, String> {
     let (project, _) = read_project_with(path, |root| Ok((folder::preview(root)?, ())))?;
-    pcbcraft_engine::persistence::prepare_opened(project)
+    Ok(project)
+}
+
+/// Read a disposable preview and its split folder root without running opening upgrades
+/// (`prepare_opened`), leaving unsaved legacy object IDs unallocated. Intended for consumers
+/// such as three-way merge that compare saved projects before adopting fresh in-memory IDs.
+pub fn preview_raw_with_folder_root(path: &Path) -> Result<(Arc<Project>, Option<PreviewFolder>), String> {
+    read_project_with(path, folder::bound_preview)
 }
 
 /// Preview a project and return the folder the storage reader used, if it was a split project.
 /// Packed archives do not have a folder root, even if the archive is named `project.pc`.
 pub fn preview_with_folder_root(path: &Path) -> Result<(Arc<Project>, Option<PreviewFolder>), String> {
-    let (project, folder_root) = read_project_with(path, folder::bound_preview)?;
+    let (project, folder_root) = preview_raw_with_folder_root(path)?;
     Ok((pcbcraft_engine::persistence::prepare_opened(project)?, folder_root))
 }
 
@@ -363,14 +377,23 @@ mod tests {
             .apply(
                 SET_OUTPUT_RECIPE,
                 &json!({"recipe":id,"expected_revision":session.revision(),"content":{
-                    "name":"Drill","board":board,"units":"mm","file_stem":"drill","gerber_layers":[],"drill":true
+                    "name":"Drill","board":board,"units":"mm","file_stem":"drill","gerber_layers":[],"drill":true,
+                    "panel":{"rows":2,"columns":3,"spacing_nm":1000000,"rotations":[0,90],"rails_nm":[4000000,0,0,0],
+                        "fiducials":[[2000000,2000000,1000000]],"tooling_holes":[[6000000,2000000,2000000]]}
                 }}),
             )
             .unwrap();
         let authored = encode_documents(session.snapshot().unwrap()).unwrap();
-        save(&root, Some(&empty), &authored, &mut |_| Ok(())).unwrap();
+        let entry: Value = serde_json::from_slice(&authored[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], "pcbcraft-project/91");
+        let error = save(&root, Some(&empty), &authored, &mut |stage| {
+            if stage == "journal" { Err("interrupted panel save".into()) } else { Ok(()) }
+        })
+        .unwrap_err();
+        assert_eq!(error, "interrupted panel save");
         let reopened = open(&root.join(ENTRY_POINT)).unwrap();
         assert_eq!(reopened.output_recipes(), session.project().unwrap().output_recipes());
+        assert_eq!(reopened.output_recipes()[0].content.panel.as_ref().unwrap().rotations, [0, 90]);
         assert_eq!(encode_documents(reopened).unwrap(), authored);
 
         session.apply("edit.undo", &Value::Null).unwrap();
@@ -382,6 +405,80 @@ mod tests {
         let redone = encode_documents(session.snapshot().unwrap()).unwrap();
         save(&root, Some(&undone), &redone, &mut |_| Ok(())).unwrap();
         assert_eq!(load(&root).unwrap(), authored);
+    }
+
+    /// Native folder and packed archive Save/Open keep a project with both a sizing target and a
+    /// panel recipe intact in project/91, including after Undo removes the panel.
+    #[test]
+    fn sizing_target_and_panel_folder_and_packed_save_reopen() {
+        use pcbcraft_engine::{SET_OUTPUT_RECIPE, net_classes, nets};
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sizing-panel-board");
+        let archive = dir.path().join("sizing-panel-board.pc");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Sizing panel","create_board":true})).unwrap();
+        session.apply(net_classes::CREATE, &json!({"name":"Power","rules":{},"expected_revision":session.revision()})).unwrap();
+        let project = session.project().unwrap();
+        let board = project.board_target().unwrap().board;
+        let class_id = project.net_classes().definitions[0].id;
+        let target = json!({"kind":"net_class","project":project.id(),"class":class_id});
+        session
+            .apply(
+                nets::intent::SET,
+                &json!({
+                    "version":1,
+                    "target":target,
+                    "intent":{
+                        "maximum_continuous_current":{"value":"2.5","unit":"A"},
+                        "allowed_temperature_rise":{"value":"15","unit":"K"}
+                    },
+                    "expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        let sizing_only = encode_documents(session.snapshot().unwrap()).unwrap();
+        let entry: Value = serde_json::from_slice(&sizing_only[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], "pcbcraft-project/91");
+        save(&root, None, &sizing_only, &mut |_| Ok(())).unwrap();
+        let reopened = open(&root.join(ENTRY_POINT)).unwrap();
+        assert_eq!(reopened.net_classes(), session.project().unwrap().net_classes());
+        assert_eq!(encode_documents(reopened).unwrap(), sizing_only);
+
+        let id = "00000000-0000-0000-0000-000000000187";
+        session
+            .apply(
+                SET_OUTPUT_RECIPE,
+                &json!({"recipe":id,"expected_revision":session.revision(),"content":{
+                    "name":"Panel","board":board,"units":"mm","file_stem":"panel","gerber_layers":[],"drill":true,
+                    "panel":{"rows":2,"columns":2,"spacing_nm":1_000_000,"rotations":[0,90],
+                        "rails_nm":[4_000_000,0,0,0],"fiducials":[[2_000_000,2_000_000,1_000_000]],
+                        "tooling_holes":[[6_000_000,2_000_000,2_000_000]]}
+                }}),
+            )
+            .unwrap();
+        let combined = encode_documents(session.snapshot().unwrap()).unwrap();
+        let entry: Value = serde_json::from_slice(&combined[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], "pcbcraft-project/91");
+        save(&root, Some(&sizing_only), &combined, &mut |_| Ok(())).unwrap();
+        let reopened_folder = open(&root.join(ENTRY_POINT)).unwrap();
+        assert_eq!(reopened_folder.net_classes(), session.project().unwrap().net_classes());
+        assert_eq!(reopened_folder.output_recipes(), session.project().unwrap().output_recipes());
+        assert_eq!(encode_documents(reopened_folder).unwrap(), combined);
+
+        fs::write(&archive, encode_packed(session.snapshot().unwrap()).unwrap()).unwrap();
+        let reopened_packed = open(&archive).unwrap();
+        assert_eq!(reopened_packed.net_classes(), session.project().unwrap().net_classes());
+        assert_eq!(reopened_packed.output_recipes(), session.project().unwrap().output_recipes());
+        assert_eq!(encode_documents(reopened_packed).unwrap(), combined);
+
+        session.apply("edit.undo", &Value::Null).unwrap();
+        let undone = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, Some(&combined), &undone, &mut |_| Ok(())).unwrap();
+        let reopened_after_undo = open(&root.join(ENTRY_POINT)).unwrap();
+        assert!(reopened_after_undo.output_recipes().is_empty());
+        assert_eq!(reopened_after_undo.net_classes(), session.project().unwrap().net_classes());
+        assert_eq!(load(&root).unwrap(), sizing_only);
     }
 
     /// Native folder Save/Open of a project with no board reads its registered variant
@@ -429,6 +526,167 @@ mod tests {
         assert_eq!(variant_files.len(), 1);
         assert!(!root.join(variant_files[0]).exists());
         assert!(!root.join(variant_files[0]).parent().unwrap().exists());
+    }
+
+    /// A released /79 owns even an empty comments folder. Opening prepares IDs but does not
+    /// publish them. An experimental /79 with UUID fields is not a released project.
+    #[test]
+    fn implicit_comment_ownership_survives_the_first_uuid_save() {
+        use pcbcraft_engine::persistence::{CURRENT_PROJECT_FORMAT, document_format, project_owns_comments};
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("legacy");
+        let mut old = encode_documents(project()).unwrap();
+        for (path, bytes) in &mut old {
+            if path != ENTRY_POINT && !path.starts_with("sheets/") {
+                continue;
+            }
+            let mut value: Value = serde_json::from_slice(bytes).unwrap();
+            let records = if path == ENTRY_POINT {
+                value["format"] = json!("pcbcraft-project/79");
+                "components"
+            } else {
+                "symbols"
+            };
+            for record in value[records].as_array_mut().unwrap() {
+                record.as_object_mut().unwrap().remove("uuid").unwrap();
+            }
+            *bytes = serde_json::to_vec(&value).unwrap();
+        }
+        save(&root, None, &old, &mut |_| Ok(())).unwrap();
+        fs::create_dir_all(root.join("comments")).unwrap();
+        let before = tree(&root);
+        let first = encode_documents(open(&root).unwrap()).unwrap();
+        let second = encode_documents(open(&root).unwrap()).unwrap();
+        assert_ne!(first[ENTRY_POINT], second[ENTRY_POINT]);
+        assert_eq!(before, tree(&root));
+        assert_eq!(document_format(&first[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
+        assert!(project_owns_comments(&first[ENTRY_POINT]));
+        save(&root, Some(&old), &first, &mut |_| Ok(())).unwrap();
+        assert_eq!(encode_documents(open(&root).unwrap()).unwrap(), first);
+        let mut entry: Value = serde_json::from_slice(&first[ENTRY_POINT]).unwrap();
+        entry["format"] = json!("pcbcraft-project/79");
+        entry.as_object_mut().unwrap().remove("comments");
+        fs::write(root.join(ENTRY_POINT), serde_json::to_vec(&entry).unwrap()).unwrap();
+        let malformed = tree(&root);
+        assert!(open(&root).unwrap_err().contains("component uuids require"));
+        assert_eq!(malformed, tree(&root));
+    }
+
+    /// A legacy project/86 sizing project opens without writing to disk, allocates fresh
+    /// independent UUIDs per open, upgrades cleanly to project/91 on first save while preserving
+    /// sizing targets and an unrelated unowned comments folder, reopens with stable UUIDs,
+    /// round-trips across folder and packed archive conversions, and refuses reserved /88-/90.
+    #[test]
+    fn legacy_sizing_project_upgrades_saves_reopens_and_converts() {
+        use pcbcraft_engine::{
+            PLACE_SYMBOL,
+            persistence::{CURRENT_PROJECT_FORMAT, document_format, encode_packed, prepare_opened, project_owns_comments},
+        };
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Sized legacy"})).unwrap();
+        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        session.apply(pcbcraft_engine::net_classes::CREATE, &json!({"name":"Power","rules":{},"expected_revision":session.revision()})).unwrap();
+        let class_id = session.project().unwrap().net_classes().definitions[0].id;
+        let project_id = session.project().unwrap().id();
+        let target = json!({"kind":"net_class","project":project_id,"class":class_id});
+        let intent = json!({"maximum_continuous_current":{"value":"2.5","unit":"A"},"allowed_temperature_rise":{"value":"15","unit":"K"}});
+        session
+            .apply(pcbcraft_engine::nets::intent::SET, &json!({"version":1,"target":target,"intent":intent,"expected_revision":session.revision()}))
+            .unwrap();
+
+        let mut legacy = encode_documents(session.snapshot().unwrap()).unwrap();
+        for (path, bytes) in &mut legacy {
+            if path != ENTRY_POINT && !path.starts_with("sheets/") {
+                continue;
+            }
+            let mut value: Value = serde_json::from_slice(bytes).unwrap();
+            let records = if path == ENTRY_POINT {
+                value["format"] = json!("pcbcraft-project/86");
+                "components"
+            } else {
+                "symbols"
+            };
+            for record in value[records].as_array_mut().unwrap() {
+                record.as_object_mut().unwrap().remove("uuid").unwrap();
+            }
+            *bytes = serde_json::to_vec(&value).unwrap();
+        }
+        let legacy_project = decode_documents(&legacy).unwrap();
+        let legacy_packed_bytes = encode_packed(legacy_project).unwrap();
+
+        // Folder legacy /86 with an unrelated unowned comments/ directory.
+        let root = dir.path().join("legacy-sizing-folder");
+        save(&root, None, &legacy, &mut |_| Ok(())).unwrap();
+        fs::create_dir_all(root.join("comments")).unwrap();
+        fs::write(root.join("comments/README.md"), b"user notes").unwrap();
+        let before = tree(&root);
+
+        let (raw_a, baseline_a) = in_place::open(&root).unwrap();
+        let (raw_b, baseline_b) = in_place::open(&root).unwrap();
+        let opened_a = prepare_opened(raw_a.clone()).unwrap();
+        let opened_b = prepare_opened(raw_b).unwrap();
+        assert!(baseline_a.needs_upgrade());
+        assert!(baseline_b.needs_upgrade());
+        assert_eq!(tree(&root), before, "opening a legacy project/86 folder must not write to disk");
+        let docs_a = encode_documents(opened_a.clone()).unwrap();
+        let docs_b = encode_documents(opened_b).unwrap();
+        assert_ne!(docs_a[ENTRY_POINT], docs_b[ENTRY_POINT], "separate opens allocate independent UUID sets");
+        assert_eq!(document_format(&docs_a[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
+        assert!(!project_owns_comments(&docs_a[ENTRY_POINT]));
+
+        // First save without edits upgrades to project/91 and persists stable IDs + sizing targets.
+        let (saved_project, next_baseline) = baseline_a.save(opened_a, Some(&raw_a), &mut |_| Ok(())).unwrap();
+        assert!(!next_baseline.needs_upgrade());
+        assert_eq!(fs::read(root.join("comments/README.md")).unwrap(), b"user notes");
+        let (reopened, reopened_baseline) = in_place::open(&root).unwrap();
+        assert!(!reopened_baseline.needs_upgrade());
+        assert_eq!(encode_documents(reopened.clone()).unwrap(), encode_documents(saved_project.clone()).unwrap());
+        let mut check_session = Session::default();
+        check_session.open_snapshot(reopened.clone());
+        let inspected = check_session.execute(pcbcraft_engine::nets::intent::INSPECT, &json!({"version":1,"target":target})).unwrap();
+        assert_eq!(inspected["intent"]["maximum_continuous_current"], intent["maximum_continuous_current"]);
+        assert_eq!(inspected["intent"]["allowed_temperature_rise"], intent["allowed_temperature_rise"]);
+
+        // Folder -> packed archive -> folder conversion preserves project/91, UUIDs, and sizing targets.
+        let packed_path = dir.path().join("upgraded-sizing.pc");
+        in_place::create(reopened.clone(), None, packed_path.clone(), Encoding::Zip, false).unwrap();
+        let (from_packed, packed_baseline) = in_place::open(&packed_path).unwrap();
+        assert!(!packed_baseline.needs_upgrade());
+        assert_eq!(encode_documents(from_packed.clone()).unwrap(), encode_documents(reopened.clone()).unwrap());
+        let converted_folder = dir.path().join("from-packed-folder");
+        in_place::create(from_packed, None, converted_folder.clone(), Encoding::Json, false).unwrap();
+        let (from_converted, converted_baseline) = in_place::open(&converted_folder).unwrap();
+        assert!(!converted_baseline.needs_upgrade());
+        assert_eq!(encode_documents(from_converted).unwrap(), encode_documents(reopened).unwrap());
+
+        // Packed legacy /86 archive opens without touching disk and upgrades cleanly on save.
+        let legacy_archive = dir.path().join("legacy-sizing.pc");
+        fs::write(&legacy_archive, &legacy_packed_bytes).unwrap();
+        let (raw_archive, archive_baseline) = in_place::open(&legacy_archive).unwrap();
+        let opened_archive = prepare_opened(raw_archive.clone()).unwrap();
+        assert!(archive_baseline.needs_upgrade());
+        assert_eq!(fs::read(&legacy_archive).unwrap(), legacy_packed_bytes);
+        let (saved_archive, after_archive) = archive_baseline.save(opened_archive, Some(&raw_archive), &mut |_| Ok(())).unwrap();
+        assert!(!after_archive.needs_upgrade());
+        let (reopened_archive, reopened_archive_baseline) = in_place::open(&legacy_archive).unwrap();
+        assert!(!reopened_archive_baseline.needs_upgrade());
+        let reopened_archive_docs = encode_documents(reopened_archive).unwrap();
+        assert_eq!(document_format(&reopened_archive_docs[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
+        assert_eq!(reopened_archive_docs, encode_documents(saved_archive).unwrap());
+
+        // Reserved formats /88-/90 are refused without touching files on disk.
+        for reserved in ["pcbcraft-project/88", "pcbcraft-project/89", "pcbcraft-project/90"] {
+            let mut entry: Value = serde_json::from_slice(&legacy[ENTRY_POINT]).unwrap();
+            entry["format"] = json!(reserved);
+            fs::write(root.join(ENTRY_POINT), serde_json::to_vec(&entry).unwrap()).unwrap();
+            let snapshot_before = tree(&root);
+            let error = open(&root).unwrap_err();
+            assert!(error.contains(&format!("project format {reserved} is reserved")), "{reserved}: {error}");
+            assert_eq!(tree(&root), snapshot_before);
+        }
     }
 
     /// A folder save writes each review comment to its own file and removes that file, and the
@@ -503,7 +761,8 @@ mod tests {
         entry["format"] = json!(format);
         entry[field] = record;
         authored.insert(ENTRY_POINT.to_owned(), serde_json::to_vec(&entry).unwrap());
-        session.open_snapshot(decode_documents(&authored).unwrap());
+        session.open_snapshot(pcbcraft_engine::persistence::adopt_object_ids(decode_documents(&authored).unwrap()).unwrap());
+        let format = pcbcraft_engine::persistence::CURRENT_PROJECT_FORMAT;
         let saved = |session: &Session| encode_documents(session.snapshot().unwrap()).unwrap();
         let first = saved(&session);
         assert_eq!((&header(&first)["format"], header(&first).get("comments")), (&json!(format), None));
@@ -825,5 +1084,48 @@ mod tests {
         let error = r"\\?\UNC\nas\projects\Relay\board.json: exceeds size limit".to_owned();
         assert_eq!(spell_as_shown(error.clone(), resolved, shown), r"N:\Relay\board.json: exceeds size limit");
         assert_eq!(spell_as_shown(error.clone(), resolved, resolved), error);
+    }
+
+    /// Raw preview leaves pre-UUID projects unallocated while ordinary preview still allocates
+    /// independent in-memory UUIDs on every open.
+    #[test]
+    fn raw_preview_defers_legacy_object_id_allocation_unlike_normal_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut documents = encode_documents(project()).unwrap();
+        for (path, bytes) in &mut documents {
+            let lists: &[&str] = if path == ENTRY_POINT {
+                &["components"]
+            } else if path.starts_with("sheets/") {
+                &["symbols", "wires", "junctions", "net_labels", "labels", "subsheets"]
+            } else {
+                continue;
+            };
+            let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            if path == ENTRY_POINT {
+                value["format"] = serde_json::json!("pcbcraft-project/68");
+            }
+            for list in lists {
+                for record in value.get_mut(*list).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+                    record.as_object_mut().unwrap().remove("uuid");
+                }
+            }
+            *bytes = serde_json::to_vec_pretty(&value).unwrap();
+        }
+        let folder = dir.path().join("legacy");
+        save(&folder, None, &documents, &mut |_| Ok(())).unwrap();
+        let archive = dir.path().join("legacy.pc");
+        fs::write(&archive, pcbcraft_engine::persistence::encode_packed_documents(documents).unwrap()).unwrap();
+
+        for path in [&folder, &archive] {
+            let (raw, root) = preview_raw_with_folder_root(path).unwrap();
+            assert!(!raw.saves_object_ids(), "{}", path.display());
+            assert_eq!(root.is_some(), path == &folder);
+            let first = preview(path).unwrap();
+            let second = preview(path).unwrap();
+            assert!(first.saves_object_ids() && second.saves_object_ids());
+            let ids = |opened: &Project| opened.object_keys().map(|(k, c)| opened.object_uuid(k, c).unwrap()).collect::<Vec<_>>();
+            assert!(!ids(&first).is_empty());
+            assert_ne!(ids(&first), ids(&second), "independent opens must allocate fresh UUID sets");
+        }
     }
 }

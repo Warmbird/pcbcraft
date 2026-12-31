@@ -274,7 +274,7 @@ impl Project {
 }
 
 /// Authored schematic geometry takes a sheet target; portable text preparation is independent
-/// of any project/sheet. Logical no-connect intent, ERC, the symbol overlap check, text replacement, sheet lifecycle
+/// of any project/sheet. Logical no-connect intent, ERC, the symbol overlap check, text replacement, unit swaps, sheet lifecycle
 /// and board setup remain project operations; none depends on the current sheet projection.
 pub fn scoped_command(id: &str) -> bool {
     (id.starts_with("schematic.")
@@ -285,6 +285,7 @@ pub fn scoped_command(id: &str) -> bool {
                 | crate::no_connect::CHECK
                 | crate::erc::RUN
                 | crate::erc::REPORT
+                | crate::erc::power_tree::POWER_TREE
                 | crate::erc::voltage_rating::SET
                 | crate::erc::voltage_rating::INSPECT
                 | crate::erc::waivers::WAIVE
@@ -292,6 +293,7 @@ pub fn scoped_command(id: &str) -> bool {
                 | crate::schematic::overlaps::CHECK
                 | crate::schematic::search::SEARCH
                 | crate::schematic::replace_text::REPLACE_TEXT
+                | crate::schematic::swap_units::SWAP_UNITS
         ))
         || id == PLACE_FOOTPRINT
 }

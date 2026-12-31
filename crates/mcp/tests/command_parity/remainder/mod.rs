@@ -116,10 +116,8 @@ fn execute(pair: &mut Pair, command: &str, [headless, live]: [&Value; 2]) -> [Va
 
 /// Require an observable one-revision edit, identical inspected state, and one-step Undo.
 fn check_edit(pair: &mut Pair, before: &Value, command: &str, [mut a, mut b]: [Value; 2], normalize: impl Fn(&Value, &Value) -> Value) -> Value {
-    let normalize = |before: &Value, after: &Value| {
-        if command.starts_with("schematic.") { normalize(before, &canonical_schematic(before, after)) } else { normalize(before, after) }
-    };
     let (headless, live) = pair.call("project.inspect", json!({}));
+    let normalized = |reply: &Value| schematic_allocations(before, &normalize(before, reply));
     let report = match command {
         "pcb.create_board" => Some("next"),
         "schematic.draw_wire" => Some("wire_changes"),
@@ -130,7 +128,7 @@ fn check_edit(pair: &mut Pair, before: &Value, command: &str, [mut a, mut b]: [V
     };
     if let Some(field) = report {
         assert!(!a[field].is_null(), "headless {command} omitted {field}");
-        assert_eq!(normalize(before, &a), normalize(before, &b), "reply after {command}");
+        assert_eq!(normalized(&a), normalized(&b), "reply after {command}");
         for reply in [&mut a, &mut b] {
             if field == "zone_id" {
                 assert_eq!(reply[field], reply["project"]["boards"][0]["zones"][0]["id"]);
@@ -142,7 +140,7 @@ fn check_edit(pair: &mut Pair, before: &Value, command: &str, [mut a, mut b]: [V
     }
     assert_eq!(a, headless.unwrap(), "headless reply after {command}");
     assert_eq!(b, live.unwrap(), "live reply after {command}");
-    assert_eq!(normalize(before, &a), normalize(before, &b), "committed state after {command}");
+    assert_eq!(normalized(&a), normalized(&b), "committed state after {command}");
     assert!(a["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap(), "revision after {command}");
     assert_ne!(a["project"], before["project"], "{command} did not edit the project");
     assert_eq!(a["can_undo"], true);
@@ -153,29 +151,44 @@ fn check_edit(pair: &mut Pair, before: &Value, command: &str, [mut a, mut b]: [V
     a
 }
 
-/// Match new schematic objects by their stable fixture handles, not by random UUID order.
-/// Bind each allocation once from its owning sheet or component, preserving every alias in
-/// the top-level schematic, net registry and command report. Existing handles must retain IDs.
-fn canonical_schematic(before: &Value, after: &Value) -> Value {
-    let mut ids = FreshIds::new(before);
-    let mut bind_new = |old: &Value, new: &Value| {
-        for record in new.as_array().unwrap() {
-            if let Some(prior) = old.as_array().into_iter().flatten().find(|item| item["id"] == record["id"]) {
-                assert_eq!(prior["uuid"], record["uuid"]);
-            } else {
-                ids.bind(&record["uuid"]);
+/// Bind only freshly allocated schematic UUIDs by their display handles. Repeated
+/// projections must agree and surviving handles must retain their original UUIDs.
+fn schematic_allocations(before: &Value, after: &Value) -> Value {
+    use pcbcraft_engine::identity::Kind;
+    use std::collections::BTreeMap;
+
+    fn collect<'a>(value: &'a Value, ids: &mut BTreeMap<&'a str, &'a Value>) {
+        match value {
+            Value::Object(fields) => {
+                if let (Some(handle), Some(uuid)) = (value["id"].as_str(), fields.get("uuid"))
+                    && Kind::ALL.iter().any(|kind| handle.strip_prefix(kind.prefix()).is_some_and(|n| n.parse::<u64>().is_ok()))
+                    && let Some(previous) = ids.insert(handle, uuid)
+                {
+                    assert_eq!(previous, uuid, "inconsistent UUID for {handle}");
+                }
+                fields.values().for_each(|child| collect(child, ids));
             }
-        }
-    };
-    bind_new(&before["project"]["components"], &after["project"]["components"]);
-    let sheets = before["project"]["sheets"].as_array().unwrap();
-    for sheet in after["project"]["sheets"].as_array().unwrap() {
-        let old = sheets.iter().find(|old| old["id"] == sheet["id"]).unwrap_or(&Value::Null);
-        for list in ["symbols", "wires", "junctions", "net_labels", "sheet_symbols", "hierarchical_labels"] {
-            bind_new(&old["schematic"][list], &sheet["schematic"][list]);
+            Value::Array(items) => items.iter().for_each(|child| collect(child, ids)),
+            _ => {}
         }
     }
-    ids.canonical(after)
+    let mut previous = BTreeMap::new();
+    let mut current = BTreeMap::new();
+    collect(before, &mut previous);
+    collect(after, &mut current);
+    let mut fresh = FreshIds::new(before);
+    let mut text = after.to_string();
+    for (handle, uuid) in current {
+        if let Some(old) = previous.get(handle) {
+            assert_eq!(*old, uuid, "changed UUID for {handle}");
+        } else {
+            fresh.bind(uuid);
+            let id = uuid.as_str().unwrap();
+            assert_eq!(id.as_bytes()[14], b'4');
+            text = text.replace(id, &format!("<allocated-{handle}>"));
+        }
+    }
+    serde_json::from_str(&text).unwrap()
 }
 
 /// Compare without relaxing any field of the reply.

@@ -28,7 +28,7 @@ pub fn prevent_default(key: Key, mods: Modifiers, text_focus: bool) -> bool {
     if mods.command && !mods.alt {
         match key {
             Key::Comma | Key::O | Key::P | Key::S | Key::Z => return true,
-            Key::A | Key::B | Key::D | Key::U | Key::Y | Key::Slash if !mods.shift => return true,
+            Key::A | Key::B | Key::D | Key::F | Key::U | Key::Y | Key::Slash if !mods.shift => return true,
             Key::X if mods.shift && !text_focus => return true,
             _ => {}
         }

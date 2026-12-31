@@ -158,10 +158,7 @@ fn ties_are_stored_one_per_line() {
     apply(&mut session, EDIT, json!({"ties":ties,"default_max_distance_nm":3_000_000})).unwrap();
     let saved = save(&session);
     let text = entry(&saved);
-    assert!(text.contains(persistence::CURRENT_PROJECT_FORMAT));
-    let legacy = persistence::encode_without_object_ids(session.project().unwrap());
-    assert!(entry(&legacy).contains("pcbcraft-project/80"));
-    assert_eq!(persistence::decode_documents(&legacy).unwrap().decoupling(), session.project().unwrap().decoupling());
+    assert!(text.contains("pcbcraft-project/91"));
     let added = text.lines().filter(|line| line.contains("\"capacitor\":")).count();
     assert_eq!(added, 2, "{text}");
     let opened = persistence::decode_documents(&saved).unwrap();
@@ -330,7 +327,7 @@ fn a_named_ground_beats_the_larger_net() {
 
 /// Review comments beside decoupling ties are owned through the `comments` field of the entry point, which
 /// stays after the last comment is deleted. `false` is refused, and so are comments without the
-/// field. The identified format keeps the flag even after the last tie is removed.
+/// field. Once the decoupling ties are gone, the ownership flag remains set.
 #[test]
 fn ties_and_review_comments_are_saved_together() {
     use crate::{
@@ -343,13 +340,15 @@ fn ties_and_review_comments_are_saved_together() {
     let ids = parts(&session);
     apply(&mut session, EDIT, json!({"ties":[{"capacitor":ids[0],"part":ids[1],"pins":["1"]}],"default_max_distance_nm":3_000_000})).unwrap();
     let alone = save(&session);
+    crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/80");
     assert!(header(&alone).get("comments").is_none() && !project_owns_comments(&alone[ENTRY_POINT]));
 
     let params = json!({"at":{"x_nm":0,"y_nm":0},"text":"Check","author":"Ada","expected_revision":session.revision()});
     let id = session.execute(ADD, &params).unwrap()["comment"].as_str().unwrap().to_owned();
     let path = format!("comments/{id}.json");
     let saved = save(&session);
-    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!("pcbcraft-project/84"), &json!(true)));
+    crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/80");
+    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!("pcbcraft-project/91"), &json!(true)));
     assert!(saved.contains_key(&path) && project_owns_comments(&saved[ENTRY_POINT]));
     let opened = decode_documents(&saved).unwrap();
     assert!(has_current_write_formats(&saved, &opened));
@@ -381,13 +380,14 @@ fn ties_and_review_comments_are_saved_together() {
     let params = json!({"comment":id,"expected_revision":session.revision()});
     session.execute(DELETE, &params).unwrap();
     let emptied = save(&session);
+    crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/80");
     assert!(!emptied.contains_key(&path) && project_owns_comments(&emptied[ENTRY_POINT]));
     assert_eq!(emptied[ENTRY_POINT], saved[ENTRY_POINT]);
     assert_eq!(encode_documents(decode_documents(&emptied).unwrap()).unwrap(), emptied);
 
     apply(&mut session, EDIT, json!({"remove":[ids[0]],"default_max_distance_nm":null})).unwrap();
     let left = save(&session);
-    assert_eq!((&header(&left)["format"], &header(&left)["comments"]), (&json!("pcbcraft-project/84"), &json!(true)));
+    assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/91"), Some(&json!(true))));
     assert!(project_owns_comments(&left[ENTRY_POINT]));
 }
 

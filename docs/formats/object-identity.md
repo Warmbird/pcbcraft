@@ -130,11 +130,13 @@ Opening a project that saved no schematic UUIDs allocates a fresh UUID for
 each existing object without changing the source files. Opening that same
 unsaved source again allocates independently. The next Save (desktop Save,
 browser Download, or headless `file.save`) upgrades the file to
-`pcbcraft-project/84` and persists the IDs even if no edit was made. Subsequent
+`pcbcraft-project/91` and persists the IDs even if no edit was made. Subsequent
 opens of that saved project retain them. Every component and sheet schematic
-object record in `pcbcraft-project/84` carries a required `uuid` field; sheet
-format numbers do not change for them. Older builds refuse `pcbcraft-project/84`
-cleanly with a newer-format message instead of failing on an unknown field.
+object record in `pcbcraft-project/91` carries a required `uuid` field; sheet
+format numbers do not change for them (`pcbcraft-project/88` through `/90` are
+reserved for other pending features and refused by this build). Older builds
+refuse `pcbcraft-project/91` cleanly with a newer-format message instead of
+failing on an unknown field.
 See [native project storage](native-project-storage.md#object-uuid-records).
 
 ## Gaps and limits
@@ -156,7 +158,7 @@ These window commands use the same handles with or without the current API pin;
 UUID support for selection is deferred.
 `view.highlight_net` still takes `wire-N`. The separate `cross_probe` and `resolve_counterparts` tools accept a symbol
 UUID (or a canonical `symbol-N` display handle during the compatibility window)
-and return symbol UUIDs; see [pin/pad correspondence](pin-pad-correspondence.md).
+and return display handles with the symbol UUIDs beside them; see [pin/pad correspondence](pin-pad-correspondence.md).
 
 Mixed handle fields that also target objects without permanent IDs (such as
 `text-N` notes) keep their entire display-handle vocabulary. A UUID cannot

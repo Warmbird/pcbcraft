@@ -131,6 +131,14 @@ fn recovery_inspects_and_saves_permanent_ids_without_an_edit() {
                 *bytes = serde_json::to_vec_pretty(&value).unwrap();
             }
         }
+        let notice = "the next save will upgrade the project format to record permanent object IDs; the saved file will require a newer build";
+        let original = root.join("original.pc");
+        let bytes = encode_packed_documents(documents.clone()).unwrap();
+        std::fs::write(&original, &bytes).unwrap();
+        let opened = run(&store, &["mcp", "--project", original.to_str().unwrap()], None);
+        assert!(opened.status.success(), "{}", String::from_utf8_lossy(&opened.stderr));
+        assert_eq!(String::from_utf8_lossy(&opened.stderr).contains(notice), legacy);
+        assert_eq!(std::fs::read(original).unwrap(), bytes);
         drop(pcbcraft_storage::recovery::EditJournal::create(&store, &id, documents).unwrap());
         let source = store.join(format!("{id}.pc"));
         let journal = store.join(format!("{id}.journal"));
@@ -151,6 +159,7 @@ fn recovery_inspects_and_saves_permanent_ids_without_an_edit() {
             let project = &inspection["project"];
             [project["components"][0]["uuid"].clone(), project["schematic"]["symbols"][0]["uuid"].clone()]
         };
+        assert_eq!(String::from_utf8_lossy(&output.stderr).contains(notice), legacy);
         let recovered = ids(&result["session"]);
         assert!(recovered.iter().all(Value::is_string), "{result}");
         if !legacy {

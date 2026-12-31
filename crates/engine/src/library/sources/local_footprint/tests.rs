@@ -84,6 +84,7 @@ fn native_connector_library() -> Documents {
             ),
         ]),
         terminal_ratings: BTreeMap::new(),
+        capacitor_polarity: None,
         description: None,
         keywords: Vec::new(),
         links: Vec::new(),
@@ -335,6 +336,26 @@ fn pad_identity_changes_wrong_kind_and_stale_revision_are_refused() {
     let err = session.execute(APPLY_LOCAL_FOOTPRINT, &json!({"part_instance":first,"item":base_draft,"expected_revision":rev + 1})).unwrap_err();
     assert!(matches!(err, CommandError::StaleRevision { current } if current == rev), "{err:?}");
     assert_eq!(session.revision(), rev);
+}
+
+/// A draft with no fork origin is refused by both commands, even when its pads match the placed
+/// footprint, so another footprint's geometry can't be applied unnoticed (#1956). The same draft
+/// with its origin applies.
+#[test]
+fn a_draft_without_a_fork_origin_is_refused() {
+    let (mut session, _, first, _) = two_connector_board(false);
+    let before = session.snapshot().unwrap();
+    let rev = session.revision();
+    let draft = serde_json::to_value(forked_widened_footprint(&session, &first, 200_000)).unwrap();
+    let mut detached = draft.clone();
+    assert!(detached.as_object_mut().unwrap().remove("forked_footprint").is_some());
+    for command in [PREVIEW_LOCAL_FOOTPRINT, APPLY_LOCAL_FOOTPRINT] {
+        let err = session.execute(command, &json!({"part_instance":first,"item":detached,"expected_revision":rev})).unwrap_err();
+        assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("no fork origin")), "{command}: {err:?}");
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+    session.execute(APPLY_LOCAL_FOOTPRINT, &json!({"part_instance":first,"item":draft,"expected_revision":rev})).unwrap();
+    assert_eq!(session.revision(), rev + 1);
 }
 
 /// Symbol-only instances receive a local footprint without deriving a native part, roundtrip offline, and undo cleanly.
@@ -927,4 +948,35 @@ fn preview_and_apply_both_refuse_footprint_change_beside_unchanged_teardrop() {
         assert_eq!((session.revision(), session.undo.len()), (rev, steps));
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     }
+}
+
+#[test]
+fn local_footprint_commands_accept_component_uuids_and_refuse_wrong_kind_or_unknown() {
+    let (mut session, first, _) = configured_connector_board();
+    let project = session.snapshot().unwrap();
+    let ordinal = part_instance_key(&first).unwrap();
+    let component_uuid = project.object_uuid(crate::identity::Kind::PartInstance, ordinal).unwrap().to_string();
+    let symbol_uuid = project.object_uuid(crate::identity::Kind::Symbol, project.symbols()[0].ordinal).unwrap().to_string();
+    let missing_uuid = uuid::Uuid::from_u128(0xdead_beef_cafe_babe_0000_0000_0000_0042).to_string();
+    let draft = forked_widened_footprint(&session, &first, 350_000);
+    let rev = session.revision();
+
+    for command in [PREVIEW_LOCAL_FOOTPRINT, APPLY_LOCAL_FOOTPRINT] {
+        let wrong_kind = session.execute(command, &json!({"part_instance":symbol_uuid,"item":draft,"expected_revision":rev})).unwrap_err();
+        assert!(matches!(wrong_kind, CommandError::InvalidParams(_)), "{command}: {wrong_kind:?}");
+        let missing = session.execute(command, &json!({"part_instance":missing_uuid,"item":draft,"expected_revision":rev})).unwrap_err();
+        assert!(matches!(missing, CommandError::NotFound(_)), "{command}: {missing:?}");
+    }
+
+    let preview_handle = session.execute(PREVIEW_LOCAL_FOOTPRINT, &json!({"part_instance":first,"item":draft,"expected_revision":rev})).unwrap();
+    assert_eq!(preview_handle["part_instance"], first);
+    let preview_uuid =
+        session.execute(PREVIEW_LOCAL_FOOTPRINT, &json!({"part_instance":component_uuid,"item":draft,"expected_revision":rev})).unwrap();
+    assert_eq!(preview_uuid["part_instance"], first);
+    assert_eq!(preview_uuid["applied"], false);
+
+    let applied = session.execute(APPLY_LOCAL_FOOTPRINT, &json!({"part_instance":component_uuid,"item":draft,"expected_revision":rev})).unwrap();
+    assert_eq!(applied["part_instance"], first);
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["revision"], rev + 1);
 }

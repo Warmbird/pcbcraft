@@ -24,8 +24,9 @@ that value follows too, and other text stays; read them back with
 
 `library.check` takes transported `documents` with an optional footprint `item`
 or generic part `record` and returns typed findings for repeated pad numbers,
-incomplete or inconsistent package maps, annular rings and paste area ratios,
-each with its severity, plus counts per severity, totals per rule and
+incomplete or inconsistent package maps, annular rings, paste area ratios,
+courtyards, silkscreen overlaps and pin-1 markers, each with its severity,
+plus counts per severity, totals per rule and
 `blocks_publish`, even with `inspect: false`. A
 report lists at most 4 MiB of findings, the first in report order; `truncated`
 and `omitted` say how many more it counted. Optional `stage` and
@@ -145,8 +146,9 @@ unique in the complete result, so two parts can swap references in one edit. A
 refused row refuses the whole edit; its message starts with the row's component
 ID. The reply is `{revision, changes}`: each change names `component` (the
 `component-N` display handle, not its permanent UUID), its `reference` before
-the edit, `field` (`reference`, `value`, a field ID or `footprint`) and `old`
-and `new`, null when absent. `dry_run: true` validates the
+the edit, `field` (`reference`, `value`, `pcbcraft:tolerance` with percent
+text, a field ID, `alternates` or `footprint`) and `old` and `new`, null when
+absent (`alternates` lists are `[]` when empty). `dry_run: true` validates the
 same edit and returns the same list without changing the revision, history or
 saved files. Both modes check the native save limits. If the change report would
 exceed the 16 MiB live reply limit, the editor refuses the request before
@@ -179,5 +181,5 @@ component in the same edit: it is one undo step. Reordering the list changes the
 [BOM columns](../manufacturing/bom-and-placement.md#columns) and nothing on the
 board. Project inspection lists `alternates` on each component that has them.
 Saves keep the order and notes, under
-[`pcbcraft-project/84`](../formats/native-project-storage.md#alternate-part-records).
+[`pcbcraft-project/91`](../formats/native-project-storage.md#alternate-part-records).
 This command does not check that an alternate fits the same footprint and pin map.

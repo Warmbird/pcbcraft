@@ -343,7 +343,25 @@ impl PartsBrowser {
     pub(crate) fn rect(&self) -> Rect {
         if self.open && self.mode == Mode::Compact { self.rect } else { Rect::NOTHING }
     }
-    /// Keep a left-docked compact catalog beneath Browser without resizing the canvas.
+    /// Finish a catalog header drop against this view's visible cards.
+    pub(super) fn settle_drop(&mut self, canvas: Rect, cards: impl Iterator<Item = Rect>) {
+        self.panel.settle_drop(canvas, self.rect(), cards);
+    }
+
+    /// Only the compact dock reserves a column. The expanded chooser and floating catalog overlay it.
+    pub(super) fn dock_side(&self) -> Option<pcbcraft_chrome::workspace::panels::Position> {
+        use pcbcraft_chrome::workspace::panels::Position;
+        if !self.open || self.mode != Mode::Compact {
+            return None;
+        }
+        match self.panel.position() {
+            catalog::Position::Left => Some(Position::Left),
+            catalog::Position::Right => Some(Position::Right),
+            catalog::Position::Floating => None,
+        }
+    }
+
+    /// Keep a docked compact catalog beneath Browser without resizing the canvas.
     pub(crate) fn browser_area(&self, canvas: Rect) -> Rect {
         if self.open && self.mode == Mode::Compact { self.panel.browser_area(canvas) } else { canvas }
     }
@@ -415,7 +433,7 @@ impl PartsBrowser {
         &mut self,
         ui: &Ui,
         canvas: Rect,
-        browser: Rect,
+        docks: [Rect; 2],
         source: ViewInput,
         libraries: &library::sources::Catalog,
         project: Option<&pcbcraft_engine::Project>,
@@ -518,7 +536,7 @@ impl PartsBrowser {
             let picks = self.compare.picks.len();
             let mut action = chrome::FormAction::default();
             let mut panel = std::mem::take(&mut self.panel);
-            let (rect, header) = panel.show(ui, canvas, browser, |ui, short| {
+            let (rect, header) = panel.show(ui, canvas, docks, |ui, short| {
                 self.search(ui);
                 self.library_selector(ui, sources);
                 self.category_selector(ui, &catalog_results, &categories);
@@ -610,11 +628,43 @@ impl PartsBrowser {
         let response = catalog::search(ui, &mut self.query);
         self.focus_ids.push(response.id);
         if response.changed() {
-            self.selected = None;
-            self.reveal_selection = true;
+            self.query_changed();
         }
         if std::mem::take(&mut self.focus) {
             response.request_focus();
+        }
+    }
+
+    /// A new search text drops the selected row and its part, so the next paint selects among
+    /// the new results (an exact manufacturer part number first) and scrolls to that row, and a
+    /// text that matches nothing leaves no part of the earlier row behind.
+    fn query_changed(&mut self) {
+        self.selected = None;
+        self.part = None;
+        self.reveal_selection = true;
+    }
+
+    /// Whether the compact dock shows only its header, which hides **Search parts**.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn header_only(&self) -> bool {
+        self.mode == Mode::Compact && self.panel.is_collapsed()
+    }
+
+    /// The search text both presentations show, kept while the catalog is closed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Replace the search text as typing in **Search parts** does. A different text reselects
+    /// as a typed one does; the text the field already holds changes nothing, so a picked row
+    /// stays. Library, category, filters, presentation and keyboard focus are kept, and the
+    /// project is never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_query(&mut self, query: &str) {
+        if self.query != query {
+            query.clone_into(&mut self.query);
+            self.query_changed();
         }
     }
 

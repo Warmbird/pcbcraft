@@ -515,3 +515,32 @@ fn schematic_properties_fit_and_publish_their_targets() {
         }
     }
 }
+
+/// Dry-run preview and OK in the Decoupling dialog send permanent part-instance UUIDs.
+#[test]
+fn decoupling_preview_and_apply_send_permanent_component_uuids() {
+    let (mut h, parts) = open();
+    let (cap_uuid, part_uuid) = {
+        let project = h.state().session.project().unwrap();
+        (
+            handle_uuid(project, pcbcraft_engine::identity::Kind::PartInstance, &parts[0]),
+            handle_uuid(project, pcbcraft_engine::identity::Kind::PartInstance, &parts[1]),
+        )
+    };
+    let committed = CommittedCommands::attach(h.state_mut());
+    let executed = record_executed_editor_commands(h.state_mut());
+    enter(&mut h, "Max distance (mm)", "5");
+    click(&mut h, "OK");
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    let executed = executed.lock().unwrap().clone();
+    let (_, preview_params) =
+        executed.iter().rev().find(|(id, params)| id == EDIT && params["dry_run"] == json!(true) && params.get("ties").is_some()).unwrap();
+    assert_eq!(preview_params["ties"][0]["capacitor"], json!(cap_uuid));
+    assert_eq!(preview_params["ties"][0]["part"], json!(part_uuid));
+
+    let committed = committed.entries();
+    let (_, apply_params) = committed.iter().find(|(id, _)| id == EDIT).unwrap();
+    assert_eq!(apply_params["ties"][0]["capacitor"], json!(cap_uuid));
+    assert_eq!(apply_params["ties"][0]["part"], json!(part_uuid));
+}

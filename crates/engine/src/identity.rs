@@ -10,9 +10,11 @@
 //! ordered by creation.
 //!
 //! Opening a project that has no saved schematic UUIDs allocates random IDs once for that
-//! open. Saving upgrades the project to `pcbcraft-project/79`, which requires a `uuid` on each
-//! component and sheet schematic object. Sheet and board instance format numbers do not change
-//! for this upgrade. Opening a saved project keeps its recorded IDs.
+//! open. Saving upgrades the project to `pcbcraft-project/91`, which requires a `uuid` on each
+//! component and sheet schematic object. Formats `pcbcraft-project/88` through
+//! `pcbcraft-project/90` are reserved for other pending features and are refused by this build.
+//! Sheet and board instance format numbers do not change for this upgrade. Opening a saved
+//! project keeps its recorded IDs.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -321,6 +323,11 @@ impl Project {
         self.object_ids.get((kind, counter))
     }
 
+    /// The permanent UUID of the symbol that owns `terminal`, to report beside its display handle.
+    pub fn terminal_symbol_uuid(&self, terminal: crate::schematic::Terminal) -> Option<Uuid> {
+        self.object_uuid(Kind::Symbol, terminal.symbol)
+    }
+
     /// Whether this is a current project with a schematic ID table, even when it is empty.
     pub fn saves_object_ids(&self) -> bool {
         self.object_ids.initialized
@@ -371,6 +378,15 @@ impl Project {
     /// Find the live object named by a stored UUID. Deleted IDs do not resolve.
     pub fn resolve_object_uuid(&self, id: Uuid) -> Option<Key> {
         self.object_ids.resolve(id)
+    }
+
+    /// Resolve one address against the same kind constraint for dispatch and cooperative jobs.
+    pub(crate) fn resolve_typed_uuid(&self, id: Uuid, kinds: &[Kind]) -> Result<Key, CommandError> {
+        let key = self.resolve_object_uuid(id).ok_or_else(|| CommandError::NotFound(format!("no schematic object has UUID {id}")))?;
+        if !kinds.contains(&key.0) {
+            return Err(CommandError::InvalidParams(format!("schematic UUID {id} names an object of the wrong kind")));
+        }
+        Ok(key)
     }
 
     /// Project and sheet identifiers are reserved separately from the object indexes.
@@ -463,6 +479,7 @@ impl Project {
                 }))
             },
             |value| Ok(serde_json::from_value::<crate::nets::Anchor>(value.clone()).ok().and_then(|a| a.command_value(self))),
+            |_| Ok(()),
         ) {
             Ok(mapped) => mapped,
             Err(never) => match never {},
@@ -514,11 +531,7 @@ pub(crate) fn resolve_uuid_params<'a>(
             }
             let id = parse_uuid(text).ok_or_else(|| CommandError::InvalidParams("expected a permanent schematic UUID".into()))?;
             let project = project.ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
-            let key = project.resolve_object_uuid(id).ok_or_else(|| CommandError::NotFound(format!("no schematic object has UUID {id}")))?;
-            if !kinds.contains(&key.0) {
-                return Err(CommandError::InvalidParams(format!("schematic UUID {id} names an object of the wrong kind")));
-            }
-            Ok(Some(handle(key)))
+            Ok(Some(handle(project.resolve_typed_uuid(id, kinds)?)))
         },
         |value| {
             if handles && value["object"].is_u64() {
@@ -531,6 +544,7 @@ pub(crate) fn resolve_uuid_params<'a>(
             resolved["object"] = serde_json::json!(counter);
             Ok(Some(resolved))
         },
+        |key| Err(CommandError::InvalidParams(format!("duplicate schematic object address {key}"))),
     )
 }
 
@@ -540,12 +554,13 @@ fn map_address_params<'a, E>(
     schema: impl Fn(&str) -> Option<Value>,
     mut map: impl FnMut(&str, &[Kind]) -> Result<Option<String>, E>,
     mut anchor: impl FnMut(&Value) -> Result<Option<Value>, E>,
+    mut duplicate_key: impl FnMut(&str) -> Result<(), E>,
 ) -> Result<Cow<'a, Value>, E> {
     let Some(object) = params.as_object() else { return Ok(Cow::Borrowed(params)) };
     let mut resolved = None;
     for (name, value) in object {
         if let Some(schema) = schema(name)
-            && let Some(rewritten) = map_addresses(value, &[&schema], &mut map, &mut anchor)?
+            && let Some(rewritten) = map_addresses(value, &[&schema], &mut map, &mut anchor, &mut duplicate_key)?
         {
             resolved.get_or_insert_with(|| object.clone()).insert(name.clone(), rewritten);
         }
@@ -559,6 +574,7 @@ fn map_addresses<E>(
     schemas: &[&Value],
     map: &mut impl FnMut(&str, &[Kind]) -> Result<Option<String>, E>,
     anchor: &mut impl FnMut(&Value) -> Result<Option<Value>, E>,
+    duplicate_key: &mut impl FnMut(&str) -> Result<(), E>,
 ) -> Result<Option<Value>, E> {
     let mut alternatives = Vec::new();
     for schema in schemas {
@@ -576,7 +592,7 @@ fn map_addresses<E>(
             }
             let mut changed = None;
             for (i, item) in items.iter().enumerate() {
-                if let Some(rewritten) = map_addresses(item, &inner, map, anchor)? {
+                if let Some(rewritten) = map_addresses(item, &inner, map, anchor, duplicate_key)? {
                     changed.get_or_insert_with(|| items.clone())[i] = rewritten;
                 }
             }
@@ -590,19 +606,56 @@ fn map_addresses<E>(
             {
                 return anchor(value);
             }
+            let mut key_alternatives = Vec::new();
+            for schema in &alternatives {
+                if let Some(property_names) = schema.get("propertyNames") {
+                    alternatives_of(property_names, &mut key_alternatives);
+                }
+            }
+            let key_kinds: Vec<Kind> = key_alternatives.iter().filter_map(|schema| schema.get("pattern")?.as_str()).flat_map(handle_kinds).collect();
             let mut changed = None;
-            for (name, item) in object {
-                let inner: Vec<&Value> = alternatives
-                    .iter()
-                    .filter_map(|schema| {
-                        schema.get("properties").and_then(|properties| properties.get(name)).or_else(|| schema.get("additionalProperties"))
-                    })
-                    .filter(|schema| schema.is_object())
-                    .collect();
-                if !inner.is_empty()
-                    && let Some(rewritten) = map_addresses(item, &inner, map, anchor)?
-                {
-                    changed.get_or_insert_with(|| object.clone()).insert(name.clone(), rewritten);
+            if key_kinds.is_empty() {
+                for (name, item) in object {
+                    let inner: Vec<&Value> = alternatives
+                        .iter()
+                        .filter_map(|schema| {
+                            schema.get("properties").and_then(|properties| properties.get(name)).or_else(|| schema.get("additionalProperties"))
+                        })
+                        .filter(|schema| schema.is_object())
+                        .collect();
+                    if !inner.is_empty()
+                        && let Some(rewritten) = map_addresses(item, &inner, map, anchor, duplicate_key)?
+                    {
+                        changed.get_or_insert_with(|| object.clone()).insert(name.clone(), rewritten);
+                    }
+                }
+            } else {
+                let mut rewritten_entries = Vec::with_capacity(object.len());
+                let mut seen = BTreeSet::new();
+                let mut any_changed = false;
+                for (name, item) in object {
+                    let mapped_key = map(name, &key_kinds)?;
+                    any_changed |= mapped_key.is_some();
+                    let final_key = mapped_key.unwrap_or_else(|| name.clone());
+                    if !seen.insert(final_key.clone()) {
+                        duplicate_key(&final_key)?;
+                    }
+                    let inner: Vec<&Value> = alternatives
+                        .iter()
+                        .filter_map(|schema| {
+                            schema
+                                .get("properties")
+                                .and_then(|properties| properties.get(&final_key).or_else(|| properties.get(name)))
+                                .or_else(|| schema.get("additionalProperties"))
+                        })
+                        .filter(|schema| schema.is_object())
+                        .collect();
+                    let mapped_item = if inner.is_empty() { None } else { map_addresses(item, &inner, map, anchor, duplicate_key)? };
+                    any_changed |= mapped_item.is_some();
+                    rewritten_entries.push((final_key, mapped_item.unwrap_or_else(|| item.clone())));
+                }
+                if any_changed {
+                    changed = Some(rewritten_entries.into_iter().collect());
                 }
             }
             Ok(changed.map(Value::Object))

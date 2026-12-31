@@ -109,9 +109,10 @@ pins that the part does not have. `decoupling.edit` answers with the same list.
 
 ## Storage
 
-Ties are project data. `project.json` holds them in `decoupling`, one tie per line, and then has
-format [`pcbcraft-project/84`](../formats/native-project-storage.md#native-write-policy). Older `/80`
-projects require this record; `/84` omits it after the last tie and default are removed. The first tie in a
+Ties are project data. `project.json` holds them in `decoupling`, one tie per line, since
+format [`pcbcraft-project/80`](../formats/native-project-storage.md#native-write-policy) (and
+optionally in `/81` through `/87` and `/91`). Removing
+the last tie and the default removes this record without downgrading `/91`. The first tie in a
 project opened from older storage also adopts current project storage, in the same undo step. On
 opening, a tie must name an existing capacitor. Its part may be deleted, but a deleted part's number
 must not be above the project's numeric ID watermark, so a new part can never take over the tie.

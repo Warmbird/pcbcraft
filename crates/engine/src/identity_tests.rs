@@ -353,10 +353,11 @@ fn document_role(path: &str) -> String {
 /// Classify a record at a path by its own `id` and `uuid` fields.
 fn form(path: &str, record: &Map<String, Value>) -> Form {
     let canonical = |value: Option<&Value>| {
-        value.and_then(Value::as_str).is_some_and(|text| uuid::Uuid::parse_str(text).is_ok_and(|id| id.hyphenated().to_string() == text))
+        let Some(text) = value.and_then(Value::as_str) else { return false };
+        uuid::Uuid::parse_str(text).is_ok_and(|id| !id.is_nil() && id.hyphenated().to_string() == text)
     };
     let identified = IDENTIFIED.iter().any(|(identified, _)| *identified == path);
-    if identified && record.get("id").is_some_and(Value::is_u64) && (canonical(record.get("uuid")) || !record.contains_key("uuid")) {
+    if identified && record.get("id").is_some_and(Value::is_u64) && canonical(record.get("uuid")) {
         return Form::Identified;
     }
     match record.get("id") {
@@ -515,6 +516,18 @@ fn every_saved_object_kind_has_a_stable_identity_or_is_a_listed_gap() {
     }
 }
 
+/// A legacy record has a handle, not a permanent identity. The current-writer audit must
+/// catch the omission even if the writer drops the UUID from an entire collection.
+#[test]
+fn identity_audit_reports_missing_schematic_uuids() {
+    let documents = legacy(&fixture().snapshot().unwrap());
+    let (problems, _) = inventory_problems(&documents);
+    for (path, _) in IDENTIFIED {
+        let expected = format!("record {path} shows {{Counter}}");
+        assert!(problems.iter().any(|problem| problem.starts_with(&expected)), "{path}: {problems:?}");
+    }
+}
+
 /// A new kind is reported whatever shape it is saved in: a nested object without an id, a list of
 /// objects, a list of plain values, an empty list, plain values under id keys, or a new document.
 #[test]
@@ -596,6 +609,48 @@ fn legacy(project: &Arc<Project>) -> Documents {
     documents
 }
 
+/// Recreate the released writer, upgrade without an edit, then compare every non-ID document
+/// and record by writing the reopened snapshot back through that writer.
+pub(crate) fn check_legacy_upgrade(session: &Session, format: &str) {
+    let old = legacy(&session.snapshot().unwrap());
+    assert_eq!(persistence::document_format(&old[ENTRY_POINT]).as_deref(), Some(format));
+    let raw = decode_documents(&old).unwrap();
+    assert!(!raw.saves_object_ids());
+    let opened = persistence::adopt_object_ids(raw).unwrap();
+    let current = encode_documents(opened.clone()).unwrap();
+    assert_eq!(persistence::document_format(&current[ENTRY_POINT]).as_deref(), Some(persistence::CURRENT_PROJECT_FORMAT));
+    assert_eq!(persistence::project_owns_comments(&old[ENTRY_POINT]), persistence::project_owns_comments(&current[ENTRY_POINT]));
+    if !object_ids(&opened).is_empty() {
+        let mut mislabeled = current.clone();
+        let mut header: Value = serde_json::from_slice(&current[ENTRY_POINT]).unwrap();
+        header["format"] = json!(format);
+        mislabeled.insert(ENTRY_POINT.into(), serde_json::to_vec(&header).unwrap());
+        assert!(decode_documents(&mislabeled).is_err(), "{format} must not accept schematic UUIDs");
+    }
+    let packed = persistence::decode_packed(&persistence::encode_packed(opened.clone()).unwrap()).unwrap();
+    assert_eq!(packed.documents, current);
+    for reopened in [decode_documents(&current).unwrap(), packed.project] {
+        assert_eq!(object_ids(&reopened), object_ids(&opened));
+        assert_eq!(legacy(&reopened), old);
+    }
+}
+
+#[test]
+fn review_comments_upgrade_even_without_objects_or_comment_files() {
+    for populated in [false, true] {
+        let mut session = Session::default();
+        apply(&mut session, "project.new", json!({"create_board":true}));
+        if populated {
+            apply(&mut session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+        }
+        let params = json!({"at":{"x_nm":0,"y_nm":0},"text":"Check","author":"Ada","expected_revision":session.revision()});
+        let id = session.execute(crate::review_comments::ADD, &params).unwrap()["comment"].clone();
+        check_legacy_upgrade(&session, "pcbcraft-project/79");
+        apply(&mut session, crate::review_comments::DELETE, json!({"comment":id}));
+        check_legacy_upgrade(&session, "pcbcraft-project/79");
+    }
+}
+
 /// Add a `uuid` from `uuid_of` (by kind and counter) to every schematic object record, as a
 /// tool that assigns its own ids would save. No document changes its format.
 fn with_saved_uuids(documents: &Documents, uuid_of: impl Fn(identity::Key) -> uuid::Uuid) -> Documents {
@@ -653,10 +708,20 @@ fn schematic_object_ids_survive_save_reopen_and_conversion() {
     assert!(before.values().all(|id| id.get_version_num() == 4), "objects a command created hold random ids");
 
     // Inspection reports each id, and each id resolves to its object after reopening.
-    let inspected = session.inspect().to_string();
-    for (&(kind, counter), id) in &before {
-        assert!(inspected.contains(&id.to_string()), "inspection omits {}", identity::handle((kind, counter)));
-        assert_eq!(reopened.resolve_object_uuid(*id), Some((kind, counter)));
+    let inspected = session.inspect();
+    let project_view = &inspected["project"];
+    let mut records: Vec<_> = project_view["components"].as_array().unwrap().iter().collect();
+    for sheet in project_view["sheets"].as_array().unwrap() {
+        for list in ["symbols", "wires", "junctions", "net_labels", "hierarchical_labels", "sheet_symbols"] {
+            records.extend(sheet["schematic"][list].as_array().unwrap());
+        }
+    }
+    assert_eq!(records.len(), before.len());
+    for (&key, id) in &before {
+        let handle = identity::handle(key);
+        let record = records.iter().find(|record| record["id"] == handle).unwrap_or_else(|| panic!("inspection omits {handle}"));
+        assert_eq!(record["uuid"], json!(id), "wrong UUID for {handle}");
+        assert_eq!(reopened.resolve_object_uuid(*id), Some(key));
     }
 
     // A command names a symbol by its UUID after reopening; the edit keeps every id.
@@ -691,6 +756,36 @@ fn schematic_object_ids_survive_save_reopen_and_conversion() {
     assert_eq!(session.project().unwrap().resolve_object_uuid(*new[0].1), None, "an undone object no longer resolves");
     session.execute("edit.redo", &Value::Null).unwrap();
     assert_eq!(object_ids(session.project().unwrap()), added, "redo");
+}
+
+/// Walk the actual creation edits, not just an unrelated edit while the objects exist.
+/// Undo must remove their reverse mappings, and redo must not allocate replacements.
+#[test]
+fn undo_and_redo_restore_the_creation_ids_of_each_schematic_kind() {
+    let mut session = fixture();
+    let mut restored = BTreeSet::new();
+    while !session.undo.is_empty() {
+        let after = object_ids(session.project().unwrap());
+        if after.is_empty() {
+            break; // Do not undo project.new itself.
+        }
+        session.execute("edit.undo", &Value::Null).unwrap();
+        let earlier = session.project().unwrap();
+        let before = object_ids(earlier);
+        for (&key, &id) in &after {
+            if let Some(old) = before.get(&key) {
+                assert_eq!(*old, id, "edit changed {}", identity::handle(key));
+            } else {
+                assert_eq!(earlier.resolve_object_uuid(id), None);
+                restored.insert(key.0);
+            }
+        }
+        session.execute("edit.redo", &Value::Null).unwrap();
+        assert_eq!(object_ids(session.project().unwrap()), after);
+        session.execute("edit.undo", &Value::Null).unwrap();
+        assert_eq!(object_ids(session.project().unwrap()), before);
+    }
+    assert_eq!(restored, identity::Kind::ALL.into_iter().collect());
 }
 
 /// Saved schematic UUIDs coexist with optional profiles and both membership encodings, in
@@ -922,16 +1017,32 @@ fn malformed_saved_object_ids_are_refused() {
     let mut repeated = valid.clone();
     repeated.insert(sheet.clone(), text.replacen(field, &format!("{field},{field}"), 1).into_bytes());
     assert!(decode_documents(&repeated).unwrap_err().contains("duplicate field `uuid`"));
-    // Component UUIDs require the current project format (project/79); older formats including
-    // 68 and 75 refuse them, and format 80 is refused as saved by a newer PCBCraft.
+    // Component UUIDs require the current project format (project/91); older formats including
+    // 68, 75, 79 and 86 refuse them, formats 88 through 90 are reserved for other pending
+    // features and refused explicitly, and format 92 is refused as saved by a newer PCBCraft.
     let component_requirement = format!("component uuids require {}", persistence::CURRENT_PROJECT_FORMAT);
-    for older in ["pcbcraft-project/23", "pcbcraft-project/25", "pcbcraft-project/68", "pcbcraft-project/75"] {
+    for older in
+        ["pcbcraft-project/23", "pcbcraft-project/25", "pcbcraft-project/68", "pcbcraft-project/75", "pcbcraft-project/79", "pcbcraft-project/86"]
+    {
         let error = edit(ENTRY_POINT, &|value| value["format"] = json!(older));
         assert!(error.contains(&component_requirement), "{older}: {error}");
     }
-    let future = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/85"));
+    for reserved_format in persistence::RESERVED_PROJECT_FORMATS {
+        let expected_reserved = format!("project format {reserved_format} is reserved and is not supported by this version.");
+        let reserved = edit(ENTRY_POINT, &|value| value["format"] = json!(reserved_format));
+        assert!(reserved.contains(&expected_reserved), "{reserved_format}: {reserved}");
+        let reserved_with_extra = edit(ENTRY_POINT, &|value| {
+            value["format"] = json!(reserved_format);
+            for part in value["components"].as_array_mut().unwrap() {
+                part.as_object_mut().unwrap().remove("uuid");
+            }
+            value["components"][0]["pending_feature_field"] = json!([{"mpn": "HEATSINK-1"}]);
+        });
+        assert!(reserved_with_extra.contains(&expected_reserved), "{reserved_format}: {reserved_with_extra}");
+    }
+    let future = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/92"));
     assert!(
-        future.contains("saved by a newer PCBCraft in format pcbcraft-project/85; this version reads formats up to pcbcraft-project/84."),
+        future.contains("saved by a newer PCBCraft in format pcbcraft-project/92; this version reads formats up to pcbcraft-project/91."),
         "{future}"
     );
     let project_id = project.id.to_string();
@@ -940,15 +1051,15 @@ fn malformed_saved_object_ids_are_refused() {
     assert!(edit(&sheet, &|value| value["symbols"][0]["uuid"] = component.clone()).contains("not unique"), "ids are unique across documents");
     assert!(edit(ENTRY_POINT, &|value| _ = value["components"][0].as_object_mut().unwrap().remove("uuid")).contains(REQUIRED));
 
-    // Removing every component uuid in project/79 is refused because project/79 requires them.
+    // Removing every component uuid in project/91 is refused because project/91 requires them.
     let error = edit(ENTRY_POINT, &|value| {
         for part in value["components"].as_array_mut().unwrap() {
             part.as_object_mut().unwrap().remove("uuid");
         }
     });
-    assert!(error.contains("pcbcraft-project/84 requires a uuid on every component"), "{error}");
+    assert!(error.contains("pcbcraft-project/91 requires a uuid on every component"), "{error}");
 
-    // Labeling a UUID-less document set as project/79 is also refused.
+    // Labeling a UUID-less document set as project/91 is also refused.
     let mut mislabeled = documents.clone();
     let mut entry: Value = serde_json::from_slice(&mislabeled[ENTRY_POINT]).unwrap();
     entry["format"] = json!(persistence::CURRENT_PROJECT_FORMAT);
@@ -1211,7 +1322,7 @@ fn published_uuid_spelling_corpus_matches_runtime() {
 /// one that holds no schema, so no handle can sit where the walk does not look.
 #[test]
 fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
-    const FOLLOWED: &[&str] = &["properties", "additionalProperties", "items", "anyOf", "oneOf", "allOf"];
+    const FOLLOWED: &[&str] = &["properties", "additionalProperties", "propertyNames", "items", "anyOf", "oneOf", "allOf"];
     const NO_SCHEMA: &[&str] = &[
         "type",
         "description",
@@ -1238,9 +1349,9 @@ fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
         "maxProperties",
     ];
     // Keywords whose contents cannot place a value: `not` only excludes values,
-    // `dependentRequired` lists parameter names, `propertyNames` constrains map keys,
-    // and `if`/`then`/`else` express cross-field predicates on declared properties.
-    const NO_HANDLE: &[&str] = &["not", "dependentRequired", "propertyNames", "if", "then", "else"];
+    // `dependentRequired` lists parameter names, and `if`/`then`/`else` express
+    // cross-field predicates on declared properties.
+    const NO_HANDLE: &[&str] = &["not", "dependentRequired", "if", "then", "else"];
     /// Collect the keywords of `schema` and of every schema nested in it.
     fn keywords(schema: &Value, into: &mut BTreeSet<String>) {
         let Value::Object(object) = schema else { return };
@@ -1273,4 +1384,132 @@ fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
         .collect();
     assert!(unknown.is_empty(), "keywords the handle walk does not know: {unknown:?}");
     assert!(FOLLOWED.iter().filter(|key| used.contains(**key)).count() >= 4, "{used:?}");
+}
+
+#[test]
+fn comment_add_accepts_symbol_uuids_and_deprecated_handles() {
+    let mut session = fixture();
+    let project = session.snapshot().unwrap();
+    let root = project.sheet_target().id();
+    let symbol = project.symbols()[0].ordinal;
+    let symbol_handle = format!("symbol-{symbol}");
+    let symbol_uuid = project.object_uuid(identity::Kind::Symbol, symbol).unwrap().to_string();
+    let component_uuid = project.object_uuid(identity::Kind::PartInstance, project.symbols()[0].component).unwrap().to_string();
+    let missing_uuid = uuid::Uuid::from_u128(0xdead_beef_cafe_babe_0000_0000_0000_0099).to_string();
+
+    let by_symbol_uuid =
+        json!({"sheet":root,"object":{"symbol":symbol_uuid},"text":"Symbol UUID","author":"Ada","expected_revision":session.revision()});
+    assert!(session.execute(crate::review_comments::ADD, &by_symbol_uuid).is_ok());
+
+    let by_pin_uuid = json!({"sheet":root,"object":{"pin":{"symbol":symbol_uuid,"terminal":"1"}},"text":"Pin UUID","author":"Ada","expected_revision":session.revision()});
+    assert!(session.execute(crate::review_comments::ADD, &by_pin_uuid).is_ok());
+
+    let by_handle =
+        json!({"sheet":root,"object":{"symbol":symbol_handle},"text":"Legacy handle","author":"Ada","expected_revision":session.revision()});
+    assert!(session.execute(crate::review_comments::ADD, &by_handle).is_ok());
+
+    let wrong_kind = session
+        .execute(
+            crate::review_comments::ADD,
+            &json!({"sheet":root,"object":{"symbol":component_uuid},"text":"Wrong kind","author":"Ada","expected_revision":session.revision()}),
+        )
+        .unwrap_err();
+    assert!(matches!(wrong_kind, CommandError::InvalidParams(_)), "{wrong_kind:?}");
+
+    let missing = session
+        .execute(
+            crate::review_comments::ADD,
+            &json!({"sheet":root,"object":{"pin":{"symbol":missing_uuid,"terminal":"1"}},"text":"Missing","author":"Ada","expected_revision":session.revision()}),
+        )
+        .unwrap_err();
+    assert!(matches!(missing, CommandError::NotFound(_)), "{missing:?}");
+
+    let serialized = project
+        .editor_command_params(
+            crate::review_comments::ADD,
+            &json!({"sheet":root,"object":{"pin":{"symbol":symbol_handle,"terminal":"1"}},"text":"Pin","author":"Ada","expected_revision":0}),
+        )
+        .into_owned();
+    assert_eq!(serialized["object"]["pin"]["symbol"], symbol_uuid);
+}
+
+#[test]
+fn variant_population_and_overrides_accept_component_uuid_keys_and_refuse_collisions() {
+    use crate::board::assembly::variants::{CREATE_VARIANT, SET_VARIANT_OVERRIDES, SET_VARIANT_POPULATION};
+    let mut session = fixture();
+    let variant = uuid::Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+    session.apply(CREATE_VARIANT, &json!({"variant":variant,"name":"Proto","expected_revision":session.revision()})).unwrap();
+    let project = session.snapshot().unwrap();
+    let component = project.symbols()[0].component;
+    let component_handle = format!("component-{component}");
+    let component_uuid = project.object_uuid(identity::Kind::PartInstance, component).unwrap().to_string();
+    let symbol_uuid = project.object_uuid(identity::Kind::Symbol, project.symbols()[0].ordinal).unwrap().to_string();
+    let missing_uuid = uuid::Uuid::from_u128(0xdead_beef_cafe_babe_0000_0000_0000_0077).to_string();
+    let map = |entries: Vec<(String, Value)>| Value::Object(entries.into_iter().collect());
+
+    // UUID key succeeds for both population and overrides.
+    session
+        .execute(
+            SET_VARIANT_POPULATION,
+            &json!({"variant":variant,"population":map(vec![(component_uuid.clone(), json!(false))]),"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .execute(
+            SET_VARIANT_OVERRIDES,
+            &json!({"variant":variant,"overrides":map(vec![(component_uuid.clone(), json!({"value":"4.7k"}))]),"expected_revision":session.revision()}),
+        )
+        .unwrap();
+
+    // Deprecated component-N handle key still succeeds, and stale deleted-component keys stay clearable.
+    session
+        .execute(
+            SET_VARIANT_POPULATION,
+            &json!({"variant":variant,"population":map(vec![(component_handle.clone(), json!(true)), ("component-9999".into(), Value::Null)]),"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .execute(
+            SET_VARIANT_OVERRIDES,
+            &json!({"variant":variant,"overrides":map(vec![(component_handle.clone(), Value::Null), ("component-9999".into(), Value::Null)]),"expected_revision":session.revision()}),
+        )
+        .unwrap();
+
+    // Unknown, wrong-kind, and duplicate handle+UUID keys are refused.
+    for (command, field, payload) in
+        [(SET_VARIANT_POPULATION, "population", json!(false)), (SET_VARIANT_OVERRIDES, "overrides", json!({"value":"10k"}))]
+    {
+        let missing_body = map(vec![
+            ("variant".into(), json!(variant)),
+            (field.into(), map(vec![(missing_uuid.clone(), payload.clone())])),
+            ("expected_revision".into(), json!(session.revision())),
+        ]);
+        let missing = session.execute(command, &missing_body).unwrap_err();
+        assert!(matches!(missing, CommandError::NotFound(_)), "{command}: {missing:?}");
+
+        let wrong_body = map(vec![
+            ("variant".into(), json!(variant)),
+            (field.into(), map(vec![(symbol_uuid.clone(), payload.clone())])),
+            ("expected_revision".into(), json!(session.revision())),
+        ]);
+        let wrong_kind = session.execute(command, &wrong_body).unwrap_err();
+        assert!(matches!(wrong_kind, CommandError::InvalidParams(_)), "{command}: {wrong_kind:?}");
+
+        let collision_body = map(vec![
+            ("variant".into(), json!(variant)),
+            (field.into(), map(vec![(component_handle.clone(), payload.clone()), (component_uuid.clone(), payload)])),
+            ("expected_revision".into(), json!(session.revision())),
+        ]);
+        let collision = session.execute(command, &collision_body).unwrap_err();
+        assert!(matches!(collision, CommandError::InvalidParams(_)), "{command}: {collision:?}");
+    }
+
+    let serialized = project
+        .editor_command_params(
+            SET_VARIANT_POPULATION,
+            &json!({"variant":variant,"population":map(vec![(component_handle.clone(), json!(false))]),"expected_revision":0}),
+        )
+        .into_owned();
+    assert_eq!(serialized["population"][&component_uuid], false);
+    assert!(serialized["population"].get(&component_handle).is_none());
 }

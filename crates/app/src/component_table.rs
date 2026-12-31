@@ -1380,7 +1380,7 @@ impl PcbApp {
                 Ok(edits) if edits.is_empty() => table.error = Some("No matching changes.".into()),
                 Ok(edits) => {
                     let params = json!({"edits": edits, "dry_run": true, "expected_revision": revision});
-                    match self.session.execute(SET_FIELDS, &params) {
+                    match self.execute_editor_command(SET_FIELDS, &params) {
                         Ok(reply) => {
                             let changes = reply["changes"].as_array().cloned().unwrap_or_default();
                             apply = matches!(operation, Operation::Inline(_));

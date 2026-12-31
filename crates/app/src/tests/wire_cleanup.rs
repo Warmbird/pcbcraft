@@ -150,3 +150,21 @@ fn cleanup_review_reports_locked_wires() {
     h.get_by_label(pcbcraft_engine::wire::cleanup::ALL_LOCKED);
     assert!(h.get_by_label("Clean Up").accesskit_node().is_disabled());
 }
+
+/// Applying Clean Up Wires commits permanent wire UUIDs to the edit observer.
+#[test]
+fn wire_cleanup_commits_permanent_wire_uuids_to_edit_observer() {
+    let mut h = wire_harness(&[(4, 0), (4, 2), (6, 2), (6, 0)]);
+    let wire_uuid = {
+        let project = h.state().session.project().unwrap();
+        let handle = project.wires()[0].id();
+        handle_uuid(project, pcbcraft_engine::identity::Kind::Wire, &handle)
+    };
+    let committed = CommittedCommands::attach(h.state_mut());
+    open(&mut h);
+    click(&mut h, "Clean Up");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let entries = committed.entries();
+    let (_, params) = entries.iter().find(|(id, _)| id == pcbcraft_engine::wire::cleanup::CLEAN_UP).unwrap();
+    assert_eq!(params["items"]["wires"], json!([wire_uuid]));
+}

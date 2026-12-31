@@ -137,8 +137,7 @@ impl PcbApp {
             Err(String::new())
         } else {
             let params = json!({"items":edit.items,"name":edit.name,"sheet":edit.sheet.id()});
-            self.session
-                .execute(PREVIEW, &params)
+            self.execute_editor_command(PREVIEW, &params)
                 .map_err(|error| error.to_string())
                 .and_then(|result| serde_json::from_value(result["split_preview"].clone()).map_err(|error| error.to_string()))
         };
@@ -227,7 +226,7 @@ impl PcbApp {
                 return;
             }
             let params = json!({"items":edit.items,"name":edit.name,"sheet":edit.sheet.id(),"expected_revision":edit.source.revision});
-            match self.session.apply(SPLIT, &params) {
+            match self.apply_editor_command(SPLIT, &params) {
                 Ok(_) => {
                     self.views.sync(&self.session);
                     self.select(Selection::default());

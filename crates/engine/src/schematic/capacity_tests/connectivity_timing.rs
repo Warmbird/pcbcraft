@@ -99,6 +99,8 @@ pub(super) fn fixture() -> Result<(Arc<Project>, Branch), Box<dyn Error>> {
     sheet.connectivity = Arc::default();
     project.named_graph = Arc::default();
     project.numeric_id_high_water = Some(high);
+    // The synthetic rows bypass normal edit publication; give them IDs before timing edits.
+    project.assign_object_ids(Some(&seed))?;
     project.reconcile_nets(Some(&seed))?;
     Ok((Arc::new(project), branch))
 }

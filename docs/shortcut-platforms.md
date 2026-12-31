@@ -98,6 +98,7 @@ and View commands are inactive there. Assistant commands require desktop Assista
 | Open component datasheet | D | D | text |
 | Mark no connect | Q | Q | text |
 | Leave sheet | Alt+Backspace | Option+Backspace | cancel |
+| Find in schematic | Ctrl+F | Cmd+F | cancel · browser find |
 | Find and replace | Ctrl+Alt+F | Cmd+Option+F | pass · Off · AltGr text input |
 
 ## PCB layout

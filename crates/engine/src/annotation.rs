@@ -79,13 +79,16 @@ struct Target<'a> {
     occurrence: Uuid,
 }
 
-/// Rows and findings name parts and symbols by the permanent UUIDs that commands accept.
+/// Rows and findings name parts and symbols by display handle, with the permanent UUID that
+/// commands accept in the `_uuid` field beside it.
 #[derive(Serialize)]
 struct Row<'a> {
     #[serde(skip)]
     ordinal: u64,
-    part_instance: Option<Uuid>,
-    symbol: Option<Uuid>,
+    part_instance: String,
+    part_instance_uuid: Option<Uuid>,
+    symbol: String,
+    symbol_uuid: Option<Uuid>,
     sheet: Uuid,
     sheets: Vec<Uuid>,
     occurrence: Uuid,
@@ -105,10 +108,10 @@ pub struct DuplicateReference {
 #[derive(Serialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 enum Finding<'a> {
-    DuplicateReference { reference: &'a str, part_instances: Vec<Option<Uuid>> },
-    DuplicateLockedReference { reference: &'a str, part_instances: Vec<Option<Uuid>> },
-    NoAvailableReference { part_instance: Option<Uuid> },
-    StartCollision { part_instance: Option<Uuid>, reference: String, sheet: Uuid },
+    DuplicateReference { reference: &'a str, part_instances: Vec<String>, part_instance_uuids: Vec<Option<Uuid>> },
+    DuplicateLockedReference { reference: &'a str, part_instances: Vec<String>, part_instance_uuids: Vec<Option<Uuid>> },
+    NoAvailableReference { part_instance: String, part_instance_uuid: Option<Uuid> },
+    StartCollision { part_instance: String, part_instance_uuid: Option<Uuid>, reference: String, sheet: Uuid },
 }
 
 #[derive(Serialize)]
@@ -200,6 +203,7 @@ fn targets<'a>(project: &'a Project, scope: &Scope, options: &Options) -> Vec<Ta
 /// rename would trigger Apply's project-wide uniqueness check. Proposals only change display names.
 fn plan<'a>(ids: &Project, targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance>, options: &Options) -> Preview<'a> {
     let part_uuid = |part: &PartInstance| ids.object_uuid(Kind::PartInstance, part.ordinal);
+    let claimants = |parts: &[&PartInstance]| -> (Vec<String>, Vec<Option<Uuid>>) { parts.iter().map(|part| (part.id(), part_uuid(part))).unzip() };
     let mut occupied: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for part in parts {
         #[cfg(test)]
@@ -217,9 +221,11 @@ fn plan<'a>(ids: &Project, targets: &[Target<'a>], parts: impl Iterator<Item = &
             let locked_count = parts.iter().filter(|part| !part.can_annotate_designator()).count();
             let fixed_count = parts.iter().filter(|part| !part.can_annotate_designator() || !target_rank.contains_key(&part.ordinal)).count();
             if locked_count >= 2 {
-                errors.push(Finding::DuplicateLockedReference { reference, part_instances: parts.iter().map(|part| part_uuid(part)).collect() });
+                let (part_instances, part_instance_uuids) = claimants(parts);
+                errors.push(Finding::DuplicateLockedReference { reference, part_instances, part_instance_uuids });
             } else if fixed_count >= 2 {
-                errors.push(Finding::DuplicateReference { reference, part_instances: parts.iter().map(|part| part_uuid(part)).collect() });
+                let (part_instances, part_instance_uuids) = claimants(parts);
+                errors.push(Finding::DuplicateReference { reference, part_instances, part_instance_uuids });
             } else {
                 let keeper = parts
                     .iter()
@@ -288,14 +294,21 @@ fn plan<'a>(ids: &Project, targets: &[Target<'a>], parts: impl Iterator<Item = &
                 .unwrap_or_else(|| reserve_reference(prefix, suffix, cursors.entry(key).or_insert(1), false, &mut reserved));
             match result {
                 Ok(Some(reference)) => proposed = reference,
-                Ok(None) => numbering_errors.push(Finding::NoAvailableReference { part_instance: part_uuid(part) }),
-                Err(reference) => numbering_errors.push(Finding::StartCollision { part_instance: part_uuid(part), reference, sheet: target.sheet }),
+                Ok(None) => numbering_errors.push(Finding::NoAvailableReference { part_instance: part.id(), part_instance_uuid: part_uuid(part) }),
+                Err(reference) => numbering_errors.push(Finding::StartCollision {
+                    part_instance: part.id(),
+                    part_instance_uuid: part_uuid(part),
+                    reference,
+                    sheet: target.sheet,
+                }),
             }
         }
         rows.push(Row {
             ordinal: part.ordinal,
-            part_instance: part_uuid(part),
-            symbol: ids.object_uuid(Kind::Symbol, target.unit.ordinal),
+            part_instance: part.id(),
+            part_instance_uuid: part_uuid(part),
+            symbol: target.unit.id(),
+            symbol_uuid: ids.object_uuid(Kind::Symbol, target.unit.ordinal),
             sheet: target.sheet,
             sheets: target.sheets.clone(),
             occurrence: target.occurrence,
@@ -310,7 +323,8 @@ fn plan<'a>(ids: &Project, targets: &[Target<'a>], parts: impl Iterator<Item = &
         let has_renames = rows.iter().any(|row| row.current != row.proposed);
         for (&reference, parts) in &occupied {
             if parts.len() > 1 && (has_renames || parts.iter().any(|part| target_rank.contains_key(&part.ordinal))) {
-                errors.push(Finding::DuplicateReference { reference, part_instances: parts.iter().map(|part| part_uuid(part)).collect() });
+                let (part_instances, part_instance_uuids) = claimants(parts);
+                errors.push(Finding::DuplicateReference { reference, part_instances, part_instance_uuids });
             }
         }
     }

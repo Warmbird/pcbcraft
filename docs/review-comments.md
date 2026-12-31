@@ -5,8 +5,9 @@ replies and an open or resolved state.
 
 ## In the editor
 
-**View → Panels → Comments** opens the Comments card in the place of Properties, on sheets
-and in PCB Layout. The Net Inspector uses the same place, so opening one closes the other.
+**View → Panels → Comments** opens the Comments panel on sheets and in PCB Layout. It has its
+own place below Properties and the Net Inspector, so all three can be open together. Like the
+other side panels it can dock left or right, or float, and you can drag its edge to resize it.
 
 - The list shows open, resolved or all comments. Click one to center its object and read the
   thread. A comment on another sheet or on the board opens that document.
@@ -84,19 +85,19 @@ Each comment is a file of its own, `comments/<comment-uuid>.json`, with its repl
 `format` is `pcbcraft-comment/1`. Adding a comment changes no sheet or board file, and
 moving an object changes no comment.
 
-`project.json` uses `pcbcraft-project/79` from the first saved comment on, and does not list the
-comments. Two branches that each add a comment therefore change `project.json` in the same way
+`project.json` records ownership, not a list of comments. The earlier `pcbcraft-project/79`
+implicitly owns the folder, even when empty. Two branches that each add a comment therefore change `project.json` in the same way
 and add two different files, so Git merges them. Two branches that reply to the same comment
-can still conflict in that comment's file. Deleting the last comment keeps the format, so a
+can still conflict in that comment's file. Deleting the last comment keeps ownership, so a
 comment that another branch adds is still there after a merge.
 
-A project that needs a newer format, `pcbcraft-project/80`, `/81`, `/82`, `/83` or `/84`, has `"comments": true` in
+The current `pcbcraft-project/91`, like `/80` through `/87`, has `"comments": true` in
 `project.json` from its first saved comment on, also after the last one is deleted. The field is
 omitted while the project does not own the `comments` folder; `false` is refused, and so is the
-field in `/79` and earlier formats.
+field in `/79` and earlier formats (`pcbcraft-project/88` through `/90` are reserved for other
+pending features and refused by this build).
 
-When one branch adds the first comment and another makes the project need the newer format, Git
-reports a conflict in `project.json`. Keep the newer format and add `"comments": true`. Without it
+When merging an older `/79` with a newer format, Git can report a conflict in `project.json`. Keep the newer format and add `"comments": true`. Without it
 the comment files stay in the folder, but PCBCraft does not read them.
 
 Builds that do not know the format refuse the project instead of dropping the comments. A

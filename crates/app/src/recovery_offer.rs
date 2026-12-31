@@ -92,23 +92,24 @@ enum Job {
     Discard(Reply<()>),
 }
 
-/// The UI receives only the claim, prepared snapshot and the partial-replay flag.
+/// The UI receives only the claim, prepared snapshot and recovery notice.
 #[derive(Debug)]
 struct Opening {
     claim: Claim,
     project_id: uuid::Uuid,
     prepared: PreparedOpen,
-    partial: bool,
+    notice: String,
 }
 
 /// Replay and drop the encoded document buffers on the worker, not during adoption.
 fn prepare_open(store: &backend::StoreRef, id: &str) -> Result<Opening, String> {
     let (claim, recovered) = backend::recover(store, id)?;
+    let partial = !matches!(recovered.stop, None | Some(Stop::OtherSnapshot));
     Ok(Opening {
         claim,
         project_id: recovered.project.id(),
         prepared: PreparedOpen::for_empty_session(recovered.project),
-        partial: !matches!(recovered.stop, None | Some(Stop::OtherSnapshot)),
+        notice: crate::project_files::recovery_notice(partial, recovered.needs_object_id_upgrade),
     })
 }
 
@@ -434,11 +435,7 @@ impl PcbApp {
         self.home = false;
         self.dialog = Dialog::None;
         self.message = None;
-        self.file_notice = Some(if opening.partial {
-            "Recovered the last readable state · Some later changes could not be recovered".into()
-        } else {
-            "Recovered project · Not saved".into()
-        });
+        self.file_notice = Some(opening.notice);
     }
 
     /// Show the startup decision. Discard requires separate confirmation, and dismissing the

@@ -1,16 +1,14 @@
 //! Command search: one box that finds every command the live MCP connection offers using the
 //! shared ranked keyword and EDA-synonym search core, moves through the matches with the arrow
 //! keys and runs the highlighted one with Enter. Search shares the live command list and refusals.
-//! Board ZIPs use the interactive archive capture so the save gets the reviewed bytes.
+//! Board ZIPs use the interactive archive capture so the save gets the reviewed bytes, and the
+//! test-point plot is saved straight from the session, without the live reply size limit.
 
 use crate::board_outputs::{Kind, Source};
 use egui::{Context, Key, Modifiers};
 use pcbcraft_chrome::{controls, shell};
 use pcbcraft_engine::command_search::{SearchableCommand, search_commands};
-use pcbcraft_engine::{
-    EXPORT_ASSEMBLY, EXPORT_FABRICATION,
-    board::{assembly, fabrication},
-};
+use pcbcraft_engine::{EXPORT_ASSEMBLY, EXPORT_FABRICATION, board::assembly};
 use pcbcraft_mcp::live::{Editor as _, call_editor};
 use serde_json::{Value, json};
 
@@ -18,6 +16,14 @@ use crate::{Dialog, PcbApp, editor_view::ViewId, live_editor::LiveEditor};
 
 /// The most the result list takes before it scrolls: eight rows, as the toolkit draws them.
 const ROWS_HEIGHT: f32 = 8.0 * 38.0;
+
+/// How a window command expects its `view` parameter when command search fills in the focused pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewParam {
+    None,
+    Integer,
+    String,
+}
 
 /// A command as the box lists it, read from its `engine.commands` descriptor.
 #[derive(Clone, Debug)]
@@ -29,8 +35,8 @@ struct Entry {
     needs: Vec<String>,
     /// An engine command that checks the project revision gets the current one.
     revision: bool,
-    /// A window command that addresses a view gets the focused one.
-    view: bool,
+    /// A window command that addresses a view gets the focused one in its declared schema type.
+    view: ViewParam,
 }
 
 impl Entry {
@@ -44,13 +50,21 @@ impl Entry {
         let declares = |name: &str| descriptor["params"]["properties"].get(name).is_some();
         let engine = pcbcraft_engine::command(&id).is_some();
         let revision = engine && declares("expected_revision");
-        let view = !engine && descriptor["scope"] == "window" && declares("view");
+        let view = if !engine && descriptor["scope"] == "window" {
+            match descriptor["params"]["properties"].get("view") {
+                Some(schema) if schema["type"].as_str() == Some("string") => ViewParam::String,
+                Some(_) => ViewParam::Integer,
+                None => ViewParam::None,
+            }
+        } else {
+            ViewParam::None
+        };
         let needs = descriptor["params"]["required"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .filter(|name| !(revision && *name == "expected_revision") && !(view && *name == "view"))
+            .filter(|name| !(revision && *name == "expected_revision") && !(view != ViewParam::None && *name == "view"))
             .map(str::to_owned)
             .collect();
         Some(Self { id, title, summary, needs, revision, view })
@@ -122,6 +136,12 @@ impl Search {
         &self.query
     }
 
+    /// Replace the text in the field, as typing does.
+    #[cfg(test)]
+    pub(super) fn set_query(&mut self, query: String) {
+        self.query = query;
+    }
+
     /// The refusal or failure shown under the list.
     #[cfg(test)]
     pub(super) fn error(&mut self) -> &mut Option<String> {
@@ -151,6 +171,9 @@ impl PcbApp {
     /// Open command search over every command the live connection lists now, with the field
     /// focused and the first match highlighted.
     pub(super) fn open_command_search(&mut self, ctx: &Context) {
+        for view in self.views.all_mut() {
+            view.nav_toggle.clear();
+        }
         match call_editor(&mut LiveEditor { app: self, ctx }, &json!({"method": "engine.commands"})) {
             Ok(listed) => {
                 let entries = listed.as_array().into_iter().flatten().filter_map(Entry::from_descriptor).collect();
@@ -251,7 +274,7 @@ impl PcbApp {
     /// or put the id of one that does in the field, followed by `{` for its values. A refusal, a
     /// failure, an unknown id or invalid JSON keeps the box open with the reason, unless the
     /// command opened a dialog of its own; then the reason goes to the status bar.
-    fn pick_command(&mut self, ctx: &Context, mut search: Box<Search>, row: usize, keep_open: bool) {
+    pub(super) fn pick_command(&mut self, ctx: &Context, mut search: Box<Search>, row: usize, keep_open: bool) {
         let entry = search.entry(row).cloned();
         let outcome = match (typed(&search.query), entry) {
             (Some((id, _)), None) => Err(format!("`{id}` is not a command")),
@@ -285,22 +308,32 @@ impl PcbApp {
         }
     }
 
-    /// Run `entry` through live dispatch (or direct ZIP capture for board packages) after
-    /// filling in what the window's own controls give it: the current revision, the focused
-    /// view, the auto-heal and keep-wires preferences and the focused sheet (see [`Self::window_defaults`]).
+    /// Run `entry` through live dispatch (or direct capture for board packages and the test-point
+    /// plot, whose files are not live replies) after filling in what the window's own controls give
+    /// it: the current revision, the focused view, the auto-heal and keep-wires preferences and the
+    /// focused sheet (see [`Self::window_defaults`]).
     /// Values already given are kept. Returns the dispatcher's refusal or failure message.
     fn run_searched_command(&mut self, ctx: &Context, entry: &Entry, mut params: Value) -> Result<(), String> {
         if let Some(object) = params.as_object_mut() {
             if entry.revision {
                 object.entry("expected_revision").or_insert(json!(self.session.revision()));
             }
-            if entry.view {
-                object.entry("view").or_insert(json!(self.views.active.id().0));
+            match entry.view {
+                ViewParam::Integer => {
+                    object.entry("view").or_insert(json!(self.views.active.id().0));
+                }
+                ViewParam::String => {
+                    object.entry("view").or_insert(json!(self.views.active.id().0.to_string()));
+                }
+                ViewParam::None => {}
             }
         }
         self.window_defaults(&entry.id, &mut params);
         if matches!(entry.id.as_str(), EXPORT_FABRICATION | EXPORT_ASSEMBLY) {
             return self.save_searched_archive(ctx, &entry.id, &params);
+        }
+        if entry.id == pcbcraft_engine::EXPORT_TEST_POINT_PLOT {
+            return self.save_searched_plot(ctx, &entry.id, &params);
         }
         let request = json!({"method": "engine.execute", "params": {"command": entry.id, "params": params}});
         let revision = self.session.revision();
@@ -319,6 +352,7 @@ impl PcbApp {
         let kind = match id {
             pcbcraft_engine::schematic_pdf::EXPORT_PDF => Kind::Schematic,
             assembly::drawing::EXPORT_ASSEMBLY_DRAWING => Kind::Drawing,
+            pcbcraft_engine::EXPORT_TEST_POINT_PLOT => Kind::TestPointPlot,
             pcbcraft_engine::EXPORT_BOM => Kind::Bom,
             pcbcraft_engine::EXPORT_VARIANT_MATRIX => Kind::Matrix,
             pcbcraft_engine::COMPARE_BOM if reply.get("file").is_some() => Kind::Bom,
@@ -338,6 +372,17 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Save the test-point plot from this session. The file never crosses the live connection, so
+    /// its reply size limit does not apply; the editor's refusals and the export slot still do.
+    fn save_searched_plot(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), String> {
+        if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(id) {
+            return Err(reason);
+        }
+        self.fabrication_exports.idle()?;
+        let reply = self.session.execute(id, params).map_err(|error| error.to_string())?;
+        self.save_searched_file(ctx, id, &reply)
+    }
+
     /// Capture the selected outputs once, preserving the board identity for Manufacturing review.
     fn save_searched_archive(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), String> {
         if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(id) {
@@ -352,10 +397,7 @@ impl PcbApp {
             let variant = selected("variant").and_then(|id| project.assembly_variants().iter().find(|v| v.id == id));
             (Kind::Assembly, assembly::archive_name(project, variant))
         } else {
-            let recipe = selected("recipe").and_then(|id| project.output_recipes().iter().find(|r| r.id == id));
-            let stem =
-                params["configuration"]["file_stem"].as_str().or_else(|| recipe.map(|r| r.content.file_stem.as_str())).unwrap_or(&project.name);
-            (Kind::Fabrication, fabrication::archive_name(stem))
+            (Kind::Fabrication, self.session.fabrication_archive_name(params).map_err(|error| error.to_string())?)
         };
         let source = Source { board, opening: self.session.history_root_revision(), kind };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
