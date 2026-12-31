@@ -386,7 +386,7 @@ pub(crate) fn requirement_schema() -> Value {
         "required": ["insulation"],
         "additionalProperties": false
     });
-    json!({"oneOf": [object, {"type": "object", "maxProperties": 0}, {"type": "null"}]})
+    json!({"oneOf": [object, {"type": "object", "additionalProperties": false}, {"type": "null"}]})
 }
 
 /// Validate the `requirement` parameter shape independently of any open project.
