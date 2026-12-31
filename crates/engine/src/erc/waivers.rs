@@ -23,7 +23,7 @@ pub const MAX_WAIVERS: usize = 1_000;
 /// Longest reason, in characters.
 pub const MAX_REASON: usize = 500;
 /// Longest finding key, in bytes.
-const MAX_KEY_LEN: usize = 256;
+pub(super) const MAX_KEY_LEN: usize = 256;
 /// Hexadecimal digits of a fingerprint.
 const FINGERPRINT_LEN: usize = 32;
 
@@ -94,6 +94,8 @@ pub enum Finding {
     MissingPull(super::missing_pull::Finding),
     /// A single-pin net (`single_pin_net`) or strict-only passive-only net (`passive_only_net`) finding.
     NetPopulation(super::net_population::Finding),
+    /// A case-only or local/global label conflict.
+    LabelNames(super::label_names::Finding),
     /// A power rail current budget finding (`power_budget`).
     PowerBudget(super::power_budget::Finding),
     /// A consumer supply input-voltage range or UVLO finding (`supply_range`).
@@ -185,6 +187,16 @@ impl<'a> Screen<'a> {
             self.circuit = Some(circuit);
         }
         covered
+    }
+
+    /// Leave out a waiver whose finding this run's options do not report, while its circuit is
+    /// unchanged. The waiver stays saved and is neither used nor stale.
+    pub(crate) fn set_aside(&mut self, key: &str, circuit: impl FnOnce() -> Vec<String>) {
+        if let Some(index) = self.open.iter().position(|(waiver, _)| waiver.finding.names(key, None))
+            && self.open[index].0.circuit == fingerprint(&circuit())
+        {
+            self.open.remove(index);
+        }
     }
 
     /// The covered findings in rule order, and the waivers left without one.
@@ -279,7 +291,8 @@ impl Project {
 impl Session {
     /// Accept one finding in one undo step. The check runs on the current project to find it, so
     /// the waiver always records the circuit as it is now. Waiving a finding again replaces its
-    /// reason and circuit.
+    /// reason and circuit. Power budgets are looked up at the warning margin of the latest run, so
+    /// a finding listed at any margin can be waived; without a run the default margin applies.
     ///
     /// # Errors
     /// Refuses a stale revision, a finding the check does not have, an empty or too long reason, a
@@ -293,9 +306,10 @@ impl Session {
                 "ERC waivers require current project storage. Save the project to adopt it, then try again. A browser download does not change the open project, so open the downloaded copy before trying again.".into(),
             ));
         }
+        let margin = self.erc_report().map_or(super::power_budget::DEFAULT_MARGIN_PERCENT, |(report, _)| report.power_budget_margin_percent());
         let mut screen = Screen { probe: Some(&finding), ..Screen::default() };
         for rule in super::rules() {
-            rule.screened(project, self.revision(), true, &mut screen);
+            rule.screened_with_margin(project, self.revision(), true, margin, &mut screen);
         }
         let Some(circuit) = screen.circuit else {
             let hint = if finding.sheet.is_none() && finding.key.starts_with("bus_") { " A bus finding also needs its sheet." } else { "" };

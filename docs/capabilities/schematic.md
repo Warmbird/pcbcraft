@@ -254,6 +254,13 @@ reports each conflicting type
 pair, including sheet-local interface conflicts, with navigable endpoints. ERC compares
 [part voltage ratings](../schematic/voltage-ratings.md) with declared net voltages. `schematic.waive_erc_finding` accepts
 [one finding with a reason](../schematic/erc-waivers.md) until what that finding depends on changes.
+ERC also warns about local, global and power-symbol names differing only in case, and the same
+exact name used by local and global labels (`label_names`; bus and hierarchical labels are
+excluded). **Show** navigates to the first listed placement.
+ERC also checks the stated [load currents on each rail and the voltage at each supply
+input](../schematic/power-budget-and-supply-range.md) (`power_budget`, `supply_range`), with a
+warning margin that can be set in the dialog or by command. Data that is missing or ambiguous is
+listed as not checked.
 The read-only [power tree](../schematic/power-tree.md) (**Analyze → Power Tree**, `schematic.power_tree`)
 follows supplies through converters to loads and shows voltage rating findings beside the parts.
 Independent parent sheet-pin mismatch checks, missing power drivers,
