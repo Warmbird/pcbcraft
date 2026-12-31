@@ -15,9 +15,8 @@ fn retained_connectivity_matches_incremental_fill_without_meshes() {
             break result.unwrap();
         }
     };
-    let expected = compute(board).unwrap();
     assert!(actual.connectivity().next().is_some());
-    assert!(actual.connectivity().eq(expected.connectivity()));
+    assert!(actual.connectivity().eq(compute(board).unwrap().connectivity()));
 }
 
 /// A single back pour reaches two front pads on the left, one on the right and nothing

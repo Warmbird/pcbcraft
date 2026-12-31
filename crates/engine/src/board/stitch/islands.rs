@@ -12,9 +12,12 @@
 //! relative to baseline DRC are rejected, and every reported repair must physically join
 //! the original baseline reference terminals (never merely a newly assigned via or a
 //! re-ranked component, and never comparing transient component IDs across fills).
-use super::region::{
-    BaselineSummary, BrowserChannel, Prepared, PreparedIsland, check_cancel, compute_fill_and_diagnostics, evaluate_candidate_with_fill,
-    flagged_vias, incomplete_verification_error, island_covers_disk, optional, run_check_incremental,
+use super::{
+    region::{PreparedIsland, island_covers_disk},
+    verify::{
+        BaselineSummary, BrowserChannel, Prepared, check_cancel, compute_fill_and_diagnostics, evaluate_candidate_with_fill, flagged_vias,
+        incomplete_verification_error, optional, run_check_incremental,
+    },
 };
 use crate::{
     CommandError, Project, Session,
@@ -1437,9 +1440,7 @@ pub(super) async fn prepare(
                 hit_trial_budget = true;
                 break;
             }
-            if project.board.vias.len() + accepted_vias.len() + 1 > track::MAX_VIAS {
-                return Err(CommandError::CapExceeded(format!("a board can hold at most {} vias", track::MAX_VIAS)));
-            }
+            crate::limits::check("vias", track::MAX_VIAS, project.board.vias.len() + accepted_vias.len() + 1).map_err(CommandError::CapExceeded)?;
             total_drc_trials += 1;
 
             let trial_id = crate::fresh_id()?;
