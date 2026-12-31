@@ -156,7 +156,7 @@ revision watermarks, each with every earlier
 record optional. The `/85` `matching_groups` list is required, with one group per line; a board saves
 its groups in its own document instead. The list is optional in `/86`–`/90`; `/86`–`/88` add no
 top-level field, `/89` requires a nonempty `schematic_directives` list, and `/90` requires a nonempty
-`fabrication_profiles` list and keeps `schematic_directives` optional),
+`fabrication_profiles` catalog and keeps `schematic_directives` optional),
 and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
@@ -1949,7 +1949,7 @@ the field; an empty list, null, an empty note and unknown fields are refused.
 
 Project/76 accepts every project/75 record, class thermal settings and the
 `simulation_setup` field included, each optional, and requires at least one
-component with alternates. Project formats 78–86 accept alternates optionally.
+component with alternates. Project formats 78–90 accept alternates optionally.
 If no other feature requires one of those formats, clearing the last list returns
 to the earlier header. Earlier headers refuse the field, and earlier releases report
 the file as saved by a newer PCBCraft. The diagnostic single-file encoding refuses
@@ -3343,6 +3343,6 @@ placements. Each setup is limited to 64 KiB and omitted when all settings and
 probes are at their defaults. Solver samples and transient UI state are discarded
 on reopen. Project format 74 retains the source settings and accepts optional
 model storage settings and assets from format 72. Projects with no sheet setup use the earlier applicable
-format. Project formats 75, 76 and 78–83 accept the same document and set `"simulation_setup": true` in
+format. Project formats 75, 76 and 78–90 accept the same document and set `"simulation_setup": true` in
 `project.json` when it exists; otherwise the field is omitted and a `simulation.json` in the
 folder does not belong to the project. Standalone `.pcsim` files remain supported for setup import and export.

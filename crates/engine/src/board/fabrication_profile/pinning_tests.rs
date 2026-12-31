@@ -3,8 +3,9 @@ use crate::{
     CommandError, INITIALIZE_BOARD_SETUP, Project, SET_ASSEMBLY_PROFILE, SET_OUTPUT_RECIPE, SET_RULES, Session, SessionScope,
     board::{materials::Source, view::BoardView, zones::PourKeepout},
     persistence::{
-        CURRENT_BOARD_FORMAT, CURRENT_PROJECT_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT, FABRICATION_PROFILE_BOARD_FORMAT,
-        FABRICATION_PROFILE_PROJECT_FORMAT, MAX_DOCUMENT_BYTES, decode_documents, decode_packed, encode, encode_documents, encode_packed,
+        COMMENT_FLAG_FORMATS, CURRENT_BOARD_FORMAT, CURRENT_PROJECT_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
+        FABRICATION_PROFILE_BOARD_FORMAT, FABRICATION_PROFILE_PROJECT_FORMAT, MAX_DOCUMENT_BYTES, decode_documents, decode_packed, encode,
+        encode_documents, encode_packed,
     },
     schematic::{Point, fields::Field},
 };
@@ -494,6 +495,25 @@ fn persistence_refuses_tampered_digests_wrong_versions_and_legacy_single_file() 
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| v["fabrication_profile"]["revision"] = json!(99));
     assert!(decode_documents(&bad).unwrap_err().contains("pinned profile revision"));
+}
+
+/// The refusals for assembly variants and embedded model assets in project/68 name every
+/// project format from project/80 on, all of which accept both records.
+#[test]
+fn variant_and_model_asset_refusals_name_every_later_project_format() {
+    let (session, _) = project_with_board();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut variants = saved.clone();
+    edit_json(&mut variants, ENTRY_POINT, |v| v["assembly_variants"] = json!([Uuid::from_u128(0x789)]));
+    let mut assets = saved;
+    assets.insert(format!("assets/{}.step", "a".repeat(64)), b"model".to_vec());
+    for (documents, expected) in [(variants, "assembly_variants requires"), (assets, "embedded model assets require")] {
+        let error = decode_documents(&documents).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        for format in COMMENT_FLAG_FORMATS {
+            assert!(error.contains(format), "{format} is missing: {error}");
+        }
+    }
 }
 
 /// Command validation refuses conflicts, invalid fields, non-integer numbers, bad digests,
