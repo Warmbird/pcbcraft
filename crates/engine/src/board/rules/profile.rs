@@ -44,8 +44,7 @@ impl Effective {
     fn apply_profile(&mut self, profile: &FabricationProfile) {
         let mut attribute = |field: &str| {
             let requested = matches!(self.sources.get(field), Some(Source::Request));
-            self.sources
-                .insert(field.into(), Source::FabricationProfile { profile: profile.id, revision: profile.revision, entry: None, requested });
+            self.sources.insert(field.into(), Source::FabricationProfile { profile: profile.id, revision: profile.revision, entry: None, requested });
         };
         let values = &mut self.values;
         for (field, value) in [

@@ -1086,7 +1086,11 @@ fn profile_differences(view: BoardView<'_>) -> Vec<String> {
 }
 
 /// Use the full check's item order for text and a canonical item key for the report.
-fn clearance_finding(geometry: &BoardGeometry, decision: super::clearance::Decision, effective: Option<&super::rules::Effective>) -> Option<Violation> {
+fn clearance_finding(
+    geometry: &BoardGeometry,
+    decision: super::clearance::Decision,
+    effective: Option<&super::rules::Effective>,
+) -> Option<Violation> {
     if !decision.reportable() {
         return None;
     }
