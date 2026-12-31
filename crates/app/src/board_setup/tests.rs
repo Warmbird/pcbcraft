@@ -2090,12 +2090,8 @@ fn apply_via_types_keeps_ipc_export_enabled_and_publishes_unique_row_handles() {
         &json!({"method":"engine.execute","params":{"command":"ui.handles","params":{"window":0,"prefix":"board_setup:via_types"}}}),
     )
     .unwrap();
-    let handles: Vec<String> = handles_reply["handles"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|row| row["name"].as_str().map(str::to_owned))
-        .collect();
+    let handles: Vec<String> =
+        handles_reply["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str().map(str::to_owned)).collect();
     assert!(handles.iter().any(|name| name == "board_setup:via_types:add"));
     assert!(handles.iter().any(|name| name == "board_setup:via_types:enforce"));
     let remove_handles: Vec<_> = handles.iter().filter(|name| name.ends_with(":remove")).collect();
