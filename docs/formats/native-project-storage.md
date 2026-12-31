@@ -920,7 +920,7 @@ features, including format 96 for reference-only dimensions when no higher-prior
 
 ### Via spans
 
-Boards with a blind or buried via use `pcbcraft-board/99` unless a jumper waiver, outline tie, non-default removal limit drill-map symbols or castellation bindings require a later format. The via's record has a `span` with the
+Boards with a blind or buried via use `pcbcraft-board/99` unless a jumper waiver, outline tie, non-default removal limit, drill-map symbols or castellation bindings require a later format. The via's record has a `span` with the
 UUIDs of its first and last copper layer, `start` being the one nearer the top:
 
 ```json
