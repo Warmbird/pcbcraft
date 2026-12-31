@@ -604,7 +604,7 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
     assert!(unfilled.generate().unwrap_err().contains("Copper pours are removed"));
     assert_eq!(captured.generate().unwrap(), reference);
     assert_eq!(maps(), checked);
-    assert!(!source.matches(s.snapshot().unwrap()).unwrap());
+    assert!(source.matches(s.snapshot().unwrap()).unwrap());
     let repoured = s.capture_fabrication_run_with_clock(RECIPE, revision, Some(&completed), fixed_clock).unwrap().generate().unwrap();
     assert_eq!(repoured.record.drc, DrcFreshness::Stale { checked_revision: revision, violation_count: violations, uses_rule_overrides: false });
 

@@ -1166,7 +1166,12 @@ fn decoupling_ties_merge_one_by_one() {
 #[test]
 fn drill_map_symbols_emptied_by_three_way_merge_omits_field() {
     let empty = base();
-    let edit = |from: &Documents, symbols: Value| edited(from, |session| apply(session, crate::SET_DRILL_MAP_SYMBOLS, json!({"symbols": symbols})));
+    let edit = |from: &Documents, symbols: Value| {
+        edited(from, |session| {
+            let board = session.project().unwrap().board_target().unwrap().board;
+            apply(session, crate::SET_DRILL_MAP_SYMBOLS, json!({"board": board, "symbols": symbols}))
+        })
+    };
     let both = edit(&empty, json!({"pth:300000": "A1", "npth:1000000": "B1"}));
     let ours = edit(&both, json!({"npth:1000000": "B1"}));
     let theirs = edit(&both, json!({"pth:300000": "A1"}));

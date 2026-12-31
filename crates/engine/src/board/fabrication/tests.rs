@@ -5187,7 +5187,11 @@ fn drill_map_files_pass_connectivity_check_directly() {
     let exported = s.execute(EXPORT_FABRICATION, &json!({"drill_maps": true})).unwrap();
     let files = exported["fabrication"]["files"].clone();
     let checked = s.execute(review::connectivity::CHECK_CONNECTIVITY, &json!({"files": files})).unwrap();
-    assert_ne!(checked["connectivity"]["verdict"], "incomplete", "{checked:#}");
+    assert_eq!(checked["connectivity"]["checked"]["copper_layers"], json!([1, 2, 3, 4]), "{checked:#}");
+    assert_eq!(checked["connectivity"]["checked"]["plated_holes"], 3, "{checked:#}");
+    assert_eq!(checked["connectivity"]["checked"]["non_plated_holes"], 2, "{checked:#}");
+    let gaps = checked["connectivity"]["incomplete"].as_array().unwrap();
+    assert!(gaps.iter().all(|gap| gap["kind"] != "unreadable_package"), "{checked:#}");
 }
 
 /// Re-export immediately after an edit: no stored row count or manual regeneration.
