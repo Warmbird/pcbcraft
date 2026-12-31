@@ -48,10 +48,10 @@ pub struct NameUse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finding {
     pub key: String,
-    #[serde(deserialize_with = "crate::erc::transport::label")]
-    pub rule: &'static str,
-    #[serde(deserialize_with = "crate::erc::transport::label")]
-    pub severity: &'static str,
+    #[serde(deserialize_with = "super::transport::label")]
+    pub rule: super::transport::Label,
+    #[serde(deserialize_with = "super::transport::label")]
+    pub severity: super::transport::Label,
     pub names: Vec<NameUse>,
     pub total_names: usize,
 }

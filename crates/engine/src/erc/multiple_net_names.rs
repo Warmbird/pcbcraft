@@ -69,11 +69,11 @@ pub struct Anchor {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finding {
     pub key: String,
-    #[serde(deserialize_with = "crate::erc::transport::label")]
-    pub rule: &'static str,
+    #[serde(deserialize_with = "super::transport::label")]
+    pub rule: super::transport::Label,
     /// `error` when two power symbol names meet, otherwise `warning`.
-    #[serde(deserialize_with = "crate::erc::transport::label")]
-    pub severity: &'static str,
+    #[serde(deserialize_with = "super::transport::label")]
+    pub severity: super::transport::Label,
     pub net_id: Option<uuid::Uuid>,
     /// The resolved display name the netlist uses for this net: the primary alias chosen by
     /// [`Self::resolution`], qualified with `<path>::<primary>` (and `~<digest>` if equal paths
@@ -81,8 +81,8 @@ pub struct Finding {
     pub net_name: String,
     /// Machine name of the primary alias selection rule (UTF-8 bytewise smallest authored name),
     /// applied before any project-wide display qualification on [`Self::net_name`].
-    #[serde(deserialize_with = "crate::erc::transport::label")]
-    pub resolution: &'static str,
+    #[serde(deserialize_with = "super::transport::label")]
+    pub resolution: super::transport::Label,
     /// The conflicting names, sorted.
     pub names: Vec<String>,
     /// The power symbol names among them, sorted.

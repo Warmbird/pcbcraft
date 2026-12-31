@@ -14,10 +14,10 @@ pub use super::net_pins::NetPin;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finding {
     pub key: String,
-    #[serde(deserialize_with = "crate::erc::transport::label")]
-    pub rule: &'static str,
-    #[serde(deserialize_with = "crate::erc::transport::label")]
-    pub severity: &'static str,
+    #[serde(deserialize_with = "super::transport::label")]
+    pub rule: super::transport::Label,
+    #[serde(deserialize_with = "super::transport::label")]
+    pub severity: super::transport::Label,
     pub net_id: Option<uuid::Uuid>,
     pub net_name: String,
     pub net_names: Vec<String>,

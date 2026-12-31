@@ -128,6 +128,7 @@ fn schematic(source: &Project) -> Project {
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
         prefer_compact_part_groups: false,
+        schematic_directives: Arc::default(),
     }
 }
 
@@ -180,6 +181,7 @@ impl Capture {
                             part: None,
                             no_connects: component.no_connects.clone(),
                             alternates: Vec::new(),
+                            bom_parts: Vec::new(),
                         };
                         Arc::make_mut(&mut project.components).insert(id, part);
                         *cursor = id;

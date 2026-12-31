@@ -2,7 +2,7 @@
 
 use crate::{
     CommandError, PartInstance, Project, Session, SheetTarget,
-    erc::waivers::Screen,
+    erc::waivers::{self, Screen},
     library::MAX_TERMINALS,
     schematic::{Connectivity, ElectricalType, Point, Terminal, wiring::PinNumber},
 };
