@@ -999,7 +999,7 @@ fn drc_regression(before: &Report, after: &Report) -> Option<(Kind, BTreeSet<Str
         let items = new_violations.iter().filter(|v| v.kind == finding).flat_map(|v| v.items.iter().cloned()).collect();
         return Some((finding, items));
     }
-    if let Some((&finding, _)) = after.counts.iter().find(|(kind, &count)| count > before.counts.get(kind).copied().unwrap_or(0)) {
+    if let Some((&finding, _)) = after.counts.iter().find(|&(kind, count)| *count > before.counts.get(kind).copied().unwrap_or(0)) {
         return Some((finding, BTreeSet::new()));
     }
     if before.next.is_some() || after.next.is_some() {
