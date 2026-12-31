@@ -45,7 +45,8 @@ const FILL_RESERVE_NM: i64 = 1_000;
 const EPSILON_NM: f64 = 1e-3;
 /// Rounds over the open gaps. A gap that opens can free another, so rounds repeat until one opens none.
 const MAX_ROUNDS: usize = 64;
-/// Plans tried with the changes named by a zone or design check taken back, before all are.
+/// Plans that a zone or design check may refuse, taking back the changes it names. After the last
+/// one nothing moves.
 const MAX_REPLANS: usize = 8;
 
 /// Why a track may not move. The reason names are stable for command callers.
@@ -481,9 +482,13 @@ impl<'a> Scene<'a> {
     fn rows(&self, layout: &Layout) -> BTreeMap<(Uuid, Dir), Vec<usize>> {
         let mut rows = self.groups.clone();
         for row in rows.values_mut() {
-            row.sort_by(|&a, &b| self.place(layout, a).total_cmp(&self.place(layout, b)).then(a.cmp(&b)));
+            self.sort(layout, row);
         }
         rows
+    }
+
+    fn sort(&self, layout: &Layout, row: &mut [usize]) {
+        row.sort_by(|&a, &b| self.place(layout, a).total_cmp(&self.place(layout, b)).then(a.cmp(&b)));
     }
 
     /// The facing tracks within `reach_nm` of a track's edge on one side (1 left, -1 right).
@@ -700,11 +705,12 @@ impl<'a> Scene<'a> {
                 // An earlier gap of this round may have opened this one too.
                 let gap_nm = self.gap(&layout, pair[0], pair[1]);
                 let Some(dir) = self.dirs[pair[0]].filter(|_| gap_nm < self.target_gap_nm as f64 - EPSILON_NM) else { continue };
-                let row = &rows[&(self.tracks[pair[0]].layer, dir)];
+                let Some(row) = rows.get_mut(&(self.tracks[pair[0]].layer, dir)) else { continue };
                 match self.open(&layout, row, Tight { pair, gap_nm }, frozen)? {
                     Ok(next) => {
                         layout = next;
-                        rows = self.rows(&layout);
+                        // Only tracks of this row move; legs at their corners keep their lines.
+                        self.sort(&layout, row);
                         opened = true;
                     }
                     Err(limit) => {
@@ -821,7 +827,7 @@ impl<'a> Scene<'a> {
             }
             let Some((limit, tracks)) = self.board_limit(&layout, &mut before)? else { break (layout, limits) };
             replans += 1;
-            let tracks = if replans < MAX_REPLANS { tracks } else { layout.shifts.keys().copied().collect() };
+            let tracks = if replans < MAX_REPLANS { tracks } else { (0..self.tracks.len()).collect() };
             frozen.extend(tracks.into_iter().map(|track| (track, limit.clone())));
         };
         let id = |track: &usize| self.tracks[*track].id;

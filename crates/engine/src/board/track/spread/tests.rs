@@ -341,3 +341,27 @@ fn a_zone_keeps_what_it_joins() {
     assert_eq!(report["changed"], false, "{report:#}");
     assert_eq!(gap(&report, tracks[0], tracks[1])["limit"]["kind"], "zone_connectivity", "{report:#}");
 }
+
+/// A change that adds a design check finding is taken back. The routing query knows no
+/// hole-to-copper rule, so moving the top track toward the via passes it and fails the check.
+#[test]
+fn a_new_design_check_finding_is_taken_back() {
+    let (mut s, tracks) = three_tracks();
+    let (_, _, target) = net_pads(&s);
+    let via = p(45 * MM, TOP_NM - 750_000);
+    run(&mut s, ADD_VIA, json!({"at":via,"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let scope = json!({"tracks":tracks});
+    let free = preview(&mut s, scope.clone());
+    let place = |report: &Value| report["changes"].as_array().unwrap().iter().any(|row| row["track"] == json!(tracks[0]));
+    assert!(place(&free), "the copper rule alone lets the top track move: {free:#}");
+
+    let board = view(&s).target.board;
+    let rules = view(&s).effective_rules().values;
+    run(&mut s, crate::SET_RULES, json!({"board":board,"rules":rules,"hole_spacing":{"hole_to_copper_nm":400_000}}));
+    let checked = findings(&mut s);
+    let report = preview(&mut s, scope.clone());
+    assert!(!place(&report), "{report:#}");
+    spread(&mut s, scope, &report["spread"]).unwrap();
+    assert_eq!(moved(&s, tracks), [0, MIN_GAP_NM, 2 * MIN_GAP_NM]);
+    assert_eq!(findings(&mut s), checked);
+}
