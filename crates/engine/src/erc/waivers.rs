@@ -100,6 +100,10 @@ pub enum Finding {
     PowerBudget(super::power_budget::Finding),
     /// A consumer supply input-voltage range or UVLO finding (`supply_range`).
     SupplyRange(super::supply_range::Finding),
+    /// An external connector on a declared DC supply rail without series overcurrent protection (`power_protection`).
+    PowerProtection(super::power_protection::Finding),
+    /// A directed diode or MOSFET body-diode back-feed path between distinct supply rails (`back_feed`).
+    BackFeed(super::back_feed::Finding),
 }
 
 impl From<super::undriven_input::Finding> for Finding {

@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use waivers::{Screen, StaleWaiver, Waived};
 
+pub mod back_feed;
 mod budget;
 pub mod capacitor_polarity;
 pub mod conflict_table;
@@ -39,6 +40,7 @@ mod net_pins;
 pub mod net_population;
 pub mod pin_conflict;
 pub mod power_budget;
+pub mod power_protection;
 pub mod power_tree;
 pub mod supply_range;
 pub mod undriven_input;
@@ -149,6 +151,20 @@ pub const SUPPLY_RANGE: Rule = Rule {
     evaluate: |project, revision, _, screen| RuleResult::SupplyRange(supply_range::screen(project, revision, screen)),
 };
 
+/// Power rail overcurrent protection: external connectors on declared DC rails without series fuse/protection.
+pub const POWER_PROTECTION: Rule = Rule {
+    id: power_protection::RULE_ID,
+    title: "Power rail overcurrent protection",
+    evaluate: |project, revision, _, screen| RuleResult::PowerProtection(power_protection::screen(project, revision, screen)),
+};
+
+/// Supply rail back-feed paths through diodes and MOSFET intrinsic body diodes.
+pub const BACK_FEED: Rule = Rule {
+    id: back_feed::RULE_ID,
+    title: "Supply rail back-feed paths",
+    evaluate: |project, revision, _, screen| RuleResult::BackFeed(back_feed::screen(project, revision, screen)),
+};
+
 /// The registry, in evaluation and report order. Later rules append here.
 static RULES: &[Rule] = &[
     NO_CONNECT,
@@ -166,6 +182,8 @@ static RULES: &[Rule] = &[
     LABEL_NAMES,
     POWER_BUDGET,
     SUPPLY_RANGE,
+    POWER_PROTECTION,
+    BACK_FEED,
 ];
 
 /// Every registered rule, in the order a run evaluates and reports them.
@@ -261,6 +279,10 @@ pub enum RuleResult {
     PowerBudget(power_budget::Report),
     /// Consumer supply input-voltage ranges and typed UVLO thresholds.
     SupplyRange(supply_range::Report),
+    /// External connectors on declared DC supply rails without series overcurrent protection.
+    PowerProtection(power_protection::Report),
+    /// Directed diode and MOSFET body-diode back-feed paths between distinct supply rails.
+    BackFeed(back_feed::Report),
 }
 
 impl RuleResult {
@@ -281,6 +303,8 @@ impl RuleResult {
             Self::LabelNames(report) => report.total_findings,
             Self::PowerBudget(report) => report.total_findings,
             Self::SupplyRange(report) => report.total_findings,
+            Self::PowerProtection(report) => report.total_findings,
+            Self::BackFeed(report) => report.total_findings,
         }
     }
 
@@ -300,6 +324,7 @@ impl RuleResult {
             Self::MissingPullCheck(_) | Self::SinglePinNetCheck(_) | Self::PassiveOnlyNetCheck(_) | Self::LabelNames(_) => 0,
             Self::PowerBudget(report) => report.total_errors,
             Self::SupplyRange(report) => report.total_errors,
+            Self::PowerProtection(_) | Self::BackFeed(_) => 0,
         }
     }
 
@@ -320,6 +345,8 @@ impl RuleResult {
             Self::LabelNames(report) => report.truncated,
             Self::PowerBudget(report) => report.truncated,
             Self::SupplyRange(report) => report.truncated,
+            Self::PowerProtection(report) => report.truncated,
+            Self::BackFeed(report) => report.truncated,
         }
     }
 
@@ -415,6 +442,22 @@ impl RuleResult {
     pub fn supply_range(&self) -> Option<&supply_range::Report> {
         match self {
             Self::SupplyRange(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the power-protection report, when it is that rule's result.
+    pub fn power_protection(&self) -> Option<&power_protection::Report> {
+        match self {
+            Self::PowerProtection(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the back-feed report, when it is that rule's result.
+    pub fn back_feed(&self) -> Option<&back_feed::Report> {
+        match self {
+            Self::BackFeed(report) => Some(report),
             _ => None,
         }
     }
@@ -560,6 +603,16 @@ impl Report {
     /// The consumer supply input-voltage range rule's report.
     pub fn supply_range(&self) -> Option<&supply_range::Report> {
         self.rules.iter().find_map(|run| run.result.supply_range())
+    }
+
+    /// The power rail overcurrent protection rule's report.
+    pub fn power_protection(&self) -> Option<&power_protection::Report> {
+        self.rules.iter().find_map(|run| run.result.power_protection())
+    }
+
+    /// The supply rail back-feed path rule's report.
+    pub fn back_feed(&self) -> Option<&back_feed::Report> {
+        self.rules.iter().find_map(|run| run.result.back_feed())
     }
 }
 

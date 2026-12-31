@@ -253,6 +253,8 @@ fn unnamed_bus_is_one_warning() {
             "label_names",
             "power_budget",
             "supply_range",
+            "power_protection",
+            "back_feed",
         ]
     );
 }

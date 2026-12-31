@@ -362,6 +362,14 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
     for finding in ranges.into_iter().flat_map(|report| &report.findings) {
         add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
     }
+    let protection = report.power_protection();
+    for finding in protection.into_iter().flat_map(|report| &report.findings) {
+        add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
+    }
+    let back_feed = report.back_feed();
+    for finding in back_feed.into_iter().flat_map(|report| &report.findings) {
+        add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
+    }
     let unlisted = report.total_findings.saturating_sub(found.len());
     found.sort_by_key(|(severity, _)| *severity != "error");
     let unchecked = ratings.map_or(0, |report| report.total_not_checked);
@@ -370,6 +378,8 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
         (unchecked, "part", " not checked for voltage rating"),
         (budgets.map_or(0, |report| report.total_not_checked), "item", " not checked for power budget"),
         (ranges.map_or(0, |report| report.total_not_checked), "item", " not checked for supply range"),
+        (protection.map_or(0, |report| report.total_not_checked), "item", " not checked for power protection"),
+        (back_feed.map_or(0, |report| report.total_not_checked), "item", " not checked for back-feed"),
     ];
     let mut notes: Vec<_> =
         notes.into_iter().filter(|(count, ..)| *count > 0).map(|(count, noun, rest)| format!("{}{rest}", counted(count, noun))).collect();

@@ -35,6 +35,8 @@ fn registry_order_is_fixed_and_runs_follow_it() {
             "label_names",
             "power_budget",
             "supply_range",
+            "power_protection",
+            "back_feed",
         ]
     );
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
