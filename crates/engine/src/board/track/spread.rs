@@ -98,19 +98,44 @@ impl Fixed {
 #[derive(Clone, Debug)]
 enum Limit {
     /// A track that would have to move may not.
-    FixedTrack { track: Uuid, reason: Fixed },
-    Clearance { object: String, kind: &'static str, net: Option<String>, gap_nm: i64, required_nm: i64 },
-    NewContact { object: String, kind: &'static str },
-    LostContact { object: String, kind: &'static str },
-    RuleArea { area: String },
-    BoardEdge { required_nm: i64 },
+    FixedTrack {
+        track: Uuid,
+        reason: Fixed,
+    },
+    Clearance {
+        object: String,
+        kind: &'static str,
+        net: Option<String>,
+        gap_nm: i64,
+        required_nm: i64,
+    },
+    NewContact {
+        object: String,
+        kind: &'static str,
+    },
+    LostContact {
+        object: String,
+        kind: &'static str,
+    },
+    RuleArea {
+        area: String,
+    },
+    BoardEdge {
+        required_nm: i64,
+    },
     /// A track or the leg at its corner would vanish or turn around.
-    NoCornerRoom { track: Uuid },
+    NoCornerRoom {
+        track: Uuid,
+    },
     /// Another gap below the target would change without reaching it.
-    OtherGap { track: Uuid },
+    OtherGap {
+        track: Uuid,
+    },
     ZoneConnectivity,
     /// The design check would report more findings of this kind.
-    DesignCheck { finding: Kind },
+    DesignCheck {
+        finding: Kind,
+    },
     /// The track that would open the gap was left out of the selection.
     NotSelected,
 }
@@ -520,8 +545,7 @@ impl<'a> Scene<'a> {
             a0.min(a1).max(b0.min(b1)) < a0.max(a1).min(b0.max(b1))
         };
         let original = Layout::default();
-        !self.same_net(a, b)
-            && (overlap(self.ends(layout, a), self.ends(layout, b)) || overlap(self.ends(&original, a), self.ends(&original, b)))
+        !self.same_net(a, b) && (overlap(self.ends(layout, a), self.ends(layout, b)) || overlap(self.ends(&original, a), self.ends(&original, b)))
     }
 
     /// Every direction group in order across it.
@@ -1010,8 +1034,7 @@ impl Plan {
                 skipped.entry(reason).or_default().push(id(at));
             }
         }
-        let retained: Vec<Uuid> =
-            (0..scene.tracks.len()).filter(|at| scene.addressed[*at] && !layout.placed.contains_key(at)).map(id).collect();
+        let retained: Vec<Uuid> = (0..scene.tracks.len()).filter(|at| scene.addressed[*at] && !layout.placed.contains_key(at)).map(id).collect();
         json!({
             "board": scene.target.board,
             "dry_run": dry_run,
