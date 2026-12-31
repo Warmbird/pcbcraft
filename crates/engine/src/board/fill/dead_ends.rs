@@ -102,7 +102,11 @@ impl Reach {
 /// whether it leaves a stub that can be omitted.
 ///
 /// A spoke that starts outside its pad's gap has already left the gap where the spokes cross, so
-/// it joins the fill as far as the cuts say.
+/// it joins the fill as far as the cuts say. That needs pad copper where they cross: the spokes of
+/// a castellated pad cross at its hole's center, which can lie off the board.
+///
+/// Copper belongs to the spoke if it meets the spoke's start or the pad's own copper along the
+/// spoke. The start alone is not enough, because the pour can begin farther inside the pad.
 ///
 /// Another pad's opened spoke that crosses this one counts as a way into the fill, since that
 /// spoke may be the connection. Two dead ends that cross each other are therefore both kept.
@@ -121,9 +125,16 @@ fn examine(
     let part = |from: i64, beyond: i64, beside: i64| thermal.arm(direction, from, beyond, beside);
     let root = thermal.root(direction, EDGE_RESERVE_NM, BAND_NM)?;
     let bounds = root.bounds_nm().ok_or("A thermal spoke has no material.")?;
-    if !thermal.gap().covers_box(bounds).map_err(|e| e.to_string())? && !clip(&root, thermal.gap(), Operation::Difference)?.is_empty() {
+    if !thermal.gap().covers_box(bounds).map_err(|e| e.to_string())?
+        && !clip(&root, thermal.gap(), Operation::Difference)?.is_empty()
+        && !clip(&thermal.crossing(0)?, thermal.body(), Operation::Intersection)?.is_empty()
+    {
         return Ok(None);
     }
+    let stem = clip(&part(EDGE_RESERVE_NM, 0, 0)?, thermal.body(), Operation::Intersection)?;
+    let starts = |piece: &Regions| -> Result<bool, String> {
+        Ok(!clip(piece, &root, Operation::Intersection)?.is_empty() || (!stem.is_empty() && !clip(piece, &stem, Operation::Intersection)?.is_empty()))
+    };
     // The copper that the pour leaves in a window, right only `reach.window` inside its edges.
     let poured = |window: Regions| -> Result<Vec<Regions>, String> {
         let bounds = window.bounds_nm().ok_or("A thermal spoke has no surroundings.")?;
@@ -140,7 +151,7 @@ fn examine(
     for island in copper {
         for piece in clip(&island, &probe, Operation::Intersection)?.islands() {
             check_cancel(canceled)?;
-            if clip(&piece, &root, Operation::Intersection)?.is_empty() {
+            if !starts(&piece)? {
                 continue;
             }
             if !clip(&piece, &own, Operation::Difference)?.is_empty() {

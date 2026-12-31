@@ -34,14 +34,13 @@ fn castellated_loose_copper_is_a_fill_obstacle_not_a_thermal_pad() {
 /// in a fill that came back from the browser worker.
 #[test]
 fn castellated_loose_copper_keeps_its_island_through_a_joining_fill() {
-    let (mut s, module) = crate::board::definition::tests::split_castellation(true);
-    let target = view(&s).net_class_target_for_copper(&format!("{module}:1")).unwrap().unwrap();
-    let layer = copper_layers(&s)[0];
-    let points = [[500_000, 500_000], [15_000_000, 500_000], [15_000_000, 8_000_000], [500_000, 8_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
-    s.apply(ADD_ZONE, &json!({"layer":layer,"target":target,"points":points,"expected_revision":s.revision()})).unwrap();
+    let (s, module) = castellated_pour();
     let raw = view(&s).copper().unwrap();
     let fill = compute(view(&s)).unwrap();
-    assert!(fill.problems.is_empty(), "{:?}", fill.problems);
+    // The board edge leaves room for one of the pad's four spokes.
+    let [problem] = fill.problems.as_slice() else { panic!("{:?}", fill.problems) };
+    assert_eq!((problem.kind, problem.items.as_slice()), (ProblemKind::ThermalSpokes, [format!("{module}:1")].as_slice()));
+    assert_eq!(problem.measure.as_ref().map(|measure| (measure.value, measure.limit)), Some((1, 2)));
     let islands = |copper: &crate::board::track::Copper| copper.pads.values().chain(copper.loose.values()).copied().collect::<BTreeSet<_>>().len();
     assert!(islands(&fill.copper) < islands(&raw), "the pour joins two pads");
     let lands = crate::board::track::lands(view(&s));
@@ -60,6 +59,39 @@ fn castellated_loose_copper_keeps_its_island_through_a_joining_fill() {
     let browser = job.accept_worker_response(&response).unwrap().unwrap();
     check(&browser);
     assert_eq!(browser.connectivity, fill.connectivity);
+    assert_eq!(browser.problems, fill.problems);
+}
+
+/// [`split_castellation`](crate::board::definition::tests::split_castellation) with a thermal pour
+/// from 0.5 mm inside the board edge that joins the bound pad 1, at (0, 1.9) mm, to R2.
+fn castellated_pour() -> (Session, String) {
+    let (mut s, module) = crate::board::definition::tests::split_castellation(true);
+    let target = view(&s).net_class_target_for_copper(&format!("{module}:1")).unwrap().unwrap();
+    let layer = copper_layers(&s)[0];
+    let points = [[500_000, 500_000], [15_000_000, 500_000], [15_000_000, 8_000_000], [500_000, 8_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(ADD_ZONE, &json!({"layer":layer,"target":target,"points":points,"expected_revision":s.revision()})).unwrap();
+    (s, module)
+}
+
+/// Foreign copper ends the only spoke of a bound castellated pad inside its gap: the pour leaves
+/// no stub there and does not connect the pad.
+#[test]
+fn castellated_pad_gets_no_dead_end_spoke() {
+    let (mut s, module) = castellated_pour();
+    let in_spoke = [850_000, 1_900_000];
+    let holds = |fill: &Fill| fill.zones[0].islands.iter().any(|island| island.region.contains(in_spoke).unwrap() == Some(true));
+    assert!(holds(&compute(view(&s)).unwrap()));
+    // The pad's copper ends at 0.75 mm and the track's clearance starts at 0.95 mm.
+    let x_nm = 950_000 + view(&s).effective_rules().values.clearance_nm + 75_000;
+    let points = [1_000_000, 2_800_000].map(|y_nm| Point { x_nm, y_nm });
+    let layer = copper_layers(&s)[0];
+    s.apply(crate::ADD_TRACKS, &json!({"layer":layer,"width_nm":150_000,"points":points,"expected_revision":s.revision()})).unwrap();
+    let fill = compute(view(&s)).unwrap();
+    assert!(!holds(&fill));
+    assert!(fill.problems.is_empty(), "{:?}", fill.problems);
+    let lands = crate::board::track::lands(view(&s));
+    let pad = lands.iter().position(|land| land.key == (module.clone(), "1".into())).unwrap();
+    assert!(fill.zones[0].islands.iter().all(|island| !island.contacts.contains(&pad)));
 }
 
 #[test]

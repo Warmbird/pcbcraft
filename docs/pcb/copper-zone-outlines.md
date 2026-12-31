@@ -213,7 +213,10 @@ A spoke counts toward its pad only when one unbroken piece of it touches the pad
 and reaches past the thermal gap into copper that survives minimum-area removal.
 A pad that one spoke reaches still joins the zone, and DRC reports it as
 `thermal_spokes` with the found and required counts. A pad that no spoke reaches
-gets no copper from the zone, and its airwire stays. Retired or ambiguous
+gets no copper from the zone, and its airwire stays. The spokes of a bound castellated
+pad start at its hole's center and count only through the copper left on the board. A
+hole centered on a board-axis edge therefore usually has one spoke; a 45-degree spoke
+angle on the pad gives it two, and a solid connection needs none. Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
 
 ### Reading the 2D copper warnings

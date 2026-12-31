@@ -127,10 +127,16 @@ struct Spokes {
 }
 
 impl Spokes {
+    /// The spokes start at the pad's center. The copper left of a castellated pad can lie beside
+    /// that point, so the length also covers the distance to its far side.
     fn new(object: &Object, width: i64, gap: i64, angle_mdeg: u32) -> Self {
         let [x0, y0, x1, y1] = object.contour.bounds();
-        let length = (x1 - x0).max(y1 - y0).ceil() as i64 + gap + width;
-        Self { at: position(object.at), length, width, angle_mdeg }
+        let at = position(object.at);
+        let [x, y] = at.map(|value| value as f64);
+        let size = (x1 - x0).max(y1 - y0);
+        let far = (x1 - x).max(x - x0).max(y1 - y).max(y - y0);
+        let length = size.max(far).ceil() as i64 + gap + width;
+        Self { at, length, width, angle_mdeg }
     }
 
     fn relative_to(self, origin: [i64; 2]) -> Self {
@@ -1000,6 +1006,65 @@ mod tests {
             assert_eq!(copper.contains([4_400_000, 5_000_000]).unwrap(), Some(joins), "edge at {edge}");
             assert_eq!(joined.counts, [3 + usize::from(joins)], "edge at {edge}");
         }
+    }
+
+    /// The copper left of a pad whose hole center lies at (0, 5) mm when only the board right of
+    /// `edge` remains.
+    fn castellation(pad: &Regions, edge: i64) -> Object {
+        let board = Regions::polygon(&[[edge, 0], [10_000_000, 0], [10_000_000, 10_000_000], [edge, 10_000_000]]).unwrap();
+        let at = point(0, 5_000_000);
+        shaped(at, Contour::from_regions(Arc::new(clip(pad, &board, Operation::Intersection).unwrap()), at))
+    }
+
+    /// Pour from 0.3 mm inside the board edge at `edge` around one cut pad, with 0.3 mm spokes.
+    fn poured_castellation(pad: &Object, edge: i64, gap: i64, angle_mdeg: u32, foreign: Vec<Keepout>) -> (Regions, usize) {
+        let from = edge + 300_000;
+        let stock = Regions::polygon(&[[from, 0], [10_000_000, 0], [10_000_000, 10_000_000], [from, 10_000_000]]).unwrap();
+        let memo = Memo::default();
+        let thermals = [Thermal::new(pad, 300_000, gap, angle_mdeg, &memo).unwrap()];
+        let rules = dead_ends::Rules { min_width_nm: 250_000, own: &[pad] };
+        let (cuts, joined) = thermal_cuts(&stock, foreign, &thermals, &rules, &memo, None).unwrap();
+        (cuts.subtract(stock, None).unwrap(), joined.counts[0])
+    }
+
+    /// Foreign copper that takes the whole board right of `x`.
+    fn wall(x: i64) -> Vec<Keepout> {
+        let plane = Regions::polygon(&[[x, 0], [10_000_000, 0], [10_000_000, 10_000_000], [x, 10_000_000]]).unwrap();
+        vec![Keepout::plane(plane)]
+    }
+
+    /// The spokes of a castellated pad start at its hole's center on the board edge, where the
+    /// pour has no copper. The spokes over the board still join the fill, and one that foreign
+    /// copper ends is left out.
+    #[test]
+    fn castellated_spokes_count_from_the_copper_left_on_the_board() {
+        let pad = castellation(&Regions::circle([0, 5_000_000], 1_500_000).unwrap(), 0);
+        for (angle_mdeg, count, along) in [(0, 1, [900_000, 5_000_000]), (45_000, 2, [640_000, 5_640_000])] {
+            let (copper, found) = poured_castellation(&pad, 0, 300_000, angle_mdeg, Vec::new());
+            assert_eq!(found, count, "spokes turned by {angle_mdeg}");
+            assert_eq!(copper.contains(along).unwrap(), Some(true), "spokes turned by {angle_mdeg}");
+        }
+        // The wall leaves the spoke only 10 um past the pad's gap.
+        let (copper, found) = poured_castellation(&pad, 0, 300_000, 0, wall(1_060_000));
+        assert_eq!(found, 0);
+        assert_eq!(copper.contains([850_000, 5_000_000]).unwrap(), Some(false), "no stub");
+        // Pour that does not reach the pad's copper gives it no spoke.
+        let small = castellation(&Regions::circle([0, 5_000_000], 500_000).unwrap(), 0);
+        assert_eq!(poured_castellation(&small, 0, 300_000, 0, Vec::new()).1, 0);
+    }
+
+    /// With the hole center 0.35 mm off the board, a spoke starts outside the pad's gap and has to
+    /// cross the whole pad before it reaches the fill.
+    #[test]
+    fn castellated_spokes_reach_the_fill_from_a_center_off_the_board() {
+        let land = Regions::polygon(&[[-2_000_000, 4_500_000], [2_000_000, 4_500_000], [2_000_000, 5_500_000], [-2_000_000, 5_500_000]]).unwrap();
+        let pad = castellation(&land, 350_000);
+        let (copper, found) = poured_castellation(&pad, 350_000, 150_000, 0, Vec::new());
+        assert_eq!(found, 1);
+        assert_eq!(copper.contains([2_100_000, 5_000_000]).unwrap(), Some(true));
+        let (copper, found) = poured_castellation(&pad, 350_000, 150_000, 0, wall(2_160_000));
+        assert_eq!(found, 0);
+        assert_eq!(copper.contains([2_060_000, 5_000_000]).unwrap(), Some(false), "no stub");
     }
 
     #[test]
