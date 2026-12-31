@@ -6025,7 +6025,7 @@ export interface CommandSignatures {
     } | {
       "anchor": {
         "kind": ("label" | "port" | "terminal");
-        "object": number;
+        "object": (number | string);
         "occurrence": string;
         "project": string;
         "scope": {
@@ -6208,7 +6208,7 @@ export interface CommandSignatures {
     } | {
       "anchor": {
         "kind": ("label" | "port" | "terminal");
-        "object": number;
+        "object": (number | string);
         "occurrence": string;
         "project": string;
         "scope": {
