@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    CONNECT_PINS, PLACE_SYMBOL, Session,
+    CONNECT_PINS, PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session,
     authoring::{Item, Kind, Primitive, publishing::new_library},
     erc,
     library::{
@@ -14,7 +14,7 @@ use crate::{
     schematic::{ElectricalType, Point},
 };
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 const LIB: &str = "back-feed-test";
 const LICENSE: &str = "MIT OR Apache-2.0";
@@ -78,7 +78,7 @@ impl Harness {
                 name: "Test package".into(),
                 footprint: Reference { library: LIB.into(), id: "pkg-fp".into(), revision: 1 },
                 mapping: BTreeMap::from([("1".into(), vec!["1".into()])]),
-                unconnected_pads: BTreeSet::from(["2".into()]),
+                unconnected_pads: vec!["2".into()],
             },
         );
         let prepared = self.session.execute(sources::PREPARE_PART_PUBLICATION, &json!({"record": draft, "documents": &self.documents})).unwrap();
@@ -86,87 +86,155 @@ impl Harness {
         self.load_library();
     }
 
-    fn place_part(&mut self, id: &str) -> String {
-        let x = self.next_x;
+    fn place_part(&mut self, id: &str, reference: &str, value: &str) -> String {
+        let resolved = self.session.execute(sources::RESOLVE_PART, &json!({"library": LIB, "definition": id, "definition_revision": 1})).unwrap();
+        let sheet = self.session.project().unwrap().sheet_target();
+        let x_nm = self.next_x;
         self.next_x += 30_480_000;
         let rev = self.session.revision();
-        let out = self
-            .session
-            .execute(
+        self.session
+            .apply(
                 PLACE_PART,
                 &json!({
-                    "part": {"library": LIB, "id": id, "revision": 1},
-                    "package": "pkg",
-                    "x_nm": x,
+                    "library": LIB,
+                    "definition": id,
+                    "definition_revision": 1,
+                    "definition_digest": resolved["digest"],
+                    "sheet": sheet.id(),
+                    "x_nm": x_nm,
                     "y_nm": 0,
-                    "expected_revision": rev,
+                    "expected_revision": rev
                 }),
             )
             .unwrap();
-        out["placed"]["symbol"].as_str().unwrap().to_owned()
+        let sym_id = self.session.project().unwrap().symbols().last().unwrap().id();
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                SET_SYMBOL_FIELDS,
+                &json!({
+                    "sheet": sheet.id(),
+                    "symbol": sym_id,
+                    "reference": reference,
+                    "value": value,
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+        sym_id
     }
 
     fn place_bundled(&mut self, definition: &str) -> String {
-        let x = self.next_x;
+        let x_nm = self.next_x;
         self.next_x += 30_480_000;
         let rev = self.session.revision();
-        let out = self
-            .session
-            .execute(PLACE_SYMBOL, &json!({"definition": definition, "x_nm": x, "y_nm": 0, "expected_revision": rev}))
+        self.session
+            .apply(PLACE_SYMBOL, &json!({"definition": definition, "x_nm": x_nm, "y_nm": 0, "expected_revision": rev}))
             .unwrap();
-        out["placed"]["symbol"].as_str().unwrap().to_owned()
+        self.session.project().unwrap().symbols().last().unwrap().id()
     }
 
-    fn connect(&mut self, sym_a: &str, pin_a: &str, sym_b: &str, pin_b: &str) {
+    fn connect(&mut self, from_sym: &str, from_pin: &str, to_sym: &str, to_pin: &str) {
+        let sheet = self.session.project().unwrap().sheet_target();
         let rev = self.session.revision();
         self.session
             .apply(
                 CONNECT_PINS,
                 &json!({
-                    "from": {"symbol": sym_a, "terminal": pin_a},
-                    "to": {"symbol": sym_b, "terminal": pin_b},
-                    "expected_revision": rev,
+                    "sheet": sheet.id(),
+                    "from": {"symbol": from_sym, "terminal": from_pin},
+                    "to": {"symbol": to_sym, "terminal": to_pin},
+                    "expected_revision": rev
                 }),
             )
             .unwrap();
     }
 
-    fn label_pin(&mut self, sym: &str, pin: &str, name: &str) {
-        let project = self.session.project().unwrap();
-        let symbol = project.symbols().iter().find(|s| s.id() == sym).unwrap();
-        let at = symbol.terminals().into_iter().zip(symbol.pins()).find(|(t, _)| t.number() == pin).unwrap().1;
+    fn label_pin(&mut self, sym_id: &str, pin_number: &str, name: &str) {
+        let sheet = self.session.project().unwrap().sheet_target();
+        let point = {
+            let project = self.session.project().unwrap();
+            let sym = project.symbols().iter().find(|s| s.id() == sym_id).unwrap();
+            let idx = sym.definition.pin_index(pin_number).unwrap();
+            sym.pins()[idx]
+        };
         let rev = self.session.revision();
         self.session
             .apply(
-                net_labels::PLACE,
-                &json!({"name": name, "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": rev}),
-            )
-            .unwrap();
-    }
-
-    fn set_rail_voltage(&mut self, net_name: &str, magnitude_v: &str) {
-        let rev = self.session.revision();
-        self.session
-            .apply(
-                nets::SET_WORKING_VOLTAGE,
+                net_labels::ADD,
                 &json!({
-                    "net": net_name,
-                    "magnitude_v": magnitude_v,
-                    "basis": "dc",
-                    "reference": {"kind": "earth"},
-                    "expected_revision": rev,
+                    "sheet": sheet.id(),
+                    "name": name,
+                    "style": "global",
+                    "x_nm": point.x_nm,
+                    "y_nm": point.y_nm,
+                    "expected_revision": rev
                 }),
             )
             .unwrap();
     }
 
-    fn set_dnp(&mut self, sym: &str, dnp: bool) {
-        let comp = self.session.project().unwrap().symbols().iter().find(|s| s.id() == sym).unwrap().component_id();
+    fn promote_pin(&mut self, sym_id: &str, pin_number: &str) -> Uuid {
+        let sheet = self.session.project().unwrap().sheet_target();
         let rev = self.session.revision();
         self.session
             .apply(
-                "schematic.set_component_attributes",
-                &json!({"component": comp, "do_not_populate": dnp, "expected_revision": rev}),
+                nets::PROMOTE,
+                &json!({
+                    "sheet": sheet.id(),
+                    "anchor": {"symbol": sym_id, "terminal": pin_number},
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+        let project = self.session.project().unwrap();
+        let electrical = project.borrowed_electrical_connectivity();
+        let ids = project.persistent_net_ids().unwrap();
+        let sym_ord = project.symbols().iter().find(|s| s.id() == sym_id).unwrap().ordinal;
+        for (idx, group) in electrical.nets.iter().enumerate() {
+            if group.iter().any(|t| t.symbol == sym_ord && t.number() == pin_number) {
+                return ids[idx].unwrap();
+            }
+        }
+        panic!("promoted net id not found");
+    }
+
+    fn set_net_voltage_vs_earth(&mut self, net_id: Uuid, value: &str) {
+        let project_id = self.session.project().unwrap().id();
+        let scope = self.session.project().unwrap().net_scope();
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                nets::intent::SET,
+                &json!({
+                    "version": 1,
+                    "target": {"kind": "net", "address": {"project": project_id, "scope": scope, "net": net_id}},
+                    "intent": {
+                        "working_voltage": {
+                            "magnitude": {"value": value, "unit": "V"},
+                            "basis": "dc",
+                            "reference": {"kind": "earth"}
+                        }
+                    },
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+    }
+
+    fn mark_dnp(&mut self, sym_id: &str, dnp: bool) {
+        let rev = self.session.revision();
+        let attributes = json!({
+            "do_not_populate": dnp,
+            "exclude_from_bom": false,
+            "exclude_from_board": false,
+            "exclude_from_simulation": false,
+            "exclude_from_position_files": false
+        });
+        self.session
+            .apply(
+                SET_SYMBOL_FIELDS,
+                &json!({"symbol": sym_id, "metadata": {"fields": {}, "attributes": attributes}, "expected_revision": rev}),
             )
             .unwrap();
     }
@@ -176,8 +244,8 @@ impl Harness {
 fn diode_from_usb_5v_to_board_5v_lists_back_feed_path() {
     let mut h = Harness::new();
     h.register_source("src", "5V Rail");
-    let usb = h.place_part("src");
-    let board = h.place_part("src");
+    let usb = h.place_part("src", "U1", "USB 5V");
+    let board = h.place_part("src", "U2", "Board 5V");
     let diode = h.place_bundled("diode");
 
     // Bundled diode: pin 2 = Anode, pin 1 = Cathode.
@@ -185,8 +253,10 @@ fn diode_from_usb_5v_to_board_5v_lists_back_feed_path() {
     h.connect(&diode, "1", &board, "1");
     h.label_pin(&usb, "1", "USB_5V");
     h.label_pin(&board, "1", "BOARD_5V");
-    h.set_rail_voltage("USB_5V", "5");
-    h.set_rail_voltage("BOARD_5V", "5");
+    let usb_net = h.promote_pin(&usb, "1");
+    let board_net = h.promote_pin(&board, "1");
+    h.set_net_voltage_vs_earth(usb_net, "5");
+    h.set_net_voltage_vs_earth(board_net, "5");
 
     let report = erc::run(h.session.project().unwrap(), h.session.revision());
     let bf = report.back_feed().unwrap();
@@ -216,11 +286,11 @@ fn diode_from_usb_5v_to_board_5v_lists_back_feed_path() {
     assert_eq!(waived.back_feed().unwrap().total_findings, 0);
     assert_eq!(waived.waived.len(), 1);
 
-    let encoded = encode_documents(h.session.project().unwrap()).unwrap();
+    let encoded = encode_documents(h.session.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&encoded).unwrap();
     assert_eq!(erc::run(&reopened, 1).back_feed().unwrap().total_findings, 0);
 
-    h.set_rail_voltage("BOARD_5V", "3.3");
+    h.set_net_voltage_vs_earth(board_net, "3.3");
     let changed = erc::run(h.session.project().unwrap(), h.session.revision());
     assert_eq!(changed.back_feed().unwrap().total_findings, 1);
     assert_eq!(changed.stale_waivers.len(), 1);
@@ -231,8 +301,8 @@ fn diode_from_usb_5v_to_board_5v_lists_back_feed_path() {
 fn mosfet_body_diode_and_series_fuse_paths() {
     let mut h = Harness::new();
     h.register_source("src", "Rail");
-    let r1 = h.place_part("src");
-    let r2 = h.place_part("src");
+    let r1 = h.place_part("src", "U1", "V_IN");
+    let r2 = h.place_part("src", "U2", "V_SYS");
     let pmos = h.place_bundled("pmos");
     let fuse = h.place_bundled("fuse");
 
@@ -242,8 +312,10 @@ fn mosfet_body_diode_and_series_fuse_paths() {
     h.connect(&pmos, "2", &r2, "1");
     h.label_pin(&r1, "1", "V_IN");
     h.label_pin(&r2, "1", "V_SYS");
-    h.set_rail_voltage("V_IN", "5");
-    h.set_rail_voltage("V_SYS", "5");
+    let n1 = h.promote_pin(&r1, "1");
+    let n2 = h.promote_pin(&r2, "1");
+    h.set_net_voltage_vs_earth(n1, "5");
+    h.set_net_voltage_vs_earth(n2, "5");
 
     let report = erc::run(h.session.project().unwrap(), h.session.revision());
     let bf = report.back_feed().unwrap();
@@ -258,7 +330,7 @@ fn mosfet_body_diode_and_series_fuse_paths() {
     assert_eq!(f.path[1].to_terminal, "2");
 
     // Marking the PMOS DNP removes the back-feed path.
-    h.set_dnp(&pmos, true);
+    h.mark_dnp(&pmos, true);
     let dnp = erc::run(h.session.project().unwrap(), h.session.revision());
     assert_eq!(dnp.back_feed().unwrap().total_findings, 0);
 }
@@ -267,9 +339,9 @@ fn mosfet_body_diode_and_series_fuse_paths() {
 fn missing_voltage_and_no_transit_through_third_rail() {
     let mut h = Harness::new();
     h.register_source("src", "Rail");
-    let a = h.place_part("src");
-    let b = h.place_part("src");
-    let c = h.place_part("src");
+    let a = h.place_part("src", "U1", "R_A");
+    let b = h.place_part("src", "U2", "R_B");
+    let c = h.place_part("src", "U3", "R_C");
     let d1 = h.place_bundled("diode");
     let d2 = h.place_bundled("diode");
 
@@ -280,8 +352,10 @@ fn missing_voltage_and_no_transit_through_third_rail() {
     h.label_pin(&a, "1", "R_A");
     h.label_pin(&b, "1", "R_B");
     h.label_pin(&c, "1", "R_C");
-    h.set_rail_voltage("R_A", "5");
-    h.set_rail_voltage("R_B", "5");
+    let na = h.promote_pin(&a, "1");
+    let nb = h.promote_pin(&b, "1");
+    h.set_net_voltage_vs_earth(na, "5");
+    h.set_net_voltage_vs_earth(nb, "5");
     // Leave R_C unstated: R_A -> R_B is a finding, R_B -> R_C is not_checked, and R_A -> R_C is NOT emitted.
     let report = erc::run(h.session.project().unwrap(), h.session.revision());
     let bf = report.back_feed().unwrap();

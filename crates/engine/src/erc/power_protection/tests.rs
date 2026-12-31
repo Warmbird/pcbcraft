@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    CONNECT_PINS, PLACE_SYMBOL, Session,
+    CONNECT_PINS, PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session,
     authoring::{Action, Item, Kind, Primitive, Session as AuthoringSession, publishing::new_library},
     erc,
     library::{
@@ -37,8 +37,8 @@ impl Harness {
             name: "Power".into(),
             license: LICENSE.into(),
             fields: BTreeMap::from([
-                (EXTERNAL_CONNECTOR_FIELD.into(), Field { name: "External connector".into(), value_type: FieldType::Boolean }),
-                (OVERCURRENT_PROTECTION_FIELD.into(), Field { name: "Overcurrent protection".into(), value_type: FieldType::Boolean }),
+                (EXTERNAL_CONNECTOR_FIELD.into(), Field { name: "External connector".into(), value_type: FieldType::Boolean {} }),
+                (OVERCURRENT_PROTECTION_FIELD.into(), Field { name: "Overcurrent protection".into(), value_type: FieldType::Boolean {} }),
             ]),
         };
         let documents = sources::Documents::from([
@@ -121,87 +121,155 @@ impl Harness {
         self.load_library();
     }
 
-    fn place_part(&mut self, id: &str) -> String {
-        let x = self.next_x;
+    fn place_part(&mut self, id: &str, reference: &str, value: &str) -> String {
+        let resolved = self.session.execute(sources::RESOLVE_PART, &json!({"library": LIB, "definition": id, "definition_revision": 1})).unwrap();
+        let sheet = self.session.project().unwrap().sheet_target();
+        let x_nm = self.next_x;
         self.next_x += 30_480_000;
         let rev = self.session.revision();
-        let out = self
-            .session
-            .execute(
+        self.session
+            .apply(
                 PLACE_PART,
                 &json!({
-                    "part": {"library": LIB, "id": id, "revision": 1},
-                    "package": "pkg",
-                    "x_nm": x,
+                    "library": LIB,
+                    "definition": id,
+                    "definition_revision": 1,
+                    "definition_digest": resolved["digest"],
+                    "sheet": sheet.id(),
+                    "x_nm": x_nm,
                     "y_nm": 0,
-                    "expected_revision": rev,
+                    "expected_revision": rev
                 }),
             )
             .unwrap();
-        out["placed"]["symbol"].as_str().unwrap().to_owned()
+        let sym_id = self.session.project().unwrap().symbols().last().unwrap().id();
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                SET_SYMBOL_FIELDS,
+                &json!({
+                    "sheet": sheet.id(),
+                    "symbol": sym_id,
+                    "reference": reference,
+                    "value": value,
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+        sym_id
     }
 
     fn place_bundled(&mut self, definition: &str) -> String {
-        let x = self.next_x;
+        let x_nm = self.next_x;
         self.next_x += 30_480_000;
         let rev = self.session.revision();
-        let out = self
-            .session
-            .execute(PLACE_SYMBOL, &json!({"definition": definition, "x_nm": x, "y_nm": 0, "expected_revision": rev}))
+        self.session
+            .apply(PLACE_SYMBOL, &json!({"definition": definition, "x_nm": x_nm, "y_nm": 0, "expected_revision": rev}))
             .unwrap();
-        out["placed"]["symbol"].as_str().unwrap().to_owned()
+        self.session.project().unwrap().symbols().last().unwrap().id()
     }
 
-    fn connect(&mut self, sym_a: &str, pin_a: &str, sym_b: &str, pin_b: &str) {
+    fn connect(&mut self, from_sym: &str, from_pin: &str, to_sym: &str, to_pin: &str) {
+        let sheet = self.session.project().unwrap().sheet_target();
         let rev = self.session.revision();
         self.session
             .apply(
                 CONNECT_PINS,
                 &json!({
-                    "from": {"symbol": sym_a, "terminal": pin_a},
-                    "to": {"symbol": sym_b, "terminal": pin_b},
-                    "expected_revision": rev,
+                    "sheet": sheet.id(),
+                    "from": {"symbol": from_sym, "terminal": from_pin},
+                    "to": {"symbol": to_sym, "terminal": to_pin},
+                    "expected_revision": rev
                 }),
             )
             .unwrap();
     }
 
-    fn label_pin(&mut self, sym: &str, pin: &str, name: &str) {
-        let project = self.session.project().unwrap();
-        let symbol = project.symbols().iter().find(|s| s.id() == sym).unwrap();
-        let at = symbol.terminals().into_iter().zip(symbol.pins()).find(|(t, _)| t.number() == pin).unwrap().1;
+    fn label_pin(&mut self, sym_id: &str, pin_number: &str, name: &str) {
+        let sheet = self.session.project().unwrap().sheet_target();
+        let point = {
+            let project = self.session.project().unwrap();
+            let sym = project.symbols().iter().find(|s| s.id() == sym_id).unwrap();
+            let idx = sym.definition.pin_index(pin_number).unwrap();
+            sym.pins()[idx]
+        };
         let rev = self.session.revision();
         self.session
             .apply(
-                net_labels::PLACE,
-                &json!({"name": name, "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": rev}),
-            )
-            .unwrap();
-    }
-
-    fn set_rail_voltage(&mut self, net_name: &str, magnitude_v: &str) {
-        let rev = self.session.revision();
-        self.session
-            .apply(
-                nets::SET_WORKING_VOLTAGE,
+                net_labels::ADD,
                 &json!({
-                    "net": net_name,
-                    "magnitude_v": magnitude_v,
-                    "basis": "dc",
-                    "reference": {"kind": "earth"},
-                    "expected_revision": rev,
+                    "sheet": sheet.id(),
+                    "name": name,
+                    "style": "global",
+                    "x_nm": point.x_nm,
+                    "y_nm": point.y_nm,
+                    "expected_revision": rev
                 }),
             )
             .unwrap();
     }
 
-    fn set_dnp(&mut self, sym: &str, dnp: bool) {
-        let comp = self.session.project().unwrap().symbols().iter().find(|s| s.id() == sym).unwrap().component_id();
+    fn promote_pin(&mut self, sym_id: &str, pin_number: &str) -> Uuid {
+        let sheet = self.session.project().unwrap().sheet_target();
         let rev = self.session.revision();
         self.session
             .apply(
-                "schematic.set_component_attributes",
-                &json!({"component": comp, "do_not_populate": dnp, "expected_revision": rev}),
+                nets::PROMOTE,
+                &json!({
+                    "sheet": sheet.id(),
+                    "anchor": {"symbol": sym_id, "terminal": pin_number},
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+        let project = self.session.project().unwrap();
+        let electrical = project.borrowed_electrical_connectivity();
+        let ids = project.persistent_net_ids().unwrap();
+        let sym_ord = project.symbols().iter().find(|s| s.id() == sym_id).unwrap().ordinal;
+        for (idx, group) in electrical.nets.iter().enumerate() {
+            if group.iter().any(|t| t.symbol == sym_ord && t.number() == pin_number) {
+                return ids[idx].unwrap();
+            }
+        }
+        panic!("promoted net id not found");
+    }
+
+    fn set_net_voltage_vs_earth(&mut self, net_id: Uuid, value: &str) {
+        let project_id = self.session.project().unwrap().id();
+        let scope = self.session.project().unwrap().net_scope();
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                nets::intent::SET,
+                &json!({
+                    "version": 1,
+                    "target": {"kind": "net", "address": {"project": project_id, "scope": scope, "net": net_id}},
+                    "intent": {
+                        "working_voltage": {
+                            "magnitude": {"value": value, "unit": "V"},
+                            "basis": "dc",
+                            "reference": {"kind": "earth"}
+                        }
+                    },
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+    }
+
+    fn mark_dnp(&mut self, sym_id: &str, dnp: bool) {
+        let rev = self.session.revision();
+        let attributes = json!({
+            "do_not_populate": dnp,
+            "exclude_from_bom": false,
+            "exclude_from_board": false,
+            "exclude_from_simulation": false,
+            "exclude_from_position_files": false
+        });
+        self.session
+            .apply(
+                SET_SYMBOL_FIELDS,
+                &json!({"symbol": sym_id, "metadata": {"fields": {}, "attributes": attributes}, "expected_revision": rev}),
             )
             .unwrap();
     }
@@ -211,11 +279,12 @@ impl Harness {
 fn unprotected_24v_connector_emits_one_waivable_finding() {
     let mut h = Harness::new();
     h.register_part("psu24", "24V Supply", &[("1", "VOUT", ElectricalType::PowerOut)], BTreeMap::new());
-    let psu = h.place_part("psu24");
+    let psu = h.place_part("psu24", "U1", "24V Supply");
     let conn = h.place_bundled("connector");
     h.connect(&psu, "1", &conn, "1");
     h.label_pin(&psu, "1", "V24");
-    h.set_rail_voltage("V24", "24");
+    let v24 = h.promote_pin(&psu, "1");
+    h.set_net_voltage_vs_earth(v24, "24");
 
     let rev_before = h.session.revision();
     let report = erc::run(h.session.project().unwrap(), rev_before);
@@ -249,14 +318,14 @@ fn unprotected_24v_connector_emits_one_waivable_finding() {
     assert_eq!(waived_report.waived.len(), 1);
     assert!(waived_report.stale_waivers.is_empty());
 
-    let encoded = encode_documents(h.session.project().unwrap()).unwrap();
+    let encoded = encode_documents(h.session.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&encoded).unwrap();
     let reopened_report = erc::run(&reopened, 1);
     assert_eq!(reopened_report.power_protection().unwrap().total_findings, 0);
     assert_eq!(reopened_report.waived.len(), 1);
 
     // Changing the rail voltage invalidates the waiver fingerprint.
-    h.set_rail_voltage("V24", "12");
+    h.set_net_voltage_vs_earth(v24, "12");
     let changed_report = erc::run(h.session.project().unwrap(), h.session.revision());
     assert_eq!(changed_report.power_protection().unwrap().total_findings, 1);
     assert_eq!(changed_report.stale_waivers.len(), 1);
@@ -267,22 +336,22 @@ fn unprotected_24v_connector_emits_one_waivable_finding() {
 fn series_fuse_protects_connector_and_dnp_fuse_does_not() {
     let mut h = Harness::new();
     h.register_part("psu24", "24V Supply", &[("1", "VOUT", ElectricalType::PowerOut)], BTreeMap::new());
-    let psu = h.place_part("psu24");
+    let psu = h.place_part("psu24", "U1", "24V Supply");
     let fuse = h.place_bundled("fuse");
     let conn = h.place_bundled("connector");
     h.connect(&psu, "1", &fuse, "1");
     h.connect(&fuse, "2", &conn, "1");
     h.label_pin(&psu, "1", "V24");
-    h.set_rail_voltage("V24", "24");
+    let v24 = h.promote_pin(&psu, "1");
+    h.set_net_voltage_vs_earth(v24, "24");
 
     let report = erc::run(h.session.project().unwrap(), h.session.revision());
     let prot = report.power_protection().unwrap();
     assert_eq!(prot.total_findings, 0);
     assert_eq!(prot.total_protected, 1);
 
-    // Marking the fuse DNP removes protection, and the connector is on a non-rail net so
-    // total_protected drops to 0.
-    h.set_dnp(&fuse, true);
+    // Marking the fuse DNP removes protection.
+    h.mark_dnp(&fuse, true);
     let dnp_report = erc::run(h.session.project().unwrap(), h.session.revision());
     assert_eq!(dnp_report.power_protection().unwrap().total_protected, 0);
 }
@@ -309,13 +378,14 @@ fn explicit_fields_return_nets_and_not_checked_reasons() {
         BTreeMap::from([(OVERCURRENT_PROTECTION_FIELD.into(), Value::Boolean { value: true })]),
     );
 
-    let psu = h.place_part("psu24");
-    let conn = h.place_part("custom-conn");
+    let psu = h.place_part("psu24", "U1", "24V Supply");
+    let conn = h.place_part("custom-conn", "X1", "Terminal");
     h.connect(&psu, "1", &conn, "1");
     h.connect(&psu, "2", &conn, "2");
     h.label_pin(&psu, "1", "V24");
     h.label_pin(&psu, "2", "GND");
-    h.set_rail_voltage("GND", "0");
+    let gnd = h.promote_pin(&psu, "2");
+    h.set_net_voltage_vs_earth(gnd, "0");
 
     // Missing voltage on V24 emits MissingRailVoltage; GND (0 V DC Earth) is skipped.
     let missing = erc::run(h.session.project().unwrap(), h.session.revision());
@@ -325,19 +395,20 @@ fn explicit_fields_return_nets_and_not_checked_reasons() {
     assert_eq!(prot.not_checked[0].reason, Reason::MissingRailVoltage);
 
     // Declaring V24 = 24 V produces 1 finding for custom-conn.
-    h.set_rail_voltage("V24", "24");
+    let v24 = h.promote_pin(&psu, "1");
+    h.set_net_voltage_vs_earth(v24, "24");
     let active = erc::run(h.session.project().unwrap(), h.session.revision());
     assert_eq!(active.power_protection().unwrap().total_findings, 1);
 
     // Marking custom-conn DNP emits DoNotPopulate instead of a finding.
-    h.set_dnp(&conn, true);
+    h.mark_dnp(&conn, true);
     let dnp = erc::run(h.session.project().unwrap(), h.session.revision());
     assert_eq!(dnp.power_protection().unwrap().total_findings, 0);
     assert_eq!(dnp.power_protection().unwrap().not_checked[0].reason, Reason::DoNotPopulate);
 
     // A second custom connector behind a custom PTC (pcbcraft:overcurrent-protection = true) is protected.
-    let ptc = h.place_part("ptc");
-    let conn2 = h.place_part("custom-conn");
+    let ptc = h.place_part("ptc", "F1", "PTC");
+    let conn2 = h.place_part("custom-conn", "X2", "Terminal");
     h.connect(&psu, "1", &ptc, "1");
     h.connect(&ptc, "2", &conn2, "1");
     let protected = erc::run(h.session.project().unwrap(), h.session.revision());

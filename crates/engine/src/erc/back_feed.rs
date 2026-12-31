@@ -261,7 +261,7 @@ fn is_fitted_ferrite_bead(project: &Project, part: &PartInstance) -> bool {
 
 fn hop_appearances(project: &Project, hops: &[DirectedEdge]) -> Vec<Appearance> {
     let mut out = Vec::new();
-    let mut seen = BTreeSet::<(SheetTarget, String, i64, i64)>::new();
+    let mut seen = BTreeSet::<(Uuid, String, i64, i64)>::new();
     for hop in hops {
         let wanted = [hop.from_terminal.as_str(), hop.to_terminal.as_str()];
         for sheet in project.sheets.iter() {
@@ -269,7 +269,7 @@ fn hop_appearances(project: &Project, hops: &[DirectedEdge]) -> Vec<Appearance> 
             let Some(view) = project.for_sheet(target) else { continue };
             for symbol in view.symbols().iter().filter(|s| s.component == hop.comp_ord) {
                 for (term, at) in symbol.terminals().into_iter().zip(symbol.pins()) {
-                    if wanted.contains(&term.number()) && seen.insert((target, symbol.id(), at.x_nm, at.y_nm)) {
+                    if wanted.contains(&term.number()) && seen.insert((target.sheet, symbol.id(), at.x_nm, at.y_nm)) {
                         out.push(Appearance { sheet: target, symbol: symbol.id(), at });
                     }
                 }
