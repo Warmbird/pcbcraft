@@ -107,7 +107,7 @@ impl ProposalDrcReport {
 
 impl Project {
     /// DRC can populate or evict board-specific caches even when checking the baseline.
-    fn routing_snapshot(&self) -> Self {
+    pub(in crate::board) fn routing_snapshot(&self) -> Self {
         let fill = self.board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner).detached();
         Self { board_fill: Arc::new(std::sync::Mutex::new(fill)), board_graphics: Arc::default(), via_contacts: Arc::default(), ..self.clone() }
     }
@@ -501,7 +501,7 @@ fn via_contour(via: &Via) -> Contour {
 }
 
 /// Return violations present in `candidate` beyond the multiplicity already in `baseline`.
-fn diff_new_violations(baseline: &[DrcViolation], candidate: &[DrcViolation]) -> Vec<DrcViolation> {
+pub(in crate::board) fn diff_new_violations(baseline: &[DrcViolation], candidate: &[DrcViolation]) -> Vec<DrcViolation> {
     let mut remaining: BTreeMap<String, usize> = BTreeMap::new();
     for violation in baseline {
         let key = violation_key(violation);

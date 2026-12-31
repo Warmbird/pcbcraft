@@ -468,3 +468,102 @@ fn a_large_target_gap_stays_bounded() {
     let row = gap(&report, a, b);
     assert_eq!(row["limit"]["kind"], "no_corner_room", "{row}");
 }
+
+/// A read-only preview and a refused apply check detached snapshots so they never evict or
+/// invalidate the live session's ready copper zone fill cache.
+#[test]
+fn preview_and_refused_apply_keep_live_zone_fill_intact() {
+    let (mut s, tracks) = three_tracks();
+    let (_, _, target) = net_pads(&s);
+    let layer = copper_layers(&s)[0];
+    run(&mut s, ADD_VIA, json!({"at":p(58 * MM, 42 * MM),"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let outline = [p(38 * MM, 38 * MM), p(60 * MM, 38 * MM), p(60 * MM, 44 * MM), p(38 * MM, 44 * MM)];
+    let options = Options { connection: Connection::Solid, min_width_nm: 250_000, ..Options::default() };
+    run(&mut s, ADD_ZONE, json!({"layer":layer,"target":target,"points":outline,"options":options}));
+    let board_target = view(&s).target;
+    let filled = s.execute(crate::REFILL_ZONES, &json!({"board":board_target.board})).unwrap();
+    assert_eq!(filled["zone_fill"]["result"]["state"], "ready", "{filled:#}");
+    let (generation, ready_fill) = view(&s).completed_zone_fill().unwrap();
+    let cached_fill = view(&s).filled_zones().unwrap().unwrap();
+    assert!(Arc::ptr_eq(&ready_fill, &cached_fill));
+
+    let scope = json!({"tracks":tracks});
+    let report = preview(&mut s, scope.clone());
+    assert_eq!(report["changed"], true, "{report:#}");
+    assert_eq!(s.zone_fill_status(board_target).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let (after_preview_gen, after_preview_fill) = view(&s).completed_zone_fill().unwrap();
+    assert_eq!(after_preview_gen, generation);
+    assert!(Arc::ptr_eq(&ready_fill, &after_preview_fill));
+    assert!(Arc::ptr_eq(&cached_fill, &view(&s).filled_zones().unwrap().unwrap()));
+
+    // Refused apply (middle track does not move in this preview) runs `board_limit` on the
+    // whole plan before refusing, and must still leave the live fill slot untouched.
+    let refusal = spread(&mut s, scope, &json!([tracks[1]])).unwrap_err();
+    assert!(refusal.contains("do not move in this preview"), "{refusal}");
+    assert_eq!(s.zone_fill_status(board_target).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let (after_refusal_gen, after_refusal_fill) = view(&s).completed_zone_fill().unwrap();
+    assert_eq!(after_refusal_gen, generation);
+    assert!(Arc::ptr_eq(&ready_fill, &after_refusal_fill));
+    assert!(Arc::ptr_eq(&cached_fill, &view(&s).filled_zones().unwrap().unwrap()));
+}
+
+/// Resolving one pre-existing finding of a kind while creating a brand-new finding of the same
+/// kind keeps the per-kind count flat, yet must still be caught and taken back.
+#[test]
+fn net_zero_design_check_replacement_is_taken_back() {
+    let mut s = routed_fixture();
+    set_clearance(&mut s);
+    let (_, _, target) = net_pads(&s);
+    // `a` extends past `b` so `via_old` below `a` starts within the hole-to-copper rule of `a`
+    // without touching `b`, while `via_new` above `a` enters the rule once `a` moves up 0.15 mm.
+    let a = draw(&mut s, p(40 * MM, TOP_NM), p(55 * MM, TOP_NM));
+    let b = draw(&mut s, p(40 * MM, TOP_NM + PITCH_NM), p(46 * MM, TOP_NM + PITCH_NM));
+    lock(&mut s, b);
+    run(&mut s, ADD_VIA, json!({"at":p(52 * MM, TOP_NM + 600_000),"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    run(&mut s, ADD_VIA, json!({"at":p(43 * MM, TOP_NM - 750_000),"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let scope = json!({"tracks":[a, b]});
+    let free = preview(&mut s, scope.clone());
+    assert_eq!(free["changed"], true, "without hole-to-copper rule `a` spreads cleanly: {free:#}");
+
+    let board = view(&s).target.board;
+    let rules = view(&s).effective_rules().values;
+    run(&mut s, crate::SET_RULES, json!({"board":board,"rules":rules,"hole_spacing":{"hole_to_copper_nm":400_000}}));
+    let before_counts = findings(&mut s);
+    assert_eq!(before_counts["hole_to_copper"], 1, "{before_counts:#}");
+
+    let report = preview(&mut s, scope);
+    assert_eq!(report["changed"], false, "{report:#}");
+    let row = gap(&report, a, b);
+    assert_eq!(row["limit"], json!({"kind":"design_check","finding":"hole_to_copper"}), "{row}");
+    assert_eq!(findings(&mut s), before_counts);
+}
+
+/// A truncated DRC page cannot prove that no new finding appeared past `MAX_LISTED`, unless the
+/// candidate itself has zero findings.
+#[test]
+fn truncated_design_check_page_refuses_nonempty_candidate() {
+    use crate::board::drc::{Cursor, MAX_LISTED};
+    use base64::Engine as _;
+
+    let s = routed_fixture();
+    let baseline = view(&s).check_design_resolved(view(&s).effective_rules(), Page::default());
+    assert!(baseline.total > 0);
+    let key = serde_json::to_vec(&(Kind::Unconnected, 0, 0, ["pad"], 0)).unwrap();
+    let cursor = Cursor::parse(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)).unwrap();
+
+    let mut paginated = baseline.clone();
+    paginated.next = Some(cursor);
+    paginated.total = MAX_LISTED + 1;
+    paginated.counts.insert(Kind::Unconnected, MAX_LISTED + 1);
+
+    let mut clean = baseline.clone();
+    clean.total = 0;
+    clean.counts.clear();
+    clean.violations.clear();
+    assert!(drc_regression(&paginated, &clean).is_none());
+
+    // Equal counts on truncated pages still cannot prove no new finding past the first page.
+    assert!(drc_regression(&paginated, &paginated).is_some());
+    assert!(drc_regression(&paginated, &baseline).is_some());
+    assert!(drc_regression(&baseline, &paginated).is_some());
+}

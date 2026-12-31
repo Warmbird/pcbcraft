@@ -23,8 +23,8 @@ Moved and reshaped tracks keep every clearance to copper and holes under the net
 class rules, the net's distance to the board edge, and rule areas that forbid
 tracks. The same holds for the area they pass over, so a large target can't move
 a track across a via, a pad or other copper that stays. They keep every contact
-and make no new one. Zones near a change must still join the same pads and vias. The design check must not count more findings
-of any kind than before; otherwise the changes it names are taken back.
+and make no new one. Zones near a change must still join the same pads and vias. The design check must not introduce any new
+finding (or leave an unverified truncated page); otherwise the changes it names are taken back.
 
 ## What stays
 

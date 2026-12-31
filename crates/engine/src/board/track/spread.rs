@@ -13,7 +13,8 @@
 //! contact it had and make no new one. The area it sweeps on the way must be clear of copper that
 //! stays, holes, rule areas and the board edge too, so it never jumps over them. When a change
 //! can reach a zone, the filled zones must join the same pads and vias as before. Finally the
-//! design check must not count more findings of any kind than it did, which also covers parallel
+//! design check must introduce no new findings beyond the baseline (checked on detached snapshots
+//! across complete pages, per-kind counts and individual violations), which also covers parallel
 //! run limits and matching groups. Changes that fail those last two checks are taken back, and
 //! the rest is planned again.
 //!
@@ -132,7 +133,7 @@ enum Limit {
         track: Uuid,
     },
     ZoneConnectivity,
-    /// The design check would report more findings of this kind.
+    /// The design check would introduce a new finding (or could not verify a truncated listing).
     DesignCheck {
         finding: Kind,
     },
@@ -873,7 +874,9 @@ impl<'a> Scene<'a> {
 
     /// What the whole board says against an arrangement, and the moved tracks to take back.
     fn board_limit(&self, layout: &Layout, before: &mut Option<Report>) -> Result<Option<(Limit, Vec<usize>)>, CommandError> {
-        let next = self.applied(&layout.placed)?;
+        // Speculative checks run on detached snapshots so preview and refused applies never
+        // mutate or evict the live session's fill, graphics, or via-contact caches.
+        let next = self.applied(&layout.placed)?.routing_snapshot();
         let after = next.board_view(self.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let original = Layout::default();
         let reaching: BTreeSet<usize> = layout
@@ -888,27 +891,29 @@ impl<'a> Scene<'a> {
             }
             let current = match self.view.filled_zones() {
                 Some(Ok(current)) => Some(current),
-                _ => fill(self.view),
+                _ => {
+                    let baseline = self.project.routing_snapshot();
+                    baseline.board_view(self.target).and_then(fill)
+                }
             };
             if !current.zip(fill(after)).is_some_and(|(before, after)| same_islands(&before.copper, &after.copper)) {
                 return Ok(Some((Limit::ZoneConnectivity, reaching.into_iter().collect())));
             }
         }
-        let before = before.get_or_insert_with(|| self.view.check_design_resolved(self.view.effective_rules(), Page::default()));
+        let before = match before {
+            Some(report) => report,
+            None => {
+                let baseline = self.project.routing_snapshot();
+                let view = baseline.board_view(self.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+                before.insert(view.check_design_resolved(view.effective_rules(), Page::default()))
+            }
+        };
         let report = after.check_design_resolved(after.effective_rules(), Page::default());
-        let grown = |kind: &Kind| report.counts.get(kind) > before.counts.get(kind);
-        let Some(finding) = report.counts.keys().copied().find(grown) else { return Ok(None) };
-        let known: BTreeSet<&[String]> = before.violations.iter().filter(|v| v.kind == finding).map(|v| &v.items[..]).collect();
-        let items: BTreeSet<&str> = report
-            .violations
-            .iter()
-            .filter(|v| v.kind == finding && !known.contains(&v.items[..]))
-            .flat_map(|v| v.items.iter().map(String::as_str))
-            .collect();
+        let Some((finding, items)) = drc_regression(before, &report) else { return Ok(None) };
         let mut named: BTreeSet<usize> = layout
             .placed
             .keys()
-            .filter(|&&track| items.contains(self.tracks[track].id.to_string().as_str()))
+            .filter(|&&track| items.contains(&self.tracks[track].id.to_string()))
             .flat_map(|&track| self.movers(&layout.shifts, track))
             .collect();
         if named.is_empty() {
@@ -976,6 +981,32 @@ impl<'a> Scene<'a> {
         }
         Ok(Plan { layout, spread, limits })
     }
+}
+
+/// Returns the first regressed finding kind and any item names implicated in newly introduced
+/// violations, or `None` when `after` proves no new DRC findings beyond `before`.
+///
+/// Matches `ProposalDrcReport::introduces_no_new_findings`: a clean candidate (`total == 0`) always
+/// passes; otherwise both listings must be complete (`next.is_none()`), no per-kind count may
+/// grow, and `diff_new_violations` must find zero added violations.
+fn drc_regression(before: &Report, after: &Report) -> Option<(Kind, BTreeSet<String>)> {
+    if after.total == 0 {
+        return None;
+    }
+    let new_violations = crate::board::routing_proposal::diff_new_violations(&before.violations, &after.violations);
+    if !new_violations.is_empty() {
+        let finding = new_violations[0].kind;
+        let items = new_violations.iter().filter(|v| v.kind == finding).flat_map(|v| v.items.iter().cloned()).collect();
+        return Some((finding, items));
+    }
+    if let Some((&finding, _)) = after.counts.iter().find(|(kind, &count)| count > before.counts.get(kind).copied().unwrap_or(0)) {
+        return Some((finding, BTreeSet::new()));
+    }
+    if before.next.is_some() || after.next.is_some() {
+        let finding = after.counts.keys().next().or_else(|| before.counts.keys().next()).copied().unwrap_or(Kind::UnsupportedGeometry);
+        return Some((finding, BTreeSet::new()));
+    }
+    None
 }
 
 /// The planned changes of one request.
