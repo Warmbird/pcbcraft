@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 type RuleGroups<'a> = BTreeMap<Property, Vec<&'a Rule>>;
+type WidthTarget = (Option<i64>, Value);
+type MatchedRules<'a> = (BoardView<'a>, RuleGroups<'a>, Option<WidthTarget>);
 
 /// Which enable flag participates in the lookup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,7 +159,7 @@ impl Project {
         kind: Property,
         mode: Mode,
         layer: Option<Uuid>,
-    ) -> Result<(BoardView<'_>, RuleGroups<'_>, Option<(Option<i64>, Value)>), CommandError> {
+    ) -> Result<MatchedRules<'_>, CommandError> {
         super::validate_kind(kind).map_err(CommandError::InvalidParams)?;
         let view = self.boards().find(|view| view.target.board == board).ok_or_else(|| CommandError::NotFound(format!("Unknown board {board}.")))?;
         if let Some(layer) = layer {
