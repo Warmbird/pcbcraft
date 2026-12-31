@@ -6853,7 +6853,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: SPREAD_TRACKS,
         title: "Spread Tracks to Target Spacing",
-        summary: "Move existing parallel straight tracks apart to a target edge-to-edge gap where the board has room, in one undo step. A gap opens fully or stays as it is with its reason. Keeps clearances, connections, locked copper, differential pairs and length-matched nets. Preview with dry_run (whole board, tracks or one target net), then apply the same request at the preview revision with selection.",
+        summary: "Spread parallel tracks apart to a target edge-to-edge gap. Existing straight tracks move where the board has room, in one undo step. A gap opens fully or stays as it is with its reason. Keeps clearances, connections, locked copper, differential pairs and length-matched nets. Preview with dry_run (whole board, tracks or one target net), then apply the same request at the preview revision with selection.",
         params: &[
             BOARD,
             EXPECTED_REVISION,

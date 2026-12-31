@@ -365,3 +365,106 @@ fn a_new_design_check_finding_is_taken_back() {
     assert_eq!(moved(&s, tracks), [0, MIN_GAP_NM, 2 * MIN_GAP_NM]);
     assert_eq!(findings(&mut s), checked);
 }
+
+/// A footprint rule area forbidding tracks blocks spreading into it and is named in `limit`.
+#[test]
+fn a_rule_area_blocks_spreading() {
+    use crate::board::{definition, footprint_rule_area::RuleArea, padstack::CopperSelector};
+    let (mut s, tracks) = three_tracks();
+    let origin = view(&s).footprints().next().unwrap().position;
+    let mut project = (*s.snapshot().unwrap()).clone();
+    // Place a "Fence" rule area just above tracks[0] so moving it upward enters the area,
+    // and another just below tracks[2] so moving downward is blocked too.
+    let bottom = TOP_NM + 2 * PITCH_NM;
+    let rect = |y0: i64, y1: i64| {
+        [(42 * MM, y0), (48 * MM, y0), (48 * MM, y1), (42 * MM, y1)]
+            .map(|(x_nm, y_nm)| Point { x_nm: x_nm - origin.x_nm, y_nm: y_nm - origin.y_nm })
+            .to_vec()
+    };
+    for definition in Arc::make_mut(&mut project.board).definitions.values_mut() {
+        let definition = Arc::make_mut(definition);
+        definition.format = definition::CURRENT_FORMAT.into();
+        definition.rule_areas = vec![
+            RuleArea {
+                id: "fence-top".into(),
+                name: Some("Fence Top".into()),
+                boundary: rect(TOP_NM - 300_000, TOP_NM - 120_000),
+                holes: Vec::new(),
+                layers: vec![CopperSelector::Mounting],
+                disallow: vec![Restriction::Tracks],
+                allow_pad_nets: Vec::new(),
+            },
+            RuleArea {
+                id: "fence-bottom".into(),
+                name: Some("Fence Bottom".into()),
+                boundary: rect(bottom + 120_000, bottom + 300_000),
+                holes: Vec::new(),
+                layers: vec![CopperSelector::Mounting],
+                disallow: vec![Restriction::Tracks],
+                allow_pad_nets: Vec::new(),
+            },
+        ];
+    }
+    s.open_snapshot(Arc::new(project));
+    let report = preview(&mut s, json!({"tracks":tracks}));
+    assert_eq!(report["changed"], false, "{report:#}");
+    let row = gap(&report, tracks[0], tracks[1]);
+    assert_eq!(row["limit"]["kind"], "rule_area", "{row}");
+    assert!(row["limit"]["area"].as_str().is_some_and(|area| area.contains("Fence")), "{row}");
+}
+
+/// Leaving out a moving track that shares a corner with a selected track is refused cleanly.
+#[test]
+fn leaving_out_a_shared_corner_track_is_refused() {
+    let mut s = routed_fixture();
+    set_clearance(&mut s);
+    let layer = copper_layers(&s)[0];
+    let corner = p(45 * MM, 45 * MM);
+    run(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":WIDTH_NM,"points":[p(35 * MM, 45 * MM), corner, p(45 * MM, 55 * MM)]}));
+    let horiz = between(&s, p(35 * MM, 45 * MM), corner);
+    let vert = between(&s, corner, p(45 * MM, 55 * MM));
+    let beside_h = draw(&mut s, p(35 * MM, 45 * MM + PITCH_NM), p(43 * MM, 45 * MM + PITCH_NM));
+    let beside_v = draw(&mut s, p(45 * MM - PITCH_NM, 47 * MM), p(45 * MM - PITCH_NM, 55 * MM));
+    let scope = json!({"tracks":[horiz, vert, beside_h, beside_v]});
+    let report = preview(&mut s, scope.clone());
+    let spread_ids: Vec<Uuid> = serde_json::from_value(report["spread"].clone()).unwrap();
+    assert!(spread_ids.contains(&horiz) && spread_ids.contains(&vert), "{report:#}");
+    let without_vert: Vec<Uuid> = spread_ids.into_iter().filter(|&id| id != vert).collect();
+    let (before, revision) = (saved(&s), s.revision());
+    let refusal = spread(&mut s, scope, &json!(without_vert)).unwrap_err();
+    assert!(refusal.contains("shares a corner"), "{refusal}");
+    assert_eq!((s.revision(), saved(&s) == before), (revision, true));
+}
+
+/// A large target gap cannot jump a track over an obstacle sitting between its old and new positions.
+#[test]
+fn a_track_does_not_jump_over_an_obstacle() {
+    let mut s = routed_fixture();
+    set_clearance(&mut s);
+    let a = draw(&mut s, p(40 * MM, TOP_NM), p(50 * MM, TOP_NM));
+    let b = draw(&mut s, p(40 * MM, TOP_NM + PITCH_NM), p(50 * MM, TOP_NM + PITCH_NM));
+    // Place two small vias 1 mm above `a` and 1 mm below `b`; a 3 mm target gap would move each
+    // track 1.425 mm, landing past the vias unless the swept path is checked.
+    let (_, _, target) = net_pads(&s);
+    run(&mut s, ADD_VIA, json!({"at":p(45 * MM, TOP_NM - MM),"target":target,"via_diameter_nm":400_000,"via_drill_nm":200_000}));
+    run(&mut s, ADD_VIA, json!({"at":p(45 * MM, TOP_NM + PITCH_NM + MM),"target":target,"via_diameter_nm":400_000,"via_drill_nm":200_000}));
+    let report = run(&mut s, SPREAD_TRACKS, json!({"tracks":[a, b],"gap_nm":3 * MM,"dry_run":true}))["spread_tracks"].clone();
+    assert_eq!(report["changed"], false, "{report:#}");
+    let row = gap(&report, a, b);
+    assert_eq!(row["limit"]["kind"], "clearance", "{row}");
+}
+
+/// A target gap that would push a track past coordinate limits reports `no_corner_room` instead of failing.
+#[test]
+fn a_large_target_gap_stays_bounded() {
+    let mut s = routed_fixture();
+    set_clearance(&mut s);
+    let edge = crate::schematic::MAX_CENTER_NM - 500_000;
+    let a = draw(&mut s, p(0, edge - PITCH_NM), p(10 * MM, edge - PITCH_NM));
+    let b = draw(&mut s, p(0, edge), p(10 * MM, edge));
+    lock(&mut s, a);
+    let report = run(&mut s, SPREAD_TRACKS, json!({"tracks":[a, b],"gap_nm":2 * MM,"dry_run":true}))["spread_tracks"].clone();
+    assert_eq!(report["changed"], false, "{report:#}");
+    let row = gap(&report, a, b);
+    assert_eq!(row["limit"]["kind"], "no_corner_room", "{row}");
+}

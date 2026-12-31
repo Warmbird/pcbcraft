@@ -188,8 +188,11 @@ impl Dir {
     }
 
     /// `at` moved by whole steps along the left normal, the one [`places_across`] measures along.
-    fn beside(self, at: Point, steps: i64) -> Point {
-        Point { x_nm: at.x_nm + self.y * steps, y_nm: at.y_nm - self.x * steps }
+    fn beside(self, at: Point, steps: i64) -> Option<Point> {
+        let x_nm = i64::try_from(i128::from(at.x_nm) + i128::from(self.y) * i128::from(steps)).ok()?;
+        let y_nm = i64::try_from(i128::from(at.y_nm) - i128::from(self.x) * i128::from(steps)).ok()?;
+        let point = Point { x_nm, y_nm };
+        crate::wire::valid_point(&point).then_some(point)
     }
 
     fn along(self, at: Point) -> i64 {
@@ -197,15 +200,56 @@ impl Dir {
     }
 }
 
-/// Where the lines through `p` along `d` and through `q` along `e` cross, when that is a whole
-/// nanometre point. Whole normal steps keep it one for lines that crossed at one.
+/// Where the lines through `p` along `d` and through `q` along `e` cross, when that is a bounded
+/// whole-nanometre point. Whole normal steps keep it one for lines that crossed at one.
 fn crossing(p: Point, d: Dir, q: Point, e: Dir) -> Option<Point> {
-    let det = d.x * e.y - d.y * e.x;
+    let det = i128::from(d.x) * i128::from(e.y) - i128::from(d.y) * i128::from(e.x);
     if det == 0 {
         return None;
     }
-    let along = (q.x_nm - p.x_nm) * e.y - (q.y_nm - p.y_nm) * e.x;
-    (along % det == 0).then(|| Point { x_nm: p.x_nm + along / det * d.x, y_nm: p.y_nm + along / det * d.y })
+    let along = (i128::from(q.x_nm) - i128::from(p.x_nm)) * i128::from(e.y) - (i128::from(q.y_nm) - i128::from(p.y_nm)) * i128::from(e.x);
+    if along % det != 0 {
+        return None;
+    }
+    let t = along / det;
+    let x_nm = i64::try_from(i128::from(p.x_nm) + t * i128::from(d.x)).ok()?;
+    let y_nm = i64::try_from(i128::from(p.y_nm) + t * i128::from(d.y)).ok()?;
+    let point = Point { x_nm, y_nm };
+    crate::wire::valid_point(&point).then_some(point)
+}
+
+/// The rounded convex hull of a track's linear motion from `from` to `to`.
+fn swept_hull(from: Ends, to: Ends, radius: f64) -> PadContour {
+    let mut points = [from[0], from[1], to[0], to[1]];
+    points.sort_unstable_by_key(|p| (p.x_nm, p.y_nm));
+    let mut core = Vec::with_capacity(6);
+    let turn = |a: Point, b: Point, c: Point| {
+        i128::from(b.x_nm - a.x_nm) * i128::from(c.y_nm - a.y_nm) - i128::from(b.y_nm - a.y_nm) * i128::from(c.x_nm - a.x_nm)
+    };
+    for reverse in [false, true] {
+        let lower = core.len();
+        for j in 0..points.len() {
+            let p = points[if reverse { points.len() - 1 - j } else { j }];
+            while core.len() >= lower + 2 && turn(core[core.len() - 2], core[core.len() - 1], p) <= 0 {
+                core.pop();
+            }
+            core.push(p);
+        }
+        core.pop();
+    }
+    match core.as_slice() {
+        [a, b, c, d] => {
+            let mut contour = PadContour::quadrilateral([*a, *b, *c, *d]);
+            contour.radius = radius;
+            contour
+        }
+        [a, b, c] => {
+            let mut contour = PadContour::quadrilateral([*a, *b, *c, *c]);
+            contour.radius = radius;
+            contour
+        }
+        _ => PadContour::capsule(points[0], points[3], radius),
+    }
 }
 
 /// Which tracks a request addresses.
@@ -585,11 +629,12 @@ impl<'a> Scene<'a> {
             let dir = self.dirs[at].ok_or_else(refused)?;
             let mut ends = [track.start, track.end];
             for (end, point) in ends.iter_mut().enumerate() {
-                let beside = dir.beside(*point, steps(at));
+                let beside = dir.beside(*point, steps(at)).ok_or_else(refused)?;
                 *point = match self.corners.get(&(at, end)) {
                     Some(&other) if steps(at) != 0 || steps(other) != 0 => {
                         let leg = self.dirs[other].ok_or_else(refused)?;
-                        crossing(beside, dir, leg.beside(*point, steps(other)), leg).ok_or_else(refused)?
+                        let other_beside = leg.beside(*point, steps(other)).ok_or_else(refused)?;
+                        crossing(beside, dir, other_beside, leg).ok_or_else(refused)?
                     }
                     _ => beside,
                 };
@@ -619,7 +664,8 @@ impl<'a> Scene<'a> {
             if !self.outline.allows_copper(&contour, required_nm) {
                 return Ok(Some(Limit::BoardEdge { required_nm }));
             }
-            let mut contacts = self.contacts(at)?;
+            let original_contacts = self.contacts(at)?;
+            let mut contacts = original_contacts.clone();
             // Every obstacle with its new gap, required gap, and whether the pair breaks a rule.
             let mut pairs: Vec<(usize, f64, i64, bool)> =
                 probe.decisions.iter().map(|d| (d.second, d.gap_nm, d.clearance_nm, d.clearance_violation || d.conflicting_nets)).collect();
@@ -646,6 +692,37 @@ impl<'a> Scene<'a> {
             }
             if let Some(object) = contacts.first().map(|&index| &objects[index]) {
                 return Ok(Some(Limit::LostContact { object: object.name.clone(), kind: object_kind(object) }));
+            }
+            let original = [self.tracks[at].start, self.tracks[at].end];
+            if placed[&at] != original {
+                let sweep = swept_hull(original, placed[&at], self.tracks[at].width_nm as f64 / 2.);
+                if let Some(area) = self.query.authority().restricted_area(&sweep, &layers, Restriction::Tracks, &own.intended_nets)? {
+                    return Ok(Some(Limit::RuleArea { area }));
+                }
+                if !self.outline.allows_copper(&sweep, required_nm) {
+                    return Ok(Some(Limit::BoardEdge { required_nm }));
+                }
+                let sweep_probe = self.query.probe_membership_excluding(&sweep, &layers, &own.intended_nets, |index| moved.contains_key(&index))?;
+                let mut swept: Vec<_> = sweep_probe.decisions.iter().collect();
+                swept.sort_by(|a, b| a.gap_nm.total_cmp(&b.gap_nm).then(a.second.cmp(&b.second)));
+                for d in swept {
+                    if original_contacts.contains(&d.second) {
+                        continue;
+                    }
+                    let object = &objects[d.second];
+                    if (d.clearance_violation || d.conflicting_nets) && d.gap_nm < own.contour.gap(&object.contour) - EPSILON_NM {
+                        return Ok(Some(Limit::Clearance {
+                            object: object.name.clone(),
+                            kind: object_kind(object),
+                            net: object.net.clone(),
+                            gap_nm: d.gap_nm.round() as i64,
+                            required_nm: d.clearance_nm,
+                        }));
+                    }
+                    if d.gap_nm <= 0. {
+                        return Ok(Some(Limit::NewContact { object: object.name.clone(), kind: object_kind(object) }));
+                    }
+                }
             }
         }
         Ok(None)
