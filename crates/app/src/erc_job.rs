@@ -21,7 +21,13 @@ pub(crate) struct ErcCheck {
 impl ErcCheck {
     /// Capture a full run of the open project without evaluating any rule here.
     pub(crate) fn start(&mut self, session: &Session) -> Result<(), String> {
-        let job = session.erc_job().map_err(|e| e.to_string())?;
+        self.start_strict(session, false)
+    }
+
+    /// Capture a full run of the open project with the requested strict-mode setting, without
+    /// evaluating any rule here.
+    pub(crate) fn start_strict(&mut self, session: &Session, strict: bool) -> Result<(), String> {
+        let job = session.erc_job_with_strict(strict).map_err(|e| e.to_string())?;
         self.generation = self.generation.wrapping_add(1);
         self.waiting = Some(job.source().revision());
         self.notice = None;

@@ -5,7 +5,7 @@
 //! revision. It never touches the session: publication goes through [`Session::accept_erc`],
 //! which keeps the report only while the session still holds the captured snapshot.
 
-use super::{RULES, Report, RuleRun, report, rule_run};
+use super::{RULES, Report, RuleRun, report, rule_run, screen_for};
 use crate::{CommandError, Project, Session, board::work::Progress};
 use serde_json::json;
 use std::sync::Arc;
@@ -53,6 +53,7 @@ impl Completed {
 /// partial report.
 pub struct Job {
     source: Source,
+    strict: bool,
     next: usize,
     rules: Vec<RuleRun>,
     screen: Option<super::Screen<'static>>,
@@ -65,12 +66,19 @@ impl Session {
     /// Capture a full ERC run of the open project with the same checks as `schematic.run_erc`,
     /// without evaluating any rule, changing the project or adding an undo step.
     pub fn erc_job(&self) -> Result<Job, CommandError> {
+        self.erc_job_with_strict(false)
+    }
+
+    /// Capture a full ERC run of the open project with the requested strict-mode setting,
+    /// without evaluating any rule, changing the project or adding an undo step.
+    pub fn erc_job_with_strict(&self, strict: bool) -> Result<Job, CommandError> {
         self.authorize_command(super::RUN)?;
-        self.validate_project_command(super::RUN, &json!({}))?;
+        self.validate_project_command(super::RUN, &json!({"strict": strict}))?;
         self.open_project()?;
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         Ok(Job {
             source: Source { snapshot, session: self.clearance_identity.clone(), opening: self.history_root_revision(), revision: self.revision() },
+            strict,
             next: 0,
             rules: Vec::with_capacity(RULES.len()),
             screen: None,
@@ -116,13 +124,13 @@ impl Job {
             return false;
         }
         if let Some(rule) = RULES.get(self.next) {
-            let screen = self.screen.get_or_insert_with(|| super::Screen::new(self.source.snapshot.erc_waivers()));
-            self.rules.push(rule_run(rule, &self.source.snapshot, self.source.revision, screen));
+            let screen = self.screen.get_or_insert_with(|| screen_for(&self.source.snapshot, self.strict));
+            self.rules.push(rule_run(rule, &self.source.snapshot, self.source.revision, self.strict, screen));
             self.next += 1;
             return false;
         }
         let screen = self.screen.take().unwrap_or_default();
-        self.report = Some(report(&self.source.snapshot, self.source.revision, std::mem::take(&mut self.rules), screen));
+        self.report = Some(report(&self.source.snapshot, self.source.revision, self.strict, std::mem::take(&mut self.rules), screen));
         self.finished = true;
         true
     }
@@ -133,7 +141,7 @@ impl Job {
             return Err("ERC job already evaluated".into());
         }
         let capture = self.capture.get_or_insert_with(|| super::transport::Capture::new(self.source.snapshot.clone()));
-        capture.step(self.source.revision)
+        capture.step(self.source.revision, self.strict)
     }
 
     /// Translate same-build worker progress without running a foreground evaluator.
@@ -149,7 +157,7 @@ impl Job {
         if self.finished || self.next != 0 {
             return Err("ERC job already evaluated".into());
         }
-        let report = super::transport::decode(response, id, &self.source.snapshot, self.source.revision)?;
+        let report = super::transport::decode(response, id, &self.source.snapshot, self.source.revision, self.strict)?;
         self.finished = true;
         self.next = RULES.len();
         Ok(Completed { source: self.source.clone(), report })
