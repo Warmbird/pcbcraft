@@ -1,9 +1,9 @@
 use super::*;
 use crate::board::{
-    drc::{CheckJob, Kind, Report, Rules},
+    drc::{Kind, Report, Rules},
     fill::{Island, worker},
     setup::LayerPurpose,
-    stitch::verify::incomplete_verification_error,
+    stitch::verify::{incomplete_verification_error, run_check_incremental},
     track::tests::{copper_layers, routed_fixture, view},
     zones::{ADD_ZONE, Options},
 };
