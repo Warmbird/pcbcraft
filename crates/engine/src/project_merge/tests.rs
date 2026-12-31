@@ -999,6 +999,27 @@ fn waiver_items_keep_suffixes_and_sort_after_renumbering() {
     assert_eq!(board["waivers"][0]["reason"], "footprint-9");
 }
 
+#[test]
+fn castellation_bindings_keep_suffixes_and_segments_after_renumbering() {
+    let new = Renumber { after: 2, last: 9, shift: 5 };
+    let drawing_a = "11111111-1111-4111-8111-111111111111";
+    let drawing_b = "22222222-2222-4222-8222-222222222222";
+    let mut board = json!({
+        "castellations": {
+            "footprint-2:1": {"drawing": drawing_a, "segment": 3},
+            "footprint-9:1": {"drawing": drawing_a, "segment": 3},
+            "footprint-9:A:1": {"drawing": drawing_b, "segment": 0}
+        }
+    });
+    new.document("board.json", &mut board).unwrap();
+    let entries = board["castellations"].as_object().unwrap();
+    let keys: Vec<&str> = entries.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["footprint-14:1", "footprint-14:A:1", "footprint-2:1"]);
+    assert_eq!(entries["footprint-2:1"], json!({"drawing": drawing_a, "segment": 3}));
+    assert_eq!(entries["footprint-14:1"], json!({"drawing": drawing_a, "segment": 3}));
+    assert_eq!(entries["footprint-14:A:1"], json!({"drawing": drawing_b, "segment": 0}));
+}
+
 /// Add a review comment and return its ID.
 fn comment(session: &mut Session, mut params: Value) -> uuid::Uuid {
     params["text"] = json!("Check this");
@@ -1266,4 +1287,187 @@ fn removal_limit_in_renumbered_id_range_survives_merge() {
     assert!(merged.renumbered > 0);
     let project = decode_documents(&merged.documents).unwrap();
     assert_eq!(project.board.removal_limit, Some(chosen));
+}
+
+/// Add a closed rectangular outline enclosing the default resistors while giving straight left
+/// (`x = -5 mm`, segment 3) and right (`x = 25 mm`, segment 1) edges for castellated modules.
+fn add_castellation_outline(session: &mut Session) {
+    let project = session.project().unwrap();
+    let outline_layer = project
+        .board_view(project.board_target().unwrap())
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    apply(
+        session,
+        crate::ADD_DRAWING,
+        json!({
+            "layer": outline_layer,
+            "closed": true,
+            "points": [
+                {"x_nm": -5_000_000, "y_nm": -5_000_000},
+                {"x_nm": 25_000_000, "y_nm": -5_000_000},
+                {"x_nm": 25_000_000, "y_nm": 35_000_000},
+                {"x_nm": -5_000_000, "y_nm": 35_000_000}
+            ]
+        }),
+    );
+}
+
+/// Load a castellated module definition and place one assigned instance at `(x_nm, y_nm)`.
+fn add_castellated_module(session: &mut Session, item: &crate::authoring::Item, column: i64, reference: &str, x_nm: i64, y_nm: i64) -> String {
+    let definition = item.footprint().unwrap();
+    let manifest = json!({
+        "format": crate::library::LIBRARY_FORMAT,
+        "id": definition.library,
+        "name": "Castellated merge fixture",
+        "license": definition.license
+    })
+    .to_string();
+    let native = item.export_native().unwrap().to_string();
+    session
+        .execute(
+            "library.load_source",
+            &json!({"source": "castellated-merge-fixture", "documents": {"library.json": manifest, "footprints/module.json": native}}),
+        )
+        .unwrap();
+    apply(session, PLACE_SYMBOL, json!({"definition": "resistor", "x_nm": column * 12_700_000, "y_nm": 0}));
+    let project = session.project().unwrap();
+    let (symbol, component) = (project.symbols().last().unwrap().id(), project.symbols.last().unwrap().component);
+    rename(session, &symbol, reference);
+    let unused: Vec<_> = definition.pads.iter().skip(2).map(|pad| &pad.number).collect();
+    apply(
+        session,
+        ASSIGN_FOOTPRINT,
+        json!({
+            "component": format!("component-{component}"),
+            "library": definition.library,
+            "definition": definition.id,
+            "definition_revision": definition.revision,
+            "mapping": {"1": "1", "2": "2"},
+            "unconnected_pads": unused
+        }),
+    );
+    update_board(session);
+    apply(session, PLACE_ASSIGNED_FOOTPRINT, json!({"component": format!("component-{component}"), "x_nm": x_nm, "y_nm": y_nm}));
+    session.project().unwrap().boards().next().unwrap().footprints().find(|fp| fp.reference == reference).unwrap().id
+}
+
+fn bind_all_castellations(session: &mut Session) {
+    let board = session.project().unwrap().board_target().unwrap().board;
+    apply(session, crate::BIND_CASTELLATIONS, json!({"board": board}));
+}
+
+fn unresolved_castellations(board: crate::board::view::BoardView<'_>) -> usize {
+    board.check_design(Default::default()).violations.into_iter().filter(|v| v.message.contains("Unresolved castellated pad")).count()
+}
+
+/// When both copies add new parts so theirs' footprints are renumbered, castellation bindings on
+/// theirs' new module follow its new footprint ID instead of staying on the old number.
+#[test]
+fn castellation_bindings_follow_renumbered_footprints_on_merge() {
+    let item = crate::board::definition::tests::castellated_module_item(true);
+    let base = edited(&base(), add_castellation_outline);
+
+    let ours_plain = edited(&base, |session| {
+        let symbol = resistor(session, 3);
+        rename(session, &symbol, "R50");
+        update_board(session);
+    });
+    let mut their_old_id = String::new();
+    let theirs = edited(&base, |session| {
+        their_old_id = add_castellated_module(session, &item, 4, "U1", -5_000_000, 0);
+        bind_all_castellations(session);
+    });
+    let merged = merge(&base, &ours_plain, &theirs, None).unwrap();
+    assert!(merged.renumbered > 0);
+    let project = decode_documents(&merged.documents).unwrap();
+    let board = project.boards().next().unwrap();
+    let u1_id = board.footprints().find(|fp| fp.reference == "U1").unwrap().id;
+    assert_ne!(u1_id, their_old_id);
+    assert_eq!(project.board.castellations.len(), 10);
+    for pad in 1..=10 {
+        assert!(project.board.castellations.contains_key(&format!("{u1_id}:{pad}")), "{:?}", project.board.castellations);
+    }
+    assert_eq!(unresolved_castellations(board), 0);
+
+    let ours_cast = edited(&base, |session| {
+        add_castellated_module(session, &item, 3, "U2", 25_000_000, 0);
+        bind_all_castellations(session);
+    });
+    let merged_both = merge(&base, &ours_cast, &theirs, None).unwrap();
+    assert!(merged_both.renumbered > 0);
+    let project = decode_documents(&merged_both.documents).unwrap();
+    let board = project.boards().next().unwrap();
+    let u1_id = board.footprints().find(|fp| fp.reference == "U1").unwrap().id;
+    let u2_id = board.footprints().find(|fp| fp.reference == "U2").unwrap().id;
+    assert_ne!(u1_id, u2_id);
+    assert_eq!(project.board.castellations.len(), 20);
+    for pad in 1..=10 {
+        assert!(project.board.castellations.contains_key(&format!("{u1_id}:{pad}")));
+        assert!(project.board.castellations.contains_key(&format!("{u2_id}:{pad}")));
+    }
+    assert_eq!(unresolved_castellations(board), 0);
+}
+
+/// Deleting the last castellation bindings across two copies omits the empty `castellations` map,
+/// removing all bindings on one side still merges entries added on the other, and conflicting
+/// edits to one pad's binding report a single conflict without mixing `drawing` and `segment`.
+#[test]
+fn castellations_emptied_or_merged_entry_by_entry_in_three_way_merge() {
+    let item = crate::board::definition::tests::castellated_module_item(true);
+    let mut u1_id = String::new();
+    let mut u2_id = String::new();
+    let both = edited(&base(), |session| {
+        add_castellation_outline(session);
+        u1_id = add_castellated_module(session, &item, 3, "U1", -5_000_000, 0);
+        u2_id = add_castellated_module(session, &item, 4, "U2", 25_000_000, 0);
+        bind_all_castellations(session);
+    });
+
+    let ours = edited(&both, |session| apply(session, crate::DELETE_FOOTPRINTS, json!({"footprints": [u1_id]})));
+    let theirs = edited(&both, |session| apply(session, crate::DELETE_FOOTPRINTS, json!({"footprints": [u2_id]})));
+    let merged = merge(&both, &ours, &theirs, None).unwrap();
+    let project = decode_documents(&merged.documents).unwrap();
+    assert!(project.board.castellations.is_empty());
+    let board_path = crate::persistence::test_board_path(&merged.documents);
+    let board_json = &parse(&merged.documents).unwrap()[&board_path];
+    assert!(board_json.get("castellations").is_none());
+    assert_ne!(board_json["format"], "pcbcraft-board/103");
+
+    let cleared = edited(&both, |session| apply(session, crate::DELETE_FOOTPRINTS, json!({"footprints": [u1_id, u2_id]})));
+    let mut u3_id = String::new();
+    let added = edited(&both, |session| {
+        u3_id = add_castellated_module(session, &item, 5, "U3", -5_000_000, 15_000_000);
+        bind_all_castellations(session);
+    });
+    for (left, right) in [(&cleared, &added), (&added, &cleared)] {
+        let merged = merge(&both, left, right, None).unwrap();
+        let project = decode_documents(&merged.documents).unwrap();
+        let board = project.boards().next().unwrap();
+        assert_eq!(project.board.castellations.len(), 10);
+        for pad in 1..=10 {
+            assert!(project.board.castellations.contains_key(&format!("{u3_id}:{pad}")));
+        }
+        assert_eq!(unresolved_castellations(board), 0);
+    }
+
+    let d1 = "11111111-1111-4111-8111-111111111111";
+    let d2 = "22222222-2222-4222-8222-222222222222";
+    let doc = |drawing: &str, segment: usize| json!({"castellations": {"footprint-4:1": {"drawing": drawing, "segment": segment}}});
+    let (base_doc, ours_doc, theirs_doc) = (doc(d1, 0), doc(d1, 2), doc(d2, 0));
+    let none = Parsed::new();
+    let mut merger = Merger::new(None, [&none, &none, &none]);
+    merger.document("board.json", Some(&base_doc), Some(&ours_doc), Some(&theirs_doc));
+    let (open, _) = merger.finish();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].to_string(), "castellation `footprint-4:1` in board.json changed on both sides");
+    for (side, expected) in [(Side::Ours, &ours_doc), (Side::Theirs, &theirs_doc)] {
+        let mut settled = Merger::new(Some(side), [&none, &none, &none]);
+        let result = settled.document("board.json", Some(&base_doc), Some(&ours_doc), Some(&theirs_doc)).unwrap();
+        assert_eq!(&result, expected);
+    }
 }

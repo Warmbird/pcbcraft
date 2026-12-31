@@ -109,8 +109,8 @@ impl Renumber {
     /// library fields are skipped whole, except a `pin` or `pad` that is an address. A moving
     /// number or text ID changes only under an object field, and a moving number under a field that
     /// is neither an object, plain nor measured one is refused, as is a moving text ID outside an
-    /// object field. Map keys move only in [`OBJECT_MAPS`]. An error is the path of an unknown
-    /// field.
+    /// object field. Map keys move only in [`OBJECT_MAPS`] and `castellations`. An error is the
+    /// path of an unknown field.
     fn value(&self, key: &str, value: &mut Value) -> Result<(), String> {
         // The `pin` or `pad` a review comment follows is an object that names its symbol or
         // footprint beside the pin's or pad's own name; elsewhere these fields are plain names.
@@ -133,6 +133,16 @@ impl Renumber {
                     }
                     items.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
                 }
+                Ok(())
+            }
+            // Castellation bindings map `footprint-<id>:<pad>` to `{drawing, segment}`. Only the
+            // footprint number moves; pad names, drawing UUIDs and segment indices stay as written.
+            Value::Object(fields) if key == "castellations" => {
+                let moved = |entry: &String| {
+                    let (object, suffix) = entry.split_at(entry.find(':').unwrap_or(entry.len()));
+                    self.token(object).map_or_else(|| entry.clone(), |moved| format!("{moved}{suffix}"))
+                };
+                *fields = fields.iter().map(|(entry, binding)| (moved(entry), binding.clone())).collect();
                 Ok(())
             }
             // A `{library, id, revision}` reference pins a library item, whose `id` is a library

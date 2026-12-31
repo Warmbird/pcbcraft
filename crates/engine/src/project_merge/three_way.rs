@@ -35,6 +35,8 @@ const OMITTED_WHEN_EMPTY: &[&str] = &[
 const DECOUPLING: &str = "decoupling";
 /// Board-local drill-map symbol overrides, omitted while empty.
 const DRILL_MAP_SYMBOLS: &str = "drill_map_symbols";
+/// Board-local castellation edge bindings, omitted while empty.
+const CASTELLATIONS: &str = "castellations";
 /// The decoupling ties in that record, one per capacitor.
 const TIES: &str = "ties";
 /// The replies of a review comment, which are read in the order they were written.
@@ -128,15 +130,21 @@ impl Merger {
                 let base = base.and_then(Value::as_object);
                 let keys: BTreeSet<&String> = left.keys().chain(right.keys()).collect();
                 let merged = keys.into_iter().filter_map(|name| {
-                    let value = self.fields(path, name, base.and_then(|base| base.get(name)), left.get(name), right.get(name))?;
+                    let (before, ours, theirs) = (base.and_then(|base| base.get(name)), left.get(name), right.get(name));
+                    let value = if key == CASTELLATIONS {
+                        self.unit(&format!("castellation `{name}` in {path}"), before, ours, theirs)?
+                    } else {
+                        self.fields(path, name, before, ours, theirs)?
+                    };
                     Some((name.clone(), value))
                 });
                 let merged: Map<String, Value> = merged.collect();
-                (!matches!(key, DECOUPLING | DRILL_MAP_SYMBOLS) || !merged.is_empty()).then_some(Value::Object(merged))
+                (!matches!(key, DECOUPLING | DRILL_MAP_SYMBOLS | CASTELLATIONS) || !merged.is_empty()).then_some(Value::Object(merged))
             }
-            // A copy that removed its last tie/default distance or last symbol override omits the
-            // record, which is the same as an empty one: the other copy's entries still merge.
-            (None, Some(Value::Object(_))) | (Some(Value::Object(_)), None) if matches!(key, DECOUPLING | DRILL_MAP_SYMBOLS) => {
+            // A copy that removed its last tie/default distance, symbol override or castellation
+            // binding omits the record, which is the same as an empty one: the other copy's
+            // entries still merge.
+            (None, Some(Value::Object(_))) | (Some(Value::Object(_)), None) if matches!(key, DECOUPLING | DRILL_MAP_SYMBOLS | CASTELLATIONS) => {
                 let empty = Value::Object(Map::new());
                 self.fields(path, key, base, Some(ours.unwrap_or(&empty)), Some(theirs.unwrap_or(&empty)))
             }
