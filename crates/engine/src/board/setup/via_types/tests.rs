@@ -696,6 +696,6 @@ fn via_types_preview_apply_edit_clear_and_undo_work_on_teardrop_boards() {
     run(&mut s, json!({"via_types": []})).unwrap();
     assert!(setup(&s).stackup().via_types.is_empty());
 
-    s.apply(crate::UNDO, &json!({})).unwrap();
+    s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(setup(&s).stackup().via_types[0].name, "Through main");
 }
