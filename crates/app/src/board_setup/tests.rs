@@ -2084,6 +2084,8 @@ fn apply_via_types_keeps_ipc_export_enabled_and_publishes_unique_row_handles() {
     };
     assert!(ids.is_empty());
 
+    h.state_mut().automation.observing = true;
+    h.run();
     let ctx = h.ctx.clone();
     let handles_reply = pcbcraft_mcp::live::call_editor(
         &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
@@ -2098,8 +2100,9 @@ fn apply_via_types_keeps_ipc_export_enabled_and_publishes_unique_row_handles() {
     assert_eq!(remove_handles.len(), 2);
     assert_ne!(remove_handles[0], remove_handles[1]);
 
-    // Give the second row a distinct name so Preview/Apply succeeds.
-    replace(&mut h, "Name", "Via A");
+    // Remove the duplicate second row so Preview/Apply succeeds with one valid via type.
+    h.get_all_by_role_and_label(egui::accesskit::Role::Button, "Remove").nth(1).unwrap().click();
+    h.run();
     click(&mut h, "Preview via types");
     click(&mut h, "Apply via types");
     {
