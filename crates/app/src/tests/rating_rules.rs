@@ -72,6 +72,7 @@ fn a_rating_rule_is_chosen_from_the_erc_dialog() {
     assert!(h.query_by_label_contains("not checked").is_none(), "without a rule no part is compared");
     let revision = h.state().session.revision();
     click(&mut h, "Strict (passive-only nets)");
+    settle_erc(&mut h);
     click(&mut h, "Voltage ratings…");
     h.get_by_label("Capacitor · 1 part");
     let trigger = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Rating field").rect().center();

@@ -1151,9 +1151,11 @@ fn check_driver_row(kind: &str, summary: &str) {
         h.get_by_label("No problems found.");
         assert!(h.query_by_label_contains("· Passive-only nets").is_none());
         click(&mut h, "Strict (passive-only nets)");
+        settle_erc(&mut h);
         h.get_by_label_contains("· Passive-only nets");
         click(&mut h, "Voltage ratings…");
         click(&mut h, "OK");
+        settle_erc(&mut h);
         assert!(h.state().session.erc_report().unwrap().0.strict);
         h.get_by_label_contains("· Passive-only nets");
     }

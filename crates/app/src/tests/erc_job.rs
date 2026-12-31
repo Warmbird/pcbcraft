@@ -27,7 +27,8 @@ fn step_click(h: &mut Harness<'_, PcbApp>, label: &str) {
 }
 
 /// A schematic of `parts` resistors on a grid, each with one pin wired to an open end, built
-/// through the shared commands: two findings per part.
+/// through the shared commands: three findings per part (unconnected pin, dangling wire, and
+/// single-pin net).
 fn large_app(parts: usize) -> PcbApp {
     let mut app = PcbApp::default();
     app.parts.open = false;
@@ -99,9 +100,9 @@ fn erc_job_cancels_on_escape_discards_on_edit_and_matches_the_command() {
     click(&mut h, "Run again");
     settle_erc(&mut h);
     let (shown, status) = h.state().session.erc_report().unwrap();
-    assert_eq!((shown.revision, status, shown.total_findings), (current, erc::Status::Current, 600));
+    assert_eq!((shown.revision, status, shown.total_findings), (current, erc::Status::Current, 900));
     assert!(h.query_by_label_contains("Checking revision").is_none());
-    h.get_by_label("No-connect markers: 0 · Findings: 600");
+    h.get_by_label("No-connect markers: 0 · Findings: 900");
     assert!(Arc::ptr_eq(&changed, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.revision(), current);
     assert_eq!(pcbcraft_engine::persistence::encode_documents(changed).unwrap(), bytes);
