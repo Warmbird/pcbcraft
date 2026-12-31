@@ -97,6 +97,25 @@ class DesignRulesSchemaTests(unittest.TestCase):
                             self.assertFalse(validator.is_valid({**cell, **change}))
                             self.assertTrue(validator.is_valid({**cell, **change, "scope": {}}))
 
+    def test_definitions_take_exactly_one_form(self):
+        """A named set, an inline rule and a borrowing rule are valid alone and refused when mixed."""
+        inline = make_definition()
+        reference = {**inline, "rule_set": SAMPLE_ID}
+        del reference["value_nm"]
+        shared = {"name": "Isolation", "values": {"clearance_nm": 300_000}}
+        for command, validator in self.validators.items():
+            with self.subTest(command=command):
+                for definition in (inline, reference, shared):
+                    self.assertTrue(validator.is_valid(definition))
+                self.assertFalse(validator.is_valid({**inline, "rule_set": SAMPLE_ID}))
+                self.assertFalse(validator.is_valid({"name": "Nothing"}))
+                for field, value in [*reference.items(), ("value_nm", 0)]:
+                    if field != "name":
+                        with self.subTest(field=field):
+                            self.assertFalse(validator.is_valid({**shared, field: value}))
+                self.assertFalse(validator.is_valid({**inline, **shared}))
+                self.assertFalse(validator.is_valid({**reference, **shared}))
+
     def test_positional_arrays_fail_for_definition_scope_and_enabled(self):
         """Object-shaped definition, scope and enabled schemas reject positional arrays."""
         for command, validator in self.validators.items():
@@ -150,7 +169,6 @@ class DesignRulesSchemaTests(unittest.TestCase):
 
         base = {"board": SAMPLE_ID, "kind": "clearance_nm", "mode": "full"}
         self.assertTrue(self.inspect_validator.is_valid({"resolve": {**base, "layer": SAMPLE_ID}}))
-        self.assertFalse(self.inspect_validator.is_valid({"resolve": {**base, "layer": nil_id}}))
         self.assertFalse(self.inspect_validator.is_valid({"resolve": {**base, "layer": None}}))
 
     def test_object_kind_and_region_terms_validate_bounds_board_requirement_and_class_pair(self):

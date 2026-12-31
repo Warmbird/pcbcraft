@@ -14,6 +14,10 @@ pub enum Mode {
 }
 
 impl Scope {
+    /// Whether a unary lookup for an object on `board` selects this scope. Every present term must
+    /// match, and an absent term matches everything: `nets` needs the object's `net`, and
+    /// `net_classes` needs any one of its `classes`. A class-pair cell never matches, because it
+    /// applies between two objects. [`super::layers::LayerContext`] matches the layer terms.
     fn matches(&self, board: Uuid, net: Option<Uuid>, classes: &BTreeSet<Uuid>) -> bool {
         self.class_pair.is_none()
             && self.boards.as_ref().is_none_or(|ids| ids.contains(&board))
@@ -278,9 +282,6 @@ pub(crate) fn parse_query(value: &Value) -> Result<Query, String> {
         mode: String,
     }
     let Raw { board, net, layer, object_kind, at, kind, mode } = super::object(value).map_err(|error| error.to_string())?;
-    if layer == Some(Uuid::nil()) {
-        return Err("Expected a non-nil layer UUID.".into());
-    }
     if let Some(point) = at
         && !crate::wire::valid_point(&point)
     {
@@ -298,8 +299,7 @@ pub(crate) fn query_schema() -> Value {
     // Inspection accepts the same rule vocabulary as authoring, not every net-class property.
     let kind = super::draft_schema()["properties"]["kind"].take();
     json!({"type":"object","additionalProperties":false,"required":["board","kind","mode"],"properties":{
-        "board":{"type":"string","format":"uuid"},"net":{"type":"string","format":"uuid"},
-        "layer":crate::non_nil_uuid_schema(),
+        "board":{"type":"string","format":"uuid"},"net":{"type":"string","format":"uuid"},"layer":{"type":"string","format":"uuid"},
         "object_kind":super::terms::object_kind_schema(),
         "at":crate::point_schema(),
         "kind":kind,"mode":{"type":"string","enum":["live","full"]}

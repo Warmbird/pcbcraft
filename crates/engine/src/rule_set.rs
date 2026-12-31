@@ -28,12 +28,14 @@ mod commands;
 mod diff;
 mod merge;
 mod plan;
+mod template;
 #[cfg(test)]
 mod tests;
 
 pub use diff::{DiffChange, DiffEntry, DiffMappedBy, DiffMapping, DiffMappingEntry, DiffSummary, FieldDiff, RuleSetDiff, diff};
 pub use merge::{Change, Row, Section};
 pub use plan::{MappedBy, Mapping, MappingEntry, Options, Unresolved};
+pub use template::{RuleTemplate, TEMPLATE_FORMAT};
 
 /// Rule sets without drill or slot extensions or net scopes.
 pub const FORMAT: &str = "pcbcraft-rule-set/1";
@@ -45,6 +47,8 @@ pub const NET_FORMAT: &str = "pcbcraft-rule-set/3";
 pub const MAX_BYTES: usize = 1_048_576;
 /// Return the rule set of one board without changing history.
 pub const EXPORT: &str = "rules.export_set";
+/// Export the rules with local slots instead of project identities.
+pub const EXPORT_TEMPLATE: &str = "rules.export_template";
 /// Compare a rule set with the open project without changing it.
 pub const PREVIEW: &str = "rules.preview_set_import";
 /// Apply a previewed rule set as one undo step.
@@ -162,6 +166,12 @@ pub struct ScopedRule {
 
 impl ScopedRule {
     /// The portable part of a saved rule.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a rule that borrows its value from a named set, for a layer, layer-group,
+    /// object-kind or region selector and for a class-pair cell, because the portable formats have
+    /// no form for any of them.
     fn of(rule: &Rule) -> Result<Self, String> {
         let Rule { id, revision: _, name, kind, scope, value_nm, rule_set: _, priority, enabled } = rule;
         let value_nm = value_nm.ok_or_else(|| format!("Portable rule sets cannot represent the named set reference in \"{name}\"."))?;
@@ -301,14 +311,19 @@ impl RuleSet {
 
     /// Write the canonical text, stopping once it passes 1 MiB.
     fn write_bounded<W: Write>(&self, inner: W) -> Result<W, String> {
-        let mut writer = BoundedWriter::new(inner, MAX_BYTES);
-        let written = serde_json::to_writer_pretty(&mut writer, self).map_err(|error| error.to_string());
-        let written = written.and_then(|()| writer.write_all(b"\n").map_err(|error| error.to_string()));
-        if writer.exceeded {
-            return Err("Rule set exceeds 1 MiB.".into());
-        }
-        written.map(|()| writer.inner)
+        write_document(self, inner, "Rule set")
     }
+}
+
+/// Canonical text for a rule set or a template, including the final newline in the size limit.
+fn write_document<W: Write>(document: &impl Serialize, inner: W, label: &str) -> Result<W, String> {
+    let mut writer = BoundedWriter::new(inner, MAX_BYTES);
+    let written = serde_json::to_writer_pretty(&mut writer, document).map_err(|error| error.to_string());
+    let written = written.and_then(|()| writer.write_all(b"\n").map_err(|error| error.to_string()));
+    if writer.exceeded {
+        return Err(format!("{label} exceeds 1 MiB."));
+    }
+    written.map(|()| writer.inner)
 }
 
 /// Check one class's dimensions, thermal settings and spacing to other classes. Whether the other
@@ -339,10 +354,14 @@ fn validate_scoped_rules(rules: &[ScopedRule]) -> Result<(), String> {
 }
 
 impl BoardView<'_> {
-    /// The rules of this board and its project as a portable document called `name`. Classes and
-    /// rules are listed in ascending ID order. A board without saved rules of its own omits the
-    /// `board` section, because built-in defaults are not a choice made for it.
-    pub fn rule_set(self, name: &str) -> Result<RuleSet, String> {
+    /// Build and field-validate the rule set without enforcing the 1 MiB rule-set size limit.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the project has any named set, even one no rule uses, a layer, layer-group,
+    /// object-kind or region selector, or a class-pair cell, because leaving them out would lose
+    /// rules. Also fails when a field is invalid.
+    pub(super) fn build_rule_set(self, name: &str) -> Result<RuleSet, String> {
         let project = self.project();
         let mut classes: Vec<_> = project.net_classes().definitions.iter().map(ClassRules::of).collect();
         classes.sort_by_key(|class| class.id);
@@ -360,7 +379,16 @@ impl BoardView<'_> {
             scoped_rules: Some(rules),
         };
         set.format = set.required_format().into();
-        set.validate()?;
+        set.validate_fields()?;
+        Ok(set)
+    }
+
+    /// The rules of this board and its project as a portable document called `name`. Classes and
+    /// rules are listed in ascending ID order. A board without saved rules of its own omits the
+    /// `board` section, because built-in defaults are not a choice made for it.
+    pub fn rule_set(self, name: &str) -> Result<RuleSet, String> {
+        let set = self.build_rule_set(name)?;
+        set.write_bounded(std::io::sink())?;
         Ok(set)
     }
 }
