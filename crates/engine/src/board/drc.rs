@@ -1928,7 +1928,8 @@ impl BoardView<'_> {
             .lands
             .iter()
             .map(|land| {
-                let pad = super::Pad::parse(&land.key.0, &land.key.1)?;
+                // Copper that the board edge cut off from its pad is not at the pin.
+                let pad = super::Pad::parse(&land.key.0, &land.key.1).filter(|_| land.barrel_connected)?;
                 let (component, terminal) = project.board.component_pin_for(pad)?;
                 Some(TerminalKey { component, terminal: terminal.to_owned() })
             })

@@ -133,7 +133,7 @@ fn check_in_steps(s: &Session) {
 }
 
 #[test]
-fn castellated_layer_groups_report_once_and_share_the_plated_size_override() {
+fn castellated_layer_groups_report_once_and_keep_distinct_drill_symbols() {
     let item = module_with_pads(true, |pad| match pad.number.as_str() {
         "1" => {
             let geometry = LandGeometry { width_nm: 1_400_000, height_nm: 1_400_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
@@ -158,7 +158,8 @@ fn castellated_layer_groups_report_once_and_share_the_plated_size_override() {
     let output = view(&s).fabrication_with_options(FabricationOptions { drill_maps: true, ..Default::default() }).unwrap();
     let rows = output.drill_map_chart.unwrap().rows;
     assert_eq!(rows.len(), 2);
-    assert!(rows.iter().all(|row| row.symbol == "Z" && row.tool_key == "pth:800000"));
+    assert!(rows.iter().all(|row| row.tool_key == "pth:800000"));
+    assert_eq!((rows[0].symbol.as_str(), rows[1].symbol.as_str()), ("Z", "A"));
     assert_eq!(rows[0].method, None);
     assert_eq!(rows[1].method.as_deref(), Some("castellated"));
     move_edge(&mut s, 0, 700_000);
