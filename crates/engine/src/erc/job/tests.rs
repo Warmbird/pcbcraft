@@ -3,7 +3,8 @@ use crate::{DRAW_WIRE, PLACE_SYMBOL, SessionScope, erc::run, persistence::encode
 use serde_json::Value;
 
 /// A schematic of `parts` resistors on a grid, each with one pin wired to an open end, built
-/// through the shared commands: two findings per part.
+/// through the shared commands: three findings per part (unconnected pin, dangling wire, and
+/// single-pin net).
 fn grid(parts: usize) -> Session {
     let mut s = Session::default();
     s.apply("project.new", &json!({})).unwrap();
@@ -40,7 +41,7 @@ fn job_report_equals_a_direct_run_and_changes_nothing() {
     assert_eq!(job.source().revision(), revision);
     let (report, steps) = finish(&mut job);
     assert_eq!(steps, RULES.len() + 1);
-    assert_eq!(report.report().total_findings, 480);
+    assert_eq!(report.report().total_findings, 720);
     let direct = serde_json::to_vec(&run(s.project().unwrap(), revision)).unwrap();
     assert_eq!(serde_json::to_vec(report.report()).unwrap(), direct);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));

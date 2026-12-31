@@ -506,11 +506,14 @@ fn erc_worker_preserves_typed_value_net_names() {
         assert_eq!(id(out) == id(input), literal == "4.7 kΩ");
         let direct = crate::erc::run(project, session.revision());
         let check = direct.undriven_input().unwrap();
-        if power || literal == "4700 Ohm" {
+        if !power && literal == "4700 Ohm" {
             assert_eq!(check.total_findings, 1);
-            assert_eq!(check.findings[0].net_id, Some(id(if power { other } else { input })));
-            assert_eq!(check.findings[0].net_names, [if power { "4700 Ohm" } else { "4.7 kΩ" }]);
+            assert_eq!(check.findings[0].net_id, Some(id(input)));
+            assert_eq!(check.findings[0].net_names, ["4.7 kΩ"]);
         } else {
+            if power {
+                assert_eq!(id(other), id(pin(0, "1")), "power symbol names its terminal with the stored value and supplies the input");
+            }
             assert_eq!(check.total_findings, 0);
         }
         let mut stepped = session.erc_job().unwrap();

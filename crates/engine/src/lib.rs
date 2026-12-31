@@ -15082,6 +15082,8 @@ impl Session {
                 {
                     let project = Project::with_allocation_watermark(project.clone(), previous.numeric_id_high_water);
                     self.project = Some(Project::with_assembly_profile_watermarks(project, previous));
+                } else {
+                    self.erc = None;
                 }
                 let retained = retained_membership_bytes(prior.as_deref(), self.project.as_deref());
                 to.push(HistoryEntry::Project(prior, retained, prior_replaced));
