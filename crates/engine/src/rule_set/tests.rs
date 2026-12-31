@@ -321,8 +321,6 @@ fn template_rejects_project_fields_bad_slots_and_invalid_limits() {
         ("/net_classes/0", json!({"rules":{},"thermal":{"thermal_gap_nm":null}})),
         ("/net_classes/0", json!({"rules":{},"thermal":{"spoke_width_nm":null}})),
         ("/board/hole_spacing", json!({})),
-        ("/board/copper_features", json!({})),
-        ("/board/copper_features", json!({"min_connection_width_nm":-1})),
         ("/board/solder_mask", json!({})),
         ("/net_classes/0", json!({"rules":{},"clearance_to":{"0":1}})),
         ("/net_classes/0", json!({"rules":{},"clearance_to":{"2":1}})),
@@ -339,6 +337,11 @@ fn template_rejects_project_fields_bad_slots_and_invalid_limits() {
         ("/scoped_rules/0/scope", json!({"nets":[Uuid::from_u128(1)]})),
     ] {
         let invalid = with(&template, path, value);
+        assert!(RuleTemplate::decode(invalid.to_string().as_bytes()).is_err(), "{invalid}");
+    }
+    for bad_copper in [json!({}), json!({"min_connection_width_nm":-1}), json!({"min_copper_sliver_nm":-1})] {
+        let mut invalid = template.clone();
+        invalid["board"]["copper_features"] = bad_copper;
         assert!(RuleTemplate::decode(invalid.to_string().as_bytes()).is_err(), "{invalid}");
     }
     let duplicate_slot = with(&template, "/net_classes/0", json!({"rules":{},"clearance_to":{"1":100_000,"01":200_000}}));
