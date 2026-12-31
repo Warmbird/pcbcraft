@@ -1,6 +1,6 @@
 //! Independent, revision-bound Board Setup page. Only the reviewed request may be applied.
 use super::{BoardSetup, BoardTarget, Ui, form, properties};
-use pcbcraft_chrome::catalog::button;
+use pcbcraft_chrome::{automation, catalog::button};
 use pcbcraft_engine::{
     SET_VIA_TYPES, Session,
     board::{
@@ -65,37 +65,53 @@ impl Draft {
         let mut remove = None;
         ui.add_enabled_ui(self.import.trim().is_empty(), |ui| {
             for (index, t) in self.types.iter_mut().enumerate() {
+                let prefix = format!("board_setup:via_types:{}", t.id);
                 ui.push_id(t.id, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        changed |= form::text(ui, "Name", &mut t.name).changed();
-                        if ui.add(button("Remove", false)).clicked() {
+                        changed |= form::named_text(ui, "Name", &mut t.name, format!("{prefix}:name")).changed();
+                        let remove_btn = ui.add(button("Remove", false));
+                        automation::publish(ui, &remove_btn, format!("{prefix}:remove"));
+                        if remove_btn.clicked() {
                             remove = Some(index);
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
-                        for (label, kind) in [("Through", Kind::Through), ("Blind", Kind::Blind), ("Buried", Kind::Buried)] {
-                            changed |= ui.selectable_value(&mut t.kind, kind, label).changed();
+                        for (label, key, kind) in
+                            [("Through", "through", Kind::Through), ("Blind", "blind", Kind::Blind), ("Buried", "buried", Kind::Buried)]
+                        {
+                            let choice = ui.selectable_value(&mut t.kind, kind, label);
+                            automation::publish(ui, &choice, format!("{prefix}:kind:{key}"));
+                            changed |= choice.changed();
                         }
                     });
-                    for (label, id) in [("Start", &mut t.start), ("End", &mut t.end)] {
+                    for (label, key, id) in [("Start", "start", &mut t.start), ("End", "end", &mut t.end)] {
                         let name = |id| setup.layers().iter().find(|l| l.id == id).map_or("Missing copper", |l| l.name.as_str());
-                        properties::select(ui, label, ui.scope_id().with(label), name(*id), |ui| {
+                        let trigger = properties::select(ui, label, ui.scope_id().with(label), name(*id), |ui| {
                             for c in setup.copper_stack() {
-                                changed |= ui.selectable_value(id, c.layer, name(c.layer)).changed();
+                                let choice = ui.selectable_value(id, c.layer, name(c.layer));
+                                automation::publish(ui, &choice, format!("{prefix}:{key}:{}", c.layer));
+                                changed |= choice.changed();
                             }
                         });
+                        automation::publish(ui, &trigger, format!("{prefix}:{key}"));
                     }
                     ui.horizontal_wrapped(|ui| {
                         let diameter = ui.label("Diameter (nm)");
-                        changed |= ui.add(egui::DragValue::new(&mut t.diameter_nm)).labelled_by(diameter.id).changed();
+                        let diameter_input = ui.add(egui::DragValue::new(&mut t.diameter_nm)).labelled_by(diameter.id);
+                        automation::publish(ui, &diameter_input, format!("{prefix}:diameter_nm"));
+                        changed |= diameter_input.changed();
                         let drill = ui.label("Drill (nm)");
-                        changed |= ui.add(egui::DragValue::new(&mut t.drill_nm)).labelled_by(drill.id).changed();
+                        let drill_input = ui.add(egui::DragValue::new(&mut t.drill_nm)).labelled_by(drill.id);
+                        automation::publish(ui, &drill_input, format!("{prefix}:drill_nm"));
+                        changed |= drill_input.changed();
                     });
-                    changed |= form::text(ui, "Manufacturing requirements", &mut t.requirements).changed();
+                    changed |= form::named_text(ui, "Manufacturing requirements", &mut t.requirements, format!("{prefix}:requirements")).changed();
                     ui.separator();
                 });
             }
-            if ui.add_enabled(self.types.len() < 64, button("Add via type", false)).clicked() {
+            let add_btn = ui.add_enabled(self.types.len() < 64, button("Add via type", false));
+            automation::publish(ui, &add_btn, "board_setup:via_types:add");
+            if add_btn.clicked() {
                 match ViaType::draft(setup) {
                     Ok(t) => {
                         self.types.push(t);
@@ -112,8 +128,12 @@ impl Draft {
         ui.label("Optional: paste a fabrication profile to replace the list above, or check it against an independent active process.");
         changed |= properties::named_text_area(ui, "Import JSON", &mut self.import, "board_setup:via_types:import", 2, 1_048_576).changed();
         changed |= properties::named_text_area(ui, "Process JSON", &mut self.process, "board_setup:via_types:process", 2, 1_048_576).changed();
-        changed |= ui.checkbox(&mut self.enforce, "Enforce supplied processes for this edit").changed();
-        changed |= ui.checkbox(&mut self.detach_in_use, "Detach in-use placed vias on removal (keep geometry)").changed();
+        let enforce = ui.checkbox(&mut self.enforce, "Enforce supplied processes for this edit");
+        automation::publish(ui, &enforce, "board_setup:via_types:enforce");
+        changed |= enforce.changed();
+        let detach = ui.checkbox(&mut self.detach_in_use, "Detach in-use placed vias on removal (keep geometry)");
+        automation::publish(ui, &detach, "board_setup:via_types:detach_in_use");
+        changed |= detach.changed();
         if changed || self.preview.is_some() && !self.ready(revision) {
             self.dirty = true;
             self.preview = None;
