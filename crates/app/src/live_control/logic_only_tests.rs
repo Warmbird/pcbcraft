@@ -68,6 +68,26 @@ fn logic_only_pass_answers_deferred_netlist_comparison() {
     assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
 }
 
+/// A live drill-map export runs on its worker and answers with the same package as the engine
+/// command, without editing the project.
+#[test]
+fn logic_only_pass_answers_deferred_drill_map_export() {
+    use pcbcraft_engine::EXPORT_FABRICATION;
+    let params = json!({"drill_maps": true});
+    let kind = CheckKind::from_request(&json!({"method":"engine.execute","params":{"command":EXPORT_FABRICATION,"params":params}}));
+    assert!(matches!(kind, Some(CheckKind::DrillMapExport)));
+    let mut h = crate::tests::fill_harness();
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.live_control = Some(LiveControl::start(&ctx).unwrap());
+    assert_eq!(app.session.execute(pcbcraft_engine::REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let before = app.session.snapshot().unwrap();
+    let answer = execute_unpainted(app, &ctx, EXPORT_FABRICATION, params.clone()).unwrap();
+    let direct = app.session.execute(EXPORT_FABRICATION, &params).unwrap();
+    assert_eq!(answer["fabrication"], direct["fabrication"]);
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+}
+
 /// Tick only logic-only passes until `done`, as eframe does for a hidden window.
 fn tick_unpainted(app: &mut PcbApp, ctx: &egui::Context, done: impl Fn(&PcbApp) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);

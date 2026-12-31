@@ -952,8 +952,8 @@ The separate [unsaved-work recovery store](#unsaved-work-recovery-store) uses th
 With desktop **Recovery snapshots** enabled, creating an outline tie can record a snapshot or
 edit before Save. Replay requires a build that reads format 101 for a tied board at the default
 limit, [format 102](#removal-limit) if the recorded board also had a non-default removal limit, or
-[format 103](#drill-map-symbols) if it also had drill-map symbol overrides
-limit. An older reader refuses replay without deleting the entry. Breaking ties in a saved copy
+[format 103](#drill-map-symbols) if it also had drill-map symbol overrides.
+An older reader refuses replay without deleting the entry. Breaking ties in a saved copy
 does not convert a separate recovery entry. Choose **Keep for later** rather than **Discard**,
 then recover with a compatible build or copy the recovery files to a separate location before
 opening other projects with recovery enabled. **Keep for later** does not prevent automatic

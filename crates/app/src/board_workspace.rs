@@ -1187,10 +1187,11 @@ impl PcbApp {
     /// Edit board-local symbols separately from the read-only ZIP request.
     fn drill_map_menu(&mut self, ui: &mut Ui) {
         use crate::board_outputs::DrillMapControls;
+        use pcbcraft_chrome::controls;
 
         let mut draft = self.fabrication_exports.drill_map.take();
         let target = self.views.active.board.target;
-        let button = ui.button("Drill map…");
+        let button = controls::named_button(ui, true, "Drill map…", "board:drill_map");
         let shown = egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             let Some(board) = target.and_then(|target| self.session.project()?.board_view(target)) else { return };
             if draft.as_ref().is_none_or(|draft| draft.board != board.target) {
@@ -1206,8 +1207,11 @@ impl PcbApp {
             let Some(settings) = &mut draft else { return };
             let label = ui.label("Tool symbols (JSON; empty object restores defaults)");
             ui.small("Example: {\"pth:300000\": \"A1\"}");
-            ui.add(egui::TextEdit::multiline(&mut settings.symbols).desired_width(260.0).desired_rows(4).char_limit(16_384)).labelled_by(label.id);
-            if ui.button("Apply drill map symbols").clicked() {
+            let symbols = ui
+                .add(egui::TextEdit::multiline(&mut settings.symbols).desired_width(260.0).desired_rows(4).char_limit(16_384))
+                .labelled_by(label.id);
+            pcbcraft_chrome::automation::publish(ui, &symbols, "board:drill_map:symbols");
+            if controls::named_button(ui, true, "Apply drill map symbols", "board:drill_map:apply_symbols").clicked() {
                 match serde_json::from_str::<serde_json::Value>(&settings.symbols) {
                     Ok(symbols) => {
                         let params = serde_json::json!({"board": settings.board.board, "expected_revision": settings.revision, "symbols": symbols});
@@ -1227,7 +1231,8 @@ impl PcbApp {
             }
             ui.separator();
             let offset = ui.label("Legend offset below outline (mm)");
-            ui.add(egui::DragValue::new(&mut settings.offset_mm).speed(0.1).range(-1.0..=100.0)).labelled_by(offset.id);
+            let offset = ui.add(egui::DragValue::new(&mut settings.offset_mm).speed(0.1).range(-1.0..=100.0)).labelled_by(offset.id);
+            pcbcraft_chrome::automation::publish(ui, &offset, "board:drill_map:offset");
             let unapplied_symbols = target
                 .and_then(|target| self.session.project()?.board_view(target))
                 .and_then(|board| serde_json::to_string_pretty(board.drill_map_symbols()).ok())
@@ -1235,14 +1240,18 @@ impl PcbApp {
             if let Some(project) = self.session.project() {
                 let variants = project.assembly_variants();
                 ui.label("Assembly build");
-                ui.radio_value(&mut settings.variant, None, "Base");
+                let base = ui.radio_value(&mut settings.variant, None, "Base");
+                pcbcraft_chrome::automation::publish(ui, &base, "board:drill_map:variant:base");
                 for variant in variants {
-                    ui.radio_value(&mut settings.variant, Some(variant.id), &variant.name);
+                    let build = ui.radio_value(&mut settings.variant, Some(variant.id), &variant.name);
+                    pcbcraft_chrome::automation::publish(ui, &build, format!("board:drill_map:variant:{}", variant.id));
                 }
             }
-            let export = ui.add_enabled(
+            let export = controls::named_button(
+                ui,
                 !crate::IN_BROWSER && !self.fabrication_exports.busy() && !unapplied_symbols,
-                egui::Button::new("Export ZIP with drill map"),
+                "Export ZIP with drill map",
+                "board:drill_map:export",
             );
             if crate::IN_BROWSER {
                 export.on_disabled_hover_text("Use the desktop editor to export drill maps in a background worker.");

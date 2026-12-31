@@ -8,6 +8,7 @@ use crate::{Dialog, PcbApp, ViewId, board_outputs::AutoReview, canvas_camera::Ca
 pub(super) use check::Checks;
 pub(super) use files::Files;
 use pcbcraft_chrome::workspace::{self, Placement, RibbonTool, ToolIcon};
+use pcbcraft_engine::board::fabrication::Handoff;
 use pcbcraft_engine::board::fabrication::review::{
     LayerRole, Mark, Package,
     connectivity::{PadRef, Report},
@@ -75,6 +76,38 @@ struct SourceMatch {
     revision: u64,
     project: std::sync::Weak<pcbcraft_engine::Project>,
     same: bool,
+    /// The fill generation last compared, if a fill was complete, and whether its copper
+    /// matched. Painting reads this; only a new generation hashes the copper again.
+    fill: std::cell::Cell<(Option<u64>, bool)>,
+}
+
+impl SourceMatch {
+    /// Compare the package with the open project once, when Compare is chosen.
+    fn compare(source: &Handoff, session: &pcbcraft_engine::Session) -> Option<Self> {
+        let project = session.snapshot()?;
+        let compared = Arc::downgrade(&project);
+        // Read the generation first: a fill that completes meanwhile is then compared again.
+        let generation = fill_generation(source, &project);
+        let same = source.matches(project).ok()?;
+        Some(Self { revision: session.revision(), project: compared, same, fill: std::cell::Cell::new((generation, same)) })
+    }
+
+    /// Whether the project's copper still matches, hashing it only for a new fill generation.
+    fn fill_matches(&self, source: &Handoff, project: &pcbcraft_engine::Project) -> bool {
+        let generation = fill_generation(source, project);
+        let (compared, same) = self.fill.get();
+        if compared == generation {
+            return same;
+        }
+        let same = source.fill_matches(project);
+        self.fill.set((generation, same));
+        same
+    }
+}
+
+/// The generation of the source board's completed fill, read without touching its geometry.
+fn fill_generation(source: &Handoff, project: &pcbcraft_engine::Project) -> Option<u64> {
+    project.board_view(source.target)?.completed_zone_fill().map(|(generation, _)| generation)
 }
 
 #[derive(Debug, Default)]
@@ -92,7 +125,7 @@ pub(super) struct State {
 
 /// Whether the open package's handoff snapshot matches the open project.
 fn source_comparison_status(
-    source: &pcbcraft_engine::board::fabrication::Handoff,
+    source: &Handoff,
     source_match: &Option<SourceMatch>,
     session: &pcbcraft_engine::Session,
 ) -> &'static str {
@@ -101,7 +134,7 @@ fn source_comparison_status(
         Some(checked)
             if checked.same
                 && checked.revision == revision
-                && session.snapshot().is_some_and(|current| checked.project.ptr_eq(&Arc::downgrade(&current)) && source.fill_matches(&current)) =>
+                && session.snapshot().is_some_and(|current| checked.project.ptr_eq(&Arc::downgrade(&current)) && checked.fill_matches(source, &current)) =>
         {
             "match"
         }
@@ -718,5 +751,37 @@ mod tests {
             assert_ne!(desktop.description, CHECK_NEEDS_DESKTOP);
             assert_eq!(desktop.label, browser.label, "the live handle is the same on both");
         }
+    }
+
+    /// Painting reuses the copper comparison until the fill generation changes. Removing the
+    /// pour makes the comparison stale, and pouring identical copper restores the match.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn source_comparison_hashes_copper_once_per_fill_generation() {
+        use pcbcraft_engine::board::fill::{REFILL_ZONES, UNFILL_ZONES};
+        let mut h = crate::tests::fill_harness();
+        let session = &mut h.state_mut().session;
+        let fill = |session: &mut pcbcraft_engine::Session, command: &str| {
+            session.execute(command, &serde_json::json!({})).unwrap()["zone_fill"]["result"]["state"].clone()
+        };
+        assert_eq!(fill(session, REFILL_ZONES), "ready");
+        let archive = session.export_fabrication_archive(&serde_json::json!({"drill_maps": true})).unwrap();
+        let source = Package::read(archive.bytes()).unwrap().handoff.unwrap();
+        assert!(source.fill_sha256.is_some());
+        let checked = SourceMatch::compare(&source, session);
+        assert!(checked.is_some());
+        assert_eq!(source_comparison_status(&source, &checked, session), "match");
+
+        assert_eq!(fill(session, UNFILL_ZONES), "unfilled");
+        assert_eq!(source_comparison_status(&source, &checked, session), "stale");
+        assert_eq!(fill(session, REFILL_ZONES), "ready");
+        assert_eq!(source_comparison_status(&source, &checked, session), "match", "identical copper still matches");
+
+        // A digest no copper has shows whether the copper is hashed: not in this generation.
+        let changed = Handoff { fill_sha256: Some("0".repeat(64)), ..source };
+        assert!(!changed.fill_matches(&session.snapshot().unwrap()));
+        assert_eq!(source_comparison_status(&changed, &checked, session), "match", "the same generation is not hashed again");
+        assert_eq!(fill(session, REFILL_ZONES), "ready");
+        assert_eq!(source_comparison_status(&changed, &checked, session), "stale", "a new generation is hashed");
     }
 }

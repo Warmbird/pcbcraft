@@ -5149,6 +5149,60 @@ fn drill_map_rejects_legend_over_hit_and_accepts_clear_offset() {
     let export = |mm| s.export_fabrication_archive(&json!({"drill_maps":true,"drill_chart_offset_mm":mm}));
     assert!(export(-5.0).unwrap_err().to_string().contains("-1 and 100"));
     assert_eq!(export(-1.0).unwrap(), export(-1.0).unwrap());
+    // Direct callers get the same limits, in the same words, as the command.
+    let direct = |drill_chart_offset_nm| {
+        view(&s).fabrication_with_options(FabricationOptions { drill_maps: true, drill_chart_offset_nm, variant: None })
+    };
+    for outside in [-100_000_000, -1_000_001, 100_000_001] {
+        assert_eq!(direct(outside).unwrap_err(), "Drill maps require drill output and a chart offset between -1 and 100 mm.");
+    }
+    for limit in [-1_000_000, 100_000_000] {
+        assert!(direct(limit).is_ok(), "{limit}");
+    }
+}
+
+/// An adopted centroid blocks the handoff only for parts the build lists. An unfitted part and
+/// a board-only footprint with that correction are in neither the X3 layers nor Placement.csv.
+#[test]
+fn drill_map_centroid_refusal_ignores_parts_the_build_omits() {
+    use crate::board::assembly::variants::{CREATE_VARIANT, SET_VARIANT_POPULATION};
+    let mut s = legend_fixture();
+    let component = s.project().unwrap().components().next().unwrap().id();
+    add_assembly_resistor(&mut s, 10_000_000, Point { x_nm: 8_000_000, y_nm: 12_000_000 }, 0);
+    let mut project = s.project().unwrap().clone();
+    let mut board_only = project.board.footprints()[0].clone();
+    board_only.id = project.allocation_high_water() + 1;
+    board_only.component = 0;
+    board_only.board_reference = Some("H1".into());
+    board_only.mapping = Some(BTreeMap::new());
+    board_only.unconnected_pads = vec!["1".into(), "2".into()];
+    board_only.x_nm -= 12_000_000;
+    project.numeric_id_high_water = Some(board_only.id);
+    let (library, definition) = (board_only.library.clone(), board_only.definition.clone());
+    std::sync::Arc::make_mut(&mut project.board).append_saved(board_only).unwrap();
+    s.open_snapshot(std::sync::Arc::new(project));
+
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let profile = Uuid::from_u128(998);
+    let content = json!({"revision":1,"name":"House","provenance":{"kind":"authored"},"bottom_side":"viewed_from_bottom",
+        "corrections":[{"library":library,"definition":definition,"centroid":{"x_nm":300_000,"y_nm":0}}]});
+    s.apply(crate::SET_ASSEMBLY_PROFILE, &json!({"profile":profile,"expected_revision":s.revision(),"content":content})).unwrap();
+    let mut params = json!({"board":board,"expected_revision":s.revision(),"profile":profile,"revision":1});
+    params["acceptance"] = s.execute(crate::PREVIEW_ASSEMBLY_PROFILE, &params).unwrap()["acceptance"].clone();
+    s.apply(crate::ADOPT_ASSEMBLY_PROFILE, &params).unwrap();
+    let variant = Uuid::from_u128(999);
+    s.apply(CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":s.revision()})).unwrap();
+    s.apply(SET_VARIANT_POPULATION, &json!({"variant":variant,"population":{component:false},"expected_revision":s.revision()})).unwrap();
+
+    let mut configuration = full_recipe(&s, "centroid");
+    configuration["assembly_layers"] = json!(true);
+    let export = |variant: Value| s.export_fabrication_archive(&json!({"configuration":configuration,"drill_maps":true,"variant":variant}));
+    let refused = export(Value::Null).unwrap_err().to_string();
+    assert!(refused.contains("adopted centroid correction"), "{refused}");
+    let package = review::Package::read(export(json!(variant)).unwrap().bytes()).unwrap();
+    assert!(package.layers.iter().any(|layer| layer.role == review::LayerRole::TopAssembly));
+    assert!(!package.layers.iter().any(|layer| layer.role == review::LayerRole::BottomAssembly));
+    assert_eq!(file(&package.assembly, "-Placement.csv").lines().count(), 2, "only the fitted resistor is placed");
 }
 
 #[test]

@@ -68,10 +68,14 @@ pub(crate) fn parse(value: &Value) -> Result<Overrides, String> {
     Ok(overrides)
 }
 
+/// Legend offsets every export path accepts, in nanometres: -1 to 100 mm (positive is down).
+pub(super) const OFFSET_RANGE_NM: std::ops::RangeInclusive<i64> = -1_000_000..=100_000_000;
+
 /// Convert a bounded millimeter offset to the board coordinate grid (positive is down).
+/// The bound applies before rounding, so an offset just outside it is refused.
 pub(crate) fn offset_nm(value: &Value) -> Option<i64> {
-    let mm = value.as_f64()?;
-    (-1.0..=100.0).contains(&mm).then(|| (mm * NM_PER_MM).round() as i64)
+    let nm = value.as_f64()? * NM_PER_MM;
+    (*OFFSET_RANGE_NM.start() as f64..=*OFFSET_RANGE_NM.end() as f64).contains(&nm).then(|| nm.round() as i64)
 }
 
 impl Session {

@@ -22,7 +22,12 @@ pub(super) fn command(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) -> R
 
 /// Click a named control through live UI automation and wait until the input retires.
 pub(super) fn live_click(h: &mut Harness<'_, PcbApp>, handle: &str) {
-    command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
+    live_input(h, "ui.click", json!({"window":0,"target":{"handle":handle}}));
+}
+
+/// Send one live UI input command and wait until the input retires.
+pub(super) fn live_input(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) {
+    command(h, id, params.clone()).unwrap_or_else(|error| panic!("{id} {params}: {error}"));
     let ctx = h.ctx.clone();
     for _ in 0..32 {
         let mut raw = std::mem::take(h.input_mut());
@@ -36,7 +41,7 @@ pub(super) fn live_click(h: &mut Harness<'_, PcbApp>, handle: &str) {
             return;
         }
     }
-    panic!("Input did not retire: {handle}");
+    panic!("Input did not retire: {id} {params}");
 }
 
 /// The captured ZIP and its suggested name.

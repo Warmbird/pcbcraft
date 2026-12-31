@@ -1277,8 +1277,8 @@ impl BoardView<'_> {
     /// package back, once it is a ZIP, runs through [`review_assembly_archive`] before files are
     /// returned.
     fn fabrication_selection(self, selection: Selection<'_>, options: FabricationOptions) -> Result<Fabrication, String> {
-        if options.drill_maps && (!selection.drill() || !(-100_000_000..=100_000_000).contains(&options.drill_chart_offset_nm)) {
-            return Err("Drill maps require drill output and a chart offset between -100 and 100 mm.".into());
+        if options.drill_maps && (!selection.drill() || !drill_map_chart::OFFSET_RANGE_NM.contains(&options.drill_chart_offset_nm)) {
+            return Err("Drill maps require drill output and a chart offset between -1 and 100 mm.".into());
         }
         if options.drill_maps && selection.content().is_some_and(|content| content.panel.is_some()) {
             return Err("Assembly placement is for one board. Clear the panel before exporting drill-map handoffs.".into());
@@ -1753,7 +1753,7 @@ impl BoardView<'_> {
             // Reserve at least 1 mm to the header: symbol half-height <= 0.3 mm,
             // including its pen still < 0.6 mm, and the legend pen radius is 0.0625 mm.
             // Include off-board holes and both slot ends in the lower bound as well.
-            if options.drill_chart_offset_nm < -1_000_000 {
+            if options.drill_chart_offset_nm < *drill_map_chart::OFFSET_RANGE_NM.start() {
                 return Err("Drill legend offset leaves insufficient clearance below the board and hole symbols.".into());
             }
             let mut anchor = chart_anchor.ok_or(OUTLINE_REQUIRED)?;

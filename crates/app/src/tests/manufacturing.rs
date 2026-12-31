@@ -1,5 +1,5 @@
 use super::{
-    assembly_export::{command, live_click},
+    assembly_export::{command, live_click, live_harness, live_input},
     board_views::board_harness,
     *,
 };
@@ -663,18 +663,15 @@ fn an_assembly_drawing_refusal_shows_the_engine_reason_in_the_status_bar() {
     assert!(shown.top() > 900. - 48., "reason drawn at {shown:?}, not in the bottom status bar");
 }
 
-/// The Manufacture tab's Drill map menu edits board-local symbols through the revision-checked
-/// command, exports the opt-in drill-map ZIP without editing the board, and opens it in Manufacturing.
-#[test]
-fn drill_map_menu_edits_symbols_and_exports_drill_map_zip_for_review() {
-    let mut h = board_harness();
+/// Give the harness board copper, an outline and one 0.356 mm via, and show it in PCB Layout.
+fn prepare_drill_board(h: &mut Harness<'_, PcbApp>) {
     let revision = h.state().session.revision();
     h.state_mut()
         .session
         .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}))
         .unwrap();
-    click(&mut h, "Choose workspace");
-    click(&mut h, "PCB Layout");
+    click(h, "Choose workspace");
+    click(h, "PCB Layout");
     let outline = h
         .state()
         .session
@@ -701,6 +698,14 @@ fn drill_map_menu_edits_symbols_and_exports_drill_map_zip_for_review() {
         )
         .unwrap();
     h.run();
+}
+
+/// The Manufacture tab's Drill map menu edits board-local symbols through the revision-checked
+/// command, exports the opt-in drill-map ZIP without editing the board, and opens it in Manufacturing.
+#[test]
+fn drill_map_menu_edits_symbols_and_exports_drill_map_zip_for_review() {
+    let mut h = board_harness();
+    prepare_drill_board(&mut h);
 
     click_tab(&mut h, "Manufacture");
     click(&mut h, "Drill map…");
@@ -756,6 +761,81 @@ fn drill_map_menu_edits_symbols_and_exports_drill_map_zip_for_review() {
     assert!(layers.iter().any(|layer| layer["role"] == "plated_drill"), "{state:#}");
     assert!(layers.iter().any(|layer| layer["role"] == "plated_gerber_drill"), "{state:#}");
     assert!(layers.iter().any(|layer| layer["role"] == "drill_map"), "{state:#}");
+}
+
+/// Every Drill map control has a stable `ui.handles` name, and named input alone picks a build,
+/// sets the legend offset, applies symbols and exports.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn drill_map_menu_controls_are_driven_through_named_handles() {
+    let mut h = live_harness();
+    prepare_drill_board(&mut h);
+    let variant = uuid::Uuid::from_u128(77);
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(pcbcraft_engine::CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":revision}))
+        .unwrap();
+    click_tab(&mut h, "Manufacture");
+    // Name and enabled state of each Drill map handle, in name order.
+    let handles = |h: &mut Harness<'_, PcbApp>| {
+        let listed = command(h, "ui.handles", json!({"window":0,"prefix":"board:drill_map"})).unwrap();
+        let mut names: Vec<_> = listed["handles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|handle| (handle["name"].as_str().unwrap().to_owned(), handle["enabled"] == true))
+            .collect();
+        names.sort();
+        names
+    };
+    let expected = |export: bool| {
+        let build = format!("board:drill_map:variant:{variant}");
+        let mut names = [
+            ("board:drill_map", true),
+            ("board:drill_map:apply_symbols", true),
+            ("board:drill_map:export", export),
+            ("board:drill_map:offset", true),
+            ("board:drill_map:symbols", true),
+            ("board:drill_map:variant:base", true),
+            (build.as_str(), true),
+        ]
+        .map(|(name, enabled)| (name.to_owned(), enabled))
+        .to_vec();
+        names.sort();
+        names
+    };
+    assert_eq!(handles(&mut h), [("board:drill_map".to_owned(), true)]);
+    live_click(&mut h, "board:drill_map");
+    assert_eq!(handles(&mut h), expected(true));
+
+    live_click(&mut h, "board:drill_map:symbols");
+    live_input(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}}));
+    live_input(&mut h, "ui.text", json!({"window":0,"text":r#"{"pth:356000":"R2"}"#}));
+    assert_eq!(handles(&mut h), expected(false), "export waits for the typed symbols");
+    live_click(&mut h, "board:drill_map:apply_symbols");
+    assert_eq!(h.state().message, None);
+    let project = h.state().session.snapshot().unwrap();
+    let target = project.board_target().unwrap();
+    assert_eq!(project.board_view(target).unwrap().drill_map_symbols().get("pth:356000").map(String::as_str), Some("R2"));
+
+    h.state_mut().preferences.open_manufacturing_after_export = false;
+    live_click(&mut h, "board:drill_map");
+    let draft = |h: &Harness<'_, PcbApp>| h.state().fabrication_exports.drill_map.as_ref().map(|draft| (draft.variant, draft.offset_mm)).unwrap();
+    live_click(&mut h, &format!("board:drill_map:variant:{variant}"));
+    assert_eq!(draft(&h), (Some(variant), 0.0));
+    live_click(&mut h, "board:drill_map:variant:base");
+    assert_eq!(draft(&h), (None, 0.0));
+    live_click(&mut h, &format!("board:drill_map:variant:{variant}"));
+    live_click(&mut h, "board:drill_map:offset");
+    live_input(&mut h, "ui.text", json!({"window":0,"text":"2.5"}));
+    live_input(&mut h, "ui.key", json!({"window":0,"key":"Enter"}));
+    assert_eq!(draft(&h), (Some(variant), 2.5));
+    live_click(&mut h, "board:drill_map:export");
+    assert_eq!(h.state().message, None);
+    let params = json!({"board":target.board,"drill_maps":true,"drill_chart_offset_mm":2.5,"variant":variant});
+    let direct = h.state().session.export_fabrication_archive(&params).unwrap();
+    assert_eq!(h.state().fabrication_exports.captured.as_ref().unwrap().1, direct);
 }
 
 /// Folder saves and publication finish on workers. Poll through the same UI path as the

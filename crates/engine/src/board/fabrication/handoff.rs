@@ -1,6 +1,6 @@
 //! A map handoff is distinct from the legacy bare-board export. Generate its assembly
 //! tables and check summaries from the same immutable project as its plots.
-use super::{Archive, BoardView, Content, Fabrication, FabricationOptions, Manifest, Project, RunRecord, run, zip_with_manifest};
+use super::{Archive, BoardView, Content, Fabrication, FabricationOptions, Manifest, Project, RunRecord, part_layers, run, zip_with_manifest};
 use crate::board::{assembly, fill::Fill, view::BoardTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -114,8 +114,9 @@ pub(super) fn package(
     let variant = project.selected_variant(&json!({"variant":options.variant})).map_err(|error| error.to_string())?;
     assembly::unsynchronized(project).map_err(|error| error.to_string())?;
     if fabrication.files.iter().any(|file| file.name.ends_with("-Assembly_Top.gbr") || file.name.ends_with("-Assembly_Bottom.gbr")) {
+        // Only parts this build lists in the X3 layers can disagree with Placement.csv.
         for placement in project.board.footprints() {
-            if view.assembly_centroid(placement) != placement.reference_point() {
+            if part_layers::lists_part(project, placement, variant) && view.assembly_centroid(placement) != placement.reference_point() {
                 return Err(
                     "Drill-map handoff with Gerber X3 assembly layers cannot combine an adopted centroid correction with profile-free Placement.csv; export without assembly layers or use pcb.export_assembly with the assembly profile."
                         .into(),

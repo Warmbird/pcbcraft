@@ -140,10 +140,11 @@ symbols, resolved frame and, for saved recipes, capture time and recipe identity
 ERC and saved-effective-rule DRC run on that snapshot. Counts are current at
 capture, not release approval. The handoff lists findings covered by saved ERC and DRC waivers; export does not create waivers. Manufacturing
 shows the tables and check summary; **Compare source with open project** checks
-whether the logical documents and copper fill generation still match. On boards
-with zones, pour before export: the plots and DRC share the frozen fill. Removing
-or repouring it invalidates the comparison even without a document edit. A new
-capture after repouring records the new generation. Unsupported DRC geometry
+whether the logical documents and copper fill still match. On boards with zones,
+pour before export: the plots and DRC share the frozen fill, and the handoff
+records a SHA-256 of its copper as `fill_sha256`. Removing the pour or pouring
+different copper invalidates the comparison even without a document edit.
+Repouring identical copper keeps it valid. Unsupported DRC geometry
 refuses the handoff, including drill-only selections. Review requires the plated
 XNC and Gerber pair and, when recorded, both non-plated counterparts.
 The handoff records the resolved member names separately from the file hashes.

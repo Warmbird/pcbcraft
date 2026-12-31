@@ -1,4 +1,4 @@
-use super::{Arc, PadLocations, PcbApp, SourceMatch, ViewId};
+use super::{PadLocations, PcbApp, SourceMatch, ViewId};
 use crate::preferences::Navigation;
 use egui::{Color32, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
 use pcbcraft_chrome::{Tokens, automation, board, canvas_navigation, controls};
@@ -68,11 +68,7 @@ impl PcbApp {
                             if controls::named_button(ui, true, "Compare source with open project", format!("manufacturing:{}:compare_source", id.0))
                                 .clicked()
                             {
-                                state.source_match = self.session.snapshot().and_then(|project| {
-                                    let compared = Arc::downgrade(&project);
-                                    let same = source.matches(project).ok()?;
-                                    Some(SourceMatch { revision, project: compared, same })
-                                });
+                                state.source_match = SourceMatch::compare(source, &self.session);
                             }
                             ui.label(match super::source_comparison_status(source, &state.source_match, &self.session) {
                                 "match" => "Checks match open snapshot",
