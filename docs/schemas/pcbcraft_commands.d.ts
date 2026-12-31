@@ -557,6 +557,28 @@ export interface CommandSignatures {
     "expected_revision": number;
     "resolved": boolean;
   }): unknown;
+  "creepage.inspect_requirements"(options: {
+    "class"?: string;
+    "class_a"?: string;
+    "class_b"?: string;
+  }): unknown;
+  "creepage.set_requirement"(options: {
+    "class_a": string;
+    "class_b": string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "requirement": ({
+      "insulation": ("functional" | "basic" | "supplementary" | "double" | "reinforced");
+      "material_group"?: (("I" | "II" | "IIIa" | "IIIb") | null);
+      "overvoltage_category"?: (("I" | "II" | "III" | "IV") | null);
+      "pollution_degree"?: (number | null);
+    } | {
+      "insulation"?: never;
+      "material_group"?: never;
+      "overvoltage_category"?: never;
+      "pollution_degree"?: never;
+    } | null);
+  }): unknown;
   "decoupling.edit"(options: {
     "default_max_distance_nm"?: (number | null);
     "dry_run"?: boolean;
