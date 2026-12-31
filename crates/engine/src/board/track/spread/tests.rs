@@ -211,10 +211,7 @@ fn differential_pair_keeps_its_gap_and_is_excluded() {
     let tracks: Vec<Uuid> = view(&f).tracks().iter().map(|t| t.id).collect();
     let report = preview(&mut f, json!({"tracks": tracks, "gap_nm": TARGET_GAP_NM}));
     let skipped = report["skipped"].as_array().unwrap();
-    assert!(
-        skipped.iter().any(|row| row["reason"] == "differential_pair" && !row["tracks"].as_array().unwrap().is_empty()),
-        "{report}"
-    );
+    assert!(skipped.iter().any(|row| row["reason"] == "differential_pair" && !row["tracks"].as_array().unwrap().is_empty()), "{report}");
     assert_eq!(report["changed"], false, "{report}");
 }
 

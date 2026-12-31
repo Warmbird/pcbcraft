@@ -437,14 +437,7 @@ fn has_interior_contact(view: BoardView<'_>, query: &ClearanceQuery, track: &Tra
 }
 
 /// Compute shifted endpoints and reshaped neighbour legs for a perpendicular shift `shift_nm`.
-fn compute_shift(
-    view: BoardView<'_>,
-    track: &Track,
-    dir: Dir,
-    start_kind: EndKind,
-    end_kind: EndKind,
-    shift_nm: i64,
-) -> Option<ShiftGeometry> {
+fn compute_shift(view: BoardView<'_>, track: &Track, dir: Dir, start_kind: EndKind, end_kind: EndKind, shift_nm: i64) -> Option<ShiftGeometry> {
     let (ox, oy) = dir.normal_offset(shift_nm);
     let shifted_start_ref = Point { x_nm: track.start.x_nm.checked_add(ox)?, y_nm: track.start.y_nm.checked_add(oy)? };
     let shifted_end_ref = Point { x_nm: track.end.x_nm.checked_add(ox)?, y_nm: track.end.y_nm.checked_add(oy)? };
@@ -744,9 +737,7 @@ fn plan(project: &Project, view: BoardView<'_>, target: BoardTarget, query: &Cle
             continue;
         };
         let rules = query.authority().rules().values;
-        let required_clearance = query
-            .probe_policy(&nets)?
-            .map_or(rules.clearance_nm, |applied| applied.hard_values(rules).clearance_nm);
+        let required_clearance = query.probe_policy(&nets)?.map_or(rules.clearance_nm, |applied| applied.hard_values(rules).clearance_nm);
         if target_gap_nm < required_clearance {
             skipped.entry(Excluded::SpacingBelowClearance).or_default().push(track.id);
             continue;
@@ -840,11 +831,7 @@ fn plan(project: &Project, view: BoardView<'_>, target: BoardTarget, query: &Cle
         }
         // Choose anchor offset: if any track in the run is immovable, anchor at the first immovable
         // track so it stays at 0; otherwise center symmetrically so outer tracks move equally.
-        let anchor_offset = if let Some(fixed_slot) = movable.iter().position(|&m| !m) {
-            cum[fixed_slot]
-        } else {
-            cum[n - 1] / 2
-        };
+        let anchor_offset = if let Some(fixed_slot) = movable.iter().position(|&m| !m) { cum[fixed_slot] } else { cum[n - 1] / 2 };
         for w in 0..n {
             if movable[w] {
                 ideal_shifts[w] = cum[w] - anchor_offset;
@@ -966,10 +953,7 @@ fn plan(project: &Project, view: BoardView<'_>, target: BoardTarget, query: &Cle
 
 impl Plan {
     fn refusals(&self) -> Vec<String> {
-        let limited = self
-            .candidates
-            .iter()
-            .filter_map(|c| c.limit.as_ref().map(|limit| format!("{} ({})", c.track.id, limit.kind())));
+        let limited = self.candidates.iter().filter_map(|c| c.limit.as_ref().map(|limit| format!("{} ({})", c.track.id, limit.kind())));
         let skipped = self.skipped.iter().flat_map(|(excluded, tracks)| tracks.iter().map(move |id| format!("{id} ({})", excluded.reason())));
         limited.chain(skipped).collect()
     }

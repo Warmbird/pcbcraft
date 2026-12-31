@@ -6875,7 +6875,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 summary: "One scoped net whose tracks are previewed; exclusive with tracks",
                 kind: ParamKind::ClassTarget,
             },
-            Param { name: "dry_run", required: false, summary: "Report proposed shifts, gaps and exclusions without changing revision or history", kind: ParamKind::Flag },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Report proposed shifts, gaps and exclusions without changing revision or history",
+                kind: ParamKind::Flag,
+            },
         ],
     },
     Command {
