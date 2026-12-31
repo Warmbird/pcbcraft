@@ -2442,7 +2442,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // fabrication profile pin, which every earlier format refuses.
     let fabrication_profile_format = board.format == FABRICATION_PROFILE_BOARD_FORMAT;
     if fabrication_profile_format != board.fabrication_profile.is_some() {
-        return Err(format!("board.json: fabrication_profile and board format {FABRICATION_PROFILE_BOARD_FORMAT} require each other"));
+        return Err("board.json: fabrication_profile requires board format 103, and format 103 requires fabrication_profile".into());
     }
     let curved_drawings = board.format == CURVED_DRAWING_BOARD_FORMAT;
     let stitch_group_format = board.format == STITCH_GROUP_BOARD_FORMAT;

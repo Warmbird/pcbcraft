@@ -349,7 +349,8 @@ fn directives_keep_the_records_of_earlier_project_formats_and_account_for_flag_d
     edit(&mut session, crate::part_instances::SET_FIELDS, json!({"edits":[{"component":component,"bom_parts":[{"value":"M3 screw","quantity":2}]}]}));
     check(&mut session, "pcbcraft-project/88", true, true);
 
-    // A fabrication profile keeps every one of these records, with and without directives.
+    // Storing a fabrication profile needs a board. It keeps these records, with and without directives.
+    edit(&mut session, crate::board::identity::CREATE_BOARD, json!({}));
     crate::board::fabrication_profile::install_test_profile(&mut session);
     for directives in [vec![], vec![directive.clone()]] {
         let listed = directives.len();

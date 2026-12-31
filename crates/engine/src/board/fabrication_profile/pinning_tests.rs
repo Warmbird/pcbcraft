@@ -735,7 +735,7 @@ fn profile_count_and_project_document_size_limits_are_enforced_before_publishing
     let rev_tight = tight.revision();
     let pid = Uuid::from_u128(0x7001);
     let err = set_profile(&mut tight, pid, sample_profile_json(pid, 1, "Too Tight", 100_000)).unwrap_err();
-    assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("exceeds its size limit")), "{err:?}");
+    assert!(matches!(err, CommandError::InvalidParams(ref m) if crate::limits::reports_document_overflow(m)), "{err:?}");
     assert!(Arc::ptr_eq(&tight.snapshot().unwrap(), &before_tight));
     assert_eq!(tight.revision(), rev_tight);
 
