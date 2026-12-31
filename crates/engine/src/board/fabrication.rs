@@ -59,6 +59,7 @@ pub(crate) fn utc_now() -> Option<String> {
 use super::track::Via;
 use super::{
     arc::{ArcTrack, Direction},
+    assembly::variants::Variant,
     definition::{GraphicPurpose, PadShape},
     drawing::Drawing,
     fill::CapturedZoneFill,
