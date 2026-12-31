@@ -2112,5 +2112,5 @@ fn apply_via_types_keeps_ipc_export_enabled_and_publishes_unique_row_handles() {
     }
     page(&mut h, "Profiles");
     let export_btn = h.get_by_role_and_label(egui::accesskit::Role::Button, "Export IPC-2581…");
-    assert!(!export_btn.is_disabled());
+    assert!(!export_btn.accesskit_node().is_disabled());
 }
