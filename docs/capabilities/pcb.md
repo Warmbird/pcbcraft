@@ -222,10 +222,10 @@
 - Modify › Straighten Tracks… and `pcb.straighten_tracks` remove detours and needless corners from
   selected tracks, or from a whole net through the command, between the points a route must keep.
   The change of each net is shown first. See [Straighten tracks](../pcb/straighten-tracks.md).
-- `pcb.spread_tracks` shifts existing parallel straight tracks sideways toward a target
-  edge-to-edge `gap_nm` where room is available, keeping clearances, board edge, rule areas,
-  differential pairs, length-matched nets, locked copper and component connections intact. A
-  preview lists old and proposed gaps and exclusions; applying takes the reviewed tracks and the
+- `pcb.spread_tracks` moves existing parallel straight tracks apart to a target edge-to-edge
+  `gap_nm` where the board has room. A gap opens fully or stays as it is with its reason. Locked
+  tracks, differential pairs, length-matched nets and tracks held by a pad, via or branch stay.
+  A preview lists every gap and changed track; applying takes the selected tracks and the
   preview's revision in one undo step. It has no menu item yet. See
   [Spread tracks](../pcb/spread-tracks.md).
 - `pcb.widen_necks` returns straight segments narrower than their net's preferred width to that

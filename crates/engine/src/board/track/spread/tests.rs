@@ -1,232 +1,343 @@
-//! Spreading existing parallel tracks toward a target gap through the shared command.
+//! Spreading parallel tracks through the shared command, on boards built with production commands.
 use super::*;
 use crate::{
-    board::track::tests::{copper_layers, routed_fixture, view},
+    board::{
+        drc::{CHECK_DESIGN, tests::outline_square},
+        matching_groups::{CREATE, report::REPORT},
+        power::tests::command::drop_command::net_pads,
+        track::{
+            pair_route::tests::{MM, p, routed_with_spare_net},
+            tests::{copper_layers, routed_fixture, view},
+        },
+        zones::{ADD_ZONE, Connection, Options},
+    },
     persistence::encode_documents,
 };
 
-const MM: i64 = 1_000_000;
-const WIDTH_NM: i64 = 200_000; // 0.20 mm
-const MIN_GAP_NM: i64 = 150_000; // 0.15 mm
-const TARGET_GAP_NM: i64 = 300_000; // 0.30 mm
+const WIDTH_NM: i64 = 200_000;
+/// The board's clearance, and the gap the tracks start with.
+const MIN_GAP_NM: i64 = 150_000;
+const TARGET_NM: i64 = 300_000;
+const PITCH_NM: i64 = WIDTH_NM + MIN_GAP_NM;
 
+/// Run one command at the current revision.
 fn run(s: &mut Session, command: &str, mut params: Value) -> Value {
     params["expected_revision"] = json!(s.revision());
     s.execute(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"))
 }
 
+/// Preview `scope` (`tracks` or `target`) at the target gap and return the report.
 fn preview(s: &mut Session, mut scope: Value) -> Value {
     scope["dry_run"] = json!(true);
+    scope["gap_nm"] = json!(TARGET_NM);
     run(s, SPREAD_TRACKS, scope)["spread_tracks"].clone()
 }
 
-fn conflicts(s: &Session) -> usize {
-    let project = s.project().unwrap();
-    let query = s.clearance_query_with_rules(project.board_target().unwrap(), &json!({})).unwrap();
-    query.pairs().decisions.iter().filter(|decision| decision.clearance_violation || decision.conflicting_nets).count()
+/// Apply `selection` of the same request, or return the refusal.
+fn spread(s: &mut Session, mut scope: Value, selection: &Value) -> Result<Value, String> {
+    scope["selection"] = selection.clone();
+    scope["gap_nm"] = json!(TARGET_NM);
+    scope["expected_revision"] = json!(s.revision());
+    s.execute(SPREAD_TRACKS, &scope).map(|reply| reply["spread_tracks"].clone()).map_err(|error| error.to_string())
 }
 
-fn track_by_id(s: &Session, id: Uuid) -> Track {
-    view(s).tracks().iter().find(|t| t.id == id).unwrap().clone()
+/// How many findings of each kind the design check reports.
+fn findings(s: &mut Session) -> Value {
+    s.execute(CHECK_DESIGN, &json!({})).unwrap()["design_check"]["counts"].clone()
 }
 
-fn track_between(s: &Session, a: Point, b: Point) -> Uuid {
-    view(s).tracks().iter().find(|t| [t.start, t.end] == [a, b] || [t.end, t.start] == [a, b]).unwrap().id
+fn saved(s: &Session) -> crate::persistence::Documents {
+    encode_documents(s.snapshot().unwrap()).unwrap()
 }
 
-fn edge_gap(s: &Session, a: Uuid, b: Uuid) -> i64 {
-    let ta = track_by_id(s, a);
-    let tb = track_by_id(s, b);
-    let ca = PadContour::capsule(ta.start, ta.end, ta.width_nm as f64 / 2.);
-    let cb = PadContour::capsule(tb.start, tb.end, tb.width_nm as f64 / 2.);
-    ca.gap(&cb).round() as i64
+/// Draw one 0.2 mm track without a net on the top copper layer.
+fn draw(s: &mut Session, a: Point, b: Point) -> Uuid {
+    let layer = copper_layers(s)[0];
+    run(s, ADD_TRACKS, json!({"layer":layer,"width_nm":WIDTH_NM,"points":[a, b]}));
+    between(s, a, b)
 }
 
-/// Build a board with 0.15 mm board clearance and three parallel horizontal tracks (0.20 mm wide)
-/// spaced at 0.15 mm edge-to-edge gap (0.35 mm pitch) with open room above and below.
-fn three_parallel_tracks() -> (Session, Uuid, [Uuid; 3]) {
+fn between(s: &Session, a: Point, b: Point) -> Uuid {
+    view(s).tracks().iter().find(|track| [track.start, track.end] == [a, b] || [track.end, track.start] == [a, b]).unwrap().id
+}
+
+fn ends(s: &Session, id: Uuid) -> [Point; 2] {
+    view(s).tracks().iter().find(|track| track.id == id).map(|track| [track.start, track.end]).unwrap()
+}
+
+/// The report's row for the gap between two tracks.
+fn gap(report: &Value, a: Uuid, b: Uuid) -> Value {
+    let rows = report["gaps"].as_array().unwrap();
+    rows.iter().find(|row| row["tracks"] == json!([a, b]) || row["tracks"] == json!([b, a])).unwrap_or_else(|| panic!("{report:#}")).clone()
+}
+
+fn set_clearance(s: &mut Session) {
+    let board = view(s).target.board;
+    let rules = crate::board::rules::Values { clearance_nm: MIN_GAP_NM, edge_clearance_nm: 200_000, ..Default::default() };
+    run(s, crate::SET_RULES, json!({"board":board,"rules":rules}));
+}
+
+fn lock(s: &mut Session, track: Uuid) {
+    let board = view(s).target.board;
+    run(s, SET_COPPER_LOCKED, json!({"board":board,"tracks":[track],"locked":true}));
+}
+
+/// Where the first of the three tracks lies; the others follow at larger y.
+const TOP_NM: i64 = 40 * MM + PITCH_NM;
+
+/// Three parallel 10 mm tracks, 0.15 mm apart, on a board with a 0.15 mm clearance.
+fn three_tracks() -> (Session, [Uuid; 3]) {
     let mut s = routed_fixture();
-    let board = s.project().unwrap().board_target().unwrap().board;
-    // Set board clearance to 0.15 mm so 0.15 mm initial gap is DRC-clean.
-    let rules = crate::board::rules::Values { clearance_nm: MIN_GAP_NM, ..Default::default() };
-    run(&mut s, crate::SET_RULES, json!({"board": board, "rules": rules}));
-    let layer = copper_layers(&s)[0];
-    let base_x = 40 * MM;
-    let base_y = 40 * MM;
-    let pitch = WIDTH_NM + MIN_GAP_NM; // 0.35 mm
-    let mut ids = [Uuid::nil(); 3];
-    for (i, slot) in ids.iter_mut().enumerate() {
-        let y = base_y + (i as i64) * pitch;
-        let a = Point { x_nm: base_x, y_nm: y };
-        let b = Point { x_nm: base_x + 10 * MM, y_nm: y };
-        run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": WIDTH_NM, "points": [a, b]}));
-        *slot = track_between(&s, a, b);
-    }
-    assert_eq!(edge_gap(&s, ids[0], ids[1]), MIN_GAP_NM);
-    assert_eq!(edge_gap(&s, ids[1], ids[2]), MIN_GAP_NM);
-    (s, layer, ids)
+    set_clearance(&mut s);
+    let tracks = [0, 1, 2].map(|row| draw(&mut s, p(40 * MM, TOP_NM + row * PITCH_NM), p(50 * MM, TOP_NM + row * PITCH_NM)));
+    (s, tracks)
 }
 
-/// Three parallel tracks at 0.15 mm gap with room on either side: both gaps reach 0.30 mm,
-/// DRC stays clean, a second pass is a no-op, and one Undo restores the board.
+/// The y of each horizontal track, relative to where [`three_tracks`] drew it.
+fn moved(s: &Session, tracks: [Uuid; 3]) -> [i64; 3] {
+    let mut row = 0;
+    tracks.map(|track| {
+        let [start, end] = ends(s, track);
+        assert_eq!((start.x_nm, end.x_nm, start.y_nm), (40 * MM, 50 * MM, end.y_nm));
+        row += 1;
+        start.y_nm - TOP_NM - (row - 1) * PITCH_NM
+    })
+}
+
+/// With room on both sides, both gaps go from 0.15 mm to 0.30 mm in one undo step. The design
+/// check finds nothing new, a repeat changes nothing, and Undo restores the saved board exactly.
 #[test]
-fn three_parallel_tracks_spread_to_target_gap() {
-    let (mut s, _layer, ids) = three_parallel_tracks();
-    let before_conflicts = conflicts(&s);
-    let rev = s.revision();
-    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+fn three_tracks_reach_the_target() {
+    let (mut s, tracks) = three_tracks();
+    let (before, revision, checked) = (saved(&s), s.revision(), findings(&mut s));
+    let scope = json!({"tracks":tracks});
 
-    let report = preview(&mut s, json!({"tracks": ids, "gap_nm": TARGET_GAP_NM}));
-    assert_eq!(s.revision(), rev, "preview must not edit the board");
-    assert_eq!(report["dry_run"], true);
-    assert_eq!(report["changed"], true);
-    let gaps = report["gaps"].as_array().unwrap();
-    assert_eq!(gaps.len(), 2, "{report}");
-    for g in gaps {
-        assert_eq!(g["old_gap_nm"], MIN_GAP_NM, "{g}");
-        assert_eq!(g["proposed_gap_nm"], TARGET_GAP_NM, "{g}");
-        assert_eq!(g["reached_target"], true, "{g}");
-        assert_eq!(g["limit"], Value::Null, "{g}");
+    let report = preview(&mut s, scope.clone());
+    assert_eq!((s.revision(), saved(&s) == before), (revision, true), "a preview edits nothing");
+    assert_eq!(report["gaps"].as_array().unwrap().len(), 2, "{report:#}");
+    for pair in [[0, 1], [1, 2]] {
+        let row = gap(&report, tracks[pair[0]], tracks[pair[1]]);
+        assert_eq!((&row["old_gap_nm"], &row["proposed_gap_nm"]), (&json!(MIN_GAP_NM), &json!(TARGET_NM)), "{row}");
+        assert_eq!((&row["reached_target"], &row["limit"]), (&json!(true), &Value::Null), "{row}");
     }
+    assert_eq!(report["spread"].as_array().unwrap().len(), 2, "the middle track stays: {report:#}");
+    assert_eq!(report["retained"], json!([tracks[1]]));
 
-    let spread_ids = report["spread"].clone();
-    let applied = run(&mut s, SPREAD_TRACKS, json!({"tracks": spread_ids, "gap_nm": TARGET_GAP_NM}))["spread_tracks"].clone();
-    assert_eq!(s.revision(), rev + 1, "one undoable edit");
-    assert_eq!(applied["changed"], true);
-    assert_eq!(edge_gap(&s, ids[0], ids[1]), TARGET_GAP_NM);
-    assert_eq!(edge_gap(&s, ids[1], ids[2]), TARGET_GAP_NM);
-    assert_eq!(conflicts(&s), before_conflicts, "no new DRC errors");
+    let applied = spread(&mut s, scope.clone(), &report["spread"]).unwrap();
+    assert_eq!(applied["changes"], report["changes"], "the edit is the one previewed");
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!(moved(&s, tracks), [-MIN_GAP_NM, 0, MIN_GAP_NM]);
+    assert_eq!(findings(&mut s), checked);
 
-    // Second pass is a no-op.
-    let again = preview(&mut s, json!({"tracks": ids, "gap_nm": TARGET_GAP_NM}));
-    assert_eq!(again["changed"], false, "{again}");
-    assert_eq!(again["spread"], json!([]), "{again}");
-    let repeat = run(&mut s, SPREAD_TRACKS, json!({"tracks": ids, "gap_nm": TARGET_GAP_NM}))["spread_tracks"].clone();
-    assert_eq!(repeat["changed"], false);
-    assert_eq!(s.revision(), rev + 1, "no-op repeat leaves revision unchanged");
+    let after = saved(&s);
+    let again = preview(&mut s, scope.clone());
+    assert_eq!((&again["changed"], &again["spread"], &again["gaps"]), (&json!(false), &json!([]), &json!([])), "{again:#}");
+    assert_eq!(spread(&mut s, scope, &report["spread"]).unwrap()["changed"], false);
+    assert_eq!((s.revision(), saved(&s) == after), (revision + 1, true), "a repeat publishes nothing");
 
-    // One Undo restores the board identically.
     s.apply("edit.undo", &json!({})).unwrap();
-    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
-    assert_eq!(edge_gap(&s, ids[0], ids[1]), MIN_GAP_NM);
-    assert_eq!(edge_gap(&s, ids[1], ids[2]), MIN_GAP_NM);
+    assert!(saved(&s) == before);
 }
 
-/// An obstruction right beside the outer tracks blocks them; blocked gaps stay unchanged and
-/// report their limiting constraint.
+/// Copper across the way on both sides leaves both gaps as they are and is named as the reason.
+/// Parallel tracks outside the request do the same, because they may not be pushed.
 #[test]
-fn obstructed_tracks_stay_unchanged_with_reason() {
-    let (mut s, layer, ids) = three_parallel_tracks();
-    let t0 = track_by_id(&s, ids[0]);
-    let t2 = track_by_id(&s, ids[2]);
-    let pitch = WIDTH_NM + MIN_GAP_NM;
-    // Place two guard tracks at minimum clearance outside t0 and t2 so neither can move outward.
-    let g0_a = Point { x_nm: t0.start.x_nm, y_nm: t0.start.y_nm - pitch };
-    let g0_b = Point { x_nm: t0.end.x_nm, y_nm: t0.end.y_nm - pitch };
-    let g2_a = Point { x_nm: t2.start.x_nm, y_nm: t2.start.y_nm + pitch };
-    let g2_b = Point { x_nm: t2.end.x_nm, y_nm: t2.end.y_nm + pitch };
-    run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": WIDTH_NM, "points": [g0_a, g0_b]}));
-    run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": WIDTH_NM, "points": [g2_a, g2_b]}));
+fn an_obstruction_leaves_the_gaps_unchanged() {
+    let (mut s, tracks) = three_tracks();
+    let bottom = TOP_NM + 2 * PITCH_NM;
+    let above = draw(&mut s, p(45 * MM, TOP_NM - 3 * MM), p(45 * MM, TOP_NM - PITCH_NM));
+    let below = draw(&mut s, p(45 * MM, bottom + PITCH_NM), p(45 * MM, bottom + 3 * MM));
+    let report = preview(&mut s, json!({"tracks":tracks}));
+    assert_eq!((&report["changed"], &report["changes"]), (&json!(false), &json!([])), "{report:#}");
+    assert_eq!(report["gaps"].as_array().unwrap().len(), 2, "{report:#}");
+    for pair in [[0, 1], [1, 2]] {
+        let row = gap(&report, tracks[pair[0]], tracks[pair[1]]);
+        assert_eq!((&row["old_gap_nm"], &row["proposed_gap_nm"]), (&json!(MIN_GAP_NM), &json!(MIN_GAP_NM)), "{row}");
+        assert_eq!(row["limit"]["kind"], "clearance", "{row}");
+        assert!([json!(above), json!(below)].contains(&row["limit"]["object"]), "{row}");
+        assert_eq!(row["limit"]["required_nm"], MIN_GAP_NM, "{row}");
+    }
 
-    let report = preview(&mut s, json!({"tracks": ids, "gap_nm": TARGET_GAP_NM}));
-    assert_eq!(report["changed"], false, "{report}");
-    assert_eq!(report["spread"], json!([]), "{report}");
-    let gaps = report["gaps"].as_array().unwrap();
-    assert!(gaps.len() >= 2, "{report}");
-    for g in gaps {
-        assert_eq!(g["old_gap_nm"], MIN_GAP_NM);
-        assert_eq!(g["proposed_gap_nm"], MIN_GAP_NM);
-        assert_eq!(g["reached_target"], false);
-        assert_eq!(g["limit"]["kind"], "clearance", "{g}");
+    let (mut s, tracks) = three_tracks();
+    let guards = [TOP_NM - PITCH_NM, bottom + PITCH_NM].map(|y| draw(&mut s, p(40 * MM, y), p(50 * MM, y)));
+    let report = preview(&mut s, json!({"tracks":tracks}));
+    assert_eq!(report["changed"], false, "{report:#}");
+    let rows = report["gaps"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "the two gaps to the guards are listed too: {report:#}");
+    for row in rows {
+        assert_eq!((&row["proposed_gap_nm"], &row["limit"]["kind"]), (&json!(MIN_GAP_NM), &json!("fixed_track")), "{row}");
+        assert_eq!(row["limit"]["reason"], "not_addressed", "{row}");
+        assert!([json!(guards[0]), json!(guards[1])].contains(&row["limit"]["track"]), "{row}");
     }
 }
 
-/// A locked track is excluded with reason `locked` and never moves, while unlocked tracks spread.
+/// A locked track stays and is reported; the other two move away from it to the target.
 #[test]
-fn locked_track_is_excluded_and_untouched() {
-    let (mut s, _layer, ids) = three_parallel_tracks();
-    let board = s.project().unwrap().board_target().unwrap().board;
-    run(&mut s, crate::SET_COPPER_LOCKED, json!({"board": board, "tracks": [ids[0]], "locked": true}));
-    let locked_before = track_by_id(&s, ids[0]);
-
-    let report = preview(&mut s, json!({"tracks": ids, "gap_nm": TARGET_GAP_NM}));
-    assert_eq!(report["skipped"], json!([{"reason": "locked", "tracks": [ids[0]]}]), "{report}");
-    assert_eq!(report["changed"], true, "{report}");
-
-    let spread_ids = report["spread"].clone();
-    run(&mut s, SPREAD_TRACKS, json!({"tracks": spread_ids, "gap_nm": TARGET_GAP_NM}));
-    let locked_after = track_by_id(&s, ids[0]);
-    assert_eq!((locked_after.start, locked_after.end), (locked_before.start, locked_before.end));
-    assert_eq!(edge_gap(&s, ids[0], ids[1]), TARGET_GAP_NM);
-    assert_eq!(edge_gap(&s, ids[1], ids[2]), TARGET_GAP_NM);
-
-    // Explicitly applying a locked track is refused.
-    let rev = s.revision();
-    let err = s.execute(SPREAD_TRACKS, &json!({"tracks": [ids[0]], "gap_nm": TARGET_GAP_NM, "expected_revision": rev})).unwrap_err();
-    assert!(matches!(err, CommandError::InvalidParams(_)), "{err}");
-    assert_eq!(s.revision(), rev);
+fn a_locked_track_stays() {
+    let (mut s, tracks) = three_tracks();
+    lock(&mut s, tracks[0]);
+    let scope = json!({"tracks":tracks});
+    let report = preview(&mut s, scope.clone());
+    assert_eq!(report["skipped"], json!([{"reason":"locked","tracks":[tracks[0]]}]), "{report:#}");
+    spread(&mut s, scope.clone(), &report["spread"]).unwrap();
+    assert_eq!(moved(&s, tracks), [0, MIN_GAP_NM, 2 * MIN_GAP_NM]);
 }
 
-/// Stale preview revision and cancellation leave the board and history unchanged.
+/// The board edge blocks one side, so the tracks move to the other. Leaving out the track that
+/// was pushed ahead would put copper too close, and the whole edit is refused.
 #[test]
-fn stale_preview_and_failed_apply_leave_board_unchanged() {
-    let (mut s, _layer, ids) = three_parallel_tracks();
+fn an_unsafe_selection_is_refused() {
+    let (mut s, tracks) = three_tracks();
+    outline_square(&mut s, 30, 40, 40);
+    let scope = json!({"tracks":tracks});
+    let report = preview(&mut s, scope.clone());
+    assert_eq!(report["spread"].as_array().unwrap().len(), 2, "{report:#}");
+    let (before, revision) = (saved(&s), s.revision());
+    let refusal = spread(&mut s, scope.clone(), &json!([tracks[1]])).unwrap_err();
+    assert!(refusal.contains("not safe together") && refusal.contains("clearance"), "{refusal}");
+    let refusal = spread(&mut s, scope.clone(), &json!([tracks[0]])).unwrap_err();
+    assert!(refusal.contains("do not move in this preview"), "{refusal}");
+    assert_eq!((s.revision(), saved(&s) == before), (revision, true), "a refused edit changes nothing");
+
+    spread(&mut s, scope, &report["spread"]).unwrap();
+    assert_eq!(moved(&s, tracks), [0, MIN_GAP_NM, 2 * MIN_GAP_NM]);
+}
+
+/// Leaving a track out keeps it in place and moves the others exactly as previewed. An apply
+/// needs a selection and the preview's revision.
+#[test]
+fn a_selection_moves_only_its_tracks() {
+    let (mut s, tracks) = three_tracks();
+    let scope = json!({"tracks":tracks});
+    let report = preview(&mut s, scope.clone());
     let reviewed = s.revision();
-    let report = preview(&mut s, json!({"tracks": ids, "gap_nm": TARGET_GAP_NM}));
-    assert_eq!(report["changed"], true);
+    let missing = s.execute(SPREAD_TRACKS, &json!({"tracks":tracks,"gap_nm":TARGET_NM,"expected_revision":reviewed})).unwrap_err();
+    assert!(missing.to_string().contains("selection"), "{missing}");
 
-    // Another edit advances the revision.
-    let board = s.project().unwrap().board_target().unwrap().board;
-    run(&mut s, crate::SET_COPPER_LOCKED, json!({"board": board, "tracks": [ids[1]], "locked": true}));
-    let rev_after = s.revision();
-    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let applied = spread(&mut s, scope, &json!([tracks[2]])).unwrap();
+    assert_eq!(moved(&s, tracks), [0, 0, MIN_GAP_NM]);
+    assert_eq!((&applied["spread"], &applied["selected"]), (&report["spread"], &json!([tracks[2]])));
+    let row = gap(&applied, tracks[0], tracks[1]);
+    assert_eq!((&row["proposed_gap_nm"], &row["limit"]["kind"]), (&json!(MIN_GAP_NM), &json!("not_selected")), "{row}");
 
-    // Stale apply is refused.
-    let err = s.execute(SPREAD_TRACKS, &json!({"tracks": report["spread"], "gap_nm": TARGET_GAP_NM, "expected_revision": reviewed})).unwrap_err();
-    assert!(matches!(err, CommandError::StaleRevision { .. }), "{err}");
-    assert_eq!(s.revision(), rev_after);
-    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+    let before = saved(&s);
+    let stale = json!({"tracks":tracks,"selection":report["spread"],"gap_nm":TARGET_NM,"expected_revision":reviewed});
+    let error = s.execute(SPREAD_TRACKS, &stale).unwrap_err();
+    assert!(matches!(error, CommandError::StaleRevision { .. }), "{error}");
+    assert_eq!((s.revision(), saved(&s) == before), (reviewed + 1, true), "a stale apply changes nothing");
 }
 
-/// Applying requires `tracks`; `tracks` and `target` are mutually exclusive.
+/// A routed run between two pads moves with its corners: its legs change length on their own
+/// lines, the pads keep their tracks, and no connection opens. A track straight from a pad stays.
 #[test]
-fn applying_requires_reviewed_tracks() {
-    let (mut s, _layer, ids) = three_parallel_tracks();
-    let rev = s.revision();
-    let err = s.execute(SPREAD_TRACKS, &json!({"gap_nm": TARGET_GAP_NM, "expected_revision": rev})).unwrap_err();
-    assert!(matches!(err, CommandError::InvalidParams(_)), "{err}");
-    assert_eq!(s.revision(), rev);
-    // Individual exclusion: applying only one of the two moving outer tracks moves only that one.
-    let report = preview(&mut s, json!({"tracks": ids, "gap_nm": TARGET_GAP_NM}));
-    let first_only = report["spread"].as_array().unwrap()[0].clone();
-    run(&mut s, SPREAD_TRACKS, json!({"tracks": [first_only], "gap_nm": TARGET_GAP_NM}));
-    assert_eq!(s.revision(), rev + 1);
-}
-
-/// Differential-pair tracks are excluded with reason `differential_pair` and keep their internal
-/// gap and geometry intact, while an adjacent unlocked single track can spread away from them.
-#[test]
-fn differential_pair_keeps_its_gap_and_is_excluded() {
-    let mut f = crate::board::track::pair_route::tests::fixture_for_spread();
-    let tracks: Vec<Uuid> = view(&f).tracks().iter().map(|t| t.id).collect();
-    let report = preview(&mut f, json!({"tracks": tracks, "gap_nm": TARGET_GAP_NM}));
-    let skipped = report["skipped"].as_array().unwrap();
-    assert!(skipped.iter().any(|row| row["reason"] == "differential_pair" && !row["tracks"].as_array().unwrap().is_empty()), "{report}");
-    assert_eq!(report["changed"], false, "{report}");
-}
-
-/// Tracks connected to a component pad or via are excluded with `component_connection` and stay
-/// attached.
-#[test]
-fn component_connected_track_is_excluded() {
+fn a_routed_run_keeps_its_connections() {
     let mut s = routed_fixture();
-    let (_, pads, _) = crate::board::power::tests::command::drop_command::net_pads(&s);
-    let pad = pads[0].2;
+    set_clearance(&mut s);
+    let (_, pads, target) = net_pads(&s);
+    let (a, b) = (pads[0].2, pads[2].2);
+    let y = a.y_nm.max(b.y_nm) + 4 * MM;
+    let corners = [p(a.x_nm, y), p(b.x_nm, y)];
     let layer = copper_layers(&s)[0];
-    let end = Point { x_nm: pad.x_nm + 8 * MM, y_nm: pad.y_nm };
-    run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": WIDTH_NM, "points": [pad, end]}));
-    let connected = track_between(&s, pad, end);
-    let report = preview(&mut s, json!({"tracks": [connected], "gap_nm": TARGET_GAP_NM}));
-    assert_eq!(report["skipped"], json!([{"reason": "component_connection", "tracks": [connected]}]), "{report}");
-    assert_eq!(report["changed"], false);
+    run(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":WIDTH_NM,"points":[a, corners[0], corners[1], b]}));
+    let (legs, routed) = ([between(&s, a, corners[0]), between(&s, corners[1], b)], between(&s, corners[0], corners[1]));
+    let beside = draw(&mut s, p(a.x_nm + MM, y + PITCH_NM), p(a.x_nm + 6 * MM, y + PITCH_NM));
+    let checked = findings(&mut s);
+
+    let own = preview(&mut s, json!({"target":target}));
+    let held = own["skipped"].as_array().unwrap().iter().find(|row| row["reason"] == "component_connection").unwrap().clone();
+    assert!(legs.iter().all(|leg| held["tracks"].as_array().unwrap().contains(&json!(leg))), "{own:#}");
+
+    let scope = json!({"tracks":[routed, beside]});
+    let report = preview(&mut s, scope.clone());
+    let change = |id: Uuid| report["changes"].as_array().unwrap().iter().find(|row| row["track"] == json!(id)).unwrap()["change"].clone();
+    assert_eq!([routed, beside, legs[0], legs[1]].map(change), ["moved", "moved", "reshaped", "reshaped"].map(|change| json!(change)));
+    spread(&mut s, scope.clone(), &report["spread"]).unwrap();
+    let up = y - MIN_GAP_NM / 2;
+    assert_eq!(between(&s, p(a.x_nm, up), p(b.x_nm, up)), routed);
+    assert_eq!([between(&s, a, p(a.x_nm, up)), between(&s, p(b.x_nm, up), b)], legs);
+    assert_eq!(ends(&s, beside)[0].y_nm, y + PITCH_NM + MIN_GAP_NM / 2);
+    assert_eq!(findings(&mut s), checked, "no connection opened and nothing new was found");
+    assert_eq!(preview(&mut s, scope)["changed"], false);
+}
+
+/// A differential pair and a length-matched net keep their tracks, gap, lengths and skew, while
+/// the single tracks beside them move away.
+#[test]
+fn constrained_nets_stay_as_routed() {
+    let (mut f, coupled, net) = routed_with_spare_net();
+    set_clearance(&mut f.s);
+    let members = json!([{"kind":"net","net":net},{"kind":"pair","pair":f.pair}]);
+    let group = json!({"name":"Lanes","members":members,"tolerance":{"kind":"absolute","length_nm":100_000},"max_pair_skew_nm":MM});
+    let group = run(&mut f.s, CREATE, group)["matching_group"]["id"].clone();
+    let lengths = |s: &mut Session| s.execute(REPORT, &json!({"group":group})).unwrap()["matching_group_report"]["groups"][0].clone();
+    let matched = view(&f.s).tracks().iter().find(|t| (t.start.x_nm, t.end.x_nm) == (3 * MM, 3 * MM)).unwrap().id;
+    let routed: Vec<Track> = view(&f.s).tracks().to_vec();
+    let y = 6_200_000 + PITCH_NM;
+    let by_pair = draw(&mut f.s, p(9 * MM, y), p(21 * MM, y));
+    let by_matched = draw(&mut f.s, p(3 * MM - PITCH_NM, 7 * MM), p(3 * MM - PITCH_NM, 13 * MM));
+    let (measured, checked) = (lengths(&mut f.s), findings(&mut f.s));
+
+    let report = preview(&mut f.s, json!({}));
+    let mut spread_ids = [by_pair, by_matched];
+    spread_ids.sort();
+    assert_eq!(report["spread"], json!(spread_ids), "{report:#}");
+    let skipped = |reason: &str| report["skipped"].as_array().unwrap().iter().find(|row| row["reason"] == reason).unwrap()["tracks"].clone();
+    assert!(coupled.iter().all(|id| skipped("differential_pair").as_array().unwrap().contains(&json!(id))), "{report:#}");
+    assert!(skipped("length_matched").as_array().unwrap().contains(&json!(matched)), "{report:#}");
+    let own = gap(&report, coupled[0], coupled[1]);
+    assert_eq!((&own["old_gap_nm"], &own["proposed_gap_nm"]), (&json!(200_000), &json!(200_000)), "{own}");
+    assert_eq!(own["limit"]["reason"], "differential_pair", "{own}");
+
+    let applied = spread(&mut f.s, json!({}), &report["spread"]).unwrap();
+    assert_eq!(gap(&applied, coupled[1], by_pair)["proposed_gap_nm"], TARGET_NM);
+    assert_eq!(gap(&applied, matched, by_matched)["proposed_gap_nm"], TARGET_NM);
+    assert!(routed.iter().all(|track| view(&f.s).tracks().contains(track)), "constrained copper is untouched");
+    assert_eq!(lengths(&mut f.s), measured, "lengths and skew are unchanged");
+    assert_eq!(findings(&mut f.s), checked);
+}
+
+/// Diagonal tracks stay on whole nanometres and at 45 degrees, and a repeat finds nothing to do.
+#[test]
+fn diagonal_tracks_reach_the_target() {
+    let mut s = routed_fixture();
+    set_clearance(&mut s);
+    // 247,488 nm along both axes is 350,000.9 nm across.
+    let offset = 247_488;
+    let a = draw(&mut s, p(40 * MM, 40 * MM), p(50 * MM, 50 * MM));
+    let b = draw(&mut s, p(40 * MM + offset, 40 * MM - offset), p(50 * MM + offset, 50 * MM - offset));
+    let scope = json!({"tracks":[a, b]});
+    let report = preview(&mut s, scope.clone());
+    spread(&mut s, scope.clone(), &report["spread"]).unwrap();
+    for id in [a, b] {
+        let [start, end] = ends(&s, id);
+        assert_eq!((end.x_nm - start.x_nm, end.y_nm - start.y_nm), (10 * MM, 10 * MM));
+    }
+    let row = gap(&report, a, b);
+    let proposed = row["proposed_gap_nm"].as_i64().unwrap();
+    assert!((TARGET_NM..=TARGET_NM + 2).contains(&proposed), "{row}");
+    assert_eq!(preview(&mut s, scope)["gaps"], json!([]));
+}
+
+/// Moving the upper track would pinch off the neck through which a zone joins two vias, so both
+/// tracks beside the zone stay and the report says why.
+#[test]
+fn a_zone_keeps_what_it_joins() {
+    let mut s = routed_fixture();
+    set_clearance(&mut s);
+    let (_, _, target) = net_pads(&s);
+    let layer = copper_layers(&s)[0];
+    draw(&mut s, p(50 * MM, 39 * MM), p(50 * MM, 43 * MM));
+    let y = 43_850_000;
+    let tracks = [y, y + PITCH_NM].map(|y| draw(&mut s, p(47 * MM, y), p(53 * MM, y)));
+    for x in [42 * MM, 58 * MM] {
+        run(&mut s, ADD_VIA, json!({"at":p(x, 42 * MM),"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    }
+    let outline = [p(40 * MM, 40 * MM), p(60 * MM, 40 * MM), p(60 * MM, 44 * MM), p(40 * MM, 44 * MM)];
+    let options = Options { connection: Connection::Solid, min_width_nm: 250_000, ..Options::default() };
+    run(&mut s, ADD_ZONE, json!({"layer":layer,"target":target,"points":outline,"options":options}));
+    // The neck is 0.35 mm wide; half of the missing distance would leave 0.20 mm of it.
+    let params = json!({"tracks":tracks,"gap_nm":450_000,"dry_run":true});
+    let report = run(&mut s, SPREAD_TRACKS, params)["spread_tracks"].clone();
+    assert_eq!(report["changed"], false, "{report:#}");
+    assert_eq!(gap(&report, tracks[0], tracks[1])["limit"]["kind"], "zone_connectivity", "{report:#}");
 }

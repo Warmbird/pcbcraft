@@ -5731,6 +5731,7 @@ export interface CommandSignatures {
     "dry_run"?: boolean;
     "expected_revision": number;
     "gap_nm": number;
+    "selection"?: Array<string>;
     "target"?: ({
       "anchor"?: never;
       "kind": "persistent";

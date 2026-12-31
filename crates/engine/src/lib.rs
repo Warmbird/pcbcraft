@@ -6853,7 +6853,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: SPREAD_TRACKS,
         title: "Spread Tracks to Target Spacing",
-        summary: "Spread existing parallel straight tracks sideways toward a target edge-to-edge gap where room is available, in one undo step. Keeps clearances, board edge, rule areas, differential pairs, length-matched nets, locked copper and component connections intact. Preview with dry_run (whole board, tracks or one target net), then apply the reviewed tracks at the preview revision.",
+        summary: "Move existing parallel straight tracks apart to a target edge-to-edge gap where the board has room, in one undo step. A gap opens fully or stays as it is with its reason. Keeps clearances, connections, locked copper, differential pairs and length-matched nets. Preview with dry_run (whole board, tracks or one target net), then apply the same request at the preview revision with selection.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -6866,19 +6866,25 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "tracks",
                 required: false,
-                summary: "Unique track segment UUIDs from board inspection; required to apply. Exclusive with target",
+                summary: "Unique track segment UUIDs that may move; exclusive with target. Omit both for the whole board",
                 kind: ParamKind::TrackIds,
             },
             Param {
                 name: "target",
                 required: false,
-                summary: "One scoped net whose tracks are previewed; exclusive with tracks",
+                summary: "One scoped net whose tracks may move; exclusive with tracks",
                 kind: ParamKind::ClassTarget,
+            },
+            Param {
+                name: "selection",
+                required: false,
+                summary: "Tracks to move, from spread in the preview; required to apply. Tracks left out stay in place",
+                kind: ParamKind::TrackIds,
             },
             Param {
                 name: "dry_run",
                 required: false,
-                summary: "Report proposed shifts, gaps and exclusions without changing revision or history",
+                summary: "Report proposed changes, gaps and exclusions without changing revision or history",
                 kind: ParamKind::Flag,
             },
         ],

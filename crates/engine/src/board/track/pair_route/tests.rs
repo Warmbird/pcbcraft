@@ -826,12 +826,26 @@ fn refuses_a_track_inside_its_net_class_edge_clearance() {
     assert_eq!(f.s.revision(), revision);
 }
 
-/// A routed differential pair fixture for spread tests.
-pub(in crate::board::track) fn fixture_for_spread() -> Session {
+/// The fixture with its pair routed pad to pad and the spare net routed around it, each track
+/// 0.2 mm wide. Returns the pair's two coupled segments, on y = 5.8 mm and y = 6.2 mm from
+/// x = 7 mm to 23 mm, and the spare net, which runs down x = 3 mm.
+pub(in crate::board::track) fn routed_with_spare_net() -> (Fixture, [Uuid; 2], Uuid) {
     let mut f = fixture();
-    let params = request(&f, &[p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(14 * MM, 8 * MM), p(20 * MM, 8 * MM)]);
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(23 * MM, 6 * MM)]);
+    params["end_positive"] = f.end[0].clone();
+    params["end_negative"] = f.end[1].clone();
     route(&mut f.s, params).unwrap();
-    f.s
+    let spare_symbol = f.s.project().unwrap().symbols.iter().map(|symbol| symbol.id()).nth(4).unwrap();
+    apply(&mut f.s, PROMOTE, json!({"anchor":{"symbol":spare_symbol,"terminal":"1"}}));
+    let ends = [json!({"footprint":f.start[0]["footprint"],"pad":"1"}), json!({"footprint":f.spare,"pad":"1"})];
+    let net = net_of(&f.s, &ends[0]);
+    let [a, b] = ends.map(|end| pad_center(&f.s, &end));
+    let layer = f.layer;
+    let points = [a, p(3 * MM, a.y_nm), p(3 * MM, b.y_nm), b];
+    apply(&mut f.s, ADD_TRACKS, json!({"layer":layer,"width_nm":200_000,"points":points}));
+    let between = |y: i64| view(&f.s).tracks().iter().find(|t| (t.start, t.end) == (p(7 * MM, y), p(23 * MM, y))).unwrap().id;
+    let coupled = [between(5_800_000), between(6_200_000)];
+    (f, coupled, net)
 }
 
 /// Straightening leaves both nets of a pair as routed and names the reason.

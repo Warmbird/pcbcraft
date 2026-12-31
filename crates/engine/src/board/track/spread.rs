@@ -1,63 +1,79 @@
-//! Spread existing parallel tracks toward a target edge-to-edge gap where room is available.
+//! Spread existing parallel tracks to a target edge-to-edge gap where the board has room.
 //!
-//! Tracks on the same copper layer that run parallel at multiples of 45 degrees are ordered across
-//! their shared normal using [`super::bundle_route::places_across`] and shifted sideways toward
-//! `gap_nm` without moving vias or pads, without breaking component or branch connections, and
-//! without narrowing any existing gap below its starting value or below required clearances.
+//! Two straight tracks on one layer face each other when they run in the same direction, a multiple
+//! of 45 degrees, and overlap along it. A facing pair of different nets closer than the target is
+//! opened to the full target or left exactly as it is: both tracks move half of the missing
+//! distance, or one of them moves all of it. A track in the way is pushed along when it may move,
+//! so no facing gap ends up below both the target and its earlier value. A track moves sideways only.
+//! At a corner with one other track of its net, that track is lengthened or shortened on its
+//! own line to the new corner; the report lists it as reshaped.
 //!
-//! Every candidate shift is checked against the same [`ClearanceQuery`] and [`Outline`] rules as
-//! routing: copper and hole clearances by net-class pair, board edge clearance, footprint rule
-//! areas that forbid tracks, no unintended new contacts on the same net, and zone connectivity
-//! when shifted copper reaches a zone. Locked tracks, differential pairs, length-matched nets
-//! (including signal paths in matching groups), tracks with conflicting nets, non-45-degree
-//! tracks, and tracks pinned to pads, vias, branches or locked neighbours are left alone and
-//! reported with their reason.
+//! Every changed track is checked with the query that routing uses: copper and hole clearances
+//! by net class, the board edge, and footprint rule areas that forbid tracks. It must keep every
+//! contact it had and make no new one. When a change can reach a zone, the filled zones must
+//! join the same pads and vias as before. Finally the design check must not count more findings
+//! of any kind than it did, which also covers parallel run limits and matching groups. Changes
+//! that fail those last two checks are taken back, and the rest is planned again.
 //!
-//! A preview (`dry_run: true`) reports the current revision, every considered track with its old
-//! and proposed geometry and gap, each parallel neighbour gap (old, proposed, target and any
-//! limiting constraint), the selectable `spread` track IDs, and every exclusion with its reason.
-//! Applying requires `tracks` (the reviewed selection, allowing individual exclusions) and
-//! `expected_revision`; a stale revision or any listed track that can no longer spread refuses
-//! the whole edit and leaves the board and history unchanged. Otherwise the reviewed selection
-//! commits as one undo step.
+//! Locked tracks, differential pairs, length-matched nets and tracks held by a pad, a via or a
+//! branch never move and are reported with the reason. A preview edits nothing. Applying plans the
+//! same request again at the preview's revision and keeps only the tracks named in `selection`, on
+//! exactly their previewed lines. What remains is checked together once more, and the whole edit
+//! is refused if it is unsafe or would change a track that was left out. It is one undo step.
 use super::{
     bundle_route::places_across,
-    pair_route::geometry,
     straighten::{Accepted, Reserved, Skip, same_islands},
     *,
 };
 use crate::board::{
     clearance::{ClearanceQuery, Object, ObjectKind},
-    drc::Outline,
+    drc::{Kind, Outline, Page, Report},
+    fill::Fill,
     footprint_rule_area::Restriction,
     view::BoardTarget,
 };
 use crate::nets::ClassTarget;
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
-/// Preview or apply spreading of existing tracks toward a target edge-to-edge gap.
+/// Preview or apply the spreading of existing parallel tracks to a target gap.
 pub const SPREAD_TRACKS: &str = "pcb.spread_tracks";
 
-/// Added to a zone's clearance when asking whether shifted copper can change its fill.
+/// Added to a zone's clearance when asking whether changed copper can change its fill, as
+/// Widen Necked Tracks does.
 const FILL_RESERVE_NM: i64 = 1_000;
-/// Maximum binary-search halvings when backing off a blocked shift.
-const MAX_BACKOFF_STEPS: usize = 16;
-/// Maximum settling rounds for mutual/zone limits (capped by track count as well).
-const MAX_SETTLE_ROUNDS: usize = 64;
+/// Gaps closer than this are equal; it absorbs floating-point error only.
+const EPSILON_NM: f64 = 1e-3;
+/// Rounds over the open gaps. A gap that opens can free another, so rounds repeat until one opens none.
+const MAX_ROUNDS: usize = 64;
+/// Plans tried with the changes named by a zone or design check taken back, before all are.
+const MAX_REPLANS: usize = 8;
 
-/// Why a track is excluded from spreading. The reason names are stable for command callers.
+/// Why a track may not move. The reason names are stable for command callers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Excluded {
+enum Fixed {
     Locked,
     DifferentialPair,
     LengthMatched,
+    /// The track's copper joins more than one net.
     ConflictingNets,
+    /// The track does not run at a multiple of 45 degrees.
     UnsupportedAngle,
+    /// The net needs a clearance larger than the target gap.
+    TargetBelowClearance,
+    /// A pad touches the track.
     ComponentConnection,
-    SpacingBelowClearance,
+    ViaConnection,
+    /// Another track or an arc joins it other than at a plain corner.
+    BranchConnection,
+    /// The track beside it at a corner can't follow: it is locked, runs at an unsupported angle, or
+    /// continues in the same line.
+    HeldCorner,
+    /// The request does not address the track.
+    NotAddressed,
 }
 
-impl Excluded {
+impl Fixed {
+    /// The stable reason in the report.
     const fn reason(self) -> &'static str {
         match self {
             Self::Locked => "locked",
@@ -65,45 +81,70 @@ impl Excluded {
             Self::LengthMatched => "length_matched",
             Self::ConflictingNets => "conflicting_nets",
             Self::UnsupportedAngle => "unsupported_angle",
+            Self::TargetBelowClearance => "target_below_clearance",
             Self::ComponentConnection => "component_connection",
-            Self::SpacingBelowClearance => "spacing_below_clearance",
+            Self::ViaConnection => "via_connection",
+            Self::BranchConnection => "branch_connection",
+            Self::HeldCorner => "held_corner",
+            Self::NotAddressed => "not_addressed",
         }
     }
 }
 
-/// What prevents a track or gap from reaching the target spacing.
+/// What keeps a gap below the target.
 #[derive(Clone, Debug)]
 enum Limit {
+    /// A track that would have to move may not.
+    FixedTrack { track: Uuid, reason: Fixed },
     Clearance { object: String, kind: &'static str, net: Option<String>, gap_nm: i64, required_nm: i64 },
     NewContact { object: String, kind: &'static str },
+    LostContact { object: String, kind: &'static str },
     RuleArea { area: String },
     BoardEdge { required_nm: i64 },
+    /// A track or the leg at its corner would vanish or turn around.
+    NoCornerRoom { track: Uuid },
+    /// Another gap below the target would change without reaching it.
+    OtherGap { track: Uuid },
     ZoneConnectivity,
-    NoRoom,
+    /// The design check would report more findings of this kind.
+    DesignCheck { finding: Kind },
+    /// The track that would open the gap was left out of the selection.
+    NotSelected,
 }
 
 impl Limit {
+    /// The stable kind in the report.
     const fn kind(&self) -> &'static str {
         match self {
+            Self::FixedTrack { .. } => "fixed_track",
             Self::Clearance { .. } => "clearance",
             Self::NewContact { .. } => "new_contact",
+            Self::LostContact { .. } => "lost_contact",
             Self::RuleArea { .. } => "rule_area",
             Self::BoardEdge { .. } => "board_edge",
+            Self::NoCornerRoom { .. } => "no_corner_room",
+            Self::OtherGap { .. } => "other_gap",
             Self::ZoneConnectivity => "zone_connectivity",
-            Self::NoRoom => "no_room",
+            Self::DesignCheck { .. } => "design_check",
+            Self::NotSelected => "not_selected",
         }
     }
 
     fn value(&self) -> Value {
-        match self {
+        let mut value = match self {
+            Self::FixedTrack { track, reason } => json!({"track": track, "reason": reason.reason()}),
             Self::Clearance { object, kind, net, gap_nm, required_nm } => {
-                json!({"kind": self.kind(), "object": object, "object_kind": kind, "net": net, "gap_nm": gap_nm, "required_nm": required_nm})
+                json!({"object": object, "object_kind": kind, "net": net, "gap_nm": gap_nm, "required_nm": required_nm})
             }
-            Self::NewContact { object, kind } => json!({"kind": self.kind(), "object": object, "object_kind": kind}),
-            Self::RuleArea { area } => json!({"kind": self.kind(), "area": area}),
-            Self::BoardEdge { required_nm } => json!({"kind": self.kind(), "required_nm": required_nm}),
-            Self::ZoneConnectivity | Self::NoRoom => json!({"kind": self.kind()}),
-        }
+            Self::NewContact { object, kind } | Self::LostContact { object, kind } => json!({"object": object, "object_kind": kind}),
+            Self::RuleArea { area } => json!({"area": area}),
+            Self::BoardEdge { required_nm } => json!({"required_nm": required_nm}),
+            Self::NoCornerRoom { track } | Self::OtherGap { track } => json!({"track": track}),
+            Self::DesignCheck { finding } => json!({"finding": finding}),
+            Self::ZoneConnectivity | Self::NotSelected => json!({}),
+        };
+        value["kind"] = json!(self.kind());
+        value
     }
 }
 
@@ -119,105 +160,58 @@ fn object_kind(object: &Object) -> &'static str {
     }
 }
 
-/// Canonical 45-degree step direction `(sx, sy)` with `sx > 0 || (sx == 0 && sy > 0)`.
+/// A direction at a multiple of 45 degrees, the same for both ways along a line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Dir {
-    sx: i64,
-    sy: i64,
+    x: i64,
+    y: i64,
 }
 
 impl Dir {
-    fn from_points(a: Point, b: Point) -> Option<Self> {
-        let dx = b.x_nm - a.x_nm;
-        let dy = b.y_nm - a.y_nm;
-        if dx == 0 && dy == 0 {
+    fn of(track: &Track) -> Option<Self> {
+        let (dx, dy) = (track.end.x_nm - track.start.x_nm, track.end.y_nm - track.start.y_nm);
+        if (dx, dy) == (0, 0) || (dx != 0 && dy != 0 && dx.abs() != dy.abs()) {
             return None;
         }
-        let (sx, sy) = if dy == 0 {
-            (1, 0)
-        } else if dx == 0 {
-            (0, 1)
-        } else if dx.abs() == dy.abs() {
-            if dx.signum() == dy.signum() { (1, 1) } else { (1, -1) }
-        } else {
-            return None;
-        };
-        Some(Self { sx, sy })
+        let sign = if dx < 0 || (dx == 0 && dy < 0) { -1 } else { 1 };
+        Some(Self { x: sign * dx.signum(), y: sign * dy.signum() })
+    }
+
+    /// The distance one step along the normal moves a track.
+    fn step_nm(self) -> f64 {
+        ((self.x * self.x + self.y * self.y) as f64).sqrt()
     }
 
     fn unit(self) -> (f64, f64) {
-        let len = ((self.sx * self.sx + self.sy * self.sy) as f64).sqrt();
-        (self.sx as f64 / len, self.sy as f64 / len)
+        (self.x as f64 / self.step_nm(), self.y as f64 / self.step_nm())
     }
 
-    /// Integer offset `(ox, oy)` for a perpendicular shift of `shift_nm` along the left normal.
-    fn normal_offset(self, shift_nm: i64) -> (i64, i64) {
-        if shift_nm == 0 {
-            return (0, 0);
-        }
-        let (nx, ny) = (self.sy, -self.sx);
-        if self.sx == 0 || self.sy == 0 {
-            (nx * shift_nm, ny * shift_nm)
-        } else {
-            let steps = (shift_nm as f64 / std::f64::consts::SQRT_2).round() as i64;
-            (nx * steps, ny * steps)
-        }
+    /// `at` moved by whole steps along the left normal, the one [`places_across`] measures along.
+    fn beside(self, at: Point, steps: i64) -> Point {
+        Point { x_nm: at.x_nm + self.y * steps, y_nm: at.y_nm - self.x * steps }
     }
 
-    /// Actual perpendicular distance in nanometres for `normal_offset(shift_nm)`.
-    fn actual_shift_nm(self, shift_nm: i64) -> i64 {
-        let (ox, oy) = self.normal_offset(shift_nm);
-        let (nx, ny) = geometry::left_normal(self.unit());
-        (ox as f64 * nx + oy as f64 * ny).round() as i64
+    fn along(self, at: Point) -> i64 {
+        at.x_nm * self.x + at.y_nm * self.y
     }
 }
 
-/// How one endpoint of a candidate track behaves when the track shifts sideways.
-#[derive(Clone, Copy, Debug)]
-enum EndKind {
-    /// Not touching any other track, pad, via or arc.
-    Free,
-    /// Degree-2 corner with one unlocked non-parallel straight track on the same layer and net.
-    Corner { neighbour_index: usize, neighbour_id: Uuid, far_end: Point, neighbour_dir: Dir },
-    /// Touches a pad, via, branch, arc or locked/parallel neighbour.
-    Pinned,
-}
-
-/// Exact intersection of line through `p` with direction `d1` and line through `q` with direction `d2`.
-/// Returns `None` if parallel or not an exact integer point.
-fn intersect_lines(p: Point, d1: Dir, q: Point, d2: Dir) -> Option<Point> {
-    let det = i128::from(d1.sx) * i128::from(d2.sy) - i128::from(d1.sy) * i128::from(d2.sx);
+/// Where the lines through `p` along `d` and through `q` along `e` cross, when that is a whole
+/// nanometre point. Whole normal steps keep it one for lines that crossed at one.
+fn crossing(p: Point, d: Dir, q: Point, e: Dir) -> Option<Point> {
+    let det = d.x * e.y - d.y * e.x;
     if det == 0 {
         return None;
     }
-    let rx = i128::from(q.x_nm) - i128::from(p.x_nm);
-    let ry = i128::from(q.y_nm) - i128::from(p.y_nm);
-    let num = rx * i128::from(d2.sy) - ry * i128::from(d2.sx);
-    if num % det != 0 {
-        return None;
-    }
-    let t = num / det;
-    let x = i128::from(p.x_nm) + t * i128::from(d1.sx);
-    let y = i128::from(p.y_nm) + t * i128::from(d1.sy);
-    Some(Point { x_nm: i64::try_from(x).ok()?, y_nm: i64::try_from(y).ok()? })
-}
-
-/// Whether `new_corner` stays strictly on the same side of `far_end` as `old_corner`.
-fn preserves_leg_direction(far_end: Point, old_corner: Point, new_corner: Point) -> bool {
-    if new_corner == far_end {
-        return false;
-    }
-    let ox = i128::from(old_corner.x_nm) - i128::from(far_end.x_nm);
-    let oy = i128::from(old_corner.y_nm) - i128::from(far_end.y_nm);
-    let nx = i128::from(new_corner.x_nm) - i128::from(far_end.x_nm);
-    let ny = i128::from(new_corner.y_nm) - i128::from(far_end.y_nm);
-    ox * nx + oy * ny > 0 && ox * ny - oy * nx == 0
+    let along = (q.x_nm - p.x_nm) * e.y - (q.y_nm - p.y_nm) * e.x;
+    (along % det == 0).then(|| Point { x_nm: p.x_nm + along / det * d.x, y_nm: p.y_nm + along / det * d.y })
 }
 
 /// Which tracks a request addresses.
 enum Scope {
     Board,
     Tracks(BTreeSet<Uuid>),
+    /// Every accepted net of the target; see [`Accepted`].
     Nets(Vec<usize>),
 }
 
@@ -225,14 +219,7 @@ impl Scope {
     fn new(project: &Project, view: BoardView<'_>, accepted: &Accepted, params: &Value) -> Result<Self, CommandError> {
         match (params.get("tracks"), params.get("target")) {
             (None, None) => Ok(Self::Board),
-            (Some(_), None) => {
-                let known = |id: &Uuid| view.tracks().binary_search_by_key(id, |track| track.id).is_ok();
-                let listed = ids(params, "tracks", known)?;
-                if listed.is_empty() {
-                    return Err(CommandError::InvalidParams("name at least one track to spread".into()));
-                }
-                Ok(Self::Tracks(listed))
-            }
+            (Some(_), None) => Ok(Self::Tracks(named(view, params, "tracks")?)),
             (None, Some(target)) => {
                 let target = ClassTarget::parse(target)?;
                 let resolved = crate::board::power::resolve_net_membership(project, view, &target);
@@ -258,756 +245,731 @@ impl Scope {
     }
 }
 
-/// One neighbour leg reshaped when a parallel track shifts sideways.
+/// The non-empty list of existing tracks in the parameter `name`.
+fn named(view: BoardView<'_>, params: &Value, name: &str) -> Result<BTreeSet<Uuid>, CommandError> {
+    let listed = ids(params, name, |id| view.tracks().binary_search_by_key(id, |track| track.id).is_ok())?;
+    if listed.is_empty() {
+        return Err(CommandError::InvalidParams(format!("{name} must name at least one track")));
+    }
+    Ok(listed)
+}
+
+/// Tracks by their position in the board's sorted list.
+type Ends = [Point; 2];
+/// Normal steps of each moved track.
+type Shifts = BTreeMap<usize, i64>;
+/// The new ends of every moved or reshaped track.
+type Placed = BTreeMap<usize, Ends>;
+
+/// One arrangement of the board's tracks.
+#[derive(Clone, Default)]
+struct Layout {
+    shifts: Shifts,
+    placed: Placed,
+}
+
+impl Layout {
+    fn steps(&self, track: usize) -> i64 {
+        self.shifts.get(&track).copied().unwrap_or(0)
+    }
+}
+
+/// A facing pair below the target; the second track lies to the left of the first.
 #[derive(Clone, Copy, Debug)]
-struct ReshapedLeg {
-    index: usize,
-    id: Uuid,
-    start: Point,
-    end: Point,
+struct Tight {
+    pair: [usize; 2],
+    gap_nm: f64,
 }
 
-/// Proposed geometry for a shifted track and its reshaped neighbour legs.
-struct ShiftGeometry {
-    start: Point,
-    end: Point,
-    reshaped: Vec<ReshapedLeg>,
-}
-
-/// An already-placed moved track used for mutual clearance checks.
-struct PlacedTrack {
-    index: usize,
-    id: Uuid,
-    nets: Vec<usize>,
-    net: Option<String>,
-    before: PadContour,
-    after: PadContour,
-}
-
-/// One candidate straight track being considered for spreading.
-struct Candidate {
-    index: usize,
-    track: Track,
-    net: Option<String>,
-    nets: Vec<usize>,
-    dir: Dir,
-    start_kind: EndKind,
-    end_kind: EndKind,
-    /// Proposed perpendicular shift along `dir`'s left normal in nanometres.
-    shift_nm: i64,
-    proposed_start: Point,
-    proposed_end: Point,
-    reshaped_neighbours: Vec<ReshapedLeg>,
-    old_gap_nm: Option<i64>,
-    proposed_gap_nm: Option<i64>,
-    limit: Option<Limit>,
-}
-
-impl Candidate {
-    fn moves(&self) -> bool {
-        self.shift_nm != 0 && self.limit.is_none()
-    }
-
-    fn proposed_contour(&self) -> PadContour {
-        PadContour::capsule(self.proposed_start, self.proposed_end, self.track.width_nm as f64 / 2.)
-    }
-
-    fn value(&self) -> Value {
-        json!({
-            "track": self.track.id,
-            "net": self.net,
-            "layer": self.track.layer,
-            "start": self.track.start,
-            "end": self.track.end,
-            "proposed_start": self.proposed_start,
-            "proposed_end": self.proposed_end,
-            "shift_nm": self.shift_nm,
-            "old_gap_nm": self.old_gap_nm,
-            "proposed_gap_nm": self.proposed_gap_nm,
-            "moves": self.moves(),
-            "limit": self.limit.as_ref().map(Limit::value),
-        })
-    }
-}
-
-/// One reported parallel gap between two neighbouring tracks on the same layer.
-struct GapRow {
-    tracks: [Uuid; 2],
-    nets: [Option<String>; 2],
-    layer: Uuid,
-    old_gap_nm: i64,
-    proposed_gap_nm: i64,
-    target_gap_nm: i64,
-    limit: Option<Limit>,
-}
-
-impl GapRow {
-    fn value(&self) -> Value {
-        json!({
-            "tracks": self.tracks,
-            "nets": self.nets,
-            "layer": self.layer,
-            "old_gap_nm": self.old_gap_nm,
-            "proposed_gap_nm": self.proposed_gap_nm,
-            "target_gap_nm": self.target_gap_nm,
-            "reached_target": self.proposed_gap_nm >= self.target_gap_nm,
-            "limit": self.limit.as_ref().map(Limit::value),
-        })
-    }
-}
-
-/// Classify whether `point` on `track` is free, a degree-2 corner, or pinned.
-fn classify_endpoint(
-    view: BoardView<'_>,
-    query: &ClearanceQuery,
-    objects: &BTreeMap<Uuid, usize>,
-    track: &Track,
-    track_dir: Dir,
-    point: Point,
-    own_nets: &[usize],
-) -> EndKind {
-    // Check pads, vias and arc tracks on this layer touching `point`.
-    let pin_contour = PadContour::capsule(point, point, track.width_nm as f64 / 2.);
-    for object in query.objects() {
-        if !object.layers.contains(&track.layer) {
-            continue;
-        }
-        if object.kind == ObjectKind::Track {
-            continue;
-        }
-        if object.contour.gap(&pin_contour) <= 0. {
-            return EndKind::Pinned;
-        }
-    }
-    if view.arc_tracks().iter().any(|arc| arc.layer == track.layer && (arc.start == point || arc.end == point)) {
-        return EndKind::Pinned;
-    }
-    let mut neighbours: Vec<&Track> = Vec::new();
-    for other in view.tracks() {
-        if other.id == track.id || other.layer != track.layer {
-            continue;
-        }
-        if other.start == point || other.end == point {
-            neighbours.push(other);
-        }
-    }
-    match neighbours.as_slice() {
-        [] => EndKind::Free,
-        [nb] => {
-            if nb.locked {
-                return EndKind::Pinned;
-            }
-            let Some(&nb_idx) = objects.get(&nb.id) else { return EndKind::Pinned };
-            if query.objects()[nb_idx].intended_nets != own_nets {
-                return EndKind::Pinned;
-            }
-            let Some(nb_dir) = Dir::from_points(nb.start, nb.end) else { return EndKind::Pinned };
-            if nb_dir == track_dir {
-                return EndKind::Pinned;
-            }
-            let far_end = if nb.start == point { nb.end } else { nb.start };
-            EndKind::Corner { neighbour_index: nb_idx, neighbour_id: nb.id, far_end, neighbour_dir: nb_dir }
-        }
-        _ => EndKind::Pinned,
-    }
-}
-
-/// Whether any pad, via, or other track touches the interior of `track` away from its endpoints.
-fn has_interior_contact(view: BoardView<'_>, query: &ClearanceQuery, track: &Track, own_index: usize) -> bool {
-    let own = &query.objects()[own_index];
-    for (idx, object) in query.objects().iter().enumerate() {
-        if idx == own_index || !object.layers.contains(&track.layer) {
-            continue;
-        }
-        if object.contour.gap(&own.contour) <= 0. {
-            // Allow track-track contact only at exact endpoints.
-            if object.kind == ObjectKind::Track
-                && let Ok(other_id) = Uuid::parse_str(&object.name)
-                && let Ok(pos) = view.tracks().binary_search_by_key(&other_id, |t| t.id)
-            {
-                let other = &view.tracks()[pos];
-                if other.start == track.start || other.start == track.end || other.end == track.start || other.end == track.end {
-                    continue;
-                }
-            }
-            return true;
-        }
-    }
-    false
-}
-
-/// Compute shifted endpoints and reshaped neighbour legs for a perpendicular shift `shift_nm`.
-fn compute_shift(view: BoardView<'_>, track: &Track, dir: Dir, start_kind: EndKind, end_kind: EndKind, shift_nm: i64) -> Option<ShiftGeometry> {
-    let (ox, oy) = dir.normal_offset(shift_nm);
-    let shifted_start_ref = Point { x_nm: track.start.x_nm.checked_add(ox)?, y_nm: track.start.y_nm.checked_add(oy)? };
-    let shifted_end_ref = Point { x_nm: track.end.x_nm.checked_add(ox)?, y_nm: track.end.y_nm.checked_add(oy)? };
-    let mut reshaped = Vec::new();
-    let new_start = match start_kind {
-        EndKind::Free => shifted_start_ref,
-        EndKind::Corner { neighbour_index, neighbour_id, far_end, neighbour_dir } => {
-            let corner = intersect_lines(shifted_start_ref, dir, far_end, neighbour_dir)?;
-            if !preserves_leg_direction(far_end, track.start, corner) {
-                return None;
-            }
-            let pos = view.tracks().binary_search_by_key(&neighbour_id, |t| t.id).ok()?;
-            let nb = &view.tracks()[pos];
-            let (ns, ne) = if nb.start == track.start { (corner, nb.end) } else { (nb.start, corner) };
-            reshaped.push(ReshapedLeg { index: neighbour_index, id: neighbour_id, start: ns, end: ne });
-            corner
-        }
-        EndKind::Pinned => return None,
-    };
-    let new_end = match end_kind {
-        EndKind::Free => shifted_end_ref,
-        EndKind::Corner { neighbour_index, neighbour_id, far_end, neighbour_dir } => {
-            let corner = intersect_lines(shifted_end_ref, dir, far_end, neighbour_dir)?;
-            if !preserves_leg_direction(far_end, track.end, corner) {
-                return None;
-            }
-            let pos = view.tracks().binary_search_by_key(&neighbour_id, |t| t.id).ok()?;
-            let nb = &view.tracks()[pos];
-            let (ns, ne) = if nb.start == track.end { (corner, nb.end) } else { (nb.start, corner) };
-            reshaped.push(ReshapedLeg { index: neighbour_index, id: neighbour_id, start: ns, end: ne });
-            corner
-        }
-        EndKind::Pinned => return None,
-    };
-    if new_start == new_end {
-        return None;
-    }
-    Some(ShiftGeometry { start: new_start, end: new_end, reshaped })
-}
-
-/// Probe one moved contour against stationary copper, rule areas, and board edge.
-/// `excluded_indices` are query object indices of tracks that are moving together in this edit.
-fn probe_contour(
-    query: &ClearanceQuery,
-    outline: &Outline,
-    layer: Uuid,
-    contour: &PadContour,
-    own_index: usize,
-    excluded_indices: &BTreeSet<usize>,
-) -> Result<Option<Limit>, CommandError> {
-    let layers = [layer];
-    let own = &query.objects()[own_index];
-    if let Some(area) = query.authority().restricted_area(contour, &layers, Restriction::Tracks, &own.intended_nets)? {
-        return Ok(Some(Limit::RuleArea { area }));
-    }
-    let probe = query.probe_membership_excluding(contour, &layers, &own.intended_nets, |idx| excluded_indices.contains(&idx))?;
-    let rules = query.authority().rules().values;
-    let edge = probe.probe_rules.as_ref().map_or(rules, |applied| applied.hard_values(rules)).edge_clearance_nm;
-    if !outline.allows_copper(contour, edge) {
-        return Ok(Some(Limit::BoardEdge { required_nm: edge }));
-    }
-    let mut closest: Option<(f64, Limit)> = None;
-    for decision in &probe.decisions {
-        let object = &query.objects()[decision.second];
-        let kind = object_kind(object);
-        let limit = if decision.conflicting_nets || decision.clearance_violation {
-            Limit::Clearance {
-                object: object.name.clone(),
-                kind,
-                net: object.net.clone(),
-                gap_nm: decision.gap_nm.round() as i64,
-                required_nm: decision.clearance_nm,
-            }
-        } else if decision.touches && own.contour.gap(&object.contour) > 0. {
-            Limit::NewContact { object: object.name.clone(), kind }
-        } else {
-            continue;
-        };
-        if closest.as_ref().is_none_or(|(gap, _)| decision.gap_nm < *gap) {
-            closest = Some((decision.gap_nm, limit));
-        }
-    }
-    Ok(closest.map(|(_, limit)| limit))
-}
-
-/// Longitudinal projection `[min, max]` of `track` along `dir.unit()`.
-fn longitudinal_span(track: &Track, dir: Dir) -> (f64, f64) {
-    let u = dir.unit();
-    let p0 = track.start.x_nm as f64 * u.0 + track.start.y_nm as f64 * u.1;
-    let p1 = track.end.x_nm as f64 * u.0 + track.end.y_nm as f64 * u.1;
-    (p0.min(p1), p0.max(p1))
-}
-
-/// Midpoint of a straight track.
-fn midpoint(track: &Track) -> Point {
-    Point { x_nm: (track.start.x_nm + track.end.x_nm) / 2, y_nm: (track.start.y_nm + track.end.y_nm) / 2 }
-}
-
-/// Whether two parallel tracks overlap longitudinally.
-fn overlaps_longitudinally(a: &Track, b: &Track, dir: Dir) -> bool {
-    let (a0, a1) = longitudinal_span(a, dir);
-    let (b0, b1) = longitudinal_span(b, dir);
-    a0.max(b0) < a1.min(b1)
-}
-
-/// Check if a candidate shift is clear of stationary copper, rule areas, board edge, and
-/// already-placed moved tracks.
-fn check_candidate_shift(
-    view: BoardView<'_>,
-    query: &ClearanceQuery,
-    outline: &Outline,
-    cand: &Candidate,
-    shift_nm: i64,
-    all_moving: &BTreeSet<usize>,
-    other_placed: &[PlacedTrack],
-) -> Result<Result<ShiftGeometry, Limit>, CommandError> {
-    let Some(geom) = compute_shift(view, &cand.track, cand.dir, cand.start_kind, cand.end_kind, shift_nm) else {
-        return Ok(Err(Limit::NoRoom));
-    };
-    let moved_contour = PadContour::capsule(geom.start, geom.end, cand.track.width_nm as f64 / 2.);
-    if let Some(limit) = probe_contour(query, outline, cand.track.layer, &moved_contour, cand.index, all_moving)? {
-        return Ok(Err(limit));
-    }
-    for nb in &geom.reshaped {
-        let Ok(pos) = view.tracks().binary_search_by_key(&nb.id, |t| t.id) else {
-            return Ok(Err(Limit::NoRoom));
-        };
-        let nb_track = &view.tracks()[pos];
-        let nb_contour = PadContour::capsule(nb.start, nb.end, nb_track.width_nm as f64 / 2.);
-        if let Some(limit) = probe_contour(query, outline, cand.track.layer, &nb_contour, nb.index, all_moving)? {
-            return Ok(Err(limit));
-        }
-    }
-    // Check against other already-placed moved tracks on the same layer.
-    for other in other_placed {
-        if other.index == cand.index {
-            continue;
-        }
-        let gap = moved_contour.gap(&other.after);
-        if cand.nets == other.nets && !cand.nets.is_empty() {
-            let before = query.objects()[cand.index].contour.gap(&other.before);
-            if gap <= 0. && before > 0. {
-                return Ok(Err(Limit::NewContact { object: other.id.to_string(), kind: "track" }));
-            }
-        } else {
-            let required_nm = query.membership_clearance(&cand.nets, &other.nets);
-            if gap < required_nm as f64 || gap <= 0. {
-                return Ok(Err(Limit::Clearance {
-                    object: other.id.to_string(),
-                    kind: "track",
-                    net: other.net.clone(),
-                    gap_nm: gap.round() as i64,
-                    required_nm,
-                }));
-            }
-        }
-    }
-    Ok(Ok(geom))
-}
-
-/// Build the candidate `Project` with all accepted shifts applied; `None` if nothing moves.
-fn applied_project(project: &Project, candidates: &[Candidate]) -> Result<Option<Project>, CommandError> {
-    let mut updates: BTreeMap<Uuid, (Point, Point)> = BTreeMap::new();
-    for cand in candidates {
-        if cand.moves() {
-            updates.insert(cand.track.id, (cand.proposed_start, cand.proposed_end));
-            for nb in &cand.reshaped_neighbours {
-                updates.insert(nb.id, (nb.start, nb.end));
-            }
-        }
-    }
-    if updates.is_empty() {
-        return Ok(None);
-    }
-    let mut tracks = project.board.tracks.clone();
-    for track in &mut tracks {
-        if let Some(&(start, end)) = updates.get(&track.id) {
-            track.start = start;
-            track.end = end;
-        }
-    }
-    let mut vias = project.board.vias.clone();
-    validate(project, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)?;
-    let mut next = project.clone();
-    let board = Arc::make_mut(&mut next.board);
-    board.tracks = tracks;
-    board.vias = vias;
-    protect_locked(project, &next)?;
-    Ok(Some(next))
-}
-
-fn reaches_zone(view: BoardView<'_>, cand: &Candidate, clearance_nm: i64) -> bool {
-    let contour = cand.proposed_contour();
-    let track = &cand.track;
-    view.zones().iter().filter(|zone| zone.layers.contains(&track.layer)).any(|zone| {
-        let margin = (zone.options.clearance_nm.unwrap_or_default().max(clearance_nm) + FILL_RESERVE_NM) as f64;
-        zone.contains(cand.proposed_start)
-            || zone.contains(cand.proposed_end)
-            || std::iter::once(&zone.points)
-                .chain(&zone.holes)
-                .any(|ring| ring.iter().zip(ring.iter().cycle().skip(1)).any(|(a, b)| PadContour::capsule(*a, *b, 0.).gap(&contour) <= margin))
-    })
-}
-
-fn zone_limits(
-    project: &Project,
-    view: BoardView<'_>,
+/// The captured board and what may move on it.
+struct Scene<'a> {
+    project: &'a Project,
+    view: BoardView<'a>,
     target: BoardTarget,
-    query: &ClearanceQuery,
-    candidates: &mut [Candidate],
-) -> Result<(), CommandError> {
-    let clearance_nm = query.authority().clearance_nm();
-    let reaching: Vec<usize> =
-        (0..candidates.len()).filter(|&at| candidates[at].moves() && reaches_zone(view, &candidates[at], clearance_nm)).collect();
-    if reaching.is_empty() {
-        return Ok(());
-    }
-    let Some(next) = applied_project(project, candidates)? else { return Ok(()) };
-    fn fill(view: BoardView<'_>) -> Option<Arc<crate::board::fill::Fill>> {
-        crate::board::fill::compute_cancellable(view, None, &mut |_| {}).ok()
-    }
-    let before = match view.filled_zones() {
-        Some(Ok(current)) => Some(current),
-        _ => fill(view),
-    };
-    let after = next.board_view(target).and_then(fill);
-    let joined = matches!((&before, &after), (Some(before), Some(after)) if same_islands(&before.copper, &after.copper));
-    if !joined {
-        for at in reaching {
-            candidates[at].limit = Some(Limit::ZoneConnectivity);
-            candidates[at].shift_nm = 0;
-            candidates[at].proposed_start = candidates[at].track.start;
-            candidates[at].proposed_end = candidates[at].track.end;
-            candidates[at].reshaped_neighbours.clear();
-        }
-    }
-    Ok(())
-}
-
-/// The planned spread for one request.
-struct Plan {
+    query: &'a ClearanceQuery,
+    outline: Outline,
     target_gap_nm: i64,
-    candidates: Vec<Candidate>,
-    gaps: Vec<GapRow>,
-    skipped: BTreeMap<Excluded, Vec<Uuid>>,
+    tracks: &'a [Track],
+    /// Each track's object in `query`.
+    objects: Vec<usize>,
+    dirs: Vec<Option<Dir>>,
+    addressed: Vec<bool>,
+    /// Why a track may not move; `None` for one that may.
+    fixed: Vec<Option<Fixed>>,
+    /// The other track at an end that is a plain corner, by track and end (0 start, 1 end).
+    corners: BTreeMap<(usize, usize), usize>,
+    /// Tracks on one layer in one direction, and how far each lies across it.
+    groups: BTreeMap<(Uuid, Dir), Vec<usize>>,
+    across: Vec<f64>,
+    widest_nm: i64,
 }
 
-/// Plan spreading of addressed tracks toward `gap_nm` on one board snapshot.
-fn plan(project: &Project, view: BoardView<'_>, target: BoardTarget, query: &ClearanceQuery, params: &Value) -> Result<Plan, CommandError> {
-    let target_gap_nm: i64 = param(params, "gap_nm")?;
-    let accepted = Accepted::new(project)?;
-    let scope = Scope::new(project, view, &accepted, params)?;
-    let reserved = Reserved::new(project, view, query, &accepted)?;
-    let objects: BTreeMap<Uuid, usize> = query
-        .objects()
-        .iter()
-        .enumerate()
-        .filter(|(_, object)| object.kind == ObjectKind::Track)
-        .filter_map(|(at, object)| Uuid::parse_str(&object.name).ok().map(|id| (id, at)))
-        .collect();
+impl<'a> Scene<'a> {
+    fn new(project: &'a Project, view: BoardView<'a>, target: BoardTarget, query: &'a ClearanceQuery, params: &Value) -> Result<Self, CommandError> {
+        let target_gap_nm: i64 = param(params, "gap_nm")?;
+        let accepted = Accepted::new(project)?;
+        let scope = Scope::new(project, view, &accepted, params)?;
+        let reserved = Reserved::new(project, view, query, &accepted)?;
+        let tracks = view.tracks();
+        let named: BTreeMap<&str, usize> = query
+            .objects()
+            .iter()
+            .enumerate()
+            .filter(|(_, object)| object.kind == ObjectKind::Track)
+            .map(|(index, object)| (object.name.as_str(), index))
+            .collect();
+        let objects = tracks
+            .iter()
+            .map(|track| named.get(track.id.to_string().as_str()).copied())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| CommandError::Unavailable("a track has no copper to check".into()))?;
+        let dirs: Vec<_> = tracks.iter().map(Dir::of).collect();
+        let mut groups: BTreeMap<(Uuid, Dir), Vec<usize>> = BTreeMap::new();
+        for (at, track) in tracks.iter().enumerate() {
+            if let Some(dir) = dirs[at] {
+                groups.entry((track.layer, dir)).or_default().push(at);
+            }
+        }
+        let mut across = vec![0.; tracks.len()];
+        for ((_, dir), members) in &groups {
+            let starts: Vec<Point> = members.iter().map(|&at| tracks[at].start).collect();
+            for (&at, place) in members.iter().zip(places_across(&starts, dir.unit())) {
+                across[at] = place;
+            }
+        }
+        let addressed = tracks.iter().zip(&objects).map(|(track, &object)| scope.includes(track.id, &query.objects()[object])).collect();
+        let widest_nm = tracks.iter().map(|track| track.width_nm).max().unwrap_or(0);
+        let mut scene = Self {
+            project,
+            view,
+            target,
+            query,
+            outline: view.outline_edges(),
+            target_gap_nm,
+            tracks,
+            objects,
+            dirs,
+            addressed,
+            fixed: Vec::new(),
+            corners: BTreeMap::new(),
+            groups,
+            across,
+            widest_nm,
+        };
+        let by_object: BTreeMap<usize, usize> = scene.objects.iter().enumerate().map(|(track, &object)| (object, track)).collect();
+        for at in 0..tracks.len() {
+            let fixed = if scene.addressed[at] { scene.held(at, &reserved, &by_object)? } else { Some(Fixed::NotAddressed) };
+            scene.fixed.push(fixed);
+        }
+        Ok(scene)
+    }
 
-    let mut skipped: BTreeMap<Excluded, Vec<Uuid>> = BTreeMap::new();
-    let mut candidates: Vec<Candidate> = Vec::new();
-    let mut all_parallel_tracks: BTreeMap<(Uuid, Dir), Vec<Uuid>> = BTreeMap::new();
-
-    for track in view.tracks() {
-        let Some(&index) = objects.get(&track.id) else { continue };
-        let object = &query.objects()[index];
-        if let Some(dir) = Dir::from_points(track.start, track.end) {
-            all_parallel_tracks.entry((track.layer, dir)).or_default().push(track.id);
-        }
-        if !scope.includes(track.id, object) {
-            continue;
-        }
-        let nets = object.intended_nets.clone();
-        if nets.len() > 1 {
-            skipped.entry(Excluded::ConflictingNets).or_default().push(track.id);
-            continue;
-        }
+    /// Why the track may not move, noting its corners when it may.
+    fn held(&mut self, at: usize, reserved: &Reserved, by_object: &BTreeMap<usize, usize>) -> Result<Option<Fixed>, CommandError> {
+        let tracks = self.tracks;
+        let (track, object) = (&tracks[at], self.object(at));
         if track.locked {
-            skipped.entry(Excluded::Locked).or_default().push(track.id);
-            continue;
+            return Ok(Some(Fixed::Locked));
+        }
+        if object.intended_nets.len() > 1 {
+            return Ok(Some(Fixed::ConflictingNets));
         }
         match reserved.skip(object) {
-            Some(Skip::DifferentialPair) => {
-                skipped.entry(Excluded::DifferentialPair).or_default().push(track.id);
-                continue;
-            }
-            Some(_) => {
-                skipped.entry(Excluded::LengthMatched).or_default().push(track.id);
-                continue;
-            }
+            Some(Skip::DifferentialPair) => return Ok(Some(Fixed::DifferentialPair)),
+            Some(_) => return Ok(Some(Fixed::LengthMatched)),
             None => {}
         }
-        let Some(dir) = Dir::from_points(track.start, track.end) else {
-            skipped.entry(Excluded::UnsupportedAngle).or_default().push(track.id);
-            continue;
-        };
-        let rules = query.authority().rules().values;
-        let required_clearance = query.probe_policy(&nets)?.map_or(rules.clearance_nm, |applied| applied.hard_values(rules).clearance_nm);
-        if target_gap_nm < required_clearance {
-            skipped.entry(Excluded::SpacingBelowClearance).or_default().push(track.id);
-            continue;
+        let Some(dir) = self.dirs[at] else { return Ok(Some(Fixed::UnsupportedAngle)) };
+        let rules = self.query.authority().rules().values;
+        let own = self.query.probe_policy(&object.intended_nets)?.map_or(rules, |applied| applied.hard_values(rules));
+        if self.target_gap_nm < own.clearance_nm {
+            return Ok(Some(Fixed::TargetBelowClearance));
         }
-        let start_kind = classify_endpoint(view, query, &objects, track, dir, track.start, &nets);
-        let end_kind = classify_endpoint(view, query, &objects, track, dir, track.end, &nets);
-        if matches!(start_kind, EndKind::Pinned) || matches!(end_kind, EndKind::Pinned) || has_interior_contact(view, query, track, index) {
-            skipped.entry(Excluded::ComponentConnection).or_default().push(track.id);
-            continue;
-        }
-        candidates.push(Candidate {
-            index,
-            track: track.clone(),
-            net: object.net.clone(),
-            nets,
-            dir,
-            start_kind,
-            end_kind,
-            shift_nm: 0,
-            proposed_start: track.start,
-            proposed_end: track.end,
-            reshaped_neighbours: Vec::new(),
-            old_gap_nm: None,
-            proposed_gap_nm: None,
-            limit: None,
-        });
-    }
-
-    let cand_by_id: BTreeMap<Uuid, usize> = candidates.iter().enumerate().map(|(i, c)| (c.track.id, i)).collect();
-    let outline = view.outline_edges();
-    let mut all_moving: BTreeSet<usize> = candidates.iter().map(|c| c.index).collect();
-    for c in &candidates {
-        for kind in [c.start_kind, c.end_kind] {
-            if let EndKind::Corner { neighbour_index, .. } = kind {
-                all_moving.insert(neighbour_index);
-            }
-        }
-    }
-
-    // Group parallel tracks by (layer, dir), order across normal using bundle_route::places_across,
-    // and compute target shifts for adjacent parallel tracks closer than target_gap_nm.
-    let mut gaps: Vec<GapRow> = Vec::new();
-    for ((layer, dir), group) in &all_parallel_tracks {
-        if group.len() < 2 {
-            continue;
-        }
-        // Only consider groups where at least one track is a movable candidate.
-        if !group.iter().any(|id| cand_by_id.contains_key(id)) {
-            continue;
-        }
-        let tracks_in_group: Vec<&Track> =
-            group.iter().filter_map(|id| view.tracks().binary_search_by_key(id, |t| t.id).ok().map(|pos| &view.tracks()[pos])).collect();
-        let mids: Vec<Point> = tracks_in_group.iter().map(|t| midpoint(t)).collect();
-        let across = places_across(&mids, dir.unit());
-        let mut order: Vec<usize> = (0..tracks_in_group.len()).collect();
-        order.sort_by(|&a, &b| across[a].total_cmp(&across[b]).then_with(|| tracks_in_group[a].id.cmp(&tracks_in_group[b].id)));
-
-        // Build contiguous runs of longitudinally overlapping parallel tracks within target reach.
-        let n = order.len();
-        let mut ideal_shifts: Vec<i64> = vec![0; n];
-        let mut pair_edges: Vec<(usize, usize, i64)> = Vec::new();
-        for w in 0..n.saturating_sub(1) {
-            let a = tracks_in_group[order[w]];
-            let b = tracks_in_group[order[w + 1]];
-            if !overlaps_longitudinally(a, b, *dir) {
-                continue;
-            }
-            let ca = PadContour::capsule(a.start, a.end, a.width_nm as f64 / 2.);
-            let cb = PadContour::capsule(b.start, b.end, b.width_nm as f64 / 2.);
-            let old_gap = ca.gap(&cb).round() as i64;
-            if old_gap < target_gap_nm {
-                pair_edges.push((w, w + 1, old_gap));
-            }
-        }
-        if pair_edges.is_empty() {
-            continue;
-        }
-
-        // Compute ideal shifts along the across-normal axis so each tight adjacent pair expands
-        // to target_gap_nm, anchored around any immovable track or symmetrically around the middle.
-        let movable: Vec<bool> = order.iter().map(|&idx| cand_by_id.contains_key(&tracks_in_group[idx].id)).collect();
-        // Required extra spacing between slot w and w+1.
-        let mut deficits: Vec<i64> = vec![0; n.saturating_sub(1)];
-        for &(w, _, old_gap) in &pair_edges {
-            deficits[w] = (target_gap_nm - old_gap).max(0);
-        }
-        // Cumulative expansion from slot 0.
-        let mut cum: Vec<i64> = vec![0; n];
-        for w in 0..n.saturating_sub(1) {
-            cum[w + 1] = cum[w] + deficits[w];
-        }
-        // Choose anchor offset: if any track in the run is immovable, anchor at the first immovable
-        // track so it stays at 0; otherwise center symmetrically so outer tracks move equally.
-        let anchor_offset = if let Some(fixed_slot) = movable.iter().position(|&m| !m) { cum[fixed_slot] } else { cum[n - 1] / 2 };
-        for w in 0..n {
-            if movable[w] {
-                ideal_shifts[w] = cum[w] - anchor_offset;
-            }
-        }
-
-        // Validate each movable track's shift, backing off if blocked by an obstacle.
-        // Process outer tracks first (largest |ideal_shift|) so inner tracks see freed space.
-        let mut eval_order: Vec<usize> = (0..n).filter(|&w| movable[w] && ideal_shifts[w] != 0).collect();
-        eval_order.sort_by(|&a, &b| ideal_shifts[b].abs().cmp(&ideal_shifts[a].abs()).then_with(|| a.cmp(&b)));
-
-        let mut placed: Vec<PlacedTrack> = Vec::new();
-        for &w in &eval_order {
-            let track_id = tracks_in_group[order[w]].id;
-            let ci = cand_by_id[&track_id];
-            let desired = ideal_shifts[w];
-            let mut accepted_move: Option<(i64, ShiftGeometry)> = None;
-            let mut last_limit: Option<Limit> = None;
-            let mut try_shift = desired;
-            for _ in 0..MAX_BACKOFF_STEPS {
-                let actual = candidates[ci].dir.actual_shift_nm(try_shift);
-                if actual == 0 {
-                    break;
+        let mut held = None;
+        let mut corners: [Option<usize>; 2] = [None; 2];
+        for contact in self.contacts(at)? {
+            let other = &self.query.objects()[contact];
+            let shared = by_object.get(&contact).and_then(|&other| {
+                let shares = |end: Point| [self.tracks[other].start, self.tracks[other].end].contains(&end);
+                match [shares(track.start), shares(track.end)] {
+                    [true, false] => Some((other, 0)),
+                    [false, true] => Some((other, 1)),
+                    _ => None,
                 }
-                match check_candidate_shift(view, query, &outline, &candidates[ci], try_shift, &all_moving, &placed)? {
-                    Ok(geom) => {
-                        accepted_move = Some((actual, geom));
-                        break;
+            });
+            let reason = match (other.kind, shared) {
+                (ObjectKind::Pad, _) => Fixed::ComponentConnection,
+                (ObjectKind::Via, _) => Fixed::ViaConnection,
+                (_, Some((other, end))) if corners[end].is_none() => {
+                    let follows = !self.tracks[other].locked
+                        && self.dirs[other].is_some_and(|leg| leg != dir)
+                        && self.object(other).intended_nets == object.intended_nets;
+                    if follows {
+                        corners[end] = Some(other);
+                        continue;
+                    }
+                    Fixed::HeldCorner
+                }
+                _ => Fixed::BranchConnection,
+            };
+            held = Some(held.map_or(reason, |held: Fixed| held.min(reason)));
+        }
+        if held.is_none() {
+            for (end, other) in corners.into_iter().enumerate().filter_map(|(end, other)| Some((end, other?))) {
+                let corner = [track.start, track.end][end];
+                let far = usize::from(self.tracks[other].start != corner);
+                self.corners.insert((at, end), other);
+                self.corners.insert((other, far), at);
+            }
+        }
+        Ok(held)
+    }
+
+    fn object(&self, track: usize) -> &Object {
+        &self.query.objects()[self.objects[track]]
+    }
+
+    /// The objects that touch a track as it is on the board.
+    fn contacts(&self, track: usize) -> Result<BTreeSet<usize>, CommandError> {
+        let (own, index) = (self.object(track), self.objects[track]);
+        let near = self.query.candidates_within(&own.contour, &[self.tracks[track].layer], 0.)?;
+        Ok(near.into_iter().filter(|&other| other != index && self.query.objects()[other].contour.gap(&own.contour) <= 0.).collect())
+    }
+
+    fn ends(&self, layout: &Layout, track: usize) -> Ends {
+        layout.placed.get(&track).copied().unwrap_or([self.tracks[track].start, self.tracks[track].end])
+    }
+
+    fn contour(&self, track: usize, [start, end]: Ends) -> PadContour {
+        PadContour::capsule(start, end, self.tracks[track].width_nm as f64 / 2.)
+    }
+
+    /// Whether both tracks belong to one known net, so no spacing rule applies between them.
+    fn same_net(&self, a: usize, b: usize) -> bool {
+        let (a, b) = (&self.object(a).intended_nets, &self.object(b).intended_nets);
+        a.len() == 1 && a == b
+    }
+
+    /// The distance a step moves this track; only called for tracks with a direction.
+    fn step_nm(&self, track: usize) -> f64 {
+        self.dirs[track].map_or(1., Dir::step_nm)
+    }
+
+    fn place(&self, layout: &Layout, track: usize) -> f64 {
+        self.across[track] + layout.steps(track) as f64 * self.step_nm(track)
+    }
+
+    /// The edge gap across two parallel tracks.
+    fn gap(&self, layout: &Layout, a: usize, b: usize) -> f64 {
+        (self.place(layout, a) - self.place(layout, b)).abs() - (self.tracks[a].width_nm + self.tracks[b].width_nm) as f64 / 2.
+    }
+
+    /// Whether two parallel tracks of different nets overlap along their direction, on the board
+    /// or in `layout`.
+    fn faces(&self, layout: &Layout, a: usize, b: usize) -> bool {
+        let Some(dir) = self.dirs[a] else { return false };
+        let overlap = |a: Ends, b: Ends| {
+            let ([a0, a1], [b0, b1]) = (a.map(|end| dir.along(end)), b.map(|end| dir.along(end)));
+            a0.min(a1).max(b0.min(b1)) < a0.max(a1).min(b0.max(b1))
+        };
+        let original = Layout::default();
+        !self.same_net(a, b)
+            && (overlap(self.ends(layout, a), self.ends(layout, b)) || overlap(self.ends(&original, a), self.ends(&original, b)))
+    }
+
+    /// Every direction group in order across it.
+    fn rows(&self, layout: &Layout) -> BTreeMap<(Uuid, Dir), Vec<usize>> {
+        let mut rows = self.groups.clone();
+        for row in rows.values_mut() {
+            row.sort_by(|&a, &b| self.place(layout, a).total_cmp(&self.place(layout, b)).then(a.cmp(&b)));
+        }
+        rows
+    }
+
+    /// The facing tracks within `reach_nm` of a track's edge on one side (1 left, -1 right).
+    fn neighbours(&self, layout: &Layout, row: &[usize], track: usize, side: i64, reach_nm: f64) -> Vec<usize> {
+        let from = self.place(layout, track);
+        let within = reach_nm + (self.tracks[track].width_nm + self.widest_nm) as f64 / 2.;
+        let distance = |other: usize| (self.place(layout, other) - from) * side as f64;
+        let (low, high) = if side > 0 { (from, from + within) } else { (from - within, from) };
+        let first = row.partition_point(|&other| self.place(layout, other) < low);
+        row[first..]
+            .iter()
+            .copied()
+            .take_while(|&other| self.place(layout, other) <= high)
+            .filter(|&other| other != track && distance(other) > 0. && self.gap(layout, track, other) <= reach_nm && self.faces(layout, track, other))
+            .collect()
+    }
+
+    /// The facing pairs below the target with at least one addressed track, in a stable order.
+    fn tight(&self, layout: &Layout, rows: &BTreeMap<(Uuid, Dir), Vec<usize>>) -> Vec<Tight> {
+        let target = self.target_gap_nm as f64;
+        let mut found = Vec::new();
+        for row in rows.values() {
+            for &a in row {
+                for b in self.neighbours(layout, row, a, 1, target) {
+                    let gap_nm = self.gap(layout, a, b);
+                    if gap_nm < target - EPSILON_NM && (self.addressed[a] || self.addressed[b]) {
+                        found.push(Tight { pair: [a, b], gap_nm });
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The moves that open `tight` by the given steps to its right and left, with every track they push.
+    fn push(&self, layout: &Layout, row: &[usize], tight: Tight, steps: [i64; 2], frozen: &BTreeMap<usize, Limit>) -> Result<Shifts, Limit> {
+        let target = self.target_gap_nm as f64;
+        let [right, left] = tight.pair;
+        let mut moves = Shifts::new();
+        let mut queue = VecDeque::new();
+        for (track, steps) in [(right, -steps[0]), (left, steps[1])] {
+            if steps != 0 {
+                moves.insert(track, steps);
+                queue.push_back(track);
+            }
+        }
+        while let Some(track) = queue.pop_front() {
+            if let Some(reason) = self.fixed[track] {
+                return Err(Limit::FixedTrack { track: self.tracks[track].id, reason });
+            }
+            if let Some(limit) = frozen.get(&track) {
+                return Err(limit.clone());
+            }
+            let (own, step) = (moves[&track], self.step_nm(track));
+            let side = own.signum();
+            for other in self.neighbours(layout, row, track, side, target + own.abs() as f64 * step) {
+                let theirs = moves.get(&other).copied().unwrap_or(0);
+                if theirs * side < 0 {
+                    return Err(Limit::OtherGap { track: self.tracks[other].id });
+                }
+                let gap = self.gap(layout, track, other);
+                let missing = gap.min(target) - (gap + ((theirs - own) * side) as f64 * step);
+                if missing > EPSILON_NM {
+                    moves.insert(other, theirs + side * ((missing - EPSILON_NM) / step).ceil() as i64);
+                    queue.push_back(other);
+                }
+            }
+        }
+        // A gap this does not open to the target stays as it is.
+        for (&track, &own) in &moves {
+            let step = self.step_nm(track);
+            for side in [-1, 1] {
+                for other in self.neighbours(layout, row, track, side, target) {
+                    let gap = self.gap(layout, track, other);
+                    let after = gap + ((moves.get(&other).copied().unwrap_or(0) - own) * side) as f64 * step;
+                    if gap < target - EPSILON_NM && after < target - EPSILON_NM && (after - gap).abs() > EPSILON_NM {
+                        return Err(Limit::OtherGap { track: self.tracks[other].id });
+                    }
+                }
+            }
+        }
+        Ok(moves)
+    }
+
+    /// The new ends of every moved track and of the legs at its corners.
+    fn placed(&self, shifts: &Shifts) -> Result<Placed, Limit> {
+        let steps = |track: usize| shifts.get(&track).copied().unwrap_or(0);
+        let legs = shifts.keys().flat_map(|&track| [0, 1].into_iter().filter_map(move |end| self.corners.get(&(track, end)).copied()));
+        let affected: BTreeSet<usize> = shifts.keys().copied().chain(legs).collect();
+        let mut placed = Placed::new();
+        for at in affected {
+            let track = &self.tracks[at];
+            let refused = || Limit::NoCornerRoom { track: track.id };
+            let dir = self.dirs[at].ok_or_else(refused)?;
+            let mut ends = [track.start, track.end];
+            for (end, point) in ends.iter_mut().enumerate() {
+                let beside = dir.beside(*point, steps(at));
+                *point = match self.corners.get(&(at, end)) {
+                    Some(&other) if steps(at) != 0 || steps(other) != 0 => {
+                        let leg = self.dirs[other].ok_or_else(refused)?;
+                        crossing(beside, dir, leg.beside(*point, steps(other)), leg).ok_or_else(refused)?
+                    }
+                    _ => beside,
+                };
+            }
+            let length = |[start, end]: Ends| (dir.along(end) - dir.along(start)).signum();
+            if length(ends) != length([track.start, track.end]) {
+                return Err(refused());
+            }
+            placed.insert(at, ends);
+        }
+        Ok(placed)
+    }
+
+    /// The first rule that `changed` tracks would break in the arrangement `placed`.
+    fn blocked(&self, placed: &Placed, changed: impl Iterator<Item = usize>) -> Result<Option<Limit>, CommandError> {
+        let objects = self.query.objects();
+        let moved: BTreeMap<usize, usize> = placed.keys().map(|&track| (self.objects[track], track)).collect();
+        for at in changed {
+            let (own, layers) = (self.object(at), [self.tracks[at].layer]);
+            let contour = self.contour(at, placed[&at]);
+            if let Some(area) = self.query.authority().restricted_area(&contour, &layers, Restriction::Tracks, &own.intended_nets)? {
+                return Ok(Some(Limit::RuleArea { area }));
+            }
+            let probe = self.query.probe_membership_excluding(&contour, &layers, &own.intended_nets, |index| moved.contains_key(&index))?;
+            let rules = self.query.authority().rules().values;
+            let required_nm = probe.probe_rules.as_ref().map_or(rules, |applied| applied.hard_values(rules)).edge_clearance_nm;
+            if !self.outline.allows_copper(&contour, required_nm) {
+                return Ok(Some(Limit::BoardEdge { required_nm }));
+            }
+            let mut contacts = self.contacts(at)?;
+            // Every obstacle with its new gap, required gap, and whether the pair breaks a rule.
+            let mut pairs: Vec<(usize, f64, i64, bool)> =
+                probe.decisions.iter().map(|d| (d.second, d.gap_nm, d.clearance_nm, d.clearance_violation || d.conflicting_nets)).collect();
+            for (&index, &other) in moved.iter().filter(|(_, other)| **other != at && self.tracks[**other].layer == layers[0]) {
+                let gap = contour.gap(&self.contour(other, placed[&other]));
+                let required = self.query.membership_clearance(&own.intended_nets, &objects[index].intended_nets);
+                pairs.push((index, gap, required, !self.same_net(at, other) && (gap <= 0. || gap < required as f64)));
+            }
+            pairs.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+            for (index, gap, required_nm, broken) in pairs {
+                let object = &objects[index];
+                let (name, kind) = (|| object.name.clone(), object_kind(object));
+                if gap <= 0. && contacts.remove(&index) {
+                    continue;
+                }
+                // Copper that is already too close may not come closer.
+                if broken && gap < own.contour.gap(&object.contour) - EPSILON_NM {
+                    let gap_nm = gap.round() as i64;
+                    return Ok(Some(Limit::Clearance { object: name(), kind, net: object.net.clone(), gap_nm, required_nm }));
+                }
+                if gap <= 0. {
+                    return Ok(Some(Limit::NewContact { object: name(), kind }));
+                }
+            }
+            if let Some(object) = contacts.first().map(|&index| &objects[index]) {
+                return Ok(Some(Limit::LostContact { object: object.name.clone(), kind: object_kind(object) }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Open one gap to the target, or say why it stays.
+    fn open(&self, layout: &Layout, row: &[usize], tight: Tight, frozen: &BTreeMap<usize, Limit>) -> Result<Result<Layout, Limit>, CommandError> {
+        let missing = ((self.target_gap_nm as f64 - tight.gap_nm - EPSILON_NM) / self.step_nm(tight.pair[0])).ceil() as i64;
+        let half = missing / 2;
+        let mut kept: Option<Limit> = None;
+        for steps in [[half, missing - half], [missing, 0], [0, missing]] {
+            let limit = match self.push(layout, row, tight, steps, frozen) {
+                Err(limit) => limit,
+                Ok(moves) => {
+                    let mut shifts = layout.shifts.clone();
+                    for (track, steps) in moves {
+                        *shifts.entry(track).or_insert(0) += steps;
+                    }
+                    shifts.retain(|_, steps| *steps != 0);
+                    match self.placed(&shifts) {
+                        Err(limit) => limit,
+                        Ok(placed) => {
+                            // A track that returns to its place on the board is checked there too.
+                            let mut checked = placed.clone();
+                            for &track in layout.placed.keys() {
+                                checked.entry(track).or_insert([self.tracks[track].start, self.tracks[track].end]);
+                            }
+                            let changed: Vec<usize> =
+                                checked.iter().filter(|(track, ends)| self.ends(layout, **track) != **ends).map(|(&track, _)| track).collect();
+                            match self.blocked(&checked, changed.into_iter())? {
+                                Some(limit) => limit,
+                                None => return Ok(Ok(Layout { shifts, placed })),
+                            }
+                        }
+                    }
+                }
+            };
+            // What blocks the side that may move says more than that the other side may not.
+            let own = |limit: &Limit| matches!(limit, Limit::FixedTrack { track, .. } if tight.pair.iter().any(|&at| self.tracks[at].id == *track));
+            if kept.as_ref().is_none_or(|kept| own(kept) && !own(&limit)) {
+                kept = Some(limit);
+            }
+        }
+        Ok(Err(kept.unwrap_or(Limit::NotSelected)))
+    }
+
+    /// Open every gap that can be opened with the `frozen` tracks in place. Returns the
+    /// arrangement and why each remaining gap stays.
+    fn arrange(&self, frozen: &BTreeMap<usize, Limit>) -> Result<(Layout, BTreeMap<[usize; 2], Limit>), CommandError> {
+        let mut layout = Layout::default();
+        let mut limits = BTreeMap::new();
+        for _ in 0..MAX_ROUNDS {
+            let mut rows = self.rows(&layout);
+            let mut opened = false;
+            limits.clear();
+            for Tight { pair, .. } in self.tight(&layout, &rows) {
+                // An earlier gap of this round may have opened this one too.
+                let gap_nm = self.gap(&layout, pair[0], pair[1]);
+                let Some(dir) = self.dirs[pair[0]].filter(|_| gap_nm < self.target_gap_nm as f64 - EPSILON_NM) else { continue };
+                let row = &rows[&(self.tracks[pair[0]].layer, dir)];
+                match self.open(&layout, row, Tight { pair, gap_nm }, frozen)? {
+                    Ok(next) => {
+                        layout = next;
+                        rows = self.rows(&layout);
+                        opened = true;
                     }
                     Err(limit) => {
-                        if last_limit.is_none() {
-                            last_limit = Some(limit);
-                        }
-                        try_shift /= 2;
+                        limits.insert(pair, limit);
                     }
                 }
             }
-            if let Some((actual, geom)) = accepted_move {
-                candidates[ci].shift_nm = actual;
-                candidates[ci].proposed_start = geom.start;
-                candidates[ci].proposed_end = geom.end;
-                candidates[ci].reshaped_neighbours = geom.reshaped;
-                let before = query.objects()[candidates[ci].index].contour.clone();
-                let after = candidates[ci].proposed_contour();
-                placed.push(PlacedTrack {
-                    index: candidates[ci].index,
-                    id: candidates[ci].track.id,
-                    nets: candidates[ci].nets.clone(),
-                    net: candidates[ci].net.clone(),
-                    before,
-                    after,
-                });
-            } else {
-                candidates[ci].limit = last_limit.or(Some(Limit::NoRoom));
-                let before = query.objects()[candidates[ci].index].contour.clone();
-                placed.push(PlacedTrack {
-                    index: candidates[ci].index,
-                    id: candidates[ci].track.id,
-                    nets: candidates[ci].nets.clone(),
-                    net: candidates[ci].net.clone(),
-                    before: before.clone(),
-                    after: before,
-                });
+            if !opened {
+                break;
             }
         }
+        Ok((layout, limits))
+    }
 
-        // Record gap rows and per-candidate old/proposed min gaps.
-        for &(w, w_next, old_gap) in &pair_edges {
-            let a = tracks_in_group[order[w]];
-            let b = tracks_in_group[order[w_next]];
-            let contour_for = |t: &Track| -> PadContour {
-                if let Some(&ci) = cand_by_id.get(&t.id) {
-                    candidates[ci].proposed_contour()
-                } else {
-                    PadContour::capsule(t.start, t.end, t.width_nm as f64 / 2.)
-                }
+    /// The project with `placed` applied, checked as a saved board is.
+    ///
+    /// # Errors
+    /// `InvalidParams` when the board validation refuses the tracks, and the lock check's error if a
+    /// locked track would change.
+    fn applied(&self, placed: &Placed) -> Result<Project, CommandError> {
+        let ends: BTreeMap<Uuid, Ends> = placed.iter().map(|(&track, &ends)| (self.tracks[track].id, ends)).collect();
+        let mut tracks = self.project.board.tracks.clone();
+        for track in &mut tracks {
+            if let Some(&[start, end]) = ends.get(&track.id) {
+                (track.start, track.end) = (start, end);
+            }
+        }
+        let mut vias = self.project.board.vias.clone();
+        validate(self.project, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)?;
+        let mut next = self.project.clone();
+        let board = Arc::make_mut(&mut next.board);
+        board.tracks = tracks;
+        board.vias = vias;
+        protect_locked(self.project, &next)?;
+        Ok(next)
+    }
+
+    /// The moved tracks behind a changed track: itself, or the ones at its corners.
+    fn movers(&self, shifts: &Shifts, track: usize) -> Vec<usize> {
+        let corners = [0, 1].into_iter().filter_map(|end| self.corners.get(&(track, end)).copied());
+        std::iter::once(track).chain(corners).filter(|track| shifts.contains_key(track)).collect()
+    }
+
+    fn reaches_zone(&self, track: usize, ends: Ends) -> bool {
+        let clearance_nm = self.query.authority().clearance_nm();
+        let contour = self.contour(track, ends);
+        self.view.zones().iter().filter(|zone| zone.layers.contains(&self.tracks[track].layer)).any(|zone| {
+            let margin = (zone.options.clearance_nm.unwrap_or_default().max(clearance_nm) + FILL_RESERVE_NM) as f64;
+            ends.iter().any(|&end| zone.contains(end))
+                || std::iter::once(&zone.points)
+                    .chain(&zone.holes)
+                    .any(|ring| ring.iter().zip(ring.iter().cycle().skip(1)).any(|(a, b)| PadContour::capsule(*a, *b, 0.).gap(&contour) <= margin))
+        })
+    }
+
+    /// What the whole board says against an arrangement, and the moved tracks to take back.
+    fn board_limit(&self, layout: &Layout, before: &mut Option<Report>) -> Result<Option<(Limit, Vec<usize>)>, CommandError> {
+        let next = self.applied(&layout.placed)?;
+        let after = next.board_view(self.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let original = Layout::default();
+        let reaching: BTreeSet<usize> = layout
+            .placed
+            .iter()
+            .filter(|(track, ends)| self.reaches_zone(**track, **ends) || self.reaches_zone(**track, self.ends(&original, **track)))
+            .flat_map(|(&track, _)| self.movers(&layout.shifts, track))
+            .collect();
+        if !reaching.is_empty() {
+            fn fill(view: BoardView<'_>) -> Option<Arc<Fill>> {
+                crate::board::fill::compute_cancellable(view, None, &mut |_| {}).ok()
+            }
+            let current = match self.view.filled_zones() {
+                Some(Ok(current)) => Some(current),
+                _ => fill(self.view),
             };
-            let proposed_gap = contour_for(a).gap(&contour_for(b)).round() as i64;
-            let limit = if proposed_gap < target_gap_nm {
-                cand_by_id
-                    .get(&a.id)
-                    .and_then(|&ci| candidates[ci].limit.clone())
-                    .or_else(|| cand_by_id.get(&b.id).and_then(|&ci| candidates[ci].limit.clone()))
-                    .or(Some(Limit::NoRoom))
-            } else {
-                None
-            };
-            let net_of = |t: &Track| objects.get(&t.id).and_then(|&idx| query.objects()[idx].net.clone());
-            for t in [a, b] {
-                if let Some(&ci) = cand_by_id.get(&t.id) {
-                    candidates[ci].old_gap_nm = Some(candidates[ci].old_gap_nm.map_or(old_gap, |g| g.min(old_gap)));
-                    candidates[ci].proposed_gap_nm = Some(candidates[ci].proposed_gap_nm.map_or(proposed_gap, |g| g.min(proposed_gap)));
+            if !current.zip(fill(after)).is_some_and(|(before, after)| same_islands(&before.copper, &after.copper)) {
+                return Ok(Some((Limit::ZoneConnectivity, reaching.into_iter().collect())));
+            }
+        }
+        let before = before.get_or_insert_with(|| self.view.check_design_resolved(self.view.effective_rules(), Page::default()));
+        let report = after.check_design_resolved(after.effective_rules(), Page::default());
+        let grown = |kind: &Kind| report.counts.get(kind) > before.counts.get(kind);
+        let Some(finding) = report.counts.keys().copied().find(grown) else { return Ok(None) };
+        let known: BTreeSet<&[String]> = before.violations.iter().filter(|v| v.kind == finding).map(|v| &v.items[..]).collect();
+        let items: BTreeSet<&str> = report
+            .violations
+            .iter()
+            .filter(|v| v.kind == finding && !known.contains(&v.items[..]))
+            .flat_map(|v| v.items.iter().map(String::as_str))
+            .collect();
+        let mut named: BTreeSet<usize> = layout
+            .placed
+            .keys()
+            .filter(|&&track| items.contains(self.tracks[track].id.to_string().as_str()))
+            .flat_map(|&track| self.movers(&layout.shifts, track))
+            .collect();
+        if named.is_empty() {
+            named.extend(layout.shifts.keys());
+        }
+        Ok(Some((Limit::DesignCheck { finding }, named.into_iter().collect())))
+    }
+
+    /// Plan the whole request, then reduce it to `selection` when one is given.
+    ///
+    /// # Errors
+    /// `InvalidParams` when `selection` names a track that does not move, or can't be applied alone.
+    fn plan(&self, selection: Option<&BTreeSet<Uuid>>) -> Result<Plan, CommandError> {
+        let mut frozen = BTreeMap::new();
+        let mut before = None;
+        let mut replans = 0;
+        let (whole, mut limits) = loop {
+            let (layout, limits) = self.arrange(&frozen)?;
+            if layout.shifts.is_empty() {
+                break (layout, limits);
+            }
+            let Some((limit, tracks)) = self.board_limit(&layout, &mut before)? else { break (layout, limits) };
+            replans += 1;
+            let tracks = if replans < MAX_REPLANS { tracks } else { layout.shifts.keys().copied().collect() };
+            frozen.extend(tracks.into_iter().map(|track| (track, limit.clone())));
+        };
+        let id = |track: &usize| self.tracks[*track].id;
+        let spread: Vec<Uuid> = whole.shifts.keys().map(id).collect();
+        // With nothing left to spread, repeating an applied selection changes nothing.
+        let Some(selection) = selection.filter(|_| !spread.is_empty()) else { return Ok(Plan { layout: whole, spread, limits }) };
+        let refuse = |reason: String| CommandError::InvalidParams(format!("The selection can't be applied, so nothing was changed. {reason}"));
+        let unknown: Vec<String> = selection.iter().filter(|id| !spread.contains(id)).map(Uuid::to_string).collect();
+        if !unknown.is_empty() {
+            return Err(refuse(format!("These tracks do not move in this preview: {}.", unknown.join(", "))));
+        }
+        let kept: Shifts = whole.shifts.iter().filter(|(track, _)| selection.contains(&id(track))).map(|(&track, &steps)| (track, steps)).collect();
+        if kept.len() == whole.shifts.len() {
+            return Ok(Plan { layout: whole, spread, limits });
+        }
+        let explain = |limit: &Limit| refuse(format!("The remaining changes are not safe together: {}.", limit.value()));
+        let placed = self.placed(&kept).map_err(|limit| explain(&limit))?;
+        if let Some(track) = placed.keys().find(|track| whole.shifts.contains_key(*track) && !kept.contains_key(*track)) {
+            return Err(refuse(format!("Track {} was left out but shares a corner with a selected track.", id(track))));
+        }
+        let layout = Layout { shifts: kept, placed };
+        if let Some(limit) = self.blocked(&layout.placed, layout.placed.keys().copied())? {
+            return Err(explain(&limit));
+        }
+        let (original, target) = (Layout::default(), self.target_gap_nm as f64);
+        let rows = self.rows(&layout);
+        for &track in layout.shifts.keys() {
+            let Some(dir) = self.dirs[track] else { continue };
+            let row = &rows[&(self.tracks[track].layer, dir)];
+            for other in [-1, 1].into_iter().flat_map(|side| self.neighbours(&layout, row, track, side, target)) {
+                if self.gap(&layout, track, other) < self.gap(&original, track, other).min(target) - EPSILON_NM {
+                    return Err(refuse(format!("The gap between {} and {} would become smaller.", id(&track), id(&other))));
                 }
             }
-            gaps.push(GapRow {
-                tracks: [a.id, b.id],
-                nets: [net_of(a), net_of(b)],
-                layer: *layer,
-                old_gap_nm: old_gap,
-                proposed_gap_nm: proposed_gap,
-                target_gap_nm,
-                limit,
-            });
         }
-    }
-
-    // Zone connectivity check (bounded).
-    for _ in 0..MAX_SETTLE_ROUNDS {
-        let before_moving = candidates.iter().filter(|c| c.moves()).count();
-        zone_limits(project, view, target, query, &mut candidates)?;
-        let after_moving = candidates.iter().filter(|c| c.moves()).count();
-        if after_moving == before_moving {
-            break;
+        if let Some((limit, _)) = self.board_limit(&layout, &mut before)? {
+            return Err(explain(&limit));
         }
+        for tight in self.tight(&layout, &rows) {
+            limits.entry(tight.pair).or_insert(Limit::NotSelected);
+        }
+        Ok(Plan { layout, spread, limits })
     }
+}
 
-    Ok(Plan { target_gap_nm, candidates, gaps, skipped })
+/// The planned changes of one request.
+struct Plan {
+    /// The arrangement to apply, reduced to the selection when one is given.
+    layout: Layout,
+    /// Every track that moves when nothing is left out.
+    spread: Vec<Uuid>,
+    limits: BTreeMap<[usize; 2], Limit>,
 }
 
 impl Plan {
-    fn refusals(&self) -> Vec<String> {
-        let limited = self.candidates.iter().filter_map(|c| c.limit.as_ref().map(|limit| format!("{} ({})", c.track.id, limit.kind())));
-        let skipped = self.skipped.iter().flat_map(|(excluded, tracks)| tracks.iter().map(move |id| format!("{id} ({})", excluded.reason())));
-        limited.chain(skipped).collect()
-    }
-
-    fn report(&self, target: BoardTarget, dry_run: bool, changed: bool) -> Value {
-        let spread: Vec<Uuid> = self.candidates.iter().filter(|c| c.moves()).map(|c| c.track.id).collect();
-        let skipped: Vec<Value> = self.skipped.iter().map(|(excluded, tracks)| json!({"reason": excluded.reason(), "tracks": tracks})).collect();
+    fn report(&self, scene: &Scene<'_>, dry_run: bool) -> Value {
+        let (original, layout) = (Layout::default(), &self.layout);
+        let id = |track: usize| scene.tracks[track].id;
+        let changes: Vec<Value> = layout
+            .placed
+            .iter()
+            .map(|(&at, &[start, end])| {
+                let track = &scene.tracks[at];
+                json!({
+                    "track": track.id,
+                    "net": scene.object(at).net,
+                    "layer": track.layer,
+                    "change": if layout.shifts.contains_key(&at) { "moved" } else { "reshaped" },
+                    "shift_nm": (layout.steps(at).abs() as f64 * scene.step_nm(at)).round() as i64,
+                    "start": track.start,
+                    "end": track.end,
+                    "proposed_start": start,
+                    "proposed_end": end,
+                })
+            })
+            .collect();
+        let gaps: Vec<Value> = scene
+            .tight(&original, &scene.rows(&original))
+            .iter()
+            .map(|tight| {
+                let [a, b] = tight.pair;
+                let proposed = scene.gap(layout, a, b);
+                let reached = proposed >= scene.target_gap_nm as f64 - EPSILON_NM;
+                let limit = self.limits.get(&[a, b]).filter(|_| !reached);
+                json!({
+                    "tracks": [id(a), id(b)],
+                    "nets": [scene.object(a).net, scene.object(b).net],
+                    "layer": scene.tracks[a].layer,
+                    "old_gap_nm": tight.gap_nm.round() as i64,
+                    "proposed_gap_nm": proposed.round() as i64,
+                    "reached_target": reached,
+                    "limit": limit.map(Limit::value),
+                })
+            })
+            .collect();
+        let mut skipped: BTreeMap<Fixed, Vec<Uuid>> = BTreeMap::new();
+        for (at, reason) in scene.fixed.iter().enumerate().filter_map(|(at, fixed)| Some((at, (*fixed)?))) {
+            if scene.addressed[at] {
+                skipped.entry(reason).or_default().push(id(at));
+            }
+        }
+        let retained: Vec<Uuid> =
+            (0..scene.tracks.len()).filter(|at| scene.addressed[*at] && !layout.placed.contains_key(at)).map(id).collect();
         json!({
-            "board": target.board,
+            "board": scene.target.board,
             "dry_run": dry_run,
-            "changed": changed,
-            "target_gap_nm": self.target_gap_nm,
-            "spread": spread,
-            "tracks": self.candidates.iter().map(Candidate::value).collect::<Vec<_>>(),
-            "gaps": self.gaps.iter().map(GapRow::value).collect::<Vec<_>>(),
-            "skipped": skipped,
+            "changed": !layout.placed.is_empty(),
+            "target_gap_nm": scene.target_gap_nm,
+            "spread": self.spread,
+            "selected": layout.shifts.keys().map(|&at| id(at)).collect::<Vec<_>>(),
+            "changes": changes,
+            "retained": retained,
+            "gaps": gaps,
+            "skipped": skipped.iter().map(|(reason, tracks)| json!({"reason": reason.reason(), "tracks": tracks})).collect::<Vec<_>>(),
         })
     }
 }
 
 impl Session {
-    /// Preview or apply spreading of existing tracks toward a target gap; see module documentation.
+    /// Preview or apply the spreading of parallel tracks to a target gap; see the module
+    /// documentation.
     ///
     /// # Errors
     /// `StaleRevision` when `expected_revision` is not the current revision, `InvalidParams` for an
-    /// apply without `tracks`, bad addressing or listed tracks that can no longer spread,
-    /// `Unavailable` without an open project or when the board can't be queried, and `CapExceeded`
+    /// apply without `selection`, bad addressing or a selection that can't be applied exactly,
+    /// `Unavailable` without an open project or when the board can't be checked, and `CapExceeded`
     /// when the report would be too large for a reply.
     pub(crate) fn spread_tracks(&mut self, params: &Value) -> Result<Value, CommandError> {
         self.check_revision(params)?;
         let project = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let dry_run = params.get("dry_run").and_then(Value::as_bool) == Some(true);
-        if !dry_run && params.get("tracks").is_none() {
-            return Err(CommandError::InvalidParams("Applying needs `tracks`: the tracks reviewed in a preview with `dry_run: true`.".into()));
+        if !dry_run && params.get("selection").is_none() {
+            return Err(CommandError::InvalidParams(
+                "Applying needs `selection`: the tracks to move, from `spread` in a preview with `dry_run: true`.".into(),
+            ));
         }
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let selection = params.get("selection").map(|_| named(view, params, "selection")).transpose()?;
         let query = self.clearance_query_with_rules(target, &json!({}))?;
-        let plan = plan(&project, view, target, &query, params)?;
-        if !dry_run {
-            let refused = plan.refusals();
-            if !refused.is_empty() {
-                return Err(CommandError::InvalidParams(format!(
-                    "These tracks can no longer spread toward the target gap, so nothing was changed; preview again: {}",
-                    refused.join(", ")
-                )));
-            }
-        }
-        let next = applied_project(&project, &plan.candidates)?;
-        let report = plan.report(target, dry_run, next.is_some());
+        let scene = Scene::new(&project, view, target, &query, params)?;
+        let plan = scene.plan(selection.as_ref())?;
+        let report = plan.report(&scene, dry_run);
         if !super::merge::report_fits(&report, MERGE_REPORT_MAX_BYTES) {
             return Err(CommandError::CapExceeded(format!("the report would exceed {MERGE_REPORT_MAX_BYTES} bytes; spread fewer tracks at a time")));
         }
-        if !dry_run && let Some(next) = next {
+        if !dry_run && !plan.layout.placed.is_empty() {
+            let next = scene.applied(&plan.layout.placed)?;
             self.change(next)?;
         }
         Ok(json!({"revision": self.revision(), "spread_tracks": report}))

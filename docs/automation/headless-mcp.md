@@ -322,13 +322,13 @@ reports. The result is `revision` plus `straighten_tracks`: `nets`, one entry pe
 
 `pcb.spread_tracks` takes a required `gap_nm` (target edge-to-edge gap in
 nanometres), an optional `board`, `expected_revision`, and at most one of
-`tracks` (unique UUIDs) or `target` (a net class target); without either, a
-preview covers the whole board. With `dry_run` true it reports proposed shifts,
-old and proposed gaps with any limiting constraint, selectable `spread` track
-IDs, and `skipped` exclusions. Applying requires `tracks` and refuses the whole
-edit with `invalid_params` when any listed track can no longer spread. The
-result is `revision` plus `spread_tracks`. See
-[Spread tracks](../pcb/spread-tracks.md).
+`tracks` (unique UUIDs) or `target` (a net class target); without either, any
+track of the board may move. With `dry_run` true it reports `changes`, `gaps`
+with their old and proposed size and any `limit`, `retained` and `skipped`
+tracks, and in `spread` the tracks that can be selected. Applying needs the same
+request with `selection`, and is refused with `invalid_params` when those tracks
+can't move exactly as previewed. The result is `revision` plus `spread_tracks`.
+See [Spread tracks](../pcb/spread-tracks.md).
 
 `pcb.widen_necks` takes an optional `board`, `expected_revision`, and at most one of
 `tracks` (unique UUIDs) or `target` (a net class target); without either, a preview
