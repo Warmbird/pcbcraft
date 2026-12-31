@@ -543,14 +543,23 @@ fn net_zero_design_check_replacement_is_taken_back() {
 /// candidate itself has zero findings.
 #[test]
 fn truncated_design_check_page_refuses_nonempty_candidate() {
-    use crate::board::drc::{Cursor, MAX_LISTED};
-    use base64::Engine as _;
+    use crate::board::drc::MAX_LISTED;
 
-    let s = routed_fixture();
-    let baseline = view(&s).check_design_resolved(view(&s).effective_rules(), Page::default());
-    assert!(baseline.total > 0);
-    let key = serde_json::to_vec(&(Kind::Unconnected, 0, 0, ["pad"], 0)).unwrap();
-    let cursor = Cursor::parse(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)).unwrap();
+    let mut s = routed_fixture();
+    set_clearance(&mut s);
+    let (_, _, target) = net_pads(&s);
+    // Add two close vias so the fixture has at least two findings and `Page { limit: 1, .. }`
+    // yields a real continuation cursor without depending on the opaque cursor encoding.
+    let _ = draw(&mut s, p(40 * MM, TOP_NM), p(46 * MM, TOP_NM));
+    run(&mut s, ADD_VIA, json!({"at":p(43 * MM, TOP_NM + 200_000),"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    run(&mut s, ADD_VIA, json!({"at":p(45 * MM, TOP_NM + 200_000),"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let rules = view(&s).effective_rules();
+    let baseline = view(&s).check_design_resolved(rules.clone(), Page::default());
+    assert!(baseline.total >= 2, "expected at least 2 findings, got {}", baseline.total);
+    let cursor = view(&s)
+        .check_design_resolved(rules, Page { limit: 1, ..Page::default() })
+        .next
+        .expect("a 1-item page with >= 2 findings must yield a continuation cursor");
 
     let mut paginated = baseline.clone();
     paginated.next = Some(cursor);
