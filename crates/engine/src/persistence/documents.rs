@@ -2625,7 +2625,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
                 .into(),
         );
     }
-    // Formats 69 and 75 require a zone minimum width; formats 80 and 82 to 103 also
+    // Formats 69 and 75 require a zone minimum width; formats 80 and 82 to 104 also
     // accept one, and every other format refuses one.
     let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || min_width_format;
     let supports_zone_min_width = zone_min_width_format || supports_relations;

@@ -14920,16 +14920,24 @@ impl Session {
 
     /// The teardrop guard rejects all other board changes, because it cannot revalidate
     /// existing teardrop geometry. Reference intent, the dimension follow setting, the removal
-    /// limit, DRC waivers, parallel run limits and named via types do not affect physical copper,
-    /// so compare the complete candidate with only those fields temporarily restored to their old
-    /// values. Saving a first limit also writes board defaults; they count as unchanged while they
-    /// equal the built-in ones.
+    /// limit, DRC waivers, parallel run limits, named via types and the type a placed via names do
+    /// not affect physical copper, so compare the complete candidate with only those fields
+    /// temporarily restored to their old values. Saving a first limit also writes board defaults;
+    /// they count as unchanged while they equal the built-in ones.
     /// The comparison runs on a private copy and never disturbs the shared board.
     fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &Arc<board::Board>) -> bool {
         if Arc::ptr_eq(before, after) {
             return false;
         }
-        if before.reference_intent == after.reference_intent
+        let only_via_types_differ = before.vias != after.vias
+            && before.vias.len() == after.vias.len()
+            && before
+                .vias
+                .iter()
+                .zip(&after.vias)
+                .all(|(old, new)| old == new || *old == board::track::Via { via_type_id: old.via_type_id, ..new.clone() });
+        if !only_via_types_differ
+            && before.reference_intent == after.reference_intent
             && before.dimension_follow == after.dimension_follow
             && before.removal_limit == after.removal_limit
             && before.rules == after.rules
@@ -14943,6 +14951,9 @@ impl Session {
         candidate.dimension_follow = before.dimension_follow;
         candidate.removal_limit = before.removal_limit;
         candidate.waivers = Arc::clone(&before.waivers);
+        if only_via_types_differ {
+            candidate.vias = before.vias.clone();
+        }
         if let (Some(before_setup), Some(after_setup)) = (&before.setup, &mut candidate.setup) {
             after_setup.set_via_types(before_setup.stackup().via_types.clone());
         }

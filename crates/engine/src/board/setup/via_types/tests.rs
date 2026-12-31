@@ -705,3 +705,50 @@ fn via_types_change_without_disturbing_a_teardrop_board() {
     assert_eq!(json!(setup(&s).stackup().via_types), types);
     assert_eq!(physical(&s), copper);
 }
+
+/// Detaching placed vias from a removed type changes no copper, so stored teardrops do not block it.
+#[test]
+fn removing_a_used_via_type_detaches_without_disturbing_a_teardrop_board() {
+    let (mut s, intent) = crate::board::teardrop::tests::regeneration::checked_site();
+    let ids = order(setup(&s).stackup());
+    let via = |s: &Session| s.project().unwrap().board.vias.iter().find(|via| via.id == intent.via).unwrap().clone();
+    let copper = |s: &Session| {
+        let board = &s.project().unwrap().board;
+        json!([board.tracks, board.teardrops])
+    };
+    let custom = via(&s);
+    let (untyped, original_copper) = (encode_documents(s.snapshot().unwrap()).unwrap(), copper(&s));
+    let type_id = Uuid::from_u128(1);
+    let types = json!([{"id":type_id,"name":"Thru","kind":"through","start":ids[0],"end":ids[ids.len() - 1],
+        "diameter_nm":custom.diameter_nm,"drill_nm":custom.drill_nm}]);
+    run(&mut s, json!({"via_types":types})).unwrap();
+    s.execute(crate::APPLY_VIA_TYPE, &json!({"vias":[intent.via],"via_type_id":type_id,"expected_revision":s.revision()})).unwrap();
+    let typed_via = via(&s);
+    assert_eq!(typed_via, crate::board::track::Via { via_type_id: Some(type_id), ..custom.clone() });
+    assert_eq!(copper(&s), original_copper);
+
+    let (typed, revision) = (encode_documents(s.snapshot().unwrap()).unwrap(), s.revision());
+    let preview = run(&mut s, json!({"via_types":[],"detach_in_use":true,"dry_run":true})).unwrap();
+    assert_eq!(preview["allowed"], true);
+    assert_eq!(preview["affected_vias"][0]["detached"], true);
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), typed);
+
+    let applied = run(&mut s, json!({"via_types":[],"detach_in_use":true})).unwrap();
+    assert_eq!(applied["affected_vias"], preview["affected_vias"]);
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!(via(&s), custom);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), untyped);
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(via(&s), typed_via);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), typed);
+
+    // Clearing a type does not hide a geometry change on the same via from the teardrop guard.
+    let mut resized = (*s.snapshot().unwrap()).clone();
+    let changed = std::sync::Arc::make_mut(&mut resized.board).vias.iter_mut().find(|via| via.id == intent.via).unwrap();
+    changed.via_type_id = None;
+    changed.diameter_nm += 10_000;
+    let refused = s.prepare_change(resized).err().unwrap();
+    assert!(matches!(&refused, CommandError::Unavailable(text) if text == crate::board::teardrop::UNSUPPORTED), "{refused:?}");
+}
