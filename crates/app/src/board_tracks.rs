@@ -3050,11 +3050,8 @@ pub(super) fn interact(
         let (candidate, _) = draft_target(state.snap_draft(), pointer, camera, rect, view, (layer, snap_to_grid), connectivity);
         let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer, connectivity);
         // A new route takes its width from the pad's net first, so `new_draft` places its start.
-        let fitted = if state.draft.is_some() {
-            fit_pad(view, layer, state.width_nm, snapped.point, snapped.contact.as_ref())
-        } else {
-            Ok(snapped.point)
-        };
+        let fitted =
+            if state.draft.is_some() { fit_pad(view, layer, state.width_nm, snapped.point, snapped.contact.as_ref()) } else { Ok(snapped.point) };
         let at = match fitted {
             Ok(at) => at,
             Err(error) => {

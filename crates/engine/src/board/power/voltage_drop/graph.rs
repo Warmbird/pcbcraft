@@ -1747,12 +1747,7 @@ fn straight_node(
 
 /// A proven station on this track and this physical land, ranked like `nearest_to_centre`.
 /// Use the same continuous geometry whether or not the stroke has a vertex on the land.
-fn retained_contact(
-    item: &Object,
-    pad: &Object,
-    tracks: &ById<'_, Track>,
-    arcs: &ById<'_, ArcTrack>,
-) -> Option<(f64, f64, (f64, f64))> {
+fn retained_contact(item: &Object, pad: &Object, tracks: &ById<'_, Track>, arcs: &ById<'_, ArcTrack>) -> Option<(f64, f64, (f64, f64))> {
     let id = item.name.parse::<Uuid>().ok()?;
     let (strand, scale) = match (tracks.get(&id), arcs.get(&id), item.contour.arc_geometry()) {
         (Some(line), _, _) => (Strand::Straight(line), 1.),
