@@ -89,12 +89,25 @@ pub(super) struct Layout {
     pub invalid: bool,
 }
 
+/// Opposite corners of one board's closed profile, and of the profile together with the
+/// castellated lands and drills that the board edge cuts.
+#[derive(Clone, Copy, Debug)]
+struct Extent {
+    profile: (Point, Point),
+    reach: (Point, Point),
+}
+
 #[derive(Clone, Copy)]
 struct Rect(i64, i64, i64, i64);
 
 impl Rect {
     fn gap(self, b: Self) -> (i64, i64) {
         ((self.0 - b.2).max(b.0 - self.2), (self.1 - b.3).max(b.1 - self.3))
+    }
+
+    fn overlaps(self, b: Self) -> bool {
+        let (dx, dy) = self.gap(b);
+        dx < 0 && dy < 0
     }
 
     fn too_close(dx: i64, dy: i64, required: i64) -> bool {
@@ -112,7 +125,7 @@ impl Rect {
 #[derive(Debug, Default)]
 pub struct PanelPreview {
     revision: u64,
-    profile: Option<Result<(Point, Point), String>>,
+    profile: Option<Result<Extent, String>>,
     panel: Option<Panel>,
     messages: Vec<String>,
 }
@@ -126,7 +139,7 @@ impl PanelPreview {
         }
         if self.panel.as_ref() != Some(panel) {
             let profile = self.profile.get_or_insert_with(|| Panel::profile(board));
-            self.messages = match profile.clone().and_then(|bounds| panel.arrange(bounds, 8)) {
+            self.messages = match profile.clone().and_then(|extent| panel.arrange(extent, 8)) {
                 Ok(layout) => layout.findings,
                 Err(error) => vec![error],
             };
@@ -166,17 +179,34 @@ impl Panel {
         self.arrange(Self::profile(board)?, usize::MAX)
     }
 
-    /// Bound the closed profile drawings, including their arc extrema.
-    fn profile(board: super::view::BoardView<'_>) -> Result<(Point, Point), String> {
+    /// Bound the closed profile drawings, including their arc extrema, and what the copper and
+    /// drill files place beyond them for castellated pads.
+    fn profile(board: super::view::BoardView<'_>) -> Result<Extent, String> {
         let mut profile = board.profile_drawings()?;
         profile.retain(|drawing| drawing.closed);
-        super::view::BoardView::drawing_bounds(&profile).ok_or_else(|| "Panel generation needs a closed board profile.".into())
+        let profile = super::view::BoardView::drawing_bounds(&profile).ok_or("Panel generation needs a closed board profile.")?;
+        let mut reach = profile;
+        if board.has_castellations() {
+            for pad in board.footprints().flat_map(|footprint| footprint.pads).filter(|pad| pad.is_cut()) {
+                let radius = (super::fabrication::written_drill_nm(pad.drill_nm.unwrap_or_default()) + 1) / 2;
+                let drill = [pad.center.x_nm - radius, pad.center.y_nm - radius, pad.center.x_nm + radius, pad.center.y_nm + radius];
+                let lands = pad.copper_lands().map(|land| {
+                    let [left, top, right, bottom] = land.contour().bounds();
+                    [left.floor() as i64, top.floor() as i64, right.ceil() as i64, bottom.ceil() as i64]
+                });
+                for [left, top, right, bottom] in lands.chain([drill]) {
+                    reach.0 = Point { x_nm: reach.0.x_nm.min(left), y_nm: reach.0.y_nm.min(top) };
+                    reach.1 = Point { x_nm: reach.1.x_nm.max(right), y_nm: reach.1.y_nm.max(bottom) };
+                }
+            }
+        }
+        Ok(Extent { profile, reach })
     }
 
     /// Place rotated copies and registration features; limit retained diagnostics, not checks.
-    fn arrange(&self, bounds: (Point, Point), limit: usize) -> Result<Layout, String> {
+    fn arrange(&self, extent: Extent, limit: usize) -> Result<Layout, String> {
         self.validate()?;
-        let (Point { x_nm: x, y_nm: y }, Point { x_nm: right, y_nm: bottom }) = bounds;
+        let (Point { x_nm: x, y_nm: y }, Point { x_nm: right, y_nm: bottom }) = extent.profile;
         if x >= right || y >= bottom || right.abs_diff(x) > LIMIT as u64 || bottom.abs_diff(y) > LIMIT as u64 {
             return Err("Panel generation needs a closed board profile up to 1 m across.".into());
         }
@@ -204,6 +234,7 @@ impl Panel {
             }
         };
         let mut boxes = Vec::<Rect>::new();
+        let mut reaches = Vec::<Rect>::new();
         let mut min_gap = f64::INFINITY;
         let required = self.min_gap_nm;
         let setback = |rail| if rail > 0 { required } else { 0 };
@@ -214,23 +245,29 @@ impl Panel {
                 let i = row * cols + col;
                 let (rotation, cw, ch) = dimensions(i);
                 let rect = Rect(left, top, left + cw, top + ch);
-                for (j, prior) in boxes.iter().enumerate() {
-                    let (dx, dy) = rect.gap(*prior);
-                    if dx < 0 && dy < 0 {
-                        report(format_args!("Copies {} and {} overlap.", j + 1, i + 1));
-                    } else if Rect::too_close(dx, dy, required) {
-                        report(format_args!("Copies {} and {} are closer than the required {required} nm gap.", j + 1, i + 1));
-                    }
-                    min_gap = min_gap.min((dx.max(0) as f64).hypot(dy.max(0) as f64));
-                }
-                boxes.push(rect);
                 let (ox, oy) = match rotation {
                     90 => (bottom, -x),
                     180 => (right, bottom),
                     270 => (-y, right),
                     _ => (-x, -y),
                 };
-                layout.copies.push(Placement { rotation, offset: [x + left + ox, y + top + oy] });
+                let placement = Placement { rotation, offset: [x + left + ox, y + top + oy] };
+                let (p, q) = (placement.point(extent.reach.0), placement.point(extent.reach.1));
+                let reach = Rect(p.x_nm.min(q.x_nm) - x, p.y_nm.min(q.y_nm) - y, p.x_nm.max(q.x_nm) - x, p.y_nm.max(q.y_nm) - y);
+                for (j, prior) in boxes.iter().enumerate() {
+                    let (dx, dy) = rect.gap(*prior);
+                    if dx < 0 && dy < 0 {
+                        report(format_args!("Copies {} and {} overlap.", j + 1, i + 1));
+                    } else if Rect::too_close(dx, dy, required) {
+                        report(format_args!("Copies {} and {} are closer than the required {required} nm gap.", j + 1, i + 1));
+                    } else if reach.overlaps(reaches[j]) {
+                        report(format_args!("Copies {} and {} are too close for the castellated pads on their board edges.", j + 1, i + 1));
+                    }
+                    min_gap = min_gap.min((dx.max(0) as f64).hypot(dy.max(0) as f64));
+                }
+                boxes.push(rect);
+                reaches.push(reach);
+                layout.copies.push(placement);
                 left += width + self.spacing_nm;
             }
             top += height + self.spacing_nm;
@@ -250,6 +287,8 @@ impl Panel {
                     report(format_args!("Copy {} overlaps a rail.", i + 1));
                 } else if Rect::too_close(dx, dy, required) {
                     report(format_args!("Copy {} is closer to a rail than the required {required} nm gap.", i + 1));
+                } else if reaches[i].overlaps(rail) {
+                    report(format_args!("Copy {} is too close to a rail for the castellated pads on its board edge.", i + 1));
                 }
             }
             layout.rails.push(vec![at(a, b), at(c, b), at(c, d), at(a, d)]);

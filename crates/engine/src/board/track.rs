@@ -2208,6 +2208,25 @@ fn carrying_lands(view: BoardView<'_>, moved: &BTreeSet<String>) -> Vec<(Land, P
         .collect()
 }
 
+/// Whether `to` in `after` is the pad copper that `from` was in `before`. The barrel joins its
+/// pieces, so any two of them match; a loose piece matches only one that shares its material in
+/// the footprint frame.
+fn same_pad_copper(before: BoardView<'_>, after: BoardView<'_>, from: &Land, to: &Land) -> bool {
+    if from.key != to.key || from.barrel_connected != to.barrel_connected {
+        return false;
+    }
+    if from.barrel_connected {
+        return true;
+    }
+    let Some(id) = crate::schematic::wiring::parse_id(&from.key.0, "footprint-") else { return false };
+    let (Some(a), Some(b)) = (before.project().board.placement(id), after.project().board.placement(id)) else { return false };
+    let (Some((_, _, original)), Some((_, _, next))) = (&from.contact, &to.contact) else { return false };
+    let flip = a.bottom != b.bottom;
+    let turn = if flip { (a.rotation + b.rotation) % 360 } else { (360 + b.rotation - a.rotation) % 360 };
+    let Some(placed) = original.preview_at(from.center, to.center, turn, flip) else { return false };
+    placed.regions.boolean(&next.regions, pcbcraft_geometry::planar::Operation::Intersection).is_ok_and(|common| !common.is_empty())
+}
+
 /// Find stationary ends that lose a moved pad or a separate finger of its copper. The barrel
 /// joins its pieces. Loose faces must share actual material in the footprint frame: clipping
 /// order can change, and a wide track cap can touch several fingers at the same time.
@@ -2218,23 +2237,8 @@ pub(super) fn detached_tracks(before: BoardView<'_>, after: BoardView<'_>, moved
     let old = PadContacts::new(carrying_lands(before, moved));
     let new = PadContacts::new(carrying_lands(after, moved));
     let lost = |track: &Track, end: Point| {
-        old.holding(track.layer, track.width_nm, end).any(|from| {
-            !new.holding(track.layer, track.width_nm, end).any(|to| {
-                if from.key != to.key || from.barrel_connected != to.barrel_connected {
-                    return false;
-                }
-                if from.barrel_connected {
-                    return true;
-                }
-                let Some(id) = crate::schematic::wiring::parse_id(&from.key.0, "footprint-") else { return false };
-                let (Some(a), Some(b)) = (before.project().board.placement(id), after.project().board.placement(id)) else { return false };
-                let (Some((_, _, original)), Some((_, _, next))) = (&from.contact, &to.contact) else { return false };
-                let flip = a.bottom != b.bottom;
-                let turn = if flip { (a.rotation + b.rotation) % 360 } else { (360 + b.rotation - a.rotation) % 360 };
-                let Some(placed) = original.preview_at(from.center, to.center, turn, flip) else { return false };
-                placed.regions.boolean(&next.regions, pcbcraft_geometry::planar::Operation::Intersection).is_ok_and(|common| !common.is_empty())
-            })
-        })
+        old.holding(track.layer, track.width_nm, end)
+            .any(|from| !new.holding(track.layer, track.width_nm, end).any(|to| same_pad_copper(before, after, from, to)))
     };
     before.tracks().iter().filter(|t| !removed.contains(&t.id) && (lost(t, t.start) || lost(t, t.end))).map(|t| t.id).collect()
 }
@@ -2288,7 +2292,8 @@ pub(super) fn leave_copper(next: &Project, moved: &BTreeSet<String>) -> Result<D
 pub const MAX_REPORTED_DETACHED_ENDS: usize = 256;
 
 /// The track and circular track ends that touched a pad of the `moved` footprints in `before` and
-/// no longer do in `after`, as `detached_tracks` reports them: the `track`, which `end`, its
+/// no longer touch the same pad copper in `after` (a loose piece left by the board edge is copper
+/// of its own), as `detached_tracks` reports them: the `track`, which `end`, its
 /// position `at`, and the `footprint` and `pad` it left. Ordered by track, end and pad, and cut
 /// after [`MAX_REPORTED_DETACHED_ENDS`] entries with the full `count`.
 pub(super) fn detached_report(before: BoardView<'_>, after: BoardView<'_>, moved: &BTreeSet<String>) -> Value {
@@ -2298,10 +2303,11 @@ pub(super) fn detached_report(before: BoardView<'_>, after: BoardView<'_>, moved
     let mut detached = BTreeSet::new();
     for (id, layer, width_nm, ends) in straight.chain(circular) {
         for (index, at) in ends.into_iter().enumerate() {
-            let pads = |contacts: &PadContacts| contacts.holding(layer, width_nm, at).map(|land| land.key.clone()).collect::<BTreeSet<_>>();
-            let held = pads(&old);
-            if !held.is_empty() {
-                detached.extend(held.difference(&pads(&new)).map(|(footprint, pad)| (id, index, (at.x_nm, at.y_nm), footprint.clone(), pad.clone())));
+            for from in old.holding(layer, width_nm, at) {
+                if !new.holding(layer, width_nm, at).any(|to| same_pad_copper(before, after, from, to)) {
+                    let (footprint, pad) = from.key.clone();
+                    detached.insert((id, index, (at.x_nm, at.y_nm), footprint, pad));
+                }
             }
         }
     }

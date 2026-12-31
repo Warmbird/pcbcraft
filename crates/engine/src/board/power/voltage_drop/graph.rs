@@ -1750,8 +1750,8 @@ fn straight_node(
 fn retained_contact(
     item: &Object,
     pad: &Object,
-    tracks: &BTreeMap<Uuid, &Track>,
-    arcs: &BTreeMap<Uuid, &ArcTrack>,
+    tracks: &ById<'_, Track>,
+    arcs: &ById<'_, ArcTrack>,
 ) -> Option<(f64, f64, (f64, f64))> {
     let id = item.name.parse::<Uuid>().ok()?;
     let (strand, scale) = match (tracks.get(&id), arcs.get(&id), item.contour.arc_geometry()) {

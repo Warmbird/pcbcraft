@@ -1816,6 +1816,8 @@ fn castellated_layout_reports_a_stationary_end_switching_loose_fingers() {
         assert_eq!(after.copper().unwrap().loose.len(), 4);
         let lost = track::detached_tracks(before, after, &moved, &Default::default());
         assert_eq!(lost.contains(&track), switched);
+        let report = track::detached_report(before, after, &moved);
+        assert_eq!(report["count"], usize::from(switched), "{report}");
     }
 }
 
@@ -1840,4 +1842,51 @@ fn castellated_split_pad_accepts_a_routing_proposal() {
     proposal.check_drc().unwrap();
     s.apply_routing_proposal(&proposal).unwrap();
     assert_eq!(view(&s).tracks().len(), 2);
+}
+
+/// Castellated lands and drills extend past the profile, so a panel must keep the next copy and
+/// the rails out of their reach. Only the sides that carry them need the space.
+#[test]
+fn castellated_panel_keeps_copies_and_rails_out_of_reach() {
+    use crate::board::panel::Panel;
+    let s = bound();
+    let findings = |spacing_nm, rotations: &[u16], left_rail| {
+        let panel = Panel { rows: 1, columns: 2, spacing_nm, rotations: rotations.to_vec(), rails_nm: [0, 0, 0, left_rail], ..Default::default() };
+        let mut findings = panel.findings(view(&s)).unwrap();
+        assert!(findings.pop().unwrap().starts_with("Minimum copy gap"));
+        findings
+    };
+    let copies = ["Copies 1 and 2 are too close for the castellated pads on their board edges."];
+    assert_eq!(findings(740_000, &[], 0), copies);
+    assert!(findings(760_000, &[], 0).is_empty());
+    assert!(findings(0, &[0, 180], 0).is_empty(), "the castellated edges face outwards");
+    assert_eq!(findings(1_490_000, &[180, 0], 0), copies);
+    assert!(findings(1_510_000, &[180, 0], 0).is_empty());
+    assert_eq!(findings(760_000, &[], 1_000_000), ["Copy 1 is too close to a rail for the castellated pads on its board edge."]);
+
+    let layers: Vec<_> = view(&s).layers().iter().filter(|layer| supports_gerber_layer(layer)).map(|layer| layer.id).collect();
+    let mut config = json!({"board":view(&s).target.board,"name":"Panel","file_stem":"panel","units":"mm","drill":true,"gerber_layers":layers,
+        "origin":{"kind":"board_zero"},"panel":{"rows":1,"columns":2,"spacing_nm":0}});
+    let refused = s.export_fabrication(&json!({"configuration":config})).unwrap_err().to_string();
+    assert!(refused.contains(copies[0]), "{refused}");
+    config["panel"]["spacing_nm"] = json!(2_000_000);
+    assert!(s.export_fabrication(&json!({"configuration":config})).is_ok());
+}
+
+/// A check of one net still reports that net's unbound pad, at once and in steps alike.
+#[test]
+fn castellated_unresolved_pad_is_found_by_its_net() {
+    let (mut s, module) = split_castellation(true);
+    move_edge(&mut s, -2_000_000, 0);
+    let board = view(&s);
+    let pads = board.footprints().find(|footprint| footprint.id == module).unwrap().pads;
+    let member = pads.iter().find(|pad| pad.number == "1").unwrap().net_membership.unwrap();
+    let params = json!({"nets":[board.net_membership_name(member).unwrap()]});
+    let report = s.check_design(&params).unwrap();
+    let text = report.to_string();
+    assert!(text.contains(&format!("Unresolved castellated pad {module}:1:")), "{text}");
+    assert!(!text.contains(&format!("Unresolved castellated pad {module}:3:")), "{text}");
+    let mut job = s.design_check_job(&params).unwrap();
+    assert!((0..10_000).any(|_| job.step(1)));
+    assert_eq!(json!(job.take_report().unwrap()), report);
 }

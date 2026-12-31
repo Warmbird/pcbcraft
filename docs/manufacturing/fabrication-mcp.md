@@ -180,7 +180,9 @@ origin and requires a closed outline even for drill only. `fabrication.panel_fin
 reports the minimum gap between profile bounding boxes for multiple copies.
 Set `min_gap_nm` to the fabricator's required routing or scoring clearance
 (default zero). The layout reserves that much space next to each rail. Export
-rejects smaller gaps and reports overlaps once per overlapping pair. Each
+rejects smaller gaps and reports overlaps once per overlapping pair. It also
+rejects a panel where the lands or drills of [castellated pads](drill-files.md#castellated-holes), which
+extend past the board edge, reach those of another copy or a rail. Each
 Gerber and drill header identifies every copy by its one-based row-major
 number, the transformed board (0, 0) in output nanometres and clockwise
 rotation. These comments do not add artwork; the

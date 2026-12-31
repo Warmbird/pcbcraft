@@ -298,6 +298,17 @@ async fn remove_redundant_loops_async(
             }
             pins.insert((p.x_nm, p.y_nm));
         }
+        // The board edge can cut away the centre of a castellated pad, so its tracks end elsewhere.
+        let cut: Vec<_> = lands.iter().filter(|land| land.contact.is_some()).map(|land| (land.clone(), land.contour())).collect();
+        if !cut.is_empty() {
+            let cut = super::pad_contacts::PadContacts::new(cut);
+            for (step, t) in candidate.board.tracks.iter().enumerate() {
+                if step.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                pins.extend([t.start, t.end].into_iter().filter(|&end| cut.holding(t.layer, 0, end).next().is_some()).map(|p| (p.x_nm, p.y_nm)));
+            }
+        }
         let mut steps = 0usize;
         while let Some((at, prev)) = fixed.pop() {
             steps += 1;

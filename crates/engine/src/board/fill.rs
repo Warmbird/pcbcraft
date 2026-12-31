@@ -994,6 +994,10 @@ pub(in crate::board) fn zones_change_connectivity(view: BoardView<'_>) -> Result
         let raw = *copper.pads.get(key).ok_or_else(|| "Fill copper is missing a pad island.".to_owned())?;
         joined |= check(island, raw)?;
     }
+    for (key, &island) in &fill.copper.loose {
+        let raw = *copper.loose.get(key).ok_or_else(|| "Fill copper is missing a loose pad piece island.".to_owned())?;
+        joined |= check(island, raw)?;
+    }
     for (key, &island) in &fill.copper.tracks {
         let raw = *copper.tracks.get(key).ok_or_else(|| "Fill copper is missing a track island.".to_owned())?;
         joined |= check(island, raw)?;
@@ -1322,8 +1326,14 @@ async fn join_contacts_incremental(
                 .collect()
         })
         .collect();
-    for value in
-        fill.copper.pads.values_mut().chain(fill.copper.tracks.values_mut()).chain(fill.copper.vias.values_mut()).chain(fill.copper.arcs.values_mut())
+    for value in fill
+        .copper
+        .pads
+        .values_mut()
+        .chain(fill.copper.loose.values_mut())
+        .chain(fill.copper.tracks.values_mut())
+        .chain(fill.copper.vias.values_mut())
+        .chain(fill.copper.arcs.values_mut())
     {
         *value = canonical[&roots[*value]];
     }

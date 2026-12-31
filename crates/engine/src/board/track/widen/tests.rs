@@ -195,6 +195,7 @@ fn applying_needs_the_reviewed_tracks() {
 fn islands_that_merge_are_not_the_same_islands() {
     let copper = |pads: &[(&str, usize)], vias: &[(Uuid, usize)]| Copper {
         pads: pads.iter().map(|&(pad, island)| (("footprint-1".to_owned(), pad.to_owned()), island)).collect(),
+        loose: BTreeMap::new(),
         tracks: BTreeMap::new(),
         vias: vias.iter().copied().collect(),
         arcs: BTreeMap::new(),

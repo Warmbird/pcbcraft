@@ -404,3 +404,25 @@ fn cancelled_export_returns_none() {
     let result = super::export_cancellable(project, board_view(&session), Some(&*catalog), Options::default(), &cancelled).unwrap();
     assert!(result.is_none());
 }
+
+/// The copper bodies hold only what the board edge leaves of a castellated pad and its artwork.
+#[test]
+fn castellated_copper_bodies_end_at_the_board_edge() {
+    use pcbcraft_engine::{ADD_DRAWING, BIND_CASTELLATIONS, board::setup::LayerPurpose};
+    let mut h = crate::tests::inspection_selection::castellated_board_geometry(false, true);
+    let session = &mut h.state_mut().session;
+    let board = board_view(session).target.board;
+    let outline = board_view(session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let points = [(-5_000_000, 0), (10_000_000, 0), (10_000_000, 15_000_000), (-5_000_000, 15_000_000)].map(|(x, y)| json!({"x_nm":x,"y_nm":y}));
+    apply(session, ADD_DRAWING, json!({"layer":outline,"closed":true,"points":points}));
+    // The highest copper in board/1, whose Y points up from the board edge at 0.
+    let top = |session: &Session| {
+        let solids = super::copper_solids(board_view(session), 1_600_000, &super::Never).unwrap_or_else(|_| panic!("cannot build pad copper"));
+        assert_eq!(solids.len(), 2);
+        let meshes = solids.iter().map(|(_, body)| pcbcraft_geometry::substrate::tessellate(body, 1_000).unwrap());
+        meshes.flat_map(|mesh| mesh.positions_nm).map(|at| at[1]).max().unwrap()
+    };
+    assert!(top(session) > 700_000, "an unbound pad keeps its whole land");
+    apply(session, BIND_CASTELLATIONS, json!({"board":board}));
+    assert!(top(session).abs() <= 1, "{}", top(session));
+}

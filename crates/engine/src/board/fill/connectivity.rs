@@ -115,7 +115,7 @@ impl<'a> Nodes<'a> {
                     .checked_sub(lands.len() + items.tracks.len())
                     .and_then(|i| items.vias.get(i))
                     .is_some_and(|via| via.net_assignment.is_some());
-                nets[node].is_none() && (member.is_some() || node < lands.len() || assigned_via)
+                nets[node].is_none() && (member.is_some() || lands.get(node).is_some_and(|land| land.barrel_connected) || assigned_via)
             })
             .collect();
         Self { items, intrinsic, nets, unknown }
@@ -147,16 +147,17 @@ impl<'a> Nodes<'a> {
     fn validate(&self, fill: &Fill) -> Result<(), String> {
         let items = self.items;
         let mut expected = Vec::with_capacity(self.nets.len());
-        expected.extend(items.lands.iter().map(|land| fill.copper.pads.get(&land.key)));
-        expected.extend(items.tracks.iter().map(|track| fill.copper.tracks.get(&track.id)));
-        expected.extend(items.vias.iter().map(|via| fill.copper.vias.get(&via.id)));
-        expected.extend(items.arcs.iter().map(|arc| fill.copper.arcs.get(&arc.id)));
-        if items.lands.iter().map(|land| &land.key).collect::<BTreeSet<_>>().len() != fill.copper.pads.len() {
+        expected.extend(items.lands.iter().map(|land| fill.copper.land_island(land)));
+        expected.extend(items.tracks.iter().map(|track| fill.copper.tracks.get(&track.id).copied()));
+        expected.extend(items.vias.iter().map(|via| fill.copper.vias.get(&via.id).copied()));
+        expected.extend(items.arcs.iter().map(|arc| fill.copper.arcs.get(&arc.id).copied()));
+        let (barrels, loose): (Vec<_>, Vec<_>) = items.lands.iter().partition(|land| land.barrel_connected);
+        if barrels.iter().map(|land| &land.key).collect::<BTreeSet<_>>().len() != fill.copper.pads.len() || loose.len() != fill.copper.loose.len() {
             return Err("Invalid fill worker pad addresses.".into());
         }
         let mut count = 0;
         for (id, nodes) in fill.members.iter().enumerate() {
-            if nodes.is_empty() || nodes.windows(2).any(|pair| pair[0] >= pair[1]) || nodes.iter().any(|&node| expected.get(node) != Some(&Some(&id)))
+            if nodes.is_empty() || nodes.windows(2).any(|pair| pair[0] >= pair[1]) || nodes.iter().any(|&node| expected.get(node) != Some(&Some(id)))
             {
                 return Err("Invalid fill worker copper partition.".into());
             }
@@ -191,7 +192,7 @@ pub(super) fn classify(fill: &mut Fill, view: BoardView<'_>, lands: &[track::Lan
             }
             if let Some(net) = nodes.nets[node] {
                 group.observe(net);
-                if let Some(land) = lands.get(node) {
+                if let Some(land) = lands.get(node).filter(|land| land.barrel_connected) {
                     group.pads.insert(&land.key);
                 }
             }

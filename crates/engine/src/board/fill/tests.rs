@@ -30,6 +30,38 @@ fn castellated_loose_copper_is_a_fill_obstacle_not_a_thermal_pad() {
     }
 }
 
+/// A pour that joins pads renumbers the copper islands. Loose pieces must follow, both here and
+/// in a fill that came back from the browser worker.
+#[test]
+fn castellated_loose_copper_keeps_its_island_through_a_joining_fill() {
+    let (mut s, module) = crate::board::definition::tests::split_castellation(true);
+    let target = view(&s).net_class_target_for_copper(&format!("{module}:1")).unwrap().unwrap();
+    let layer = copper_layers(&s)[0];
+    let points = [[500_000, 500_000], [15_000_000, 500_000], [15_000_000, 8_000_000], [500_000, 8_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(ADD_ZONE, &json!({"layer":layer,"target":target,"points":points,"expected_revision":s.revision()})).unwrap();
+    let raw = view(&s).copper().unwrap();
+    let fill = compute(view(&s)).unwrap();
+    assert!(fill.problems.is_empty(), "{:?}", fill.problems);
+    let islands = |copper: &crate::board::track::Copper| copper.pads.values().chain(copper.loose.values()).copied().collect::<BTreeSet<_>>().len();
+    assert!(islands(&fill.copper) < islands(&raw), "the pour joins two pads");
+    let lands = crate::board::track::lands(view(&s));
+    let check = |fill: &Fill| {
+        assert_eq!(fill.copper.loose.len(), 2);
+        for (node, land) in lands.iter().enumerate() {
+            assert!(fill.members[fill.copper.land_island(land).unwrap()].contains(&node));
+        }
+        for island in fill.copper.loose.values() {
+            assert!(!fill.copper.pads.values().any(|pad| pad == island));
+        }
+    };
+    check(&fill);
+    let mut job = s.prepare_zone_fill(view(&s).target, true).unwrap();
+    let response = worker::execute(&job.worker_request().unwrap());
+    let browser = job.accept_worker_response(&response).unwrap().unwrap();
+    check(&browser);
+    assert_eq!(browser.connectivity, fill.connectivity);
+}
+
 #[test]
 fn pour_center_avoids_concavities_holes_and_removed_copper() {
     let session = fixture(Connection::Solid, 0);

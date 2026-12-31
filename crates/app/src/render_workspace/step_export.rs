@@ -25,7 +25,8 @@ use pcbcraft_engine::{
         fill::{Fill, ProblemKind},
         model_states::{ModelPlacement, PlacedModel, Row, State},
         setup::{Side, Stratum},
-        view::{BoardTarget, BoardView, CopperLayers, PadLand},
+        user_artwork::CopperOwner,
+        view::{BoardTarget, BoardView, PadLand, UserGraphicView},
     },
     library::{
         parts::{ModelRecord, Redistribution, UpAxis},
@@ -519,7 +520,7 @@ fn check_pours(pours: &super::snapshot::Pours, fill: Option<&Fill>) -> Result<()
 }
 
 /// One solid per outer copper layer with copper on it, named after the layer, top first: its
-/// tracks, arcs, pads, copper artwork, via lands and current zone fill, less every drill and
+/// tracks, arcs, pads (castellated pads as the board edge cuts them), copper artwork, via lands and current zone fill, less every drill and
 /// slot, as thick as the stackup's foil (else [`DEFAULT_COPPER_NM`]) and standing on the board
 /// face, so components still sit on the finished surface. Inner layers lie inside the board
 /// solid and are not written.
@@ -547,20 +548,17 @@ fn copper_solids<S: Stop>(board: BoardView<'_>, thickness_nm: i64, stop: &S) -> 
                 pieces.push(copper::arc_region(track)?);
             }
             for footprint in &footprints {
-                for graphic in footprint.user_graphics.iter().filter(|graphic| graphic.copper_owner.is_some() && graphic.layer == *id) {
+                // The land of a pad cut by the board edge already includes its artwork.
+                let whole = |owner: &CopperOwner| match owner {
+                    CopperOwner::Pad { number } => !footprint.pads.iter().any(|pad| pad.number == *number && pad.is_cut()),
+                    CopperOwner::NetTie { .. } => true,
+                };
+                let artwork = |graphic: &&UserGraphicView| graphic.layer == *id && graphic.copper_owner.as_ref().is_some_and(whole);
+                for graphic in footprint.user_graphics.iter().filter(artwork) {
                     pieces.push(Regions::polygon(&graphic.points.iter().copied().map(board1_xy).collect::<Vec<_>>())?);
                 }
                 for pad in &footprint.pads {
-                    let overrides = pad.copper_overrides();
-                    if let Some((_, land)) = overrides.iter().find(|(layer, _)| layer == id) {
-                        if let Some(land) = land {
-                            pieces.push(land_region(land)?);
-                        }
-                        continue;
-                    }
-                    if matches!(&pad.copper_layers, Some(CopperLayers::Resolved { layers, .. }) if layers.contains(id))
-                        && let Some(land) = pad.default_copper_land()
-                    {
+                    if let Some(land) = pad.board_land_on(*id) {
                         pieces.push(land_region(&land)?);
                     }
                 }
