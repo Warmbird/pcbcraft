@@ -474,6 +474,7 @@ fn a_large_target_gap_stays_bounded() {
 #[test]
 fn preview_and_refused_apply_keep_live_zone_fill_intact() {
     let (mut s, tracks) = three_tracks();
+    outline_square(&mut s, -5, -5, 80);
     let (_, _, target) = net_pads(&s);
     let layer = copper_layers(&s)[0];
     run(&mut s, ADD_VIA, json!({"at":p(58 * MM, 42 * MM),"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
