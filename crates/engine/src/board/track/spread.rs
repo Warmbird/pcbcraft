@@ -155,7 +155,7 @@ impl Dir {
         if shift_nm == 0 {
             return (0, 0);
         }
-        let (nx, ny) = (-self.sy, self.sx);
+        let (nx, ny) = (self.sy, -self.sx);
         if self.sx == 0 || self.sy == 0 {
             (nx * shift_nm, ny * shift_nm)
         } else {
