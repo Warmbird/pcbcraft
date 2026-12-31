@@ -44,7 +44,9 @@ default rules, while opt-in `passive_only_net` findings and their waivers are
 omitted (`enabled: false`); to audit `passive_only_net` findings or waivers in
 automation, run `schematic.run_erc` with `{"strict":true}` through MCP.
 The [power budget](../schematic/power-budget-and-supply-range.md) rule warns at its
-default margin of 80%.
+default margin of 80%. The [power protection and back-feed](../schematic/power-protection-and-back-feed.md)
+rules report warnings for unprotected external connectors and diode or MOSFET body-diode
+paths between distinct supply rails.
 
 Without either option, a project without a board is checked by ERC alone, and
 the summary says so. Asking for `--drc` on such a project fails with status 1,

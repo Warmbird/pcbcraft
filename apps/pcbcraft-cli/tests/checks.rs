@@ -399,6 +399,130 @@ fn power_budget_and_supply_range_are_listed_in_the_erc_summary() {
     assert!(!summary.contains("not listed in detail"), "{summary}");
 }
 
+/// Unprotected external power connectors and diode back-feed paths are listed as warnings, fail
+/// `--fail-on warning`, and exit 0 once waived.
+#[test]
+fn power_protection_and_back_feed_are_listed_and_waivable_in_cli() {
+    use pcbcraft_engine::{library::sources, net_labels, part_instances::PLACE_PART};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": false})).unwrap();
+    let symbol = json!({
+        "format": "pcbcraft-symbol/1",
+        "id": "src",
+        "revision": 1,
+        "name": "src",
+        "reference_prefix": "U",
+        "default_value": "src",
+        "terminals": [{"id": "1", "electrical_type": "power_out"}],
+        "units": [{"id": "main", "drawing": [{"type": "circle", "center_nm": [0, -1_905_000], "radius_nm": 635_000}], "pins": [{"terminal": "1", "at_nm": [0, 0]}]}]
+    });
+    let part = json!({
+        "format": "pcbcraft-part/2",
+        "library": "prot",
+        "id": "src",
+        "revision": 1,
+        "name": "src",
+        "license": "MIT",
+        "source": {"kind": "fixture", "reference": "Protection CLI fixture", "locator": "none"},
+        "symbol": {"library": "prot", "id": "src", "revision": 1},
+        "packages": {"test": {"name": "Test", "footprint": {"library": "basic-components", "id": "capacitor-0603", "revision": 4},
+            "mapping": {"1": ["1"]}, "unconnected_pads": ["2"]}}
+    });
+    let documents = json!({
+        "library.json": json!({"format": "pcbcraft-library/1", "id": "prot", "name": "Prot", "license": "MIT"}).to_string(),
+        "symbols/src.json": symbol.to_string(),
+        "parts/src.json": part.to_string()
+    });
+    let loaded = session.execute(sources::LOAD, &json!({"source": "prot", "documents": documents})).unwrap();
+    let source = loaded.as_array().unwrap().iter().find(|s| s["source"] == "prot").unwrap();
+    assert_eq!(source["problems"], json!([]));
+
+    let digest = session
+        .execute(sources::RESOLVE_PART, &json!({"library": "prot", "definition": "src", "definition_revision": 1}))
+        .unwrap()["digest"]
+        .take();
+    let place_src = |s: &mut Session, x_nm: i64, net: &str| -> String {
+        s.apply(
+            PLACE_PART,
+            &json!({"library": "prot", "definition": "src", "definition_revision": 1, "definition_digest": digest, "x_nm": x_nm, "y_nm": 0, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+        let sym = s.project().unwrap().symbols().last().unwrap().clone();
+        let at = sym.pins()[0];
+        s.apply(net_labels::ADD, &json!({"name": net, "style": "global", "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": s.revision()}))
+            .unwrap();
+        sym.id()
+    };
+    let usb = place_src(&mut session, 0, "USB_5V");
+    let board = place_src(&mut session, 30_480_000, "BOARD_5V");
+    let place_bundled = |s: &mut Session, def: &str, x_nm: i64| -> String {
+        s.apply(PLACE_SYMBOL, &json!({"definition": def, "x_nm": x_nm, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+        s.project().unwrap().symbols().last().unwrap().id()
+    };
+    let conn = place_bundled(&mut session, "connector", 60_960_000);
+    let diode = place_bundled(&mut session, "diode", 91_440_000);
+    let connect = |s: &mut Session, a: &str, pa: &str, b: &str, pb: &str| {
+        s.apply(
+            CONNECT_PINS,
+            &json!({"from": {"symbol": a, "terminal": pa}, "to": {"symbol": b, "terminal": pb}, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+    };
+    connect(&mut session, &usb, "1", &conn, "1");
+    connect(&mut session, &usb, "1", &diode, "2");
+    connect(&mut session, &diode, "1", &board, "1");
+
+    let registry = session.project().unwrap().inspect_net_registry().unwrap();
+    let project_id = session.project().unwrap().id();
+    let scope = registry["scope"].clone();
+    for name in ["USB_5V", "BOARD_5V"] {
+        let net = registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == name).unwrap();
+        let address = json!({"project": project_id, "scope": scope, "net": net["id"]});
+        let voltage = json!({"magnitude": {"value": "5", "unit": "V"}, "reference": {"kind": "earth"}, "basis": "dc"});
+        session
+            .apply(
+                "electrical_intent.set",
+                &json!({"expected_revision": session.revision(), "version": 1, "target": {"kind": "net", "address": address}, "intent": {"working_voltage": voltage}}),
+            )
+            .unwrap();
+    }
+    save(&session, dir.path());
+
+    let output = run(dir.path(), &["check", "board.pc", "--erc", "--fail-on", "warning"]);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    let summary = text(&output.stdout);
+    assert!(summary.contains("  warning: power protection · "), "{summary}");
+    assert!(summary.contains("  warning: back feed · Back-feed path from USB_5V (5 V) to BOARD_5V (5 V)"), "{summary}");
+
+    // Waive all findings and verify --fail-on warning exits 0.
+    let report = session.execute(erc::RUN, &json!({})).unwrap();
+    for rule in report["erc_report"]["rules"].as_array().unwrap() {
+        let rule_id = rule["rule"].as_str().unwrap();
+        let key_lists = [
+            rule["result"][rule_id]["findings"].as_array(),
+            rule["result"]["no_connect_check"]["findings"].as_array(),
+            rule["result"]["no_connect_check"]["wire_findings"].as_array(),
+        ];
+        for list in key_lists.into_iter().flatten() {
+            for finding in list {
+                if let Some(key) = finding["key"].as_str() {
+                    session
+                        .apply(
+                            erc::waivers::WAIVE,
+                            &json!({"finding": {"key": key}, "reason": "Reviewed in CLI test", "expected_revision": session.revision()}),
+                        )
+                        .unwrap();
+                }
+            }
+        }
+    }
+    save(&session, dir.path());
+    let waived = run(dir.path(), &["check", "board.pc", "--erc", "--fail-on", "warning"]);
+    assert_eq!(waived.status.code(), Some(0), "{}", text(&waived.stdout));
+}
+
 /// A project without a board has nothing for DRC to check. Asking for DRC by name fails the run,
 /// with or without `--erc` and in either order, and no report is written; only the default
 /// passes on ERC alone.

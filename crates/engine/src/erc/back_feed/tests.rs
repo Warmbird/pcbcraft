@@ -367,3 +367,39 @@ fn missing_voltage_and_no_transit_through_third_rail() {
     assert_eq!(bf.not_checked[0].to_rail_name.as_deref(), Some("R_C"));
     assert_eq!(bf.not_checked[0].reason, Reason::MissingRailVoltage);
 }
+
+#[test]
+fn opposing_diodes_and_pure_fuse_emit_zero_back_feed_findings() {
+    let mut h = Harness::new();
+    h.register_source("src", "Rail");
+    let a = h.place_part("src", "U1", "R_A");
+    let b = h.place_part("src", "U2", "R_B");
+    let c = h.place_part("src", "U3", "R_C");
+    let d1 = h.place_bundled("diode");
+    let d2 = h.place_bundled("diode");
+    let fuse = h.place_bundled("fuse");
+
+    // Common-cathode opposing diodes between R_A and R_B: no directed conduction path either way.
+    h.connect(&a, "1", &d1, "2");
+    h.connect(&d1, "1", &d2, "1");
+    h.connect(&d2, "2", &b, "1");
+
+    // Pure series fuse between R_B and R_C without a diode: not a diode/body-diode back-feed path.
+    h.connect(&b, "1", &fuse, "1");
+    h.connect(&fuse, "2", &c, "1");
+
+    h.label_pin(&a, "1", "R_A");
+    h.label_pin(&b, "1", "R_B");
+    h.label_pin(&c, "1", "R_C");
+    let na = h.promote_pin(&a, "1");
+    let nb = h.promote_pin(&b, "1");
+    let nc = h.promote_pin(&c, "1");
+    h.set_net_voltage_vs_earth(na, "5");
+    h.set_net_voltage_vs_earth(nb, "5");
+    h.set_net_voltage_vs_earth(nc, "5");
+
+    let report = erc::run(h.session.project().unwrap(), h.session.revision());
+    let bf = report.back_feed().unwrap();
+    assert_eq!(bf.total_findings, 0);
+    assert_eq!(bf.total_not_checked, 0);
+}

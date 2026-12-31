@@ -507,9 +507,18 @@ The rules, in this order, are:
   the `supply_min`, `supply_max` and UVLO of each consumer input. Findings are
   `supply_above_max`, `supply_below_min` and `supply_below_uvlo` errors with the rail
   voltage and `bound_volts`. `total_within_range` counts the inputs that pass.
-  Both rules list what they could not compare in `not_checked`, each with a `reason`;
-  these entries are neither findings nor passes. Each list holds up to 256 entries
-  before the shared reply budget; totals count beyond the lists.
+- `power_protection`: `result.power_protection` checks whether populated external
+  connectors on declared DC supply rails have [series overcurrent
+  protection](../schematic/power-protection-and-back-feed.md). Unprotected connections
+  are `power_protection` warnings with `component`, `reference`, `terminals` and `rail`.
+  `total_protected` counts protected connector-to-rail connections.
+- `back_feed`: `result.back_feed` traces directed diode and MOSFET body-diode
+  [back-feed paths](../schematic/power-protection-and-back-feed.md) between distinct
+  declared DC supply rails. Each finding is a `back_feed` warning with `from_rail`,
+  `to_rail` and `path` hops.
+  All four supply rules list what they could not compare in `not_checked`, each with a
+  `reason`; these entries are neither findings nor passes. Each list holds up to 256
+  entries before the shared reply budget; totals count beyond the lists.
 
 Two runs with the same options on one revision return identical bytes.
 

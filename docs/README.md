@@ -51,6 +51,7 @@ before treating an older plan as implemented behavior.
 | Selection exchange and reuse | [Copy and paste](schematic/clipboard.md) · [Reusable schematic blocks](schematic/reusable-blocks.md) |
 | Follow a supply through converters to its loads | [Power tree](schematic/power-tree.md) |
 | Load currents and supply voltages on each rail | [Power budget and supply range](schematic/power-budget-and-supply-range.md) |
+| Overcurrent protection on connectors and back-feed paths | [Power protection and back-feed](schematic/power-protection-and-back-feed.md) |
 | Part voltage ratings against net voltages | [Voltage ratings](schematic/voltage-ratings.md) |
 | Accept an ERC finding with a reason | [Waived ERC findings](schematic/erc-waivers.md) |
 | Intentional unused connections | [No-connect markers](schematic/no-connect-markers.md) · [ERC pin-type conflict table](schematic/erc-pin-conflict-table.md) |

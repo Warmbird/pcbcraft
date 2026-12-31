@@ -259,8 +259,10 @@ exact name used by local and global labels (`label_names`; bus and hierarchical 
 excluded). **Show** navigates to the first listed placement.
 ERC also checks the stated [load currents on each rail and the voltage at each supply
 input](../schematic/power-budget-and-supply-range.md) (`power_budget`, `supply_range`), with a
-warning margin that can be set in the dialog or by command. Data that is missing or ambiguous is
-listed as not checked.
+warning margin that can be set in the dialog or by command, as well as [series overcurrent
+protection on external power connectors and diode or MOSFET body-diode back-feed paths between
+supply rails](../schematic/power-protection-and-back-feed.md) (`power_protection`, `back_feed`).
+Data that is missing or ambiguous is listed as not checked.
 The read-only [power tree](../schematic/power-tree.md) (**Analyze → Power Tree**, `schematic.power_tree`)
 follows supplies through converters to loads and shows voltage rating findings beside the parts.
 Independent parent sheet-pin mismatch checks, missing power drivers,

@@ -40,6 +40,8 @@ for example, keeps its voltage rating waiver.
 | Voltage rating | The rating field and percentage, the rating, the limit and the applied voltage |
 | Power budget | The rail, its source and rated current, and each consumer with its load current. The warning margin is not included |
 | Supply range | The part, pin and rail, the rail voltage, and the limit it breaks (`supply_min`, `supply_max` or UVLO) |
+| Power protection | The external connector, its connected pins on the rail, the rail, and the rail voltage |
+| Back-feed path | The source and target rails, their voltages, and the directed component hops along the path |
 | Net with more than one name | Every power, global and local name on the net, and which conflicting names come from power symbols |
 | Case-only or local/global name conflict | Each participating spelling, its source, sheet and object, including placements omitted from the list |
 
@@ -63,7 +65,8 @@ A stale waiver has one of these statuses:
 Parts listed as not checked for their voltage rating are not findings and cannot be waived. A part
 can also have an over-limit finding for the nets that could be compared. That finding can be
 waived, and the part stays listed as not checked for the nets that could not. Items listed as not
-checked by the power budget and supply range rules cannot be waived either.
+checked by the power budget, supply range, power protection and back-feed rules cannot be waived
+either.
 
 ## Commands
 

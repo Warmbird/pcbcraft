@@ -69,7 +69,8 @@ net classes. **Reference nets** lists the nets those voltages are measured again
 
 The tree itself does not calculate current or power budgets or check supply input
 ranges (see [Power rail current budget and supply range](power-budget-and-supply-range.md)
-for the ERC rules), and protection and back-feed analysis are separate work.
+and [Power rail overcurrent protection and back-feed paths](power-protection-and-back-feed.md)
+for the ERC rules).
 
 ## JSON
 
