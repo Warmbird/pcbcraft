@@ -43,6 +43,28 @@ pub(super) struct IpcPreview {
     pub(super) affected_object_count: usize,
 }
 
+impl IpcPreview {
+    pub(super) fn sync_via_types(&mut self, via_types: &[pcbcraft_engine::board::setup::via_types::ViaType]) {
+        let sync = |value: &mut serde_json::Value| {
+            if let Some(stackup) = value.get_mut("stackup").and_then(serde_json::Value::as_object_mut) {
+                if via_types.is_empty() {
+                    stackup.remove("via_types");
+                } else {
+                    stackup.insert("via_types".into(), json!(via_types));
+                }
+            }
+        };
+        sync(&mut self.staged_setup);
+        if let Some(reviewed) = &mut self.reviewed_candidate {
+            let mut draft = json!(reviewed.setup);
+            sync(&mut draft);
+            if let Ok(updated) = serde_json::from_value(draft) {
+                reviewed.setup = updated;
+            }
+        }
+    }
+}
+
 /// Format a Unix timestamp in seconds as strict UTC `YYYY-MM-DDTHH:MM:SSZ` without external crates.
 pub(super) fn utc_timestamp_from_unix(secs: u64) -> String {
     let days = (secs / 86_400) as i64;

@@ -154,6 +154,12 @@ draft uses `board_setup:materials:edit:MATERIAL_ID:REVISION`. Open
 `technical` and then `conditions` to discover their draft fields. Use
 `button:Save material to draft` before applying the board setup.
 
+On Via types, use `board_setup:via_types:add`, `board_setup:via_types:import`,
+`board_setup:via_types:process`, and `board_setup:via_types:enforce`. Each via
+type row publishes `board_setup:via_types:TYPE_ID:name`, `remove`,
+`kind:through`, `kind:blind`, `kind:buried`, `start`, `start:LAYER_ID`, `end`,
+`end:LAYER_ID`, `diameter_nm`, `drill_nm`, and `requirements`.
+
 Board Defaults fields use `board_rules:VIEW_ID:BOARD_ID:PROPERTY`, with
 the same property keys as the rule command, such as `clearance_nm`. The
 same prefix exposes `builtin` and `revert` when available. Built-in values

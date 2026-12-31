@@ -770,7 +770,7 @@ impl BoardSetup {
                 }
             }},
             "stackup":{"type":"object", "additionalProperties":false, "required":["id","strata"], "properties":{
-                "layer_groups":groups::schema(), "via_types":via_types::schema(),
+                "layer_groups":groups::schema(), "via_types":via_types::stored_schema(),
                 "finished_thickness_nm":stack_thickness, "finished_thickness_tolerance_nm":stack_tolerance, "declared_minimum_thickness_nm":stack_thickness,
                 "front_solder_mask":solder_mask::schema(), "back_solder_mask":solder_mask::schema(),
                 "id":id, "strata":{"type":"array", "minItems":3, "maxItems":2*MAX_COPPER-1, "items":{"oneOf":[

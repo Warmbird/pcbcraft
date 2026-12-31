@@ -243,6 +243,7 @@ fn finished_hole_proves_tool_minima_at_or_above_the_limit() {
         }});
         let reply = run(&mut s, json!({"via_types":types,"profile":p,"enforce":true})).unwrap();
         assert_eq!(reply["review"]["unverified"].as_array().unwrap().len(), unresolved);
+        assert_eq!(reply["review"]["not_checked"].as_array().unwrap().len(), 3);
     }
 }
 
@@ -587,4 +588,113 @@ fn named_via_types_coexist_with_non_default_removal_limit() {
     // Clearing via types afterward also returns to the original baseline bytes.
     run(&mut remove_limit, json!({"via_types":[]})).unwrap();
     assert_eq!(encode_documents(remove_limit.snapshot().unwrap()).unwrap(), baseline);
+}
+
+#[test]
+fn omitted_limits_and_blind_aspect_ratio_are_reported_without_false_conflicts() {
+    let mut s = board();
+    let types = definitions(&s);
+    let mut omitted = process();
+    omitted["constraints"] = json!({
+        "via_capabilities": {
+            "through": {"supported": true},
+            "blind_buried": {"supported": true, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}, {"start_copper_index": 2, "end_copper_index": 3}]}
+        }
+    });
+    let reply = run(&mut s, json!({"via_types": types, "profile": omitted, "dry_run": true, "enforce": true})).unwrap();
+    assert_eq!(reply["allowed"], true);
+    assert_eq!(reply["review"]["conflicts"], json!([]));
+    assert_eq!(reply["review"]["unverified"], json!([]));
+    let not_checked = reply["review"]["not_checked"].as_array().unwrap();
+    assert_eq!(not_checked.len(), 3);
+    assert!(not_checked.iter().all(|row| row.as_str().unwrap().contains("min_finished_hole_nm")));
+
+    let mut blind_ratio = process();
+    blind_ratio["constraints"] = json!({
+        "via_capabilities": {
+            "through": {"supported": true, "min_finished_hole_nm": 200000, "min_land_diameter_nm": 400000, "min_annular_ring_nm": 50000, "min_drill_nm": 200000, "max_aspect_ratio": "10"},
+            "blind_buried": {
+                "supported": true,
+                "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}, {"start_copper_index": 2, "end_copper_index": 3}],
+                "min_finished_hole_nm": 200000,
+                "min_land_diameter_nm": 400000,
+                "min_annular_ring_nm": 50000,
+                "min_drill_nm": 200000,
+                "max_aspect_ratio": "0.1"
+            }
+        }
+    });
+    let ratio_reply = run(&mut s, json!({"via_types": types, "profile": blind_ratio, "dry_run": true, "enforce": true})).unwrap();
+    assert_eq!(ratio_reply["allowed"], true);
+    assert_eq!(ratio_reply["review"]["conflicts"], json!([]));
+    let unverified = ratio_reply["review"]["unverified"].as_array().unwrap();
+    assert_eq!(unverified.len(), 2);
+    assert!(unverified.iter().all(|row| row.as_str().unwrap().contains("blind/buried drill depth unknown")));
+}
+
+#[test]
+fn portable_selectors_reject_unknown_or_conflicting_keys() {
+    let decode = |p: &Value| FabricationProfile::decode(&serde_json::to_vec(p).unwrap());
+    for bad in [json!({"side": "opposite", "index": 2}), json!({"side": "mounting", "role": "plane"})] {
+        let mut p = portable();
+        p["via_types"][0]["start"] = bad;
+        assert!(decode(&p).is_err());
+    }
+}
+
+#[test]
+fn reordering_identical_via_types_is_a_noop_preserving_saved_order() {
+    let mut s = board();
+    let types = definitions(&s);
+    run(&mut s, json!({"via_types": types})).unwrap();
+    let rev = s.revision();
+    let mut reordered = types.as_array().unwrap().clone();
+    reordered.reverse();
+
+    let preview = run(&mut s, json!({"via_types": reordered, "dry_run": true})).unwrap();
+    assert_eq!(preview["added"], json!([]));
+    assert_eq!(preview["edited"], json!([]));
+    assert_eq!(preview["removed"], json!([]));
+    assert_eq!(preview["via_types"], types);
+
+    let applied = run(&mut s, json!({"via_types": reordered})).unwrap();
+    assert_eq!(s.revision(), rev);
+    assert_eq!(applied["via_types"], types);
+    assert_eq!(json!(setup(&s).stackup().via_types), types);
+}
+
+#[test]
+fn via_types_preview_apply_edit_clear_and_undo_work_on_teardrop_boards() {
+    let mut s = board();
+    let mut project = (*s.snapshot().unwrap()).clone();
+    std::sync::Arc::make_mut(&mut project.board).teardrops.push(crate::board::teardrop::Teardrop {
+        id: Uuid::from_u128(999),
+        layer: order(setup(&s).stackup())[0],
+        net: None,
+        outline: vec![
+            crate::Point { x_nm: 0, y_nm: 0 },
+            crate::Point { x_nm: 100_000, y_nm: 0 },
+            crate::Point { x_nm: 0, y_nm: 100_000 },
+        ],
+    });
+    s.open_snapshot(std::sync::Arc::new(project));
+
+    let types = definitions(&s);
+    let preview = run(&mut s, json!({"via_types": types, "dry_run": true})).unwrap();
+    assert_eq!(preview["allowed"], true);
+    assert_eq!(preview["added"].as_array().unwrap().len(), 3);
+
+    run(&mut s, json!({"via_types": types})).unwrap();
+    assert_eq!(setup(&s).stackup().via_types.len(), 3);
+
+    let mut edited = types.clone();
+    edited[0]["name"] = json!("Through main");
+    run(&mut s, json!({"via_types": edited})).unwrap();
+    assert_eq!(setup(&s).stackup().via_types[0].name, "Through main");
+
+    run(&mut s, json!({"via_types": []})).unwrap();
+    assert!(setup(&s).stackup().via_types.is_empty());
+
+    s.undo().unwrap();
+    assert_eq!(setup(&s).stackup().via_types[0].name, "Through main");
 }

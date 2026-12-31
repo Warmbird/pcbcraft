@@ -391,8 +391,16 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
             }
         }
     }
-    let (setup, pruned) = candidate_from_setup(Some(current), candidate)
-        .map_err(|_| invalid("IPC-2581 candidate cannot be represented by the validated native stack"))?;
+    let (setup, pruned) = candidate_from_setup(Some(current), candidate).map_err(|err| {
+        let detail = err.to_string();
+        if detail.contains("is not a copper layer of this board") {
+            invalid(format!(
+                "IPC-2581 candidate cannot be represented by the validated native stack: {detail} (update or remove affected via types with pcb.set_via_types first)"
+            ))
+        } else {
+            invalid(format!("IPC-2581 candidate cannot be represented by the validated native stack: {detail}"))
+        }
+    })?;
     warnings.insert("only uniform stack data is read; other IPC-2581 sections are ignored");
     let mut warnings: Vec<_> = warnings.into_iter().map(str::to_owned).collect();
     warn_copper_losses(current, &setup, &mut warnings);

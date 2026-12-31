@@ -546,21 +546,35 @@ impl PcbApp {
                 self.run(pcbcraft_engine::SET_VIA_TYPES, &params);
                 if let Some(error) = self.message.take() {
                     edit.error = Some(error);
-                } else if self.refresh_setup_rule_context(&mut edit)
-                    && let Some(setup) = self.session.project().and_then(|project| project.board_setup())
-                {
-                    edit.vias = via_types::Draft::new(setup);
-                    let mut draft = json!(edit.candidate.setup);
-                    if let Some(stackup) = draft.get_mut("stackup").and_then(serde_json::Value::as_object_mut) {
-                        if setup.stackup().via_types.is_empty() {
-                            stackup.remove("via_types");
-                        } else {
-                            stackup.insert("via_types".into(), json!(setup.stackup().via_types));
+                } else if let Some(setup) = self.session.project().and_then(|project| project.board_setup()).cloned() {
+                    let sync = |value: &mut serde_json::Value| {
+                        if let Some(stackup) = value.get_mut("stackup").and_then(serde_json::Value::as_object_mut) {
+                            if setup.stackup().via_types.is_empty() {
+                                stackup.remove("via_types");
+                            } else {
+                                stackup.insert("via_types".into(), json!(setup.stackup().via_types));
+                            }
                         }
+                    };
+                    edit.vias = via_types::Draft::new(&setup);
+                    let mut draft = json!(edit.candidate.setup);
+                    sync(&mut draft);
+                    let draft_error = match serde_json::from_value(draft) {
+                        Ok(updated) => {
+                            edit.candidate.setup = updated;
+                            None
+                        }
+                        Err(_) => Some("Via types saved. Reopen Board setup before changing the draft stack.".to_owned()),
+                    };
+                    if let Some(applied) = &mut edit.applied_setup {
+                        sync(applied);
                     }
-                    match serde_json::from_value(draft) {
-                        Ok(updated) => edit.candidate.setup = updated,
-                        Err(_) => edit.error = Some("Via types saved. Reopen Board setup before changing the draft stack.".into()),
+                    if let Some(preview) = &mut edit.ipc_preview {
+                        preview.sync_via_types(&setup.stackup().via_types);
+                    }
+                    let refreshed = self.refresh_setup_rule_context(&mut edit);
+                    if refreshed && let Some(error) = draft_error {
+                        edit.error = Some(error);
                     }
                     self.repaint_editors(ctx);
                 }

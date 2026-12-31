@@ -2073,7 +2073,7 @@ fn a_eco_compat_exact_base_command_contracts() {
         let mut now = current["commands"][name].clone();
         without_graphics(&mut now);
         if let Some(stack) = now.pointer_mut("/params/properties/setup/properties/stackup/properties").and_then(Value::as_object_mut) {
-            assert_eq!(stack.remove("via_types"), Some(board::setup::via_types::schema()), "{name}");
+            assert_eq!(stack.remove("via_types"), Some(board::setup::via_types::stored_schema()), "{name}");
         }
         if name.as_str() == crate::ADD_TRACKS {
             let params = now["params"].as_object_mut().unwrap();

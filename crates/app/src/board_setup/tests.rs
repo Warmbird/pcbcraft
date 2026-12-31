@@ -2067,3 +2067,44 @@ fn ipc2581_stackup_selector_preserves_edge_spaces_matching_engine() {
     assert_eq!(edit.candidate.setup.stackup().strata[0].thickness_nm(), Some(45_001));
     click(&mut h, "Cancel");
 }
+
+#[test]
+fn apply_via_types_keeps_ipc_export_enabled_and_publishes_unique_row_handles() {
+    let mut h = harness(1200.);
+    click(&mut h, "Board setup");
+    click(&mut h, "Apply board setup");
+
+    click(&mut h, "Board setup");
+    page(&mut h, "Via types");
+    click(&mut h, "Add via type");
+    click(&mut h, "Add via type");
+    let ids: Vec<_> = {
+        let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+        edit.candidate.setup.stackup().via_types.iter().map(|t| t.id).collect()
+    };
+    assert!(ids.is_empty());
+
+    let handles: Vec<String> = h
+        .state()
+        .automation_handles()
+        .into_iter()
+        .filter(|name| name.starts_with("board_setup:via_types:"))
+        .collect();
+    assert!(handles.iter().any(|name| name == "board_setup:via_types:add"));
+    assert!(handles.iter().any(|name| name == "board_setup:via_types:enforce"));
+    let remove_handles: Vec<_> = handles.iter().filter(|name| name.ends_with(":remove")).collect();
+    assert_eq!(remove_handles.len(), 2);
+    assert_ne!(remove_handles[0], remove_handles[1]);
+
+    // Give the second row a distinct name so Preview/Apply succeeds.
+    replace(&mut h, "Name", "Via A");
+    click(&mut h, "Preview via types");
+    click(&mut h, "Apply via types");
+    {
+        let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+        assert_eq!(edit.error, None);
+    }
+    page(&mut h, "Profiles");
+    let export_btn = h.get_by_role_and_label(egui::accesskit::Role::Button, "Export IPC-2581…");
+    assert!(!export_btn.is_disabled());
+}

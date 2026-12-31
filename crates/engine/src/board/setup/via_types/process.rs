@@ -54,6 +54,25 @@ impl Review {
             self.conflicts.push(format!("{label}: {:?} vias not supported", t.kind));
             return;
         }
+        let mut omitted = Vec::new();
+        if hole.is_none() {
+            omitted.push("min_finished_hole_nm");
+        }
+        if land.is_none() {
+            omitted.push("min_land_diameter_nm");
+        }
+        if annular.is_none() {
+            omitted.push("min_annular_ring_nm");
+        }
+        if tool.is_none() {
+            omitted.push("min_drill_nm");
+        }
+        if ratio.is_none() {
+            omitted.push("max_aspect_ratio");
+        }
+        if !omitted.is_empty() {
+            self.not_checked.push(format!("{label}: profile omits {}", omitted.join(", ")));
+        }
         minimum("finished via hole", t.drill_nm, hole);
         minimum("via land", t.diameter_nm, land);
         minimum("via annular ring", ring, annular);
@@ -67,18 +86,19 @@ impl Review {
         {
             self.conflicts.push(format!("{label}: span {}:{} not in permitted_spans", start + 1, end + 1));
         }
-        if let Some(max) = ratio.and_then(|s| s.parse::<f64>().ok()) {
-            let depth = if through {
-                setup.stackup().finished_thickness_nm
-            } else {
-                setup.stackup().strata[start * 2..=end * 2].iter().map(super::Stratum::thickness_nm).sum::<Option<i64>>()
-            };
-            match depth {
-                Some(depth) if depth as f64 / t.drill_nm as f64 > max * (1. + 1e-12) => {
-                    self.conflicts.push(format!("{label}: aspect ratio exceeds {max}:1 maximum"))
+        if let Some(raw_ratio) = ratio {
+            if !through {
+                self.unverified.push(format!("{label}: blind/buried drill depth unknown for {raw_ratio}:1 aspect ratio limit"));
+            } else if let Ok(max) = raw_ratio.parse::<f64>() {
+                match setup.stackup().finished_thickness_nm {
+                    Some(depth) if depth as f64 / t.drill_nm as f64 > max * (1. + 1e-12) => {
+                        self.conflicts.push(format!("{label}: aspect ratio exceeds {max}:1 maximum"))
+                    }
+                    None => self.unverified.push(format!("{label}: missing board thickness for aspect ratio")),
+                    _ => {}
                 }
-                None => self.unverified.push(format!("{label}: missing span thickness for aspect ratio")),
-                _ => {}
+            } else {
+                self.unverified.push(format!("{label}: aspect ratio limit {raw_ratio} could not be evaluated"));
             }
         }
     }

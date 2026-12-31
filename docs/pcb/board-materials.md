@@ -40,8 +40,7 @@ endpoint. A physical setup profile does not carry the board's via definitions.
 record has a unique `id` (UUID), `name`, `kind` (`through`, `blind` or `buried`),
 `start` and `end` copper UUIDs in physical order, `diameter_nm`, `drill_nm`
 (finished hole), and optional `requirements` text. The board stores these under
-`setup.stackup.via_types`; an empty list is omitted. Readers with the earlier
-closed stackup schema refuse the unknown field rather than dropping definitions.
+`setup.stackup.via_types`; an empty list is omitted. Boards with via types use format 103, which earlier readers refuse as newer rather than dropping definitions.
 
 For reuse, copy the preview's `portable_via_types` array into `via_types` in a
 fabrication profile. This uses physical selectors instead of board layer UUIDs.

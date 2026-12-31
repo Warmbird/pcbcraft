@@ -2046,6 +2046,14 @@
         "type": "object"
       }
     },
+    "library.land_pattern_presets": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
     "library.lifecycle_assertion": {
       "params": {
         "additionalProperties": false,
@@ -2071,14 +2079,6 @@
           "assertion",
           "assertion_revision"
         ],
-        "type": "object"
-      }
-    },
-    "library.land_pattern_presets": {
-      "params": {
-        "additionalProperties": false,
-        "properties": {},
-        "required": [],
         "type": "object"
       }
     },
@@ -14548,6 +14548,7 @@
                       "type": "object"
                     },
                     "maxItems": 64,
+                    "minItems": 1,
                     "type": "array"
                   }
                 },
@@ -18547,6 +18548,7 @@
                       "type": "object"
                     },
                     "maxItems": 64,
+                    "minItems": 1,
                     "type": "array"
                   }
                 },
@@ -21601,6 +21603,7 @@
                       "type": "object"
                     },
                     "maxItems": 64,
+                    "minItems": 1,
                     "type": "array"
                   }
                 },
@@ -31228,6 +31231,7 @@
                       "type": "object"
                     },
                     "maxItems": 64,
+                    "minItems": 1,
                     "type": "array"
                   }
                 },
@@ -31945,15 +31949,15 @@
             "format": "uuid",
             "type": "string"
           },
+          "drag_tracks": {
+            "type": "boolean"
+          },
           "dry_run": {
             "type": "boolean"
           },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
-          },
-          "drag_tracks": {
-            "type": "boolean"
           },
           "footprint": {
             "pattern": "^footprint-[1-9][0-9]*$",
@@ -35804,7 +35808,7 @@
                     "label": {
                       "maxLength": 256,
                       "minLength": 1,
-                      "pattern": "^[^\\s﻿\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s﻿\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
+                      "pattern": "^[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
                       "type": "string"
                     }
                   },
