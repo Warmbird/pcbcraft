@@ -895,6 +895,10 @@ fn power_tree_command_returns_deterministic_read_only_json_through_mcp() {
     assert_eq!(budget["not_checked"][0]["reason"], "missing_rated_output_current");
     let ranges = result("supply_range");
     assert_eq!((&ranges["total_within_range"], &ranges["total_findings"], &ranges["total_not_checked"]), (&json!(2), &json!(0), &json!(0)));
+    let protection = result("power_protection");
+    assert_eq!((&protection["total_protected"], &protection["total_findings"], &protection["total_not_checked"]), (&json!(0), &json!(0), &json!(0)));
+    let back_feed = result("back_feed");
+    assert_eq!((&back_feed["total_findings"], &back_feed["total_not_checked"]), (&json!(0), &json!(0)));
     s.apply("edit.undo", &json!({})).unwrap();
     let stale = exec(&mut s, erc::REPORT, json!({}));
     assert_eq!((&stale["status"], &stale["rerun_params"]), (&json!("stale"), &json!({"strict": false, "power_budget_margin_percent": 75})));

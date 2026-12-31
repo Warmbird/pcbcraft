@@ -355,6 +355,66 @@ fn erc_dialog_lists_power_budget_and_supply_range_rows() {
     assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(u4.as_str()));
 }
 
+/// The ERC dialog lists unprotected power connectors and diode back-feed paths, and Show selects
+/// the offending component.
+#[test]
+fn erc_dialog_lists_power_protection_and_back_feed_rows() {
+    let mut h = fixture_editor();
+    let (conn_id, diode_id) = {
+        let s = &mut h.state_mut().session;
+        let sheet = s.project().unwrap().sheet_target();
+        let place_bundled = |s: &mut pcbcraft_engine::Session, def: &str, x_nm: i64| -> String {
+            let rev = s.revision();
+            s.apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition": def, "x_nm": x_nm, "y_nm": 40_000_000, "expected_revision": rev}))
+                .unwrap();
+            s.project().unwrap().symbols().last().unwrap().id()
+        };
+        let conn = place_bundled(s, "connector", 0);
+        let diode = place_bundled(s, "diode", 30_480_000);
+        let tree = s.project().unwrap().power_tree(s.revision()).unwrap();
+        let rail_12v = tree.rails.iter().find(|r| r.name == "+12V").unwrap();
+        let rail_5v = tree.rails.iter().find(|r| r.name == "+5V").unwrap();
+        let u1_sym = s
+            .project()
+            .unwrap()
+            .symbols()
+            .iter()
+            .find(|sym| s.project().unwrap().component(sym).unwrap().id() == rail_12v.sources[0])
+            .unwrap()
+            .id();
+        let u2_sym = s
+            .project()
+            .unwrap()
+            .symbols()
+            .iter()
+            .find(|sym| s.project().unwrap().component(sym).unwrap().id() == rail_5v.converters_out[0])
+            .unwrap()
+            .id();
+        let connect = |s: &mut pcbcraft_engine::Session, a: &str, pa: &str, b: &str, pb: &str| {
+            let rev = s.revision();
+            s.apply(
+                CONNECT_PINS,
+                &json!({"sheet": sheet.id(), "from": {"symbol": a, "terminal": pa}, "to": {"symbol": b, "terminal": pb}, "expected_revision": rev}),
+            )
+            .unwrap();
+        };
+        connect(s, &u1_sym, "1", &conn, "1");
+        connect(s, &u1_sym, "1", &diode, "2");
+        connect(s, &diode, "1", &u2_sym, "2");
+        (conn, diode)
+    };
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run electrical rules check");
+    h.get_by_label("Power protection: 0 protected · 1 unprotected · 0 not checked");
+    h.get_by_label("Back-feed paths: 1 found · 0 not checked");
+    h.get_by_label_contains("connects to rail +12V (12 V) without series overcurrent protection");
+    h.get_by_label_contains("Back-feed path from +12V (12 V) to +5V (5 V)");
+    click(&mut h, "Show +12V -> +5V");
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(diode_id.as_str()));
+    let _ = conn_id;
+}
+
 #[test]
 fn power_tree_card_shows_empty_state_without_guessing() {
     let mut h = open_editor();
