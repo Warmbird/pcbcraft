@@ -403,8 +403,8 @@ fn erc_dialog_lists_power_protection_and_back_feed_rows() {
     h.get_by_label("Power protection: 0 protected · 1 unprotected · 0 not checked");
     h.get_by_label("Back-feed paths: 1 found · 0 not checked");
     h.get_by_label_contains("connects to rail +24V (24 V) without series overcurrent protection");
-    h.get_by_label_contains("Back-feed path from +24V (24 V) to +5V (5 V)");
-    click(&mut h, "Show +24V -> +5V");
+    h.get_by_label_contains("Back-feed path from +24V (24 V) to +3V3 (3.3 V)");
+    click(&mut h, "Show +24V -> +3V3");
     assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(diode_id.as_str()));
     let _ = conn_id;
 }
