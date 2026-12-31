@@ -501,8 +501,8 @@ fn via_type_selector_previews_cancels_discards_stale_and_applies_in_one_undo() {
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Via type").click();
     h.run();
     h.get_by_label_contains("Blind 1:2").click();
-    h.run();
-    h.run();
+    // The app repaints until the held-back preview is published, so it cannot settle here.
+    h.run_steps(10);
     assert!(
         h.state().views.active.board.tracks.via_type_preview.as_ref().is_some_and(|p| p.report.is_none()),
         "paused preview worker must keep preview in loading state"
@@ -574,8 +574,8 @@ fn loading_via_type_preview_clears_when_its_job_is_superseded_or_canceled() {
         h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Via type").click();
         h.run();
         h.get_by_label_contains("Blind 1:2").click();
-        h.run();
-        h.run();
+        // The app repaints until the held-back preview is published, so it cannot settle here.
+        h.run_steps(10);
         let tracks = &h.state().views.active.board.tracks;
         assert!(tracks.via_type_preview.as_ref().is_some_and(|p| p.report.is_none()));
         assert!(tracks.via_type_preview_active());

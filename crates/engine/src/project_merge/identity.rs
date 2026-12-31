@@ -38,6 +38,7 @@ const TEXT_FIELDS: &[&str] = &[
     "author",
     "content",
     "description",
+    "requirements",
     "metadata",
     "parameters",
     "fields",
@@ -68,6 +69,7 @@ const PLAIN_FIELDS: &[&str] = &[
     "pin_1_pad",
     "at_nm",
     "groups",
+    "removal_limit",
 ];
 /// Endings of measured values.
 const UNITS: &[&str] = &["_nm", "_nm2", "_ppm", "_hz", "_um", "_mdeg", "_udeg", "_bytes"];
