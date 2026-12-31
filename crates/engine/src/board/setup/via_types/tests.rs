@@ -667,15 +667,16 @@ fn reordering_identical_via_types_is_a_noop_preserving_saved_order() {
 fn via_types_preview_apply_edit_clear_and_undo_work_on_teardrop_boards() {
     let mut s = board();
     let mut project = (*s.snapshot().unwrap()).clone();
-    std::sync::Arc::make_mut(&mut project.board).teardrops.push(crate::board::teardrop::Teardrop {
+    std::sync::Arc::make_mut(&mut project.board).teardrops.push(crate::board::teardrop::Record {
         id: Uuid::from_u128(999),
-        layer: order(setup(&s).stackup())[0],
-        net: None,
-        outline: vec![
-            crate::Point { x_nm: 0, y_nm: 0 },
-            crate::Point { x_nm: 100_000, y_nm: 0 },
-            crate::Point { x_nm: 0, y_nm: 100_000 },
-        ],
+        via: Uuid::from_u128(998),
+        track: Uuid::from_u128(997),
+        parameters: crate::board::teardrop::Parameters {
+            length: crate::board::teardrop::Length::Percent(20),
+            max_length_nm: None,
+            width_pct: 100,
+            max_width_nm: None,
+        },
     });
     s.open_snapshot(std::sync::Arc::new(project));
 
@@ -695,6 +696,6 @@ fn via_types_preview_apply_edit_clear_and_undo_work_on_teardrop_boards() {
     run(&mut s, json!({"via_types": []})).unwrap();
     assert!(setup(&s).stackup().via_types.is_empty());
 
-    s.undo().unwrap();
+    s.apply(crate::UNDO, &json!({})).unwrap();
     assert_eq!(setup(&s).stackup().via_types[0].name, "Through main");
 }

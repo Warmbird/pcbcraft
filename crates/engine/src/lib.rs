@@ -14567,7 +14567,7 @@ impl Session {
         candidate.removal_limit = before.removal_limit;
         candidate.waivers = Arc::clone(&before.waivers);
         if let (Some(before_setup), Some(after_setup)) = (&before.setup, &mut candidate.setup) {
-            after_setup.stackup.via_types = before_setup.stackup.via_types.clone();
+            after_setup.set_via_types(before_setup.stackup().via_types.clone());
         }
         let copper = |rules: &Option<board::rules::Settings>| {
             let rules = rules.as_ref();

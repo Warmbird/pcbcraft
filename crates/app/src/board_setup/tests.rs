@@ -2084,11 +2084,17 @@ fn apply_via_types_keeps_ipc_export_enabled_and_publishes_unique_row_handles() {
     };
     assert!(ids.is_empty());
 
-    let handles: Vec<String> = h
-        .state()
-        .automation_handles()
-        .into_iter()
-        .filter(|name| name.starts_with("board_setup:via_types:"))
+    let ctx = h.ctx.clone();
+    let handles_reply = pcbcraft_mcp::live::call_editor(
+        &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+        &json!({"method":"engine.execute","params":{"command":"ui.handles","params":{"window":0,"prefix":"board_setup:via_types"}}}),
+    )
+    .unwrap();
+    let handles: Vec<String> = handles_reply["handles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["name"].as_str().map(str::to_owned))
         .collect();
     assert!(handles.iter().any(|name| name == "board_setup:via_types:add"));
     assert!(handles.iter().any(|name| name == "board_setup:via_types:enforce"));

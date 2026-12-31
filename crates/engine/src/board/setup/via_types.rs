@@ -341,15 +341,14 @@ impl Session {
         }
         let removed: Vec<_> = before.iter().filter(|old| !requested.contains(&old.id)).collect();
         let changed = !added.is_empty() || !edited.is_empty() || !removed.is_empty();
-        let effective = if changed { types } else { before.clone() };
-        let mut result = json!({"dry_run":dry,"allowed":allowed,"review":review,"added":added,"edited":edited,"removed":removed,"via_types":effective});
+        let mut result = json!({"dry_run":dry,"allowed":allowed,"review":review,"added":added,"edited":edited,"removed":removed,"via_types": if changed { &types } else { before }});
         if review.errors.is_empty() {
             result["portable_via_types"] = json!(portable);
         }
         if allowed && changed {
             let mut next = project.clone();
             let mut updated = setup.clone();
-            updated.stackup.via_types = effective;
+            updated.stackup.via_types = types;
             Arc::make_mut(&mut next.board).setup = Some(updated);
             let prepared = self.prepare_change(next)?;
             if !dry {

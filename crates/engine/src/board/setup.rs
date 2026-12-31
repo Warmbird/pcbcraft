@@ -660,6 +660,10 @@ impl BoardSetup {
         &self.stackup
     }
 
+    pub(crate) fn set_via_types(&mut self, via_types: Vec<via_types::ViaType>) {
+        self.stackup.via_types = via_types;
+    }
+
     /// Sum copper and dielectric thickness only when all constituents are specified.
     /// This is laminate thickness, not a finished-board or manufacturing guarantee.
     pub fn laminate_thickness_nm(&self) -> Option<i64> {
