@@ -629,3 +629,96 @@ fn three_amp_class_target_resolves_the_worked_example_widths() {
     assert_eq!(finished["derived"]["thickness_source"], "finished");
     assert_eq!(finished["derived"]["thickness_basis"], "minimum");
 }
+
+fn pin_min_trace_width(s: &mut crate::Session, board: uuid::Uuid, id: uuid::Uuid, revision: u32, min_trace_width_nm: i64) {
+    let content = json!({
+        "format": crate::board::fabrication_profile::CURRENT_FORMAT,
+        "id": id,
+        "revision": revision,
+        "name": format!("Trace Floor {min_trace_width_nm}"),
+        "fabricator": "Synthetic Fab Co",
+        "process": "2-layer standard",
+        "version_date": "2026-12-01",
+        "provenance": {"document": "Synthetic Capability Table", "revision": format!("rev-{revision}"), "locator": "https://example.invalid/fab"},
+        "units": {
+            "length": crate::board::fabrication_profile::CANONICAL_LENGTH_UNIT,
+            "ratio": crate::board::fabrication_profile::CANONICAL_RATIO_UNIT
+        },
+        "constraints": {"copper": {"min_trace_width_nm": min_trace_width_nm}}
+    });
+    apply(s, crate::SET_FABRICATION_PROFILE, json!({"profile": id, "content": content}));
+    apply(s, crate::PIN_FABRICATION_PROFILE, json!({"board": board, "pin": {"profile": id, "revision": revision}}));
+}
+
+#[test]
+fn pinned_profile_preserves_current_floor_preference_conflict() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let power = class(&mut s, "Power", json!({}));
+    let net = assign(&mut s, &pins[0], &[power]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let target = json!({"kind": "net_class", "project": project.id(), "class": power});
+    let mut setup = serde_json::to_value(project.board_setup().unwrap()).unwrap();
+    let layer = setup["stackup"]["strata"][0]["layer"].clone();
+    setup["stackup"]["layer_groups"] = json!([]);
+    setup["stackup"]["strata"][0]["base_copper"] = json!({"thickness_nm": 35_000});
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board": board, "setup": setup}));
+    let intent = json!({"maximum_continuous_current": {"value": "3", "unit": "A"}, "allowed_temperature_rise": {"value": "10", "unit": "K"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version": 1, "target": target, "intent": intent}));
+    apply(
+        &mut s,
+        CREATE,
+        json!({"definition": {"name": "Preferred", "kind": "preferred_track_width_nm", "value_nm": 1_200_000, "scope": {}, "priority": 0, "enabled": {"live": true, "full": true}}}),
+    );
+
+    let unpinned_live = s.execute(INSPECT, &json!({"resolve": {"board": board, "net": net, "layer": layer, "kind": "min_track_width_nm", "mode": "live"}})).unwrap();
+    let unpinned_full = s.execute(INSPECT, &json!({"resolve": {"board": board, "net": net, "layer": layer, "kind": "min_track_width_nm", "mode": "full"}})).unwrap();
+
+    pin_min_trace_width(&mut s, board, uuid::Uuid::from_u128(0xfab10), 1, 150_000);
+
+    for (mode, expected) in [("live", &unpinned_live), ("full", &unpinned_full)] {
+        let query = json!({"resolve": {"board": board, "net": net, "layer": layer, "kind": "min_track_width_nm", "mode": mode}});
+        let pinned = s.execute(INSPECT, &query).unwrap();
+        assert_eq!(pinned["value_nm"], expected["value_nm"]);
+        assert_eq!(pinned["conflicts"], expected["conflicts"]);
+        assert_eq!(pinned["contributors"], expected["contributors"]);
+        assert_eq!(pinned["conflicts"][0]["properties"], json!(["preferred_track_width_nm", "min_track_width_nm"]));
+        assert_eq!(pinned["contributors"][0]["value_nm"], 1_200_000);
+        assert!(pinned.get("effective").is_none());
+    }
+}
+
+#[test]
+fn pinned_profile_compares_against_board_default_when_current_floor_is_smaller() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let signal = class(&mut s, "Signal", json!({}));
+    let net = assign(&mut s, &pins[0], &[signal]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let target = json!({"kind": "net_class", "project": project.id(), "class": signal});
+    let mut setup = serde_json::to_value(project.board_setup().unwrap()).unwrap();
+    let layer = setup["stackup"]["strata"][0]["layer"].clone();
+    setup["stackup"]["layer_groups"] = json!([]);
+    setup["stackup"]["strata"][0]["base_copper"] = json!({"thickness_nm": 35_000});
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board": board, "setup": setup}));
+    let intent = json!({"maximum_continuous_current": {"value": "0.1", "unit": "A"}, "allowed_temperature_rise": {"value": "10", "unit": "K"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version": 1, "target": target, "intent": intent}));
+
+    let id = uuid::Uuid::from_u128(0xfab11);
+    pin_min_trace_width(&mut s, board, id, 1, 100_000);
+    let query = json!({"resolve": {"board": board, "net": net, "layer": layer, "kind": "min_track_width_nm", "mode": "full"}});
+    let looser = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(looser["value_nm"], looser["derived"]["value_nm"]);
+    assert!(looser.get("effective").is_none(), "looser profile must not emit effective: {looser}");
+
+    pin_min_trace_width(&mut s, board, id, 2, 200_000);
+    let stricter = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(stricter["value_nm"], stricter["derived"]["value_nm"]);
+    assert_eq!(stricter["effective"]["value_nm"], 200_000);
+    assert_eq!(stricter["effective"]["fabrication_profile"]["profile"], json!(id));
+    assert_eq!(stricter["effective"]["fabrication_profile"]["revision"], 2);
+}

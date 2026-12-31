@@ -116,7 +116,8 @@ impl Project {
         if unresolved {
             return Ok(LimitResolution { resolution, value_nm: None, profile: None });
         }
-        let value_nm = resolution.value_nm.unwrap_or_else(|| resolution.winner.map_or_else(|| kind.value(&base), |rule| rule.value_nm));
+        let baseline = resolution.winner.map_or_else(|| kind.value(&base), |rule| rule.value_nm);
+        let value_nm = floor.map_or(baseline, |w| baseline.max(w));
         if let Some(minimum) = view.pinned_fabrication_profile().and_then(|profile| profile.minimum(kind.as_str())).filter(|n| *n > value_nm) {
             return Ok(LimitResolution { resolution, value_nm: Some(minimum), profile: view.fabrication_profile() });
         }
@@ -269,9 +270,6 @@ fn resolve_groups<'a>(
     } else {
         let mut values: BTreeMap<Property, i64> =
             groups.iter().filter_map(|(&property, rules)| combine(rules).map(|rule| (property, rule.value_nm))).collect();
-        if let Some(width) = floor {
-            values.entry(Property::MinTrackWidthNm).and_modify(|min| *min = (*min).max(width)).or_insert(width);
-        }
         if let Some(profile) = profile {
             if let Some(base) = base {
                 // Preference queries must check the actual fallback, including the other
@@ -288,6 +286,9 @@ fn resolve_groups<'a>(
                     values.entry(property).and_modify(|value| *value = (*value).max(minimum)).or_insert(minimum);
                 }
             }
+        }
+        if let Some(width) = floor {
+            values.entry(Property::MinTrackWidthNm).and_modify(|min| *min = (*min).max(width)).or_insert(width);
         }
         for (properties, message) in crate::net_classes::relationships(&values, profile.is_some()) {
             if properties.contains(&kind) {
