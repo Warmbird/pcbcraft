@@ -371,11 +371,11 @@ fn erc_dialog_lists_power_protection_and_back_feed_rows() {
         let conn = place_bundled(s, "connector", 0);
         let diode = place_bundled(s, "diode", 30_480_000);
         let tree = s.project().unwrap().power_tree(s.revision()).unwrap();
-        let rail_12v = tree.rails.iter().find(|r| r.name == "+12V").unwrap();
+        let rail_24v = tree.rails.iter().find(|r| r.name == "+24V").unwrap();
         let rail_5v = tree.rails.iter().find(|r| r.name == "+5V").unwrap();
-        let u1_sym =
-            s.project().unwrap().symbols().iter().find(|sym| s.project().unwrap().component(sym).unwrap().id() == rail_12v.sources[0]).unwrap().id();
-        let u2_sym = s
+        let j1_sym =
+            s.project().unwrap().symbols().iter().find(|sym| s.project().unwrap().component(sym).unwrap().id() == rail_24v.sources[0]).unwrap().id();
+        let u1_sym = s
             .project()
             .unwrap()
             .symbols()
@@ -391,9 +391,9 @@ fn erc_dialog_lists_power_protection_and_back_feed_rows() {
             )
             .unwrap();
         };
-        connect(s, &u1_sym, "1", &conn, "1");
-        connect(s, &u1_sym, "1", &diode, "2");
-        connect(s, &diode, "1", &u2_sym, "2");
+        connect(s, &j1_sym, "1", &conn, "1");
+        connect(s, &j1_sym, "1", &diode, "2");
+        connect(s, &diode, "1", &u1_sym, "2");
         (conn, diode)
     };
     h.run();
@@ -401,9 +401,9 @@ fn erc_dialog_lists_power_protection_and_back_feed_rows() {
     click(&mut h, "Run electrical rules check");
     h.get_by_label("Power protection: 0 protected · 1 unprotected · 0 not checked");
     h.get_by_label("Back-feed paths: 1 found · 0 not checked");
-    h.get_by_label_contains("connects to rail +12V (12 V) without series overcurrent protection");
-    h.get_by_label_contains("Back-feed path from +12V (12 V) to +5V (5 V)");
-    click(&mut h, "Show +12V -> +5V");
+    h.get_by_label_contains("connects to rail +24V (24 V) without series overcurrent protection");
+    h.get_by_label_contains("Back-feed path from +24V (24 V) to +5V (5 V)");
+    click(&mut h, "Show +24V -> +5V");
     assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(diode_id.as_str()));
     let _ = conn_id;
 }
