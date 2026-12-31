@@ -28,10 +28,13 @@ const OMITTED_WHEN_EMPTY: &[&str] = &[
     "bus_entries",
     "assembly_variants",
     "part_group_memberships",
+    "schematic_directives",
     TIES,
 ];
 /// The project's decoupling record, which is omitted while it holds no tie and no default distance.
 const DECOUPLING: &str = "decoupling";
+/// Board-local drill-map symbol overrides, omitted while empty.
+const DRILL_MAP_SYMBOLS: &str = "drill_map_symbols";
 /// The decoupling ties in that record, one per capacitor.
 const TIES: &str = "ties";
 /// The replies of a review comment, which are read in the order they were written.
@@ -129,11 +132,11 @@ impl Merger {
                     Some((name.clone(), value))
                 });
                 let merged: Map<String, Value> = merged.collect();
-                (key != DECOUPLING || !merged.is_empty()).then_some(Value::Object(merged))
+                (!matches!(key, DECOUPLING | DRILL_MAP_SYMBOLS) || !merged.is_empty()).then_some(Value::Object(merged))
             }
-            // A copy that removed its last tie and default distance omits the record, which is the
-            // same as an empty one: the other copy's new ties still merge one by one.
-            (None, Some(Value::Object(_))) | (Some(Value::Object(_)), None) if key == DECOUPLING => {
+            // A copy that removed its last tie/default distance or last symbol override omits the
+            // record, which is the same as an empty one: the other copy's entries still merge.
+            (None, Some(Value::Object(_))) | (Some(Value::Object(_)), None) if matches!(key, DECOUPLING | DRILL_MAP_SYMBOLS) => {
                 let empty = Value::Object(Map::new());
                 self.fields(path, key, base, Some(ours.unwrap_or(&empty)), Some(theirs.unwrap_or(&empty)))
             }

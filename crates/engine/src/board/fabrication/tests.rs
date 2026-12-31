@@ -10,6 +10,7 @@ mod castellations;
 mod circular;
 mod hole_tolerance;
 mod outline_arcs;
+mod panels;
 
 /// Two identical lands exercise aperture reuse as their placement rotates and flips.
 fn aperture_fixture(shape: PadShape, width: i64, height: i64, pad_rotation: u16, rotation: u16, bottom: bool) -> Session {
@@ -3919,6 +3920,7 @@ fn fabrication_apply_and_execute_share_validation() {
     assert_eq!(s.inspect(), before);
 }
 
+mod archive_reply;
 mod connectivity;
 mod span_drills;
 mod test_netlist;
@@ -4730,7 +4732,7 @@ fn set_symbols(s: &mut Session, symbols: Value) -> Result<u64, CommandError> {
     s.apply(crate::SET_DRILL_MAP_SYMBOLS, &json!({"board":board.board,"expected_revision":s.revision(),"symbols":symbols}))
 }
 
-/// A symbol survives save/reopen and supersedes automatic allocation; only format 101 can store a nonempty map.
+/// A symbol survives save/reopen and supersedes automatic allocation; only format 103 can store a nonempty map.
 #[test]
 fn drill_symbol_override_round_trips() -> Result<(), String> {
     use crate::persistence::{decode_documents, encode_documents};
@@ -4744,7 +4746,7 @@ fn drill_symbol_override_round_trips() -> Result<(), String> {
     set_symbols(&mut s, json!({"npth:3200000":"H2"})).map_err(|error| format!("{error:?}"))?;
     let saved = encode_documents(s.snapshot().ok_or("No saved snapshot")?)?;
     let saved_board: Value = serde_json::from_slice(&saved[&path]).map_err(|error| error.to_string())?;
-    assert_eq!(saved_board["format"], "pcbcraft-board/101");
+    assert_eq!(saved_board["format"], "pcbcraft-board/103");
     assert_eq!(saved_board["drill_map_symbols"]["npth:3200000"], "H2");
     let reopened = decode_documents(&saved)?;
     assert_eq!(encode_documents(reopened.clone())?, saved);
@@ -4974,7 +4976,7 @@ fn drill_map_distinguishes_as_and_a5_tool_symbols_in_exported_artwork() -> Resul
     Ok(())
 }
 
-/// Clearing drill-map symbols restores `/60` both immediately in memory and after saving/reopening `/101`
+/// Clearing drill-map symbols restores `/60` both immediately in memory and after saving/reopening `/103`
 /// when a board previously cleared its last pad override; plain `/59` boards still return to `/59`.
 #[test]
 fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<(), String> {
@@ -4982,17 +4984,17 @@ fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<()
     let mut s = legend_fixture();
     let path = crate::persistence::test_board_path(&encode_documents(s.snapshot().ok_or("No snapshot")?)?);
 
-    // Control: a plain /59 board keeps /59 after saving/reopening /101 and clearing symbols.
+    // Control: a plain /59 board keeps /59 after saving/reopening /103 and clearing symbols.
     let plain_docs = encode_documents(s.snapshot().ok_or("No plain snapshot")?)?;
     let plain_board: Value = serde_json::from_slice(&plain_docs[&path]).map_err(|error| error.to_string())?;
     assert_eq!(plain_board["format"], "pcbcraft-board/59");
     set_symbols(&mut s, json!({"npth:3200000":"H2"})).map_err(|error| format!("{error:?}"))?;
-    let plain_101 = encode_documents(s.snapshot().ok_or("No /101 snapshot")?)?;
-    let plain_101_board: Value = serde_json::from_slice(&plain_101[&path]).map_err(|error| error.to_string())?;
-    assert_eq!(plain_101_board["format"], "pcbcraft-board/101");
-    assert!(plain_101_board.get("pad_override_format").is_none());
+    let plain_103 = encode_documents(s.snapshot().ok_or("No /103 snapshot")?)?;
+    let plain_103_board: Value = serde_json::from_slice(&plain_103[&path]).map_err(|error| error.to_string())?;
+    assert_eq!(plain_103_board["format"], "pcbcraft-board/103");
+    assert!(plain_103_board.get("pad_override_format").is_none());
     let mut plain_reopened = Session::default();
-    plain_reopened.open_snapshot(decode_documents(&plain_101)?);
+    plain_reopened.open_snapshot(decode_documents(&plain_103)?);
     set_symbols(&mut plain_reopened, json!({})).map_err(|error| format!("{error:?}"))?;
     let plain_cleared = encode_documents(plain_reopened.snapshot().ok_or("No cleared snapshot")?)?;
     let plain_cleared_board: Value = serde_json::from_slice(&plain_cleared[&path]).map_err(|error| error.to_string())?;
@@ -5023,11 +5025,11 @@ fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<()
     assert!(retained_60_board.get("pad_override_format").is_none());
 
     set_symbols(&mut s, json!({"npth:3200000":"H2"})).map_err(|error| format!("{error:?}"))?;
-    let saved_101 = encode_documents(s.snapshot().ok_or("No retained /101 snapshot")?)?;
-    let saved_101_board: Value = serde_json::from_slice(&saved_101[&path]).map_err(|error| error.to_string())?;
-    assert_eq!(saved_101_board["format"], "pcbcraft-board/101");
-    assert_eq!(saved_101_board["pad_override_format"], true);
-    crate::persistence::check_board_document_size(s.snapshot().ok_or("No /101 size snapshot")?.as_ref())?;
+    let saved_103 = encode_documents(s.snapshot().ok_or("No retained /103 snapshot")?)?;
+    let saved_103_board: Value = serde_json::from_slice(&saved_103[&path]).map_err(|error| error.to_string())?;
+    assert_eq!(saved_103_board["format"], "pcbcraft-board/103");
+    assert_eq!(saved_103_board["pad_override_format"], true);
+    crate::persistence::check_board_document_size(s.snapshot().ok_or("No /103 size snapshot")?.as_ref())?;
 
     // Path 1: clear drill symbols immediately in memory before reopening.
     set_symbols(&mut s, json!({})).map_err(|error| format!("{error:?}"))?;
@@ -5036,9 +5038,9 @@ fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<()
     assert_eq!(cleared_in_memory_board["format"], "pcbcraft-board/60");
     assert!(cleared_in_memory_board.get("pad_override_format").is_none());
 
-    // Path 2: reopen /101, confirm byte-exact round trip, then clear drill symbols.
-    let reopened = decode_documents(&saved_101)?;
-    assert_eq!(encode_documents(reopened.clone())?, saved_101);
+    // Path 2: reopen /103, confirm byte-exact round trip, then clear drill symbols.
+    let reopened = decode_documents(&saved_103)?;
+    assert_eq!(encode_documents(reopened.clone())?, saved_103);
     let mut s_reopened = Session::default();
     s_reopened.open_snapshot(reopened);
     set_symbols(&mut s_reopened, json!({})).map_err(|error| format!("{error:?}"))?;
@@ -5046,18 +5048,18 @@ fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<()
     assert_eq!(cleared_after_reopen, cleared_in_memory, "clearing drill symbols after reopen must preserve /60 identically");
 
     // Reader refusals for invalid pad_override_format values and old headers.
-    let mut bad_false = saved_101_board.clone();
+    let mut bad_false = saved_103_board.clone();
     bad_false["pad_override_format"] = json!(false);
-    let mut bad_null = saved_101_board.clone();
+    let mut bad_null = saved_103_board.clone();
     bad_null["pad_override_format"] = Value::Null;
     let mut bad_old_format = retained_60_board;
     bad_old_format["pad_override_format"] = json!(true);
     for (label, invalid_board, expected_error) in [
-        ("false on /101", bad_false, "pad_override_format must be true when present"),
-        ("null on /101", bad_null, "invalid type: null, expected a boolean"),
+        ("false on /103", bad_false, "pad_override_format must be true when present"),
+        ("null on /103", bad_null, "invalid type: null, expected a boolean"),
         ("true on /60", bad_old_format, "pad_override_format is a board format"),
     ] {
-        let mut invalid = saved_101.clone();
+        let mut invalid = saved_103.clone();
         invalid.insert(path.clone(), serde_json::to_vec(&invalid_board).map_err(|error| error.to_string())?);
         let message = decode_documents(&invalid).err().ok_or_else(|| format!("expected refusal for {label}"))?;
         assert!(message.contains(expected_error), "unexpected refusal for {label}: {message}");
@@ -5151,8 +5153,62 @@ fn drill_map_rejects_legend_over_hit_and_accepts_clear_offset() {
     )
     .unwrap();
     let export = |mm| s.export_fabrication_archive(&json!({"drill_maps":true,"drill_chart_offset_mm":mm}));
-    assert!(export(-5.0).unwrap_err().to_string().contains("clearance"));
+    assert!(export(-5.0).unwrap_err().to_string().contains("-1 and 100"));
     assert_eq!(export(-1.0).unwrap(), export(-1.0).unwrap());
+    // Direct callers get the same limits, in the same words, as the command.
+    let direct = |drill_chart_offset_nm| {
+        view(&s).fabrication_with_options(FabricationOptions { drill_maps: true, drill_chart_offset_nm, ..Default::default() })
+    };
+    for outside in [-100_000_000, -1_000_001, 100_000_001] {
+        assert_eq!(direct(outside).unwrap_err(), "Drill maps require drill output and a chart offset between -1 and 100 mm.");
+    }
+    for limit in [-1_000_000, 100_000_000] {
+        assert!(direct(limit).is_ok(), "{limit}");
+    }
+}
+
+/// An adopted centroid blocks the handoff only for parts the build lists. An unfitted part and
+/// a board-only footprint with that correction are in neither the X3 layers nor Placement.csv.
+#[test]
+fn drill_map_centroid_refusal_ignores_parts_the_build_omits() {
+    use crate::board::assembly::variants::{CREATE_VARIANT, SET_VARIANT_POPULATION};
+    let mut s = legend_fixture();
+    let component = s.project().unwrap().components().next().unwrap().id();
+    add_assembly_resistor(&mut s, 10_000_000, Point { x_nm: 8_000_000, y_nm: 12_000_000 }, 0);
+    let mut project = s.project().unwrap().clone();
+    let mut board_only = project.board.footprints()[0].clone();
+    board_only.id = project.allocation_high_water() + 1;
+    board_only.component = 0;
+    board_only.board_reference = Some("H1".into());
+    board_only.mapping = Some(BTreeMap::new());
+    board_only.unconnected_pads = vec!["1".into(), "2".into()];
+    board_only.x_nm -= 12_000_000;
+    project.numeric_id_high_water = Some(board_only.id);
+    let (library, definition) = (board_only.library.clone(), board_only.definition.clone());
+    std::sync::Arc::make_mut(&mut project.board).append_saved(board_only).unwrap();
+    s.open_snapshot(std::sync::Arc::new(project));
+
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let profile = Uuid::from_u128(998);
+    let content = json!({"revision":1,"name":"House","provenance":{"kind":"authored"},"bottom_side":"viewed_from_bottom",
+        "corrections":[{"library":library,"definition":definition,"centroid":{"x_nm":300_000,"y_nm":0}}]});
+    s.apply(crate::SET_ASSEMBLY_PROFILE, &json!({"profile":profile,"expected_revision":s.revision(),"content":content})).unwrap();
+    let mut params = json!({"board":board,"expected_revision":s.revision(),"profile":profile,"revision":1});
+    params["acceptance"] = s.execute(crate::PREVIEW_ASSEMBLY_PROFILE, &params).unwrap()["acceptance"].clone();
+    s.apply(crate::ADOPT_ASSEMBLY_PROFILE, &params).unwrap();
+    let variant = Uuid::from_u128(999);
+    s.apply(CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":s.revision()})).unwrap();
+    s.apply(SET_VARIANT_POPULATION, &json!({"variant":variant,"population":{component:false},"expected_revision":s.revision()})).unwrap();
+
+    let mut configuration = full_recipe(&s, "centroid");
+    configuration["assembly_layers"] = json!(true);
+    let export = |variant: Value| s.export_fabrication_archive(&json!({"configuration":configuration,"drill_maps":true,"variant":variant}));
+    let refused = export(Value::Null).unwrap_err().to_string();
+    assert!(refused.contains("adopted centroid correction"), "{refused}");
+    let package = review::Package::read(export(json!(variant)).unwrap().bytes()).unwrap();
+    assert!(package.layers.iter().any(|layer| layer.role == review::LayerRole::TopAssembly));
+    assert!(!package.layers.iter().any(|layer| layer.role == review::LayerRole::BottomAssembly));
+    assert_eq!(file(&package.assembly, "-Placement.csv").lines().count(), 2, "only the fitted resistor is placed");
 }
 
 #[test]
@@ -5170,11 +5226,69 @@ fn drill_map_variant_controls_bom_placement_and_x3() {
     let archive = s.export_fabrication_archive(&params).unwrap();
     let package = review::Package::read(archive.bytes()).unwrap();
     assert_eq!(embedded_manifest(&archive)["variant"], json!(id));
-    assert_eq!(package.handoff.unwrap().variant, Some(id));
+    let handoff = package.handoff.unwrap();
+    assert_eq!(handoff.variant, Some(id));
+    assert_eq!(handoff.erc_scope, "base_population");
+    assert!(
+        package.assembly.iter().any(|file| file.name == "lite-Lite-Placement.csv"),
+        "{:?}",
+        package.assembly.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+    assert!(package.assembly.iter().any(|file| file.name == "lite-Lite-BOM.csv"));
     assert_eq!(file(&package.assembly, "-Placement.csv"), "\"Ref, build\",X (mm)\r\n");
     assert!(file(&package.assembly, "-BOM.csv").contains(",DNP,"));
     assert_eq!(file(&package.assembly, "-Placement.csv").lines().count(), 1);
     assert!(!package.layers.iter().any(|layer| layer.role == review::LayerRole::BottomAssembly));
+}
+
+/// A drill-map package leaves out unfitted parts' paste like a standard export, and its rebuilt
+/// manifest still records the choice, for supplied configurations and saved recipes.
+#[test]
+fn drill_map_package_records_paste_left_out() {
+    use crate::board::assembly::variants::{CREATE_VARIANT, SET_VARIANT_POPULATION};
+    let mut s = legend_fixture();
+    add_assembly_resistor(&mut s, 10_000_000, Point { x_nm: 8_000_000, y_nm: 12_000_000 }, 0);
+    let component = s.project().unwrap().components().last().unwrap().id();
+    let variant = Uuid::from_u128(999);
+    s.apply(CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":s.revision()})).unwrap();
+    s.apply(SET_VARIANT_POPULATION, &json!({"variant":variant,"population":{component:false},"expected_revision":s.revision()})).unwrap();
+    let recipe = Uuid::from_u128(123);
+    let content = full_recipe(&s, "kit");
+    s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe":recipe,"content":content,"expected_revision":s.revision()})).unwrap();
+
+    let paste = |params: &Value| {
+        let files = s.export_fabrication(params).unwrap();
+        let body = |file: &Output| file.contents.split_once("%FSLAX46Y46*%").unwrap().1.to_owned();
+        files.iter().filter(|file| file.name.contains("-Paste_")).map(body).collect::<Vec<_>>()
+    };
+    for source in [json!({"configuration":content}), json!({"recipe":recipe})] {
+        let mut standard = source.clone();
+        standard["variant"] = json!(variant);
+        let mut maps = standard.clone();
+        maps["drill_maps"] = json!(true);
+        let full = paste(&maps);
+        assert!(embedded_manifest(&s.export_fabrication_archive(&maps).unwrap()).get("skip_unfitted_paste").is_none());
+        standard["skip_unfitted_paste"] = json!(true);
+        maps["skip_unfitted_paste"] = json!(true);
+        assert_eq!(paste(&maps), paste(&standard));
+        assert_ne!(paste(&maps), full);
+        let archive = s.export_fabrication_archive(&maps).unwrap();
+        assert_eq!(embedded_manifest(&archive)["skip_unfitted_paste"], true);
+        assert!(review::Package::read(archive.bytes()).unwrap().handoff.is_some());
+    }
+}
+
+#[test]
+fn drill_map_files_pass_connectivity_check_directly() {
+    let mut s = legend_fixture();
+    let exported = s.execute(EXPORT_FABRICATION, &json!({"drill_maps": true})).unwrap();
+    let files = exported["fabrication"]["files"].clone();
+    let checked = s.execute(review::connectivity::CHECK_CONNECTIVITY, &json!({"files": files})).unwrap();
+    assert_eq!(checked["connectivity"]["checked"]["copper_layers"], json!([1, 2, 3, 4]), "{checked:#}");
+    assert_eq!(checked["connectivity"]["checked"]["plated_holes"], 3, "{checked:#}");
+    assert_eq!(checked["connectivity"]["checked"]["non_plated_holes"], 2, "{checked:#}");
+    let gaps = checked["connectivity"]["incomplete"].as_array().unwrap();
+    assert!(gaps.iter().all(|gap| gap["kind"] != "unreadable_package"), "{checked:#}");
 }
 
 /// Re-export immediately after an edit: no stored row count or manual regeneration.
@@ -6303,4 +6417,89 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
         .unwrap();
     assert!(!unclosed_slot.matched);
     assert!(unclosed_slot.parse_errors.iter().any(|error| error.contains("expected M16 and G05")));
+}
+
+/// `skip_unfitted_paste` leaves an unfitted part's pads and paste artwork out of the paste layers,
+/// exactly as if its footprint were not placed, for a variant and for Base. Every other file stays
+/// byte-identical, the manifest records the choice, and an export without it is unchanged.
+#[test]
+fn paste_can_leave_out_unfitted_parts() {
+    use crate::{
+        board::user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose},
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::fields::{Attributes, Metadata},
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut s = aperture_fixture_at(
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 800_000, 800_000, 0)),
+        30,
+        true,
+        p(0, 0),
+        p(31_000_001, -21_000_003),
+        None,
+        None,
+    );
+    add_assembly_resistor(&mut s, 10_000_000, p(7_000_000, 9_000_000), 270);
+    let optional = add_assembly_resistor(&mut s, 20_000_000, p(12_000_000, 16_000_000), 90);
+    let component = s.project().unwrap().components().last().unwrap().id();
+    // Both resistors share one package; give it a paste rectangle of its own beside the pads.
+    let mut project = s.snapshot().unwrap();
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut project).board);
+    let key = board.footprints().last().unwrap().key().unwrap();
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = crate::board::definition::USER_ARTWORK_FORMAT.to_owned();
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Paste, side: LocalSide::Mounting },
+        shape: Graphic { geometry: Geometry::Rectangle { min: p(-100_000, 600_000), max: p(100_000, 800_000) }, stroke_nm: 0, fill: Fill::Solid },
+    });
+    s.open_snapshot(project);
+    let variant = Uuid::from_u128(0x5a);
+    s.apply(crate::CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":s.revision()})).unwrap();
+    s.apply(crate::SET_VARIANT_POPULATION, &json!({"variant":variant,"population":{&component:false},"expected_revision":s.revision()})).unwrap();
+
+    let paste = |files: &[Output]| files.iter().filter(|file| file.name.contains("-Paste_")).cloned().collect::<Vec<_>>();
+    let others = |files: &[Output]| files.iter().filter(|file| !file.name.contains("-Paste_")).cloned().collect::<Vec<_>>();
+    let export = |s: &Session, params: Value| s.export_fabrication(&params).unwrap();
+    let full = export(&s, json!({}));
+    for params in [json!({"variant":variant}), json!({"variant":variant,"skip_unfitted_paste":false}), json!({"skip_unfitted_paste":true})] {
+        assert_eq!(export(&s, params.clone()), full, "{params} fits every part or keeps all paste");
+    }
+    // The same board without the part's footprint is the reference for its paste.
+    let mut without = Session::default();
+    without.open_snapshot(s.snapshot().unwrap());
+    let footprint = view(&without).footprint_ids().last().unwrap();
+    without.apply(crate::DELETE_FOOTPRINTS, &json!({"footprints":[footprint],"expected_revision":without.revision()})).unwrap();
+    let expected = paste(&export(&without, json!({})));
+    let skipped = export(&s, json!({"variant":variant,"skip_unfitted_paste":true}));
+    assert_ne!(paste(&skipped), paste(&full));
+    assert_eq!(paste(&skipped), expected);
+    assert_eq!(others(&skipped), others(&full));
+
+    let request = json!({"variant":variant,"skip_unfitted_paste":true});
+    let manifest = embedded_manifest(&s.export_fabrication_archive(&request).unwrap());
+    assert_eq!((&manifest["variant"], &manifest["skip_unfitted_paste"]), (&json!(variant), &json!(true)));
+    assert!(embedded_manifest(&s.export_fabrication_archive(&json!({"variant":variant})).unwrap()).get("skip_unfitted_paste").is_none());
+    let recipe = Uuid::from_u128(123);
+    let content = full_recipe(&s, "kit");
+    s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe":recipe,"content":content,"expected_revision":s.revision()})).unwrap();
+    let saved = json!({"recipe":recipe,"variant":variant,"skip_unfitted_paste":true});
+    assert_eq!(s.fabrication_report(&saved).unwrap()["run"]["skip_unfitted_paste"], true);
+    // A ZIP reply names the option only for a saved recipe; a direct one leaves it to the archive.
+    let zip = |mut params: Value| {
+        params["format"] = json!("zip");
+        s.fabrication_report(&params).unwrap()
+    };
+    assert_eq!(zip(request.clone()).as_object().unwrap().keys().collect::<Vec<_>>(), ["file"]);
+    let recipe_zip = zip(saved.clone());
+    assert_eq!((&recipe_zip["run"]["skip_unfitted_paste"], recipe_zip.get("manifest")), (&json!(true), None));
+    let body = |file: &Output| file.contents.split_once("%FSLAX46Y46*%").unwrap().1.to_owned();
+    let paste_bodies = |files: &[Output]| paste(files).iter().map(body).collect::<Vec<_>>();
+    assert_eq!(paste_bodies(&export(&s, saved)), paste_bodies(&skipped));
+
+    // Base follows the part's own Do not populate attribute.
+    let metadata = Metadata { attributes: Attributes { do_not_populate: true, ..Attributes::default() }, ..Metadata::default() };
+    let fields = json!({"symbol":optional,"reference":"R3","value":"R","metadata":metadata,"expected_revision":s.revision()});
+    s.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
+    assert_eq!(paste(&export(&s, json!({}))), paste(&full));
+    assert_eq!(paste(&export(&s, json!({"skip_unfitted_paste":true}))), expected);
 }

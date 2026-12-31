@@ -68,6 +68,26 @@ fn logic_only_pass_answers_deferred_netlist_comparison() {
     assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
 }
 
+/// A live drill-map export runs on its worker and answers with the same package as the engine
+/// command, without editing the project.
+#[test]
+fn logic_only_pass_answers_deferred_drill_map_export() {
+    use pcbcraft_engine::EXPORT_FABRICATION;
+    let params = json!({"drill_maps": true});
+    let kind = CheckKind::from_request(&json!({"method":"engine.execute","params":{"command":EXPORT_FABRICATION,"params":params}}));
+    assert!(matches!(kind, Some(CheckKind::DrillMapExport)));
+    let mut h = crate::tests::fill_harness();
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.live_control = Some(LiveControl::start(&ctx).unwrap());
+    assert_eq!(app.session.execute(pcbcraft_engine::REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let before = app.session.snapshot().unwrap();
+    let answer = execute_unpainted(app, &ctx, EXPORT_FABRICATION, params.clone()).unwrap();
+    let direct = app.session.execute(EXPORT_FABRICATION, &params).unwrap();
+    assert_eq!(answer["fabrication"], direct["fabrication"]);
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+}
+
 /// Tick only logic-only passes until `done`, as eframe does for a hidden window.
 fn tick_unpainted(app: &mut PcbApp, ctx: &egui::Context, done: impl Fn(&PcbApp) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -114,4 +134,37 @@ fn logic_only_pass_publishes_zone_refill() {
     assert_eq!(answer["zone_fill"]["result"]["state"], "pending", "{answer}");
     tick_unpainted(app, &ctx, |app| app.session.zone_fill_status(target).unwrap()["zone_fill"]["result"]["state"] != "pending");
     assert_eq!(app.session.zone_fill_status(target).unwrap()["zone_fill"]["result"]["state"], "ready");
+}
+
+/// Deferred library adoption commands complete and clear their slot on logic-only passes so a
+/// hidden or minimized window still answers discovery, preview and apply without hanging or sticking `busy`.
+#[test]
+fn logic_only_pass_answers_library_adoption_commands() {
+    use pcbcraft_engine::library::sources::{APPLY_ADOPTION, AVAILABLE_REVISIONS, PREVIEW_ADOPTION};
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &json!({})).unwrap();
+    crate::library_workspace::place_reviewable_symbol(&mut app, true);
+    app.live_control = Some(LiveControl::start(&ctx).unwrap());
+
+    let revision = app.session.revision();
+    let instance = app.session.snapshot().unwrap().components().next().unwrap().id();
+
+    let available = execute_unpainted(&mut app, &ctx, AVAILABLE_REVISIONS, json!({})).unwrap();
+    assert_eq!(available["outdated_instances"], json!([instance]), "{available}");
+
+    let preview = execute_unpainted(&mut app, &ctx, PREVIEW_ADOPTION, json!({"instances":[instance],"expected_revision":revision})).unwrap();
+    assert_eq!(preview["applied"], false, "{preview}");
+    assert!(preview["changes"][0].get("change").is_none(), "{preview}");
+    assert_eq!(preview["changes"][0]["history"], 0, "{preview}");
+    assert_eq!(preview["publisher_notes"][0][0]["note"], "Correct the shared symbol title", "{preview}");
+    assert_eq!(app.session.revision(), revision);
+
+    let applied =
+        execute_unpainted(&mut app, &ctx, APPLY_ADOPTION, json!({"instances":[instance],"expected_revision":revision,"preview":preview["preview"]}))
+            .unwrap();
+    assert_eq!(applied["applied"], true, "{applied}");
+    assert_eq!(applied["publisher_notes"], preview["publisher_notes"], "{applied}");
+    assert_eq!(app.session.revision(), revision + 1);
+    assert!(!app.remote_adoption.busy());
 }

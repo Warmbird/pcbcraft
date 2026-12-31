@@ -1,4 +1,4 @@
-use super::{Arc, PadLocations, PcbApp, SourceMatch, ViewId};
+use super::{PadLocations, PcbApp, SourceMatch, ViewId};
 use crate::preferences::Navigation;
 use egui::{Color32, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
 use pcbcraft_chrome::{Tokens, automation, board, canvas_navigation, controls};
@@ -15,14 +15,17 @@ impl PcbApp {
     /// The navigation bar keeps clear of `covered`, what the window floats over the pane.
     pub(crate) fn manufacturing_pane(&mut self, ui: &mut Ui, id: ViewId, covered: &[Rect]) {
         let navigation = self.preferences.navigation;
+        let pane_focused = self.views.active.id() == id;
         let (name, blocked) = (self.canvas_name(id, "Fabrication canvas"), self.navigation_blocked());
         let revision = self.session.revision();
-        let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()) else { return };
+        let Some(view) = self.views.view_mut(id) else { return };
+        let (Some(state), nav_toggle) = (view.manufacturing.as_mut(), &mut view.nav_toggle) else { return };
         let tokens = Tokens::get();
         let scheme = review_scheme();
         let reading = self.manufacturing_files.reading(id, &state.binding);
         let checking = self.manufacturing_checks.checking(id, &state.binding);
         let Some(opened) = state.opened.as_ref() else {
+            nav_toggle.reset_last_pos();
             ui.painter().rect_filled(ui.max_rect(), 0, scheme.background);
             let label = if reading { "Opening fabrication ZIP…" } else { state.failure.as_deref().unwrap_or("Open a PCBcraft fabrication ZIP") };
             ui.centered_and_justified(|ui| {
@@ -57,30 +60,20 @@ impl PcbApp {
                         if let Some(source) = &opened.package.handoff {
                             ui.label(format!("Board {} · snapshot {}", source.target.board, source.snapshot_sha256));
                             ui.label(format!(
-                                "At capture: ERC {} · DRC {} · accepted {}",
+                                "At capture: ERC {} (Base population) · DRC {} · accepted {}",
                                 source.erc_findings,
                                 source.drc_violations,
                                 source.accepted_findings.len()
                             ));
-                            if ui.button("Compare source with open project").clicked() {
-                                state.source_match = self.session.snapshot().and_then(|project| {
-                                    let compared = Arc::downgrade(&project);
-                                    let same = source.matches(project).ok()?;
-                                    Some(SourceMatch { revision, project: compared, same })
-                                });
+                            if controls::named_button(ui, true, "Compare source with open project", format!("manufacturing:{}:compare_source", id.0))
+                                .clicked()
+                            {
+                                state.source_match = SourceMatch::compare(source, &self.session);
                             }
-                            ui.label(match &state.source_match {
-                                Some(checked)
-                                    if checked.same
-                                        && checked.revision == revision
-                                        && self.session.snapshot().is_some_and(|current| {
-                                            checked.project.ptr_eq(&Arc::downgrade(&current)) && source.fill_matches(&current)
-                                        }) =>
-                                {
-                                    "Checks match open snapshot"
-                                }
-                                Some(_) => "Stale for open project — compare again",
-                                None => "Not compared with open project",
+                            ui.label(match super::source_comparison_status(source, &state.source_match, &self.session) {
+                                "match" => "Checks match open snapshot",
+                                "stale" => "Stale for open project — compare again",
+                                _ => "Not compared with open project",
                             });
                             ui.collapsing("Output settings and checks", |ui| {
                                 ui.monospace(serde_json::to_string_pretty(source).unwrap_or_default());
@@ -170,7 +163,7 @@ impl PcbApp {
             state.camera.set_uncovered(canvas, pcbcraft_chrome::workspace::catalog::uncovered(canvas, &[bar.rect]));
             let (_, response) = ui.allocate_exact_size(canvas.size(), Sense::click_and_drag());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::GenericContainer, ui.is_enabled(), "Fabrication canvas"));
-            paint(ui, response, state, navigation);
+            paint(ui, response, state, navigation, nav_toggle, pane_focused && !blocked);
             if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, false, false) {
                 state.camera.navigate_bar(command);
                 ui.ctx().request_repaint();
@@ -261,7 +254,14 @@ fn pad_list(pads: &[PadRef]) -> String {
 }
 
 /// Use the same pan, zoom and Fit semantics as the definition editors, with Y-up output.
-fn paint(ui: &Ui, response: egui::Response, state: &mut super::State, navigation: Navigation) {
+fn paint(
+    ui: &Ui,
+    response: egui::Response,
+    state: &mut super::State,
+    navigation: Navigation,
+    nav_toggle: &mut crate::nav_mode::NavToggleState,
+    nav_enabled: bool,
+) {
     let Some(opened) = state.opened.as_ref() else { return };
     let camera = &mut state.camera;
     let visible = &state.visible;
@@ -270,7 +270,7 @@ fn paint(ui: &Ui, response: egui::Response, state: &mut super::State, navigation
     let scheme = review_scheme();
     painter.rect_filled(rect, 0, scheme.background);
     let bounds = opened.package.bounds.into_iter().flatten().map(view_point);
-    camera.navigate_definition(&response, rect, bounds, ui.is_enabled(), navigation);
+    camera.navigate_definition(&response, rect, bounds, ui.is_enabled(), navigation, nav_toggle, nav_enabled && ui.is_enabled());
     let screen = |at| camera.screen(view_point(at), rect);
     let points_per_nm = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
     for drill in [false, true] {
@@ -429,6 +429,7 @@ mod tests {
                 copper: None,
                 drilled: None,
                 castellated_hits: Vec::new(),
+                panel_copies: 0,
                 marks: vec![Mark::Stroke { ends: [at; 2], diameter_nm: 300_000 }],
                 tools: Vec::new(),
                 pads: Vec::new(),

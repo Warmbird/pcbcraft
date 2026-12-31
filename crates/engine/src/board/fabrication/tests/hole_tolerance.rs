@@ -83,6 +83,25 @@ fn holes_of_one_size_with_different_tolerances_are_separate_tools() {
     assert!(!serde_json::to_string(&plain.drill_chart).unwrap().contains("finished_hole"));
 }
 
+/// The optional Gerber drill files carry the same press-fit and tolerance requirements as the
+/// Excellon files, and holes without requirements carry none.
+#[test]
+fn gerber_drill_maps_carry_press_fit_and_tolerance_attributes() {
+    let maps = json!({"drill_maps": true});
+    let files = fixture(Some(FIT), Some(PIN)).export_fabrication(&maps).unwrap();
+    let (plated, non_plated) = (file(&files, "-PTH.gbr"), file(&files, "-NPTH.gbr"));
+    assert_eq!(plated.matches("%TA.AperFunction,ComponentDrill,PressFit*%").count(), 1);
+    assert_eq!(plated.matches("%TA.DrillTolerance,0.09,0.06*%").count(), 1);
+    assert_eq!(non_plated.matches("%TA.DrillTolerance,0.05,0*%").count(), 1);
+    assert!(!non_plated.contains("PressFit"));
+
+    let plain = fixture(None, None).export_fabrication(&maps).unwrap();
+    for suffix in ["-PTH.gbr", "-NPTH.gbr"] {
+        let text = file(&plain, suffix);
+        assert!(!text.contains("PressFit") && !text.contains("DrillTolerance"), "{suffix}");
+    }
+}
+
 /// Reassigning a hit between equal-diameter tools leaves both the diameter and total count unchanged.
 #[test]
 fn drill_census_distinguishes_same_size_tools() {

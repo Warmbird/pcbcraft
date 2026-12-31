@@ -121,9 +121,10 @@ files.
 
 ## Optional Gerber drill maps and drill drawing
 
-Default fabrication export writes only the XNC drill files (`-PTH.drl`, and
-`-NPTH.drl` when non-plated holes or slots are present) plus any machining and
-via-protection schedules. Pass `drill_maps: true` to `pcb.export_fabrication`
+Default fabrication export writes only the XNC drill files (`-PTH.drl`, any
+blind/buried `-PTH-L<first>-L<last>.drl` span files, and `-NPTH.drl` when
+non-plated holes or slots are present) plus any machining and via-protection
+schedules. Pass `drill_maps: true` to `pcb.export_fabrication`
 (or use **Manufacture › Drill map… › Export ZIP with drill map** on desktop) to
 also emit Gerber X2 drill data and a stroke-drawn drill map in the same
 coordinate frame and integrity manifest:
@@ -153,10 +154,11 @@ symbols, resolved frame and, for saved recipes, capture time and recipe identity
 ERC and saved-effective-rule DRC run on that snapshot. Counts are current at
 capture, not release approval. The handoff lists findings covered by saved ERC and DRC waivers; export does not create waivers. Manufacturing
 shows the tables and check summary; **Compare source with open project** checks
-whether the logical documents and copper fill generation still match. On boards
-with zones, pour before export: the plots and DRC share the frozen fill. Removing
-or repouring it invalidates the comparison even without a document edit. A new
-capture after repouring records the new generation. Unsupported DRC geometry
+whether the logical documents and copper fill still match. On boards with zones,
+pour before export: the plots and DRC share the frozen fill, and the handoff
+records a SHA-256 of its copper as `fill_sha256`. Removing the pour or pouring
+different copper invalidates the comparison even without a document edit.
+Repouring identical copper keeps it valid. Unsupported DRC geometry
 refuses the handoff, including drill-only selections. Review requires the plated
 XNC and Gerber pair and, when recorded, both non-plated counterparts.
 The handoff records the resolved member names separately from the file hashes.

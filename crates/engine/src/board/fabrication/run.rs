@@ -53,7 +53,10 @@ impl DrcFreshness {
         let source = check.source();
         let checked_revision = source.revision();
         let violation_count = check.violation_count();
-        let uses_rule_overrides = source.effective.sources.values().any(|source| matches!(source, rules::Source::Request));
+        let uses_rule_overrides = source.effective.sources.values().any(|source| match source {
+            rules::Source::Builtin | rules::Source::Board { .. } => false,
+            rules::Source::Request | rules::Source::FabricationProfile { .. } => true,
+        });
         if !source.is_current(session) {
             Self::Stale { checked_revision, violation_count, uses_rule_overrides }
         } else if violation_count == 0 {
@@ -113,6 +116,7 @@ impl RunRecord {
 /// In-memory fabrication files and their source record, with no publication side effects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneratedRun {
+    pub(super) panel_findings: Vec<String>,
     files: Vec<Output>,
     drill_chart: DrillChart,
     drill_map_chart: Option<MapChart>,
@@ -299,6 +303,7 @@ impl CapturedRun {
         let recipe_bytes = serde_json::to_vec(recipe).map_err(|error| error.to_string())?;
         let mut manifest = Manifest::from_outputs(&fabrication.files, true);
         manifest.variant = options.variant;
+        manifest.skip_unfitted_paste = options.skip_unfitted_paste;
         manifest.set_fabrication_origin(fabrication.origin.record()?);
         let mut record = RunRecord {
             target: self.target,
@@ -325,6 +330,7 @@ impl CapturedRun {
             None
         };
         Ok(GeneratedRun {
+            panel_findings: fabrication.panel_findings,
             files: fabrication.files,
             drill_chart: fabrication.drill_chart,
             drill_map_chart: fabrication.drill_map_chart,

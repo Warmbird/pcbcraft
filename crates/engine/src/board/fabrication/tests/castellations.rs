@@ -1270,7 +1270,7 @@ fn castellated_delete_footprints_and_drawing_prune_stale_bindings() {
     let board_path = s.project().unwrap().board_document_path().unwrap();
     let saved_after_fp = encode_documents(s.snapshot().unwrap()).unwrap();
     let board_after_fp = std::str::from_utf8(&saved_after_fp[&board_path]).unwrap();
-    assert!(!board_after_fp.contains("pcbcraft-board/101"), "{board_after_fp}");
+    assert!(!board_after_fp.contains("pcbcraft-board/103"), "{board_after_fp}");
     assert!(!board_after_fp.contains("\"castellations\""), "{board_after_fp}");
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(s.project().unwrap().board.castellations.len(), 10);
@@ -1279,7 +1279,7 @@ fn castellated_delete_footprints_and_drawing_prune_stale_bindings() {
     assert!(s.project().unwrap().board.castellations.is_empty());
     let saved_after_outline = encode_documents(s.snapshot().unwrap()).unwrap();
     let board_after_outline = std::str::from_utf8(&saved_after_outline[&board_path]).unwrap();
-    assert!(!board_after_outline.contains("pcbcraft-board/101"), "{board_after_outline}");
+    assert!(!board_after_outline.contains("pcbcraft-board/103"), "{board_after_outline}");
     assert!(!board_after_outline.contains("\"castellations\""), "{board_after_outline}");
 }
 
@@ -1564,7 +1564,7 @@ fn castellated_board_update_drops_bindings_with_the_package() {
     assert!(s.project().unwrap().board.castellations.is_empty());
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let path = s.project().unwrap().board_document_path().unwrap();
-    assert!(!std::str::from_utf8(&saved[&path]).unwrap().contains("pcbcraft-board/101"));
+    assert!(!std::str::from_utf8(&saved[&path]).unwrap().contains("pcbcraft-board/103"));
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(s.project().unwrap().board.castellations.len(), 10);
 

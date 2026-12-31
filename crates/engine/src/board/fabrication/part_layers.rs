@@ -1,13 +1,13 @@
 //! Gerber X3 assembly objects, separate from the bare-board fabrication files.
 
-use super::{Aperture, ApertureFunction, DrillChart, Fabrication, Gerber, Output, Resolved, file_part, xy};
+use super::{Aperture, ApertureFunction, DrillChart, Fabrication, Gerber, Output, Project, Resolved, file_part, xy};
 use crate::{
     board::{
         Footprint,
         assembly::variants::Variant,
         definition::{FootprintDefinition, GraphicPurpose, basic_components},
         view::{BoardView, rectangle_points},
-        zones::validate_outline,
+        zones::validate_simple_polygon,
     },
     library::parts::{ManufacturerPart, Package},
     library_graphics::Geometry,
@@ -22,6 +22,12 @@ const MAIN_FLASH_NM: i64 = 300_000;
 const OUTLINE_STROKE_NM: i64 = 100_000;
 const PIN_FLASH_NM: i64 = 100_000;
 const KEY_PIN_FLASH_NM: i64 = 360_000;
+
+/// Whether the X3 assembly layers list `placement`: it has a schematic owner and `variant`, or
+/// Base without one, fits its part. A placement whose part is gone keeps its accepted reference.
+pub(super) fn lists_part(project: &Project, placement: &Footprint, variant: Option<&Variant>) -> bool {
+    placement.schematic_owner().is_some() && project.components.get(&placement.component).is_none_or(|part| Variant::fits(variant, part))
+}
 
 impl BoardView<'_> {
     /// Render Gerber X3 assembly layers from this snapshot, top first, measured from the board's
@@ -71,7 +77,7 @@ impl BoardView<'_> {
             if let Some(first) = references.insert(reference, placement.id) {
                 return Err(format!("Duplicate Gerber reference {reference:?} on placements footprint-{first} and footprint-{}.", placement.id));
             }
-            if part.is_some_and(|part| !variant.map_or(!part.metadata.attributes.do_not_populate, |build| build.fitted(part))) {
+            if !lists_part(project, placement, variant) {
                 continue;
             }
             let definition = project.board.definition_for(placement);
@@ -131,12 +137,20 @@ impl BoardView<'_> {
             .collect();
         // Assembly layers carry no drill files and no board edge, so they have no drill tools,
         // no drill census and no outline view.
-        Ok(Fabrication { origin, files, drill_chart: DrillChart::default(), drill_map_chart: None, outline: None, drill_census: None })
+        Ok(Fabrication {
+            panel_findings: Vec::new(),
+            origin,
+            files,
+            drill_chart: DrillChart::default(),
+            drill_map_chart: None,
+            outline: None,
+            drill_census: None,
+        })
     }
 
     /// The Gerber export does not select a vendor profile. Use an explicit centroid from
     /// the board's adopted revisions only when their supplied centroids agree.
-    fn assembly_centroid(self, placement: &Footprint) -> Point {
+    pub(super) fn assembly_centroid(self, placement: &Footprint) -> Point {
         let origin = placement.reference_point();
         let mut centroids = self
             .assembly_profiles()
@@ -211,7 +225,7 @@ fn polygon_outline(writer: &mut Gerber, placement: &Footprint, points: &[Point],
     let rest = rest.strip_suffix(&[*first]).unwrap_or(rest);
     let relative: Vec<_> =
         std::iter::once(first).chain(rest).map(|p| Point { x_nm: p.x_nm - placement.x_nm, y_nm: p.y_nm - placement.y_nm }).collect();
-    if validate_outline(&relative).is_err() {
+    if validate_simple_polygon(&relative).is_err() {
         return;
     }
     writer.aperture(Aperture::Circle(OUTLINE_STROKE_NM), Some(function));

@@ -151,6 +151,8 @@ pub struct Layer {
     /// The first and last copper layer numbers a blind or buried via drill file joins; `None` for
     /// every other layer, through-hole drill files included.
     pub drilled: Option<[u8; 2]>,
+    /// The board copies the file's header places; zero for a single-board export.
+    pub panel_copies: usize,
     pub marks: Vec<Mark>,
     /// Indices of XNC hits made by a CastellatedDrill tool, in file order.
     pub castellated_hits: Vec<usize>,
@@ -286,13 +288,15 @@ impl Package {
                 return Err(format!("{name}: size or SHA-256 differs from the fabrication manifest"));
             }
             let text = std::str::from_utf8(&bytes).map_err(|_| format!("{name}: expected UTF-8 fabrication data"))?;
-            if manifest.handoff.is_some()
-                && let Some((suffix, header)) =
-                    [("-BOM.csv", "Reference,"), ("-BOM_Grouped.csv", "References,"), ("-Placement.csv", placement_header.as_str())]
-                        .into_iter()
-                        .find(|(suffix, _)| name.ends_with(suffix))
+            if let Some((suffix, header)) = [
+                ("-BOM.csv", Some("Reference,")),
+                ("-BOM_Grouped.csv", Some("References,")),
+                ("-Placement.csv", manifest.handoff.as_ref().map(|_| placement_header.as_str())),
+            ]
+            .into_iter()
+            .find(|(suffix, _)| name.ends_with(suffix))
             {
-                if !tables.insert(suffix) || !text.starts_with(header) {
+                if !tables.insert(suffix) || header.is_some_and(|expected| !text.starts_with(expected)) {
                     return Err(format!("{name}: duplicate or invalid assembly table"));
                 }
                 assembly.push(Output { name, contents: text.to_owned() });

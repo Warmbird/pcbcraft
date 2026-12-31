@@ -8,6 +8,7 @@ use crate::{Dialog, PcbApp, ViewId, board_outputs::AutoReview, canvas_camera::Ca
 pub(super) use check::Checks;
 pub(super) use files::Files;
 use pcbcraft_chrome::workspace::{self, Placement, RibbonTool, ToolIcon};
+use pcbcraft_engine::board::fabrication::Handoff;
 use pcbcraft_engine::board::fabrication::review::{
     LayerRole, Mark, Package,
     connectivity::{PadRef, Report},
@@ -17,6 +18,18 @@ use std::sync::Arc;
 
 /// Errors take precedence over notices in the status bar, so report both outcomes together.
 pub(super) const EXPORT_OPEN_ERROR: &str = "Saved fabrication ZIP. Manufacturing could not open it: ";
+
+/// The package read Home's Gerber Viewer started. It belongs to one visit to Home, and its
+/// result waits here until the project result of the same tick has been applied.
+#[derive(Debug)]
+pub(super) struct HomePackage {
+    binding: Arc<()>,
+    /// Home was left and shown again after the card was chosen.
+    stale: bool,
+    /// The automatic review that was waiting when the card was chosen, if any.
+    waiting_review: Option<std::sync::Weak<()>>,
+    arrived: Option<files::Completion>,
+}
 
 #[derive(Debug)]
 struct Opened {
@@ -63,6 +76,38 @@ struct SourceMatch {
     revision: u64,
     project: std::sync::Weak<pcbcraft_engine::Project>,
     same: bool,
+    /// The fill generation last compared, if a fill was complete, and whether its copper
+    /// matched. Painting reads this; only a new generation hashes the copper again.
+    fill: std::cell::Cell<(Option<u64>, bool)>,
+}
+
+impl SourceMatch {
+    /// Compare the package with the open project once, when Compare is chosen.
+    fn compare(source: &Handoff, session: &pcbcraft_engine::Session) -> Option<Self> {
+        let project = session.snapshot()?;
+        let compared = Arc::downgrade(&project);
+        // Read the generation first: a fill that completes meanwhile is then compared again.
+        let generation = fill_generation(source, &project);
+        let same = source.matches(project).ok()?;
+        Some(Self { revision: session.revision(), project: compared, same, fill: std::cell::Cell::new((generation, same)) })
+    }
+
+    /// Whether the project's copper still matches, hashing it only for a new fill generation.
+    fn fill_matches(&self, source: &Handoff, project: &pcbcraft_engine::Project) -> bool {
+        let generation = fill_generation(source, project);
+        let (compared, same) = self.fill.get();
+        if compared == generation {
+            return same;
+        }
+        let same = source.fill_matches(project);
+        self.fill.set((generation, same));
+        same
+    }
+}
+
+/// The generation of the source board's completed fill, read without touching its geometry.
+fn fill_generation(source: &Handoff, project: &pcbcraft_engine::Project) -> Option<u64> {
+    project.board_view(source.target)?.completed_zone_fill().map(|(generation, _)| generation)
 }
 
 #[derive(Debug, Default)]
@@ -71,14 +116,36 @@ pub(super) struct State {
     opened: Option<Arc<Opened>>,
     failure: Option<String>,
     visible: Vec<bool>,
-    camera: Camera,
+    pub(super) camera: Camera,
     highlighted: Option<Point>,
     tab: usize,
     connectivity: Option<Checked>,
     source_match: Option<SourceMatch>,
 }
 
+/// Whether the open package's handoff snapshot matches the open project.
+fn source_comparison_status(source: &Handoff, source_match: &Option<SourceMatch>, session: &pcbcraft_engine::Session) -> &'static str {
+    let revision = session.revision();
+    match source_match {
+        Some(checked)
+            if checked.same
+                && checked.revision == revision
+                && session
+                    .snapshot()
+                    .is_some_and(|current| checked.project.ptr_eq(&Arc::downgrade(&current)) && checked.fill_matches(source, &current)) =>
+        {
+            "match"
+        }
+        Some(_) => "stale",
+        None => "not_compared",
+    }
+}
+
 impl State {
+    /// Whether a fabrication package is currently loaded in this pane.
+    pub(super) fn is_opened(&self) -> bool {
+        self.opened.is_some()
+    }
     /// Duplicate only the completed package and its presentation, with a fresh file owner.
     pub(super) fn fork(&mut self) -> Self {
         Self { opened: self.opened.clone(), visible: self.visible.clone(), camera: self.camera.fork_navigation(), tab: self.tab, ..Self::default() }
@@ -134,16 +201,24 @@ impl State {
         Ok(())
     }
 
+    /// Whether the open package's handoff snapshot matches the open project.
+    pub(super) fn source_comparison(&self, session: &pcbcraft_engine::Session) -> Option<&'static str> {
+        let source = self.opened.as_ref()?.package.handoff.as_ref()?;
+        Some(source_comparison_status(source, &self.source_match, session))
+    }
+
     /// Expose the same verified drill tool counts, findings, layer visibility and last
     /// connectivity report, with the session revision it checked, as the pane, and whether a
     /// package read or a connectivity check for this pane is running.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn inspect(&self, files: &Files, checks: &Checks, id: ViewId) -> serde_json::Value {
+    pub(super) fn inspect(&self, session: &pcbcraft_engine::Session, files: &Files, checks: &Checks, id: ViewId) -> serde_json::Value {
+        let source_comparison = self.source_comparison(session);
         let package = self.opened.as_ref().map(|opened| {
             serde_json::json!({
                 "filename": opened.name,
                 "generator_version": opened.package.generator_version,
                 "handoff": opened.package.handoff,
+                "source_comparison": source_comparison,
                 "assembly": opened.package.assembly.iter().map(|file| &file.name).collect::<Vec<_>>(),
                 "selected_outputs": opened.package.selected_outputs,
                 "layers": opened.package.layers.iter().zip(&self.visible).map(|(layer, visible)| serde_json::json!({
@@ -197,6 +272,80 @@ impl PcbApp {
         self.fabrication_exports.cancel_auto_open();
         state.failure = None;
         Ok(())
+    }
+
+    /// Whether Home's Gerber Viewer can start: no project file job and no other package read.
+    pub(super) fn gerber_viewer_ready(&self) -> bool {
+        !self.files.busy() && !self.manufacturing_files.busy()
+    }
+
+    /// Home's Gerber Viewer: show the fabrication ZIP picker without leaving Home or touching the
+    /// workspace. The read belongs to the app, not to a pane, and the picker does not start in
+    /// the open project's folder, so the package is not tied to that project.
+    /// [`Self::poll_manufacturing`] opens Manufacturing only once a valid package has loaded.
+    /// A deferred automatic review that is waiting now is remembered, so that only it is
+    /// superseded if the package opens. Refused during a project operation, an open dialog or
+    /// another package read.
+    pub(super) fn open_gerber_viewer(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        if self.files.busy() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
+            return Err("Finish the current project operation before opening a fabrication ZIP.".into());
+        }
+        let started = self.manufacturing_files.start(ctx, None, None, None)?;
+        let binding = Arc::new(());
+        self.manufacturing_files.adopt(started, self.views.active.id(), &binding, None);
+        let waiting_review = self.fabrication_exports.waiting_review();
+        self.home_package = Some(HomePackage { binding, stale: false, waiting_review, arrived: None });
+        Ok(())
+    }
+
+    /// Showing Home again ends the visit a pending Gerber Viewer request belongs to, so its
+    /// package no longer opens.
+    pub(super) fn retire_gerber_viewer_request(&mut self) {
+        if let Some(pending) = &mut self.home_package {
+            pending.stale = true;
+        }
+    }
+
+    /// Finish the read Home's Gerber Viewer started, once its result has arrived and the
+    /// project result of the same tick has been applied. While the visit to Home that chose
+    /// it is still up, a valid package enters Manufacturing in the focused view, through the
+    /// same boundary as the workspace picker, and supersedes the automatic review that was
+    /// waiting when the card was chosen, not one requested later. Nothing else supersedes
+    /// that review. Once the user has left Home, or a project has
+    /// opened, the view they went to keeps its place and its unfinished input, also when Home
+    /// is shown again later: the package is dropped and the status bar says so. A cancelled
+    /// picker changes nothing. A failed read, or a workspace that cannot be entered now,
+    /// reports in the status bar and leaves Home, the focused view and any package it already
+    /// shows as they were.
+    pub(super) fn finish_gerber_viewer(&mut self, ctx: &egui::Context) {
+        let Some(HomePackage { stale, waiting_review, arrived: Some(completion), .. }) =
+            self.home_package.take_if(|pending| pending.arrived.is_some())
+        else {
+            return;
+        };
+        match completion {
+            Ok(Some(_)) if stale || !self.home => {
+                self.message =
+                    Some("The fabrication ZIP was not opened because Home was closed first. Choose Gerber Viewer again to open it.".into());
+            }
+            Ok(Some(opened)) => {
+                let id = self.views.active.id();
+                match self.enter_workspace(ctx, "manufacturing", Placement::Here) {
+                    Ok(()) => {
+                        if let Some(waiting) = &waiting_review {
+                            self.fabrication_exports.cancel_auto_open_of(waiting);
+                        }
+                        if let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()) {
+                            state.install(opened);
+                        }
+                    }
+                    Err(error) => self.message = Some(error),
+                }
+            }
+            Ok(None) => {}
+            Err(error) => self.message = Some(error),
+        }
+        self.repaint_editors(ctx);
     }
 
     /// Whether live workspace, canvas, picker or modal state should keep focus before review opens.
@@ -362,6 +511,8 @@ impl PcbApp {
     /// inactive. A project switch discards both success and failure of an automatic read, not
     /// a manual read or the displayed package. Drop a connectivity report if its pane closed or
     /// now shows a different package; show a report from before a later edit as out of date.
+    /// A read started by Home's Gerber Viewer belongs to no pane: its result is kept for
+    /// [`Self::finish_gerber_viewer`].
     pub(super) fn poll_manufacturing(&mut self, ctx: &egui::Context) {
         if let Some(finished) = self.manufacturing_checks.poll() {
             if let Some(state) = self
@@ -382,6 +533,10 @@ impl PcbApp {
         if save.as_ref().is_some_and(|save| !save.source.current(&self.session)) {
             // The pane can survive a project switch. Stop showing the busy state there.
             self.repaint_editors(ctx);
+            return;
+        }
+        if let Some(pending) = self.home_package.as_mut().filter(|pending| Arc::ptr_eq(&pending.binding, &binding)) {
+            pending.arrived = Some(completion);
             return;
         }
         let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()).filter(|state| Arc::ptr_eq(&state.binding, &binding))
@@ -594,5 +749,37 @@ mod tests {
             assert_ne!(desktop.description, CHECK_NEEDS_DESKTOP);
             assert_eq!(desktop.label, browser.label, "the live handle is the same on both");
         }
+    }
+
+    /// Painting reuses the copper comparison until the fill generation changes. Removing the
+    /// pour makes the comparison stale, and pouring identical copper restores the match.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn drill_map_source_comparison_hashes_copper_once_per_fill() {
+        use pcbcraft_engine::board::fill::{REFILL_ZONES, UNFILL_ZONES};
+        let mut h = crate::tests::fill_harness();
+        let session = &mut h.state_mut().session;
+        let fill = |session: &mut pcbcraft_engine::Session, command: &str| {
+            session.execute(command, &serde_json::json!({})).unwrap()["zone_fill"]["result"]["state"].clone()
+        };
+        assert_eq!(fill(session, REFILL_ZONES), "ready");
+        let archive = session.export_fabrication_archive(&serde_json::json!({"drill_maps": true})).unwrap();
+        let source = Package::read(archive.bytes()).unwrap().handoff.unwrap();
+        assert!(source.fill_sha256.is_some());
+        let checked = SourceMatch::compare(&source, session);
+        assert!(checked.is_some());
+        assert_eq!(source_comparison_status(&source, &checked, session), "match");
+
+        assert_eq!(fill(session, UNFILL_ZONES), "unfilled");
+        assert_eq!(source_comparison_status(&source, &checked, session), "stale");
+        assert_eq!(fill(session, REFILL_ZONES), "ready");
+        assert_eq!(source_comparison_status(&source, &checked, session), "match", "identical copper still matches");
+
+        // A digest no copper has shows whether the copper is hashed: not in this generation.
+        let changed = Handoff { fill_sha256: Some("0".repeat(64)), ..source };
+        assert!(!changed.fill_matches(&session.snapshot().unwrap()));
+        assert_eq!(source_comparison_status(&changed, &checked, session), "match", "the same generation is not hashed again");
+        assert_eq!(fill(session, REFILL_ZONES), "ready");
+        assert_eq!(source_comparison_status(&changed, &checked, session), "stale", "a new generation is hashed");
     }
 }

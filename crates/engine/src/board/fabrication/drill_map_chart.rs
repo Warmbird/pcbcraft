@@ -68,10 +68,14 @@ pub(crate) fn parse(value: &Value) -> Result<Overrides, String> {
     Ok(overrides)
 }
 
+/// Legend offsets every export path accepts, in nanometres: -1 to 100 mm (positive is down).
+pub(super) const OFFSET_RANGE_NM: std::ops::RangeInclusive<i64> = -1_000_000..=100_000_000;
+
 /// Convert a bounded millimeter offset to the board coordinate grid (positive is down).
+/// The bound applies before rounding, so an offset just outside it is refused.
 pub(crate) fn offset_nm(value: &Value) -> Option<i64> {
-    let mm = value.as_f64()?;
-    (-100.0..=100.0).contains(&mm).then(|| (mm * NM_PER_MM).round() as i64)
+    let nm = value.as_f64()? * NM_PER_MM;
+    (*OFFSET_RANGE_NM.start() as f64..=*OFFSET_RANGE_NM.end() as f64).contains(&nm).then(|| nm.round() as i64)
 }
 
 impl Session {
@@ -118,14 +122,17 @@ impl MapChart {
         let mut used = BTreeMap::new();
         for tool in &tools {
             let kind = key(tool.plating, tool.diameter_nm);
-            if let Some(symbol) = overrides.get(&kind)
-                && let Some(other) = used.insert(symbol.clone(), kind.clone())
-                && other != kind
-            {
-                return Err(format!("Drill map symbol {symbol} is shared by {other} and {kind} in span 1–{span_end}."));
+            if let Some(symbol) = overrides.get(&kind) {
+                if let Some(other) = used.get(symbol)
+                    && other != &kind
+                {
+                    return Err(format!("Drill map symbol {symbol} is shared by {other} and {kind} in span 1–{span_end}."));
+                }
+                used.entry(symbol.clone()).or_insert(kind);
             }
         }
         let mut taken: BTreeSet<_> = used.into_keys().collect();
+        let mut remaining_overrides = overrides.clone();
         let letters = b'A'..=b'Z';
         let mut defaults = letters
             .clone()
@@ -135,8 +142,8 @@ impl MapChart {
         let mut csv = String::from("symbol,finished_diameter,tolerance,plating,method,span,count\n");
         for tool in tools {
             let tool_key = key(tool.plating, tool.diameter_nm);
-            let symbol = match overrides.get(&tool_key) {
-                Some(symbol) => symbol.clone(),
+            let symbol = match remaining_overrides.remove(&tool_key) {
+                Some(symbol) => symbol,
                 None => defaults.find(|symbol| taken.insert(symbol.clone())).ok_or("Too many drill tools for unique map symbols.")?,
             };
             let finished_diameter = tool.size_mm.clone();
@@ -147,7 +154,8 @@ impl MapChart {
             };
             let count = tool.count;
             let finished = tool.finished_hole;
-            let tolerance = finished.and_then(|hole| hole.tolerance).map(|t| format!("+{}/-{} nm", t.plus_nm, t.minus_nm));
+            let tolerance =
+                finished.and_then(|hole| hole.tolerance).map(|t| format!("+{}/-{} mm", super::exact_mm(t.plus_nm), super::exact_mm(t.minus_nm)));
             let method = if tool.castellated {
                 Some("castellated".to_owned())
             } else {
@@ -171,7 +179,14 @@ impl MapChart {
                 DrillPlating::Plated => "PTH",
                 DrillPlating::NonPlated => "NPTH",
             };
-            format!("{}  {}  {plating}  {}", row.symbol, row.finished_diameter, row.count)
+            let mut line = format!("{}  {}  {plating}  {}", row.symbol, row.finished_diameter, row.count);
+            if let Some(tolerance) = &row.tolerance {
+                let _ = write!(line, "  {tolerance}");
+            }
+            if let Some(method) = &row.method {
+                let _ = write!(line, "  {}", method.to_ascii_uppercase());
+            }
+            line
         }));
         for (index, line) in lines.enumerate() {
             let top = anchor.y_nm + 2_000_000 + offset_nm + index as i64 * 1_500_000;
