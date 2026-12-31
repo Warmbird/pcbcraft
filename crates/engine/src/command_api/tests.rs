@@ -1127,6 +1127,23 @@ fn named_set_and_class_pair_definitions_are_compatible_with_earlier_rules() {
     }
 }
 
+/// Layer selectors extend a rule scope without refusing any earlier one: their exclusions apply
+/// only to scopes that name `layer` or `layer_group`, which the closed older scope refused.
+#[test]
+fn layer_selectors_are_compatible_with_earlier_rule_scopes() {
+    for id in [crate::design_rules::CREATE, crate::design_rules::UPDATE] {
+        let current = contract_of(&crate::command(id).unwrap().to_json());
+        let mut old = current.clone();
+        let scope = old["params"]["properties"]["definition"]["properties"]["scope"].as_object_mut().unwrap();
+        scope.remove("allOf").unwrap();
+        for field in ["layer", "layer_group"] {
+            scope["properties"].as_object_mut().unwrap().remove(field).unwrap();
+        }
+        let changes = compare(id, &old, &current);
+        assert!(!changes.is_empty() && changes.iter().all(|change| !change.breaking), "{changes:?}");
+    }
+}
+
 /// Adding an `if`/`then` (without `else`) whose condition matches only values absent from the
 /// old schema's required property enum is compatible, whereas matching an old value, adding an
 /// `else`, or lacking an object/required enum guard remains breaking.

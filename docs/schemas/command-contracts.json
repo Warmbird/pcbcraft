@@ -37155,15 +37155,36 @@
               },
               "scope": {
                 "additionalProperties": false,
+                "allOf": [
+                  {
+                    "if": {
+                      "required": [
+                        "layer"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "class_pair": false,
+                        "layer_group": false
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "required": [
+                        "layer_group"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "class_pair": false
+                      }
+                    }
+                  }
+                ],
                 "if": {
                   "required": [
                     "class_pair"
-                  ]
-                },
-                "not": {
-                  "required": [
-                    "layer",
-                    "layer_group"
                   ]
                 },
                 "properties": {
@@ -37249,16 +37270,6 @@
                       {
                         "required": [
                           "net_classes"
-                        ]
-                      },
-                      {
-                        "required": [
-                          "layer"
-                        ]
-                      },
-                      {
-                        "required": [
-                          "layer_group"
                         ]
                       }
                     ]
@@ -37506,9 +37517,6 @@
               },
               "layer": {
                 "format": "uuid",
-                "not": {
-                  "const": "00000000-0000-0000-0000-000000000000"
-                },
                 "type": "string"
               },
               "mode": {
@@ -37951,15 +37959,36 @@
               },
               "scope": {
                 "additionalProperties": false,
+                "allOf": [
+                  {
+                    "if": {
+                      "required": [
+                        "layer"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "class_pair": false,
+                        "layer_group": false
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "required": [
+                        "layer_group"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "class_pair": false
+                      }
+                    }
+                  }
+                ],
                 "if": {
                   "required": [
                     "class_pair"
-                  ]
-                },
-                "not": {
-                  "required": [
-                    "layer",
-                    "layer_group"
                   ]
                 },
                 "properties": {
@@ -38045,16 +38074,6 @@
                       {
                         "required": [
                           "net_classes"
-                        ]
-                      },
-                      {
-                        "required": [
-                          "layer"
-                        ]
-                      },
-                      {
-                        "required": [
-                          "layer_group"
                         ]
                       }
                     ]

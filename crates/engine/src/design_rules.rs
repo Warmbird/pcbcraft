@@ -577,6 +577,7 @@ pub(crate) fn dimension_schema(field: &str) -> (Value, Value, Vec<Value>) {
 /// `oneOf` separates a named set, an inline rule and a rule that borrows from a set. It lists only
 /// required names, and the added conditions apply only to definitions that name `values` or
 /// `class_pair`, so every rule that was valid before named sets still matches exactly one form.
+/// Likewise, the scope conditions on `layer` and `layer_group` apply only to scopes that name one.
 pub(crate) fn draft_schema() -> Value {
     let (kind, dimension, mut conditions) = dimension_schema("kind");
     conditions.push(json!({
@@ -607,8 +608,11 @@ pub(crate) fn draft_schema() -> Value {
                 "layer":crate::non_nil_uuid_schema(),
                 "layer_group":{"oneOf":[{"enum":["outer","inner","plane","signal"]},crate::canonical_non_nil_uuid_schema()]},
                 "class_pair":{"type":"array","items":crate::non_nil_uuid_schema(),"uniqueItems":true,"minItems":2,"maxItems":2}
-            },"additionalProperties":false,"not":{"required":["layer","layer_group"]},
-            "if":{"required":["class_pair"]},"then":{"not":{"anyOf":[{"required":["nets"]},{"required":["net_classes"]},{"required":["layer"]},{"required":["layer_group"]}]}}},
+            },"additionalProperties":false,"if":{"required":["class_pair"]},"then":{"not":{"anyOf":[{"required":["nets"]},{"required":["net_classes"]}]}},
+            "allOf":[
+                {"if":{"required":["layer"]},"then":{"properties":{"layer_group":false,"class_pair":false}}},
+                {"if":{"required":["layer_group"]},"then":{"properties":{"class_pair":false}}}
+            ]},
             "value_nm":dimension,
             "priority":{"type":"integer","minimum":0,"maximum":u32::MAX},
             "enabled":{"type":"object","properties":{"live":{"type":"boolean"},"full":{"type":"boolean"}},"required":["live","full"],"additionalProperties":false}

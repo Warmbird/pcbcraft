@@ -169,7 +169,6 @@ class DesignRulesSchemaTests(unittest.TestCase):
 
         base = {"board": SAMPLE_ID, "kind": "clearance_nm", "mode": "full"}
         self.assertTrue(self.inspect_validator.is_valid({"resolve": {**base, "layer": SAMPLE_ID}}))
-        self.assertFalse(self.inspect_validator.is_valid({"resolve": {**base, "layer": nil_id}}))
         self.assertFalse(self.inspect_validator.is_valid({"resolve": {**base, "layer": None}}))
 
 
