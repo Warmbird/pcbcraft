@@ -296,7 +296,12 @@ pub fn execute_worker(request: &str, progress: &mut dyn FnMut(usize)) -> Result<
 
 pub(super) fn decode(response: &str, id: Uuid, project: &Project, revision: u64, strict: bool) -> Result<Report, String> {
     let reply: Response = serde_json::from_str(response).map_err(|e| e.to_string())?;
-    if reply.request != id || reply.project != project.id() || reply.revision != revision || reply.strict != strict || reply.results.len() != RULES.len() {
+    if reply.request != id
+        || reply.project != project.id()
+        || reply.revision != revision
+        || reply.strict != strict
+        || reply.results.len() != RULES.len()
+    {
         return Err("ERC worker returned a different run".into());
     }
     let mut rules = Vec::with_capacity(RULES.len());

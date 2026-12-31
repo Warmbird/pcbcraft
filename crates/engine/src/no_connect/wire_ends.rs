@@ -243,8 +243,11 @@ impl Project {
             let Some(wire) = owners.get(&id) else { continue };
             let target = WireTarget { junction: format!("junction-{id}") };
             let appearance = WireAppearance { sheet, wire: wire.clone(), at };
-            let rule =
-                if marked { Self::marked_wire_end_conflicts(&degree, &named, id, at).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
+            let rule = if marked {
+                Self::marked_wire_end_conflicts(&degree, &named, id, at).then_some("no_connect_not_dangling")
+            } else {
+                Some("dangling_wire")
+            };
             let marker = marked.then(|| WireMarker { target: target.clone(), appearance: appearance.clone(), issues: rule.into_iter().collect() });
             let finding = rule.map(|rule| WireFinding {
                 key: format!("{rule}/{}", target.junction),
