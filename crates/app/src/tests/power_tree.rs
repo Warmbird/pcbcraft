@@ -392,9 +392,7 @@ fn erc_dialog_lists_power_protection_and_back_feed_rows() {
             .unwrap();
         };
         connect(s, &j1_sym, "1", &conn, "1");
-        for pin in ["2", "3", "4"] {
-            connect(s, &j1_sym, "2", &conn, pin);
-        }
+        connect(s, &j1_sym, "2", &conn, "2");
         connect(s, &j1_sym, "1", &diode, "2");
         connect(s, &diode, "1", &u1_sym, "2");
         (conn, diode)
