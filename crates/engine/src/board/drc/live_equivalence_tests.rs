@@ -205,6 +205,9 @@ fn compare_reports(label: &str, live: &Report, expected: &Report) -> Result<(), 
     if live.hole_spacing != expected.hole_spacing {
         return Err(format!("{label}: hole_spacing differs (live={:?}, expected={:?})", live.hole_spacing, expected.hole_spacing));
     }
+    if live.copper_features != expected.copper_features {
+        return Err(format!("{label}: copper_features differ (live={:?}, expected={:?})", live.copper_features, expected.copper_features));
+    }
     if live.solder_mask != expected.solder_mask {
         return Err(format!("{label}: solder_mask differs (live={:?}, expected={:?})", live.solder_mask, expected.solder_mask));
     }

@@ -2892,3 +2892,66 @@ fn reentrant_corner_to_round_clearance_cap_forms_connection_width_neck() {
         assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
     }
 }
+
+/// Review filters (`severities`, `kinds`, `nets`) and v2 schema validation work identically
+/// for `connection_width` and `copper_sliver` in `check_design` and budget-1 `CheckJob`,
+/// keeping unfiltered `overall` totals and compact cursor pagination intact.
+#[test]
+fn copper_features_filter_and_v2_report_match_between_command_and_job() {
+    let s = report_board();
+    let zone = &view(&s).zones()[0];
+    let net_name = s.project().unwrap().borrowed_electrical_connectivity().active_net_name(zone.net).unwrap().to_owned();
+    let run = |params: serde_json::Value| {
+        let report = check(&s, params.clone());
+        super::finding_tests::validate_report(&report);
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+        report
+    };
+    let whole = run(json!({"min_connection_width_nm":150_000,"min_copper_sliver_nm":100_000,"kinds":[]}));
+    assert_eq!(whole["counts"]["connection_width"], 1);
+    assert_eq!(whole["counts"]["copper_sliver"], 1);
+    assert_eq!(whole["overall"]["counts"], whole["counts"]);
+    assert_eq!(whole["overall"]["total"], whole["total"]);
+
+    let both_kinds = json!(["connection_width", "copper_sliver"]);
+    let page1 = run(json!({
+        "min_connection_width_nm":150_000,
+        "min_copper_sliver_nm":100_000,
+        "severities":["error"],
+        "kinds":both_kinds,
+        "nets":[net_name.clone()],
+        "limit":1
+    }));
+    assert_eq!(page1["total"], 2);
+    assert_eq!(page1["overall"]["total"], whole["overall"]["total"]);
+    assert_eq!(page1["violations"][0]["kind"], "connection_width");
+    let next = page1["next"].as_str().unwrap().to_owned();
+    let page2 = run(json!({
+        "min_connection_width_nm":150_000,
+        "min_copper_sliver_nm":100_000,
+        "severities":["error"],
+        "kinds":both_kinds,
+        "nets":[net_name.clone()],
+        "limit":1,
+        "after":next,
+        "fingerprint":page1["fingerprint"]
+    }));
+    assert_eq!(page2["offset"], 1);
+    assert_eq!(page2["stale"], false);
+    assert_eq!(page2["violations"][0]["kind"], "copper_sliver");
+    assert!(page2["next"].is_null());
+
+    // Filtering out copper findings keeps their board-wide counts in `overall`.
+    for empty_filter in [
+        json!({"min_connection_width_nm":150_000,"min_copper_sliver_nm":100_000,"severities":["warning"],"kinds":both_kinds}),
+        json!({"min_connection_width_nm":150_000,"min_copper_sliver_nm":100_000,"kinds":both_kinds,"nets":["NoSuchNet"]}),
+    ] {
+        let hidden = run(empty_filter);
+        assert_eq!(hidden["total"], 0);
+        assert_eq!(hidden["overall"]["counts"]["connection_width"], 1);
+        assert_eq!(hidden["overall"]["counts"]["copper_sliver"], 1);
+        assert_eq!(hidden["overall"]["passed"], false);
+    }
+}

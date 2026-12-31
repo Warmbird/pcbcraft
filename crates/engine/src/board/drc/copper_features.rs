@@ -2210,19 +2210,23 @@ fn f64_order_key(x: f64) -> u64 {
 }
 
 /// Compare canonical keys without a synchronous walk over a shared prefix of item names.
-async fn precedes(v: &Violation, index: usize, other: (Kind, i64, i64, &[String], usize)) -> bool {
+/// Returns `(at_or_before, tied_ignoring_ordinal)`.
+async fn compare_key(v: &Violation, index: usize, other: (Kind, i64, i64, &[String], usize)) -> (bool, bool) {
     let here = (v.kind, v.at.x_nm, v.at.y_nm);
     let there = (other.0, other.1, other.2);
     if here != there {
-        return here < there;
+        return (here < there, false);
     }
     for (left, right) in v.items.iter().zip(other.3) {
         yield_unit().await;
         if left != right {
-            return left < right;
+            return (left < right, false);
         }
     }
-    (v.items.len(), index) <= (other.3.len(), other.4)
+    if v.items.len() != other.3.len() {
+        return (v.items.len() < other.3.len(), false);
+    }
+    (index <= other.4, true)
 }
 
 /// Stream the same JSON bytes as Fingerprint::add, including any trailing fields such as
@@ -2245,6 +2249,27 @@ async fn publish(pass: &mut CopperPass<'_>, mut v: Violation) {
         return;
     }
     let Some(mut v) = found.waivers.take(v) else { return };
+    *found.overall_counts.entry(v.kind).or_default() += 1;
+    if let Some(filter) = &found.filter {
+        let mut keep = (filter.severities.is_empty() || filter.severities.contains(&v.kind.severity()))
+            && (filter.kinds.is_empty() || filter.kinds.contains(&v.kind));
+        if keep && !filter.nets.is_empty() {
+            keep = false;
+            for id in &v.items {
+                yield_unit().await;
+                if found.net_items.contains(id) {
+                    keep = true;
+                    break;
+                }
+            }
+        }
+        if !keep {
+            while v.items.pop().is_some() {
+                yield_unit().await;
+            }
+            return;
+        }
+    }
     const ITEMS_EMPTY: &[u8] = b",\"items\":[]";
     let names = std::mem::take(&mut v.items);
     let mut empty = Vec::new();
@@ -2276,7 +2301,13 @@ async fn publish(pass: &mut CopperPass<'_>, mut v: Violation) {
     identity.add_digest(&digest);
     found.total += 1;
     *found.counts.entry(v.kind).or_default() += 1;
-    // Only an unwaived finding with the same position, ordinal AND content can
+    if found.resolving() {
+        while v.items.pop().is_some() {
+            yield_unit().await;
+        }
+        return;
+    }
+    // Only an unwaived, filter-matching finding with the same position, ordinal AND content can
     // validate a compact cursor. Never compare its digest as an item name.
     if let Some(Cursor((kind, x, y, tag, order))) = &found.page.after
         && pass.cursor_items.is_some()
@@ -2284,23 +2315,31 @@ async fn publish(pass: &mut CopperPass<'_>, mut v: Violation) {
     {
         found.stale_compact = tag.as_slice() != [identity.to_string()];
     }
-    if let Some(Cursor((kind, x, y, _, order))) = &found.page.after
-        && precedes(&v, index, (*kind, *x, *y, pass.cursor_items.as_deref().unwrap_or_default(), *order)).await
-    {
+    let (at_or_before, tied_with_cursor) = if let Some(Cursor((kind, x, y, _, order))) = &found.page.after {
+        let (before, tied) = compare_key(&v, index, (*kind, *x, *y, pass.cursor_items.as_deref().unwrap_or_default(), *order)).await;
+        (before, tied && pass.cursor_items.is_some())
+    } else {
+        (false, false)
+    };
+    if at_or_before {
         found.before += 1;
+        found.before_tied += usize::from(tied_with_cursor);
     } else {
         let (mut lo, mut hi) = (0, found.copper.len());
         while lo < hi {
             yield_unit().await;
             let mid = (lo + hi) / 2;
             let (order, other, _) = &found.copper[mid];
-            if precedes(&v, index, (other.kind, other.at.x_nm, other.at.y_nm, &other.items, *order)).await {
+            if compare_key(&v, index, (other.kind, other.at.x_nm, other.at.y_nm, &other.items, *order)).await.0 {
                 hi = mid;
             } else {
                 lo = mid + 1;
             }
         }
         found.copper.insert(lo, (index, v, identity));
+        if lo == 0 {
+            found.copper_head_tied = tied_with_cursor;
+        }
         if found.copper.len() + found.listed.len() <= found.page.retained() {
             return;
         }
@@ -2391,6 +2430,7 @@ fn publishing_many_items_streams_names_and_preserves_pages() {
         }
         let report = actual.finish(view, view.effective_rules(), None);
         assert_eq!(report.offset, offset);
+        assert_eq!(report.tie_index(0), Some(usize::from(offset % 3 == 1)));
         assert_eq!(report.violations, std::slice::from_ref(v));
         assert_eq!(report.fingerprint, expected.fingerprint);
         assert_eq!(report.counts, expected.counts);
