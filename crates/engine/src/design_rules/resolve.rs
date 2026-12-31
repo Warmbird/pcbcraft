@@ -47,6 +47,12 @@ pub struct Resolution<'a> {
     pub winner: Option<&'a Rule>,
     pub contributors: Vec<Contributor>,
     pub conflicts: Vec<Conflict>,
+    /// Effective value after current sizing; unknown if requested sizing was inconclusive.
+    #[serde(skip)]
+    pub value_nm: Option<i64>,
+    /// Calculation inputs and provenance, or the reason sizing was inconclusive.
+    #[serde(skip)]
+    pub derived: Option<Value>,
 }
 
 /// Authored scope resolution and the limit after applying the board's fabrication floor.
@@ -83,13 +89,32 @@ fn combine<'a>(rules: &[&'a Rule]) -> Option<&'a Rule> {
 impl Project {
     /// Resolve one dimension for a board object without changing the authored rule or board defaults.
     pub fn resolve_design_limit(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<LimitResolution<'_>, CommandError> {
-        let (view, groups) = self.matching_rule_groups(board, net, kind, mode)?;
+        self.resolve_design_limit_on_layer(board, net, kind, mode, None)
+    }
+
+    /// Resolve one dimension with optional layer-specific minimum width and the board's fabrication floor.
+    pub fn resolve_design_limit_on_layer(
+        &self,
+        board: Uuid,
+        net: Option<Uuid>,
+        kind: Property,
+        mode: Mode,
+        layer: Option<Uuid>,
+    ) -> Result<LimitResolution<'_>, CommandError> {
+        let (view, groups, sizing) = self.matching_rule_groups(board, net, kind, mode, layer)?;
+        let floor = sizing.as_ref().and_then(|(width, _)| *width);
         let base = view.base_rules().values;
-        let (resolution, unresolved) = resolve_groups(&groups, kind, view.pinned_fabrication_profile(), Some(&base));
+        let (mut resolution, unresolved) = resolve_groups(&groups, kind, view.pinned_fabrication_profile(), Some(&base), floor);
+        let authored = resolution.winner.map(|rule| rule.value_nm);
+        resolution.value_nm = match &sizing {
+            Some((width, _)) => width.map(|w| authored.map_or(w, |a| a.max(w))),
+            None => authored,
+        };
+        resolution.derived = sizing.map(|(_, report)| report);
         if unresolved {
             return Ok(LimitResolution { resolution, value_nm: None, profile: None });
         }
-        let value_nm = resolution.winner.map_or_else(|| kind.value(&base), |rule| rule.value_nm);
+        let value_nm = resolution.value_nm.unwrap_or_else(|| resolution.winner.map_or_else(|| kind.value(&base), |rule| rule.value_nm));
         if let Some(minimum) = view.pinned_fabrication_profile().and_then(|profile| profile.minimum(kind.as_str())).filter(|n| *n > value_nm) {
             return Ok(LimitResolution { resolution, value_nm: Some(minimum), profile: view.fabrication_profile() });
         }
@@ -101,8 +126,28 @@ impl Project {
     /// combining ties and checking related dimensions. A kind outside [`super::RULE_KINDS`]
     /// returns `InvalidParams`; a supported kind with no matching rule gives an empty result.
     pub fn resolve_design_rule(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<Resolution<'_>, CommandError> {
-        let (_, groups) = self.matching_rule_groups(board, net, kind, mode)?;
-        Ok(resolve_groups(&groups, kind, None, None).0)
+        self.resolve_design_rule_on_layer(board, net, kind, mode, None)
+    }
+
+    /// Resolve the authored winner and any layer-specific minimum width together.
+    pub fn resolve_design_rule_on_layer(
+        &self,
+        board: Uuid,
+        net: Option<Uuid>,
+        kind: Property,
+        mode: Mode,
+        layer: Option<Uuid>,
+    ) -> Result<Resolution<'_>, CommandError> {
+        let (_, groups, sizing) = self.matching_rule_groups(board, net, kind, mode, layer)?;
+        let floor = sizing.as_ref().and_then(|(width, _)| *width);
+        let mut result = resolve_groups(&groups, kind, None, None, floor).0;
+        let authored = result.winner.map(|rule| rule.value_nm);
+        result.value_nm = match &sizing {
+            Some((width, _)) => width.map(|w| authored.map_or(w, |a| a.max(w))),
+            None => authored,
+        };
+        result.derived = sizing.map(|(_, report)| report);
+        Ok(result)
     }
 
     fn matching_rule_groups(
@@ -111,9 +156,19 @@ impl Project {
         net: Option<Uuid>,
         kind: Property,
         mode: Mode,
-    ) -> Result<(BoardView<'_>, RuleGroups<'_>), CommandError> {
+        layer: Option<Uuid>,
+    ) -> Result<(BoardView<'_>, RuleGroups<'_>, Option<(Option<i64>, Value)>), CommandError> {
         super::validate_kind(kind).map_err(CommandError::InvalidParams)?;
         let view = self.boards().find(|view| view.target.board == board).ok_or_else(|| CommandError::NotFound(format!("Unknown board {board}.")))?;
+        if let Some(layer) = layer {
+            if kind != Property::MinTrackWidthNm || net.is_none() {
+                return Err(CommandError::InvalidParams("A copper layer requires a net and min_track_width_nm.".into()));
+            }
+            if view.setup().and_then(|setup| setup.copper(layer)).is_none() {
+                return Err(CommandError::NotFound(format!("Unknown copper layer {layer} on board {board}.")));
+            }
+        }
+        let mut sizing = None;
         let mut classes = BTreeSet::new();
         if let Some(id) = net {
             let record = self.net_registry.canonical_record(id).ok_or_else(|| CommandError::NotFound(format!("Unknown net {id}.")))?;
@@ -121,6 +176,9 @@ impl Project {
                 return Err(CommandError::Unavailable("Design rule resolution needs an active net.".into()));
             }
             classes.extend(record.class_bindings.iter().map(|binding| binding.class));
+            if kind == Property::MinTrackWidthNm {
+                sizing = self.width_target(record, &classes, view.setup(), layer);
+            }
         }
         let mut groups: RuleGroups<'_> = BTreeMap::new();
         let rank = |rule: &Rule| (rule.scope.level(), rule.priority);
@@ -142,7 +200,42 @@ impl Project {
             }
             group.push(rule);
         }
-        Ok((view, groups))
+        Ok((view, groups, sizing))
+    }
+
+    /// Select one coherent owner's inputs. Equal class targets agree; conflicting
+    /// targets need an explicit net declaration, not an arbitrary class tie-break.
+    fn width_target(
+        &self,
+        record: &crate::nets::Record,
+        classes: &BTreeSet<Uuid>,
+        setup: Option<&crate::board::setup::BoardSetup>,
+        layer: Option<Uuid>,
+    ) -> Option<(Option<i64>, Value)> {
+        let (source, inputs) = if let Some(inputs) = record.authored_intent.width_inputs() {
+            let source = json!({"net":record.id});
+            if record.authored_intent.needs_width_review(self, record.id) {
+                return Some((None, json!({"source":source,"status":"needs_review"})));
+            }
+            (source, inputs)
+        } else {
+            let targets: Vec<_> = classes.iter().filter_map(|id| Some((*id, self.net_classes().get(*id)?.authored_intent.width_inputs()?))).collect();
+            let inputs = targets.first()?.1;
+            let source = json!({"net_classes":targets.iter().map(|t| t.0).collect::<Vec<_>>()});
+            if targets.iter().any(|t| t.1 != inputs) {
+                return Some((None, json!({"source":source,"status":"conflicting_classes"})));
+            }
+            (source, inputs)
+        };
+        let (Some(current), Some(rise)) = inputs else {
+            return Some((None, json!({"source":source,"status":"incomplete_intent","current_a":inputs.0,"rise_k":inputs.1})));
+        };
+        let Some(layer) = layer else {
+            return Some((None, json!({"source":source,"status":"layer_required","current_a":current,"rise_k":rise})));
+        };
+        let (width, mut report) = crate::board::power::width_estimate(setup, layer, current, rise);
+        report["source"] = source;
+        Some((width, report))
     }
 }
 
@@ -155,9 +248,10 @@ fn resolve_groups<'a>(
     kind: Property,
     profile: Option<&FabricationProfile>,
     base: Option<&crate::board::rules::Values>,
+    floor: Option<i64>,
 ) -> (Resolution<'a>, bool) {
     let requested = groups.get(&kind);
-    if requested.is_none() && profile.is_none() {
+    if requested.is_none() && profile.is_none() && floor.is_none() {
         return (Resolution::default(), false);
     }
     let level = requested.map(|rules| rules[0].scope.level());
@@ -173,6 +267,9 @@ fn resolve_groups<'a>(
     } else {
         let mut values: BTreeMap<Property, i64> =
             groups.iter().filter_map(|(&property, rules)| combine(rules).map(|rule| (property, rule.value_nm))).collect();
+        if let Some(width) = floor {
+            values.entry(Property::MinTrackWidthNm).and_modify(|min| *min = (*min).max(width)).or_insert(width);
+        }
         if let Some(profile) = profile {
             if let Some(base) = base {
                 // Preference queries must check the actual fallback, including the other
@@ -207,12 +304,13 @@ fn resolve_groups<'a>(
         .flatten()
         .map(|rule| Contributor { id: rule.id, revision: rule.revision, kind: rule.kind, value_nm: rule.value_nm })
         .collect();
-    (Resolution { level, winner, contributors, conflicts }, unresolved)
+    (Resolution { level, winner, contributors, conflicts, ..Resolution::default() }, unresolved)
 }
 
 pub(crate) struct Query {
     pub(super) board: Uuid,
     pub(super) net: Option<Uuid>,
+    pub(super) layer: Option<Uuid>,
     pub(super) kind: Property,
     pub(super) mode: Mode,
 }
@@ -224,24 +322,26 @@ pub(crate) fn parse_query(value: &Value) -> Result<Query, String> {
         board: Uuid,
         #[serde(default, deserialize_with = "crate::persistence::present")]
         net: Option<Uuid>,
+        #[serde(default, deserialize_with = "crate::persistence::present")]
+        layer: Option<Uuid>,
         #[serde(deserialize_with = "super::rule_kind")]
         kind: Property,
         mode: String,
     }
-    let Raw { board, net, kind, mode } = super::object(value).map_err(|error| error.to_string())?;
+    let Raw { board, net, layer, kind, mode } = super::object(value).map_err(|error| error.to_string())?;
     let mode = match mode.as_str() {
         "live" => Mode::Live,
         "full" => Mode::Full,
         _ => return Err("Expected live or full.".into()),
     };
-    Ok(Query { board, net, kind, mode })
+    Ok(Query { board, net, layer, kind, mode })
 }
 
 pub(crate) fn query_schema() -> Value {
     // Inspection accepts the same rule vocabulary as authoring, not every net-class property.
     let kind = super::draft_schema()["properties"]["kind"].take();
     json!({"type":"object","additionalProperties":false,"required":["board","kind","mode"],"properties":{
-        "board":{"type":"string","format":"uuid"},"net":{"type":"string","format":"uuid"},
+        "board":{"type":"string","format":"uuid"},"net":{"type":"string","format":"uuid"},"layer":{"type":"string","format":"uuid"},
         "kind":kind,"mode":{"type":"string","enum":["live","full"]}
     }})
 }

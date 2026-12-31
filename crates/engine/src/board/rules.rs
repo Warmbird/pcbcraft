@@ -324,6 +324,11 @@ impl Values {
             length_in_range(field, value, min, max)?;
         }
         self.validate_hole_limits()?;
+        self.validate_via_bounds()
+    }
+
+    /// Reject reversed or impossible via bounds after tightening hard minimums.
+    pub(super) fn validate_via_bounds(&self) -> Result<(), String> {
         if self.max_via_diameter_nm < self.min_via_diameter_nm {
             return Err("Maximum via diameter must be at least the minimum via diameter.".into());
         }
@@ -662,11 +667,16 @@ pub enum Source {
     Builtin,
     /// Authored default of the addressed board, qualified by the stored rule UUID.
     Board { rule: Uuid },
-    /// Minimum imposed by the board's exact pinned fabrication profile revision.
+    /// Minimum imposed by a fabrication profile (either the board's pinned revision
+    /// or a one-check `fabrication_profile` entry).
     FabricationProfile {
         profile: Uuid,
         revision: u32,
+        /// Present when raised by a one-check `fabrication_profile` entry.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        entry: Option<super::drc::capability::Limit>,
         /// Preserve diagnostic provenance even when the floor supersedes a request.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
         requested: bool,
     },
     /// Diagnostic override used for this request only.
