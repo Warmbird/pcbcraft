@@ -313,7 +313,7 @@ fn matching_groups_and_zone_minimum_width_select_their_board_formats() {
             .contains("minimum width requires board format 69, 75, 80 or 82–104")
     );
     assert!(decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/69")).err().unwrap().contains(
-        "matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102 or 103"
+        "matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103 or 104"
     ));
     assert!(
         decode_documents(&header(&grouped, "pcbcraft-board/71", "pcbcraft-board/75"))
@@ -613,7 +613,7 @@ fn reader_refuses_groups_under_older_headers_and_malformed_records() {
         let error = decode_documents(&with_header(&grouped, "pcbcraft-board/71", header)).err().unwrap();
         assert!(
             error.contains(
-                "matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102 or 103"
+                "matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103 or 104"
             ),
             "{header}: {error}"
         );
@@ -1288,9 +1288,9 @@ fn groups_plus_exact_lineage_round_trip_on_one_header() {
     board["format"] = json!("pcbcraft-board/71");
     refused.insert(path.clone(), serde_json::to_vec(&board).unwrap());
     assert!(
-        decode_documents(&refused)
-            .unwrap_err()
-            .contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100, 101, 102 or 103"),
+        decode_documents(&refused).unwrap_err().contains(
+            "reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100, 101, 102, 103 or 104"
+        ),
         "format 71 accepts no reference records"
     );
 }
