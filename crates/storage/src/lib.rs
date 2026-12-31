@@ -785,15 +785,14 @@ mod tests {
         assert_eq!(reopened_archive_docs, encode_documents(saved_archive).unwrap());
 
         // Reserved format /90 is refused without touching files on disk.
-        for reserved in ["pcbcraft-project/90"] {
-            let mut entry: Value = serde_json::from_slice(&legacy[ENTRY_POINT]).unwrap();
-            entry["format"] = json!(reserved);
-            fs::write(root.join(ENTRY_POINT), serde_json::to_vec(&entry).unwrap()).unwrap();
-            let snapshot_before = tree(&root);
-            let error = open(&root).unwrap_err();
-            assert!(error.contains(&format!("project format {reserved} is reserved")), "{reserved}: {error}");
-            assert_eq!(tree(&root), snapshot_before);
-        }
+        let reserved = "pcbcraft-project/90";
+        let mut entry: Value = serde_json::from_slice(&legacy[ENTRY_POINT]).unwrap();
+        entry["format"] = json!(reserved);
+        fs::write(root.join(ENTRY_POINT), serde_json::to_vec(&entry).unwrap()).unwrap();
+        let snapshot_before = tree(&root);
+        let error = open(&root).unwrap_err();
+        assert!(error.contains(&format!("project format {reserved} is reserved")), "{reserved}: {error}");
+        assert_eq!(tree(&root), snapshot_before);
     }
 
     /// A folder save writes each review comment to its own file and removes that file, and the
