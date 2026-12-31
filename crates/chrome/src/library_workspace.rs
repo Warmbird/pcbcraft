@@ -811,7 +811,6 @@ pub fn pinned_sortable_table(
     clicked
 }
 
-
 /// The fixed layout of an [`edit_table`].
 pub struct EditTable<'a> {
     /// Stable widget ID of the table and its scroll area.

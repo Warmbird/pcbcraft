@@ -1350,4 +1350,3 @@ fn component_table_preview_and_apply_send_permanent_component_uuids() {
     let (_, apply_params) = committed.iter().find(|(id, _)| id == pcbcraft_engine::part_instances::SET_FIELDS).unwrap();
     assert_eq!(apply_params["edits"][0]["component"], json!(r1_uuid));
 }
-

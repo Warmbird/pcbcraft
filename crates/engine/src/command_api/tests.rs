@@ -1589,4 +1589,3 @@ fn disjoint_dependent_required_addition_is_compatible_on_closed_objects() {
         assert!(changes.iter().any(|change| change.starts_with("breaking:")), "{case}: {changes:?}");
     }
 }
-
