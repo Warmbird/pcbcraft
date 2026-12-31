@@ -21,6 +21,7 @@ pub(super) struct Connectivity {
     pub(super) nets: BTreeMap<Uuid, String>,
     pub(super) net_ids: Vec<Option<Uuid>>,
     pub(super) net_memberships: Vec<Option<usize>>,
+    pub(super) zone_nets: BTreeMap<Uuid, usize>,
     /// Each pad's own accepted persistent net and membership, independent of the copper that
     /// touches it, so a shorted island does not hide its pads' nets. Empty without IDs.
     pub(super) pad_nets: BTreeMap<(String, String), (Uuid, usize)>,
@@ -195,6 +196,11 @@ impl<'a> CopperFocus<'a> {
             FocusTarget::Membership(net) => member == Some(net),
             FocusTarget::Island(target) => island == target,
         }
+    }
+
+    /// Only explicit net probes identify a whole pour; do not infer one from a route label.
+    pub(super) fn contains_zone(self, net: Uuid) -> bool {
+        matches!(self.target, FocusTarget::Membership(member) if self.connectivity.zone_nets.get(&net) == Some(&member))
     }
 
     /// Whether this pad belongs to the emphasized net or island.
