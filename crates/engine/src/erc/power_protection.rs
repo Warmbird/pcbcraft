@@ -503,8 +503,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
             // If this rail has a series fuse to another net and no other populated power
             // participant shares the connector's net, the connector is isolated by the fuse.
             let has_fuse = fuse_neighbors.get(&net_idx).is_some_and(|n| !n.is_empty());
-            let other_power_participants =
-                power_participants_on_net.get(&net_idx).is_some_and(|set| set.iter().any(|&other| other != comp_ord));
+            let other_power_participants = power_participants_on_net.get(&net_idx).is_some_and(|set| set.iter().any(|&other| other != comp_ord));
             if has_fuse && !other_power_participants {
                 report.total_protected += 1;
                 continue;
@@ -512,11 +511,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
 
             let key = finding_key(&comp_id, &rail.rail);
             let rail_disp = display_quantity(rail_volts, "V");
-            let pin_text = if terminals.len() == 1 {
-                format!("pin {}", terminals[0])
-            } else {
-                format!("pins {}", terminals.join(", "))
-            };
+            let pin_text = if terminals.len() == 1 { format!("pin {}", terminals[0]) } else { format!("pins {}", terminals.join(", ")) };
             let message = format!("{reference} ({pin_text}) connects to rail {} ({rail_disp}) without series overcurrent protection", rail.name);
             let circuit = || {
                 let mut parts = vec![RULE_ID.to_owned(), comp_id.clone(), rail.rail.clone(), rail_volts.to_owned()];

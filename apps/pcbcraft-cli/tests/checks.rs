@@ -439,10 +439,8 @@ fn power_protection_and_back_feed_are_listed_and_waivable_in_cli() {
     let source = loaded.as_array().unwrap().iter().find(|s| s["source"] == "prot").unwrap();
     assert_eq!(source["problems"], json!([]));
 
-    let digest = session
-        .execute(sources::RESOLVE_PART, &json!({"library": "prot", "definition": "src", "definition_revision": 1}))
-        .unwrap()["digest"]
-        .take();
+    let digest =
+        session.execute(sources::RESOLVE_PART, &json!({"library": "prot", "definition": "src", "definition_revision": 1})).unwrap()["digest"].take();
     let place_src = |s: &mut Session, x_nm: i64, net: &str| -> String {
         s.apply(
             PLACE_PART,

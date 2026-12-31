@@ -128,9 +128,7 @@ impl Harness {
         let x_nm = self.next_x;
         self.next_x += 30_480_000;
         let rev = self.session.revision();
-        self.session
-            .apply(PLACE_SYMBOL, &json!({"definition": definition, "x_nm": x_nm, "y_nm": 0, "expected_revision": rev}))
-            .unwrap();
+        self.session.apply(PLACE_SYMBOL, &json!({"definition": definition, "x_nm": x_nm, "y_nm": 0, "expected_revision": rev})).unwrap();
         self.session.project().unwrap().symbols().last().unwrap().id()
     }
 
@@ -232,10 +230,7 @@ impl Harness {
             "exclude_from_position_files": false
         });
         self.session
-            .apply(
-                SET_SYMBOL_FIELDS,
-                &json!({"symbol": sym_id, "metadata": {"fields": {}, "attributes": attributes}, "expected_revision": rev}),
-            )
+            .apply(SET_SYMBOL_FIELDS, &json!({"symbol": sym_id, "metadata": {"fields": {}, "attributes": attributes}, "expected_revision": rev}))
             .unwrap();
     }
 }
@@ -276,12 +271,7 @@ fn diode_from_usb_5v_to_board_5v_lists_back_feed_path() {
     // Waive, persist across save/reopen, and verify stale when rail voltage changes.
     let key = f.key.clone();
     let rev = h.session.revision();
-    h.session
-        .apply(
-            erc::waivers::WAIVE,
-            &json!({"finding": {"key": key}, "reason": "Intentional OR-ing diode", "expected_revision": rev}),
-        )
-        .unwrap();
+    h.session.apply(erc::waivers::WAIVE, &json!({"finding": {"key": key}, "reason": "Intentional OR-ing diode", "expected_revision": rev})).unwrap();
     let waived = erc::run(h.session.project().unwrap(), h.session.revision());
     assert_eq!(waived.back_feed().unwrap().total_findings, 0);
     assert_eq!(waived.waived.len(), 1);

@@ -789,9 +789,7 @@ impl PcbApp {
         let power_protection = current_report
             .and_then(|report| report.power_protection())
             .filter(|report| report.total_protected + report.total_findings + report.total_not_checked > 0);
-        let back_feed = current_report
-            .and_then(|report| report.back_feed())
-            .filter(|report| report.total_findings + report.total_not_checked > 0);
+        let back_feed = current_report.and_then(|report| report.back_feed()).filter(|report| report.total_findings + report.total_not_checked > 0);
         // Without a part to compare, the dialog does not claim that ratings were checked.
         let ratings = current_report
             .and_then(|report| report.voltage_rating())
@@ -903,10 +901,7 @@ impl PcbApp {
                     }
                     let unchecked_back_feed = back_feed.map_or(0, |report| report.total_not_checked);
                     if let Some(report) = back_feed {
-                        ui.label(format!(
-                            "Back-feed paths: {} found · {unchecked_back_feed} not checked",
-                            report.total_findings
-                        ));
+                        ui.label(format!("Back-feed paths: {} found · {unchecked_back_feed} not checked", report.total_findings));
                     }
                     // Accepted findings and waivers that no longer apply are not "no problems".
                     let (waived, stale) = (ran.waived.len(), ran.stale_waivers.len());

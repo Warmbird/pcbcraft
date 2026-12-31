@@ -365,8 +365,7 @@ fn erc_dialog_lists_power_protection_and_back_feed_rows() {
         let sheet = s.project().unwrap().sheet_target();
         let place_bundled = |s: &mut pcbcraft_engine::Session, def: &str, x_nm: i64| -> String {
             let rev = s.revision();
-            s.apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition": def, "x_nm": x_nm, "y_nm": 40_000_000, "expected_revision": rev}))
-                .unwrap();
+            s.apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition": def, "x_nm": x_nm, "y_nm": 40_000_000, "expected_revision": rev})).unwrap();
             s.project().unwrap().symbols().last().unwrap().id()
         };
         let conn = place_bundled(s, "connector", 0);
@@ -374,14 +373,8 @@ fn erc_dialog_lists_power_protection_and_back_feed_rows() {
         let tree = s.project().unwrap().power_tree(s.revision()).unwrap();
         let rail_12v = tree.rails.iter().find(|r| r.name == "+12V").unwrap();
         let rail_5v = tree.rails.iter().find(|r| r.name == "+5V").unwrap();
-        let u1_sym = s
-            .project()
-            .unwrap()
-            .symbols()
-            .iter()
-            .find(|sym| s.project().unwrap().component(sym).unwrap().id() == rail_12v.sources[0])
-            .unwrap()
-            .id();
+        let u1_sym =
+            s.project().unwrap().symbols().iter().find(|sym| s.project().unwrap().component(sym).unwrap().id() == rail_12v.sources[0]).unwrap().id();
         let u2_sym = s
             .project()
             .unwrap()

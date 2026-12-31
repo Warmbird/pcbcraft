@@ -163,9 +163,7 @@ impl Harness {
         let x_nm = self.next_x;
         self.next_x += 30_480_000;
         let rev = self.session.revision();
-        self.session
-            .apply(PLACE_SYMBOL, &json!({"definition": definition, "x_nm": x_nm, "y_nm": 0, "expected_revision": rev}))
-            .unwrap();
+        self.session.apply(PLACE_SYMBOL, &json!({"definition": definition, "x_nm": x_nm, "y_nm": 0, "expected_revision": rev})).unwrap();
         self.session.project().unwrap().symbols().last().unwrap().id()
     }
 
@@ -267,10 +265,7 @@ impl Harness {
             "exclude_from_position_files": false
         });
         self.session
-            .apply(
-                SET_SYMBOL_FIELDS,
-                &json!({"symbol": sym_id, "metadata": {"fields": {}, "attributes": attributes}, "expected_revision": rev}),
-            )
+            .apply(SET_SYMBOL_FIELDS, &json!({"symbol": sym_id, "metadata": {"fields": {}, "attributes": attributes}, "expected_revision": rev}))
             .unwrap();
     }
 }
@@ -307,12 +302,7 @@ fn unprotected_24v_connector_emits_one_waivable_finding() {
     // Waive the finding, verify it is hidden and persists across save/reopen.
     let key = f.key.clone();
     let rev = h.session.revision();
-    h.session
-        .apply(
-            erc::waivers::WAIVE,
-            &json!({"finding": {"key": key}, "reason": "External fuse in harness", "expected_revision": rev}),
-        )
-        .unwrap();
+    h.session.apply(erc::waivers::WAIVE, &json!({"finding": {"key": key}, "reason": "External fuse in harness", "expected_revision": rev})).unwrap();
     let waived_report = erc::run(h.session.project().unwrap(), h.session.revision());
     assert_eq!(waived_report.power_protection().unwrap().total_findings, 0);
     assert_eq!(waived_report.waived.len(), 1);
@@ -359,12 +349,7 @@ fn series_fuse_protects_connector_and_dnp_fuse_does_not() {
 #[test]
 fn explicit_fields_return_nets_and_not_checked_reasons() {
     let mut h = Harness::new();
-    h.register_part(
-        "psu24",
-        "24V Supply",
-        &[("1", "VOUT", ElectricalType::PowerOut), ("2", "GND", ElectricalType::PowerIn)],
-        BTreeMap::new(),
-    );
+    h.register_part("psu24", "24V Supply", &[("1", "VOUT", ElectricalType::PowerOut), ("2", "GND", ElectricalType::PowerIn)], BTreeMap::new());
     h.register_part(
         "custom-conn",
         "Custom Terminal Block",

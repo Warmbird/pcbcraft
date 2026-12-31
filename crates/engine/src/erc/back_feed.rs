@@ -515,15 +515,8 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
             let key = finding_key(&from_rail.rail, &to_rail.rail);
             let from_disp = display_quantity(from_volts, "V");
             let to_disp = display_quantity(to_volts, "V");
-            let hop_desc = hops
-                .iter()
-                .map(|h| format!("{} ({}->{})", h.reference, h.from_terminal, h.to_terminal))
-                .collect::<Vec<_>>()
-                .join(" -> ");
-            let message = format!(
-                "Back-feed path from {} ({from_disp}) to {} ({to_disp}) through {hop_desc}",
-                from_rail.name, to_rail.name
-            );
+            let hop_desc = hops.iter().map(|h| format!("{} ({}->{})", h.reference, h.from_terminal, h.to_terminal)).collect::<Vec<_>>().join(" -> ");
+            let message = format!("Back-feed path from {} ({from_disp}) to {} ({to_disp}) through {hop_desc}", from_rail.name, to_rail.name);
             let path_hops: Vec<PathHop> = hops
                 .iter()
                 .map(|h| PathHop {
@@ -536,13 +529,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
                 })
                 .collect();
             let circuit = || {
-                let mut parts = vec![
-                    RULE_ID.to_owned(),
-                    from_rail.rail.clone(),
-                    from_volts.to_owned(),
-                    to_rail.rail.clone(),
-                    to_volts.to_owned(),
-                ];
+                let mut parts = vec![RULE_ID.to_owned(), from_rail.rail.clone(), from_volts.to_owned(), to_rail.rail.clone(), to_volts.to_owned()];
                 for h in &hops {
                     parts.push(format!("{}:{}:{}->{}", h.comp_id, h.kind, h.from_terminal, h.to_terminal));
                 }
