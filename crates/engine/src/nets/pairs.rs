@@ -306,7 +306,7 @@ impl PairMemberResolver {
         project.net_registry.pairs.iter().any(|pair| {
             [pair.positive, pair.negative]
                 .into_iter()
-                .any(|member| matches!(project.net_registry.record(member).map(|record| &record.state), Some(super::State::Active {})))
+                .any(|member| matches!(project.net_registry.canonical_record(member).map(|record| &record.state), Some(super::State::Active {})))
         })
     }
 
@@ -348,7 +348,7 @@ impl PairMemberResolver {
     /// Resolve one persistent net identity without promoting nets, mutating project state, or
     /// allocating display names.
     pub(crate) fn resolve(&mut self, project: &crate::Project, member: Uuid) -> PairMemberStatus {
-        match project.net_registry.record(member) {
+        match project.net_registry.canonical_record(member) {
             None => PairMemberStatus::Missing,
             Some(record) => match &record.state {
                 super::State::Retired { reason: super::Retirement::Removed, .. } => PairMemberStatus::RetiredRemoved,

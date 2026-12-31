@@ -38,6 +38,7 @@ pub(crate) use successors::NetNames;
 mod validation;
 pub(crate) use anchor::schema as anchor_schema;
 pub use anchor::{Anchor, AnchorKind, Scope, ScopeKind};
+pub(crate) use commands::promotion_project;
 pub use commands::{PROMOTE, RESOLVE_AMBIGUITY};
 pub use properties::{MAX_PROPERTY_TARGETS, PropertyValues, SET_PROPERTIES};
 pub(crate) use properties::{property_changes_schema, property_targets_schema, validate_property_changes, validate_property_targets};
@@ -165,6 +166,11 @@ impl Registry {
         self.records.iter().any(|record| !record.authored_intent.is_empty())
     }
 
+    /// Whether any record carries a current or temperature-rise target, which needs a newer project header.
+    pub(crate) fn has_sizing(&self) -> bool {
+        self.records.iter().any(|record| record.authored_intent.has_sizing())
+    }
+
     /// Numbered identities select the newer native envelope; old unnumbered files stay exact.
     pub(crate) fn has_generated_numbers(&self) -> bool {
         self.records.iter().any(|record| record.generated_number.is_some())
@@ -190,12 +196,6 @@ impl Registry {
     /// as [`Self::record`] in O(log n) comparisons instead of a scan; callers that may hold an
     /// unvalidated, unsorted registry use [`Self::record`].
     pub(crate) fn canonical_record(&self, id: Uuid) -> Option<&Record> {
-        self.records.binary_search_by_key(&id, |record| record.id).ok().map(|index| &self.records[index])
-    }
-
-    /// Resolve an exact identity, including historical reservations, without promoting a net.
-    /// `records` is maintained in canonical UUID order, so lookup is O(log N).
-    pub fn record(&self, id: Uuid) -> Option<&Record> {
         self.records
             .binary_search_by(|record| {
                 #[cfg(test)]
@@ -204,6 +204,11 @@ impl Registry {
             })
             .ok()
             .map(|index| &self.records[index])
+    }
+
+    /// Resolve an exact identity, including historical reservations, without promoting a net.
+    pub fn record(&self, id: Uuid) -> Option<&Record> {
+        self.records.iter().find(|record| record.id == id)
     }
 }
 
