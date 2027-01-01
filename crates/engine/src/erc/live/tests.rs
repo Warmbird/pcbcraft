@@ -210,3 +210,42 @@ fn waivers_match_a_full_run_across_incremental_edits() {
     assert_eq!(runs.full, 1);
     assert_eq!(runs.incremental, 5);
 }
+
+/// Live ERC with explicit `Severities` matches `erc::run_with` byte-for-byte across lone global
+/// label levels and waivers.
+#[test]
+fn live_run_with_matches_full_run_for_lone_global_label_severities() {
+    use crate::erc::{Severities, Severity, run_with};
+
+    let mut s = fixture(1, 1);
+    let sheet = s.project().unwrap().sheet_target().id();
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"sheet": sheet, "name": "SPARE", "style": "global", "x_nm": 0, "y_nm": 25_400_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+
+    let mut live = Live::default();
+    for level in [Severity::Ignore, Severity::Warning, Severity::Error] {
+        let severities = Severities { lone_global_label: level };
+        let p = s.project().unwrap();
+        assert_eq!(
+            serde_json::to_string(&live.run_with(p, s.revision(), true, severities)).unwrap(),
+            serde_json::to_string(&run_with(p, s.revision(), true, severities)).unwrap(),
+        );
+    }
+
+    s.apply(
+        crate::erc::waivers::WAIVE,
+        &json!({"finding": {"key": "lone_global_label/SPARE"}, "reason": "spare bus", "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    for level in [Severity::Ignore, Severity::Warning, Severity::Error] {
+        let severities = Severities { lone_global_label: level };
+        let p = s.project().unwrap();
+        assert_eq!(
+            serde_json::to_string(&live.run_with(p, s.revision(), true, severities)).unwrap(),
+            serde_json::to_string(&run_with(p, s.revision(), true, severities)).unwrap(),
+        );
+    }
+}

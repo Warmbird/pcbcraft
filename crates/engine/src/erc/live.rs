@@ -1,6 +1,6 @@
 //! The registry kept current across edits, with the same report as a full run.
 
-use super::{NO_CONNECT, RULES, Report, RuleResult, entry, report, rule_run, screen_for};
+use super::{NO_CONNECT, RULES, Report, RuleResult, Severities, entry, report, rule_run, screen_for};
 use crate::{Project, no_connect};
 
 /// Runs the registry after each edit. A rule with incremental support recomputes only what the
@@ -14,24 +14,30 @@ pub struct Live {
 impl Live {
     /// The report for `project` at `revision`. Read-only; changes no project, history or revision.
     pub fn run(&mut self, project: &Project, revision: u64) -> Report {
-        self.run_with_strict(project, revision, false)
+        self.run_with(project, revision, false, Severities::default())
     }
 
     /// The report for `project` at `revision`, optionally checking passive-only nets as well.
     /// Read-only; changes no project, history or revision.
     pub fn run_with_strict(&mut self, project: &Project, revision: u64, strict: bool) -> Report {
-        let mut screen = screen_for(project, strict);
+        self.run_with(project, revision, strict, Severities::default())
+    }
+
+    /// The report for `project` at `revision` with the given strict mode and severities.
+    /// Read-only; changes no project, history or revision.
+    pub fn run_with(&mut self, project: &Project, revision: u64, strict: bool, severities: Severities) -> Report {
+        let mut screen = screen_for(project, strict, &severities);
         let rules = RULES
             .iter()
             .map(|rule| {
                 if rule.id == NO_CONNECT.id {
                     entry(rule, RuleResult::NoConnectCheck(self.no_connect.screen(project, revision, &mut screen)))
                 } else {
-                    rule_run(rule, project, revision, strict, &mut screen)
+                    rule_run(rule, project, revision, strict, &severities, &mut screen)
                 }
             })
             .collect();
-        report(project, revision, strict, rules, screen)
+        report(project, revision, strict, severities, rules, screen)
     }
 
     /// Forget every kept result, so the next run is a full one.

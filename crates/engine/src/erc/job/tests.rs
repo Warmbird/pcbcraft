@@ -208,3 +208,41 @@ fn read_only_session_captures_and_accepts_without_mutating() {
     assert!(Arc::ptr_eq(&source, &reader.snapshot().unwrap()));
     assert_eq!((reader.revision(), reader.history_root_revision(), reader.inspect()), (revision, root, inspected));
 }
+
+/// Non-default ERC severities propagate through both local `Job::step` and browser-worker
+/// transport (`execute_worker` / `worker_completed`), preserving `lone_global_label` findings
+/// and error counts byte-for-byte with `erc::run_with`.
+#[test]
+fn job_and_worker_propagate_lone_global_label_severities() {
+    let mut s = grid(2);
+    let sheet = s.project().unwrap().sheet_target().id();
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"sheet": sheet, "name": "SPARE", "style": "global", "x_nm": 0, "y_nm": 25_400_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    for level in [super::super::Severity::Warning, super::super::Severity::Error] {
+        let severities = Severities { lone_global_label: level };
+        let expected = super::super::run_with(s.project().unwrap(), s.revision(), true, severities);
+        let labels = expected.label_names().unwrap();
+        assert_eq!(labels.findings.len(), 1);
+        assert_eq!(labels.findings[0].rule, super::super::label_names::LONE_GLOBAL);
+        assert_eq!(labels.total_errors, usize::from(level == super::super::Severity::Error));
+
+        let mut local = s.erc_job_with(true, severities).unwrap();
+        let (done, _) = finish(&mut local);
+        assert_eq!(done.report().total_errors(), expected.total_errors());
+        assert_eq!(serde_json::to_vec(done.report()).unwrap(), serde_json::to_vec(&expected).unwrap());
+
+        let mut remote = s.erc_job_with(true, severities).unwrap();
+        let payload = loop {
+            if let Some(payload) = remote.worker_batch().unwrap() {
+                break payload;
+            }
+        };
+        let response = crate::erc::execute_worker(payload.strip_prefix("erc:").unwrap(), &mut |_| {}).unwrap();
+        let done = remote.worker_completed(&response).unwrap();
+        assert_eq!(done.report().total_errors(), expected.total_errors());
+        assert_eq!(serde_json::to_vec(done.report()).unwrap(), serde_json::to_vec(&expected).unwrap());
+    }
+}

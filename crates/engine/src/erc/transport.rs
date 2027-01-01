@@ -1,6 +1,6 @@
 //! Same-build, disposable browser worker protocol. Never run a rule while preparing its input.
 use super::{
-    Project, RULES, Report, RuleResult, capacitor_polarity, report, screen_for, voltage_rating,
+    Project, RULES, Report, RuleResult, Severities, Severity, capacitor_polarity, report, screen_for, voltage_rating,
     waivers::{StaleWaiver, Waived},
 };
 use crate::persistence::{DocumentsEncoder, PackedEncoder, decode_erc_snapshot};
@@ -44,6 +44,7 @@ fn known<E: serde::de::Error>(name: &str) -> Result<Label, E> {
         super::PASSIVE_ONLY_NET.id,
         super::label_names::CASE_ONLY,
         super::label_names::LOCAL_GLOBAL,
+        super::label_names::LONE_GLOBAL,
     ];
     LABELS.iter().copied().find(|id| *id == name).ok_or_else(|| E::custom("unknown ERC diagnostic identifier"))
 }
@@ -146,7 +147,7 @@ impl Capture {
         Self::Projecting { input: Arc::new(schematic(&snapshot)), source: snapshot, cursor: 0, payload: "erc:".into() }
     }
 
-    pub(super) fn step(&mut self, revision: u64, strict: bool) -> Result<Option<String>, String> {
+    pub(super) fn step(&mut self, revision: u64, strict: bool, severities: Severities) -> Result<Option<String>, String> {
         match self {
             Self::Projecting { source, input, cursor, payload } => {
                 use std::ops::Bound::{Excluded, Unbounded};
@@ -202,7 +203,7 @@ impl Capture {
                 let Some(bytes) = encoder.step()? else { return Ok(None) };
                 let id = crate::fresh_id().map_err(|e| e.to_string())?;
                 let mut payload = std::mem::take(payload);
-                payload.push_str(&format!("{id}:{revision}:{}:", u8::from(strict)));
+                payload.push_str(&format!("{id}:{revision}:{}:{}:", u8::from(strict), severities.lone_global_label.label().unwrap_or("ignore")));
                 payload.reserve(bytes.len().div_ceil(3) * 4);
                 *self = Self::Encoding { id, bytes, offset: 0, payload };
                 Ok(None)
@@ -230,6 +231,7 @@ struct Response {
     project: Uuid,
     revision: u64,
     strict: bool,
+    severities: Severities,
     // Error totals include truncated rows and are deliberately absent from public report JSON.
     results: Vec<(RuleResult, usize)>,
     waived: Vec<Waived>,
@@ -244,13 +246,16 @@ fn bind_inputs<T>(project: &Project, inputs: Vec<(u64, T)>) -> Result<Vec<(&crat
 /// Worker entry point. Decoding, connectivity reconstruction and all evaluators run in isolation.
 pub fn execute_worker(request: &str, progress: &mut dyn FnMut(usize)) -> Result<String, String> {
     let (inputs, request) = request.rsplit_once('\n').unwrap_or(("", request));
-    let mut fields = request.splitn(4, ':');
+    let mut fields = request.splitn(5, ':');
     let request = Uuid::parse_str(fields.next().unwrap_or_default()).map_err(|e| e.to_string())?;
     let revision = fields.next().ok_or("Missing ERC revision")?.parse::<u64>().map_err(|e| e.to_string())?;
     let strict = match fields.next().ok_or("Missing ERC strict flag")? {
         "0" => false,
         "1" => true,
         _ => return Err("Invalid ERC strict flag".into()),
+    };
+    let severities = Severities {
+        lone_global_label: Severity::parse(fields.next().ok_or("Missing ERC severities")?).ok_or("Invalid ERC lone_global_label severity")?,
     };
     let bytes = STANDARD.decode(fields.next().ok_or("Missing ERC snapshot")?).map_err(|e| e.to_string())?;
     let (mut values, mut ratings, mut polarities) = (Vec::new(), Vec::new(), Vec::new());
@@ -264,7 +269,7 @@ pub fn execute_worker(request: &str, progress: &mut dyn FnMut(usize)) -> Result<
     let project = decode_erc_snapshot(&bytes, values)?;
     let mut ratings = bind_inputs(&project, ratings)?;
     let mut polarities = bind_inputs(&project, polarities)?;
-    let mut screen = screen_for(&project, strict);
+    let mut screen = screen_for(&project, strict, &severities);
     let mut rules = Vec::with_capacity(RULES.len());
     for rule in RULES {
         let run = if rule.id == super::VOLTAGE_RATING.id {
@@ -274,13 +279,13 @@ pub fn execute_worker(request: &str, progress: &mut dyn FnMut(usize)) -> Result<
             let polarity = capacitor_polarity::screen_parts(&project, revision, &mut screen, polarities.drain(..));
             super::entry(rule, RuleResult::CapacitorPolarity(polarity))
         } else {
-            super::rule_run(rule, &project, revision, strict, &mut screen)
+            super::rule_run(rule, &project, revision, strict, &severities, &mut screen)
         };
         rules.push(run);
         progress(rules.len());
     }
     // Apply the shared frame budget before transferring any detail to the UI.
-    let fitted = report(&project, revision, strict, rules, screen);
+    let fitted = report(&project, revision, strict, severities, rules, screen);
     let results = fitted
         .rules
         .into_iter()
@@ -290,16 +295,27 @@ pub fn execute_worker(request: &str, progress: &mut dyn FnMut(usize)) -> Result<
         })
         .collect();
     let Report { waived, waived_truncated, stale_waivers, .. } = fitted;
-    serde_json::to_string(&Response { request, project: project.id(), revision, strict, results, waived, waived_truncated, stale_waivers })
-        .map_err(|e| e.to_string())
+    serde_json::to_string(&Response {
+        request,
+        project: project.id(),
+        revision,
+        strict,
+        severities,
+        results,
+        waived,
+        waived_truncated,
+        stale_waivers,
+    })
+    .map_err(|e| e.to_string())
 }
 
-pub(super) fn decode(response: &str, id: Uuid, project: &Project, revision: u64, strict: bool) -> Result<Report, String> {
+pub(super) fn decode(response: &str, id: Uuid, project: &Project, revision: u64, strict: bool, severities: Severities) -> Result<Report, String> {
     let reply: Response = serde_json::from_str(response).map_err(|e| e.to_string())?;
     if reply.request != id
         || reply.project != project.id()
         || reply.revision != revision
         || reply.strict != strict
+        || reply.severities != severities
         || reply.results.len() != RULES.len()
     {
         return Err("ERC worker returned a different run".into());
@@ -330,12 +346,12 @@ pub(super) fn decode(response: &str, id: Uuid, project: &Project, revision: u64,
             RuleResult::MissingPullCheck(r) if rule.id == super::MISSING_PULL.id && r.project == project.id() && r.revision == revision => {}
             RuleResult::SinglePinNetCheck(r) if rule.id == super::SINGLE_PIN_NET.id && r.project == project.id() && r.revision == revision => {}
             RuleResult::PassiveOnlyNetCheck(r) if rule.id == super::PASSIVE_ONLY_NET.id && r.project == project.id() && r.revision == revision => {}
-            RuleResult::LabelNames(_) if rule.id == super::LABEL_NAMES.id => {}
+            RuleResult::LabelNames(r) if rule.id == super::LABEL_NAMES.id && r.total_errors == errors => {}
             _ => return Err("ERC worker returned an unexpected rule or snapshot".into()),
         }
         rules.push(super::entry(rule, result));
     }
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
     let Response { waived, waived_truncated, stale_waivers, .. } = reply;
-    Ok(Report { project: project.id(), revision, strict, rules, total_findings, waived, waived_truncated, stale_waivers })
+    Ok(Report { project: project.id(), revision, strict, severities, rules, total_findings, waived, waived_truncated, stale_waivers })
 }
