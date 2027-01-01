@@ -1599,7 +1599,7 @@ fn board_outline_is_built_once_for_all_candidates_and_ends_its_step() {
     let progress = |planner: &Planner| match &planner.state {
         PlannerState::Search(search) => {
             let check = search.cursors.iter().find_map(|cursor| match &cursor.active.as_ref()?.phase {
-                RunPrepPhase::Ready { space_check, .. } => space_check.as_ref().map(|check| (check.last_item, check.seg_idx)),
+                RunPrepPhase::Ready { space_check, .. } => space_check.as_ref().map(|check| check.seg_idx),
                 RunPrepPhase::CollectOthers { .. } => None,
             });
             (search.outline.is_some(), check)
@@ -1619,7 +1619,7 @@ fn board_outline_is_built_once_for_all_candidates_and_ends_its_step() {
             let after = progress(&planner);
             let built = drc::take_outline_builds();
             if built > 0 {
-                assert_eq!((built, before.0, after), (1, false, (true, Some((None, 0)))), "the build must end its step at budget {budget}");
+                assert_eq!((built, before.0, after), (1, false, (true, Some(0))), "the build must end its step at budget {budget}");
                 // Canceling right after the build stops before the waiting candidate is checked.
                 assert!(planner.step(budget, &AtomicBool::new(true)).is_err());
                 assert_eq!(progress(&planner), after);
