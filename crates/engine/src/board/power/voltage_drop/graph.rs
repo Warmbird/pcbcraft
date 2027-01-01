@@ -890,7 +890,7 @@ impl BoardCopperIndex {
 }
 
 enum PreparedGeometry<'a> {
-    Owned(BoardGeometry),
+    Owned(Box<BoardGeometry>),
     Borrowed(&'a BoardGeometry),
 }
 
@@ -979,7 +979,7 @@ impl<'a> BoardCopper<'a> {
         workers: usize,
     ) -> Result<Self, CommandError> {
         let PreparedCopper { geometry, fill, index } = PreparedCopper::prepare_with_fill_and_workers(view, fill, workers)?;
-        Ok(Self { view, geometry: PreparedGeometry::Owned(geometry), fill, index: PreparedIndex::Owned(index) })
+        Ok(Self { view, geometry: PreparedGeometry::Owned(Box::new(geometry)), fill, index: PreparedIndex::Owned(index) })
     }
 
     /// Bind a [`PreparedCopper`] to `view`, which must show the same board snapshot it was
