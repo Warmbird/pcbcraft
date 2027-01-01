@@ -41,7 +41,7 @@ for example, keeps its voltage rating waiver.
 | Power budget | The rail, its source and rated current, and each consumer with its load current. The warning margin is not included |
 | Supply range | The part, pin and rail, the rail voltage, and the limit it breaks (`supply_min`, `supply_max` or UVLO) |
 | Power protection | The external connector, its connected pins on the rail, the rail, and the rail voltage |
-| Back-feed path | The source and target rails, their voltages, and the directed component hops along the path |
+| Back-feed path | The source and target rails, their voltages, and the directed component hops along the reported shortest path |
 | Net with more than one name | Every power, global and local name on the net, and which conflicting names come from power symbols |
 | Case-only or local/global name conflict | Each participating spelling, its source, sheet and object, including placements omitted from the list |
 

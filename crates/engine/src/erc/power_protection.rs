@@ -26,7 +26,7 @@ use crate::{
     schematic::ElectricalType,
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use uuid::Uuid;
 
 /// Stable ERC rule identifier for power rail overcurrent protection.
@@ -37,6 +37,7 @@ pub const EXTERNAL_CONNECTOR_FIELD: &str = "pcbcraft:external-connector";
 pub const OVERCURRENT_PROTECTION_FIELD: &str = "pcbcraft:overcurrent-protection";
 
 const MAX_LISTED: usize = 256;
+const MAX_FUSE_HOPS: usize = 8;
 
 /// Rail identity and stated voltage on a power-protection finding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -374,12 +375,115 @@ pub(super) fn map_supply_rails<'a>(project: &Project, tree: &'a PowerTree) -> BT
     by_net
 }
 
+/// Map each declared `0 V DC` Earth return net in `tree` to its electrical connectivity net index.
+pub(super) fn map_return_nets(project: &Project, tree: &PowerTree) -> BTreeSet<usize> {
+    let net_ids = project.persistent_net_ids().unwrap_or_default();
+    let return_rails = tree.return_rails();
+    let mut return_uuids = BTreeSet::<Uuid>::new();
+    for rail in &tree.rails {
+        if return_rails.contains(rail.rail.as_str())
+            && let Some(id) = rail.net_id
+        {
+            return_uuids.insert(id);
+        }
+    }
+    for r in &tree.reference_nets {
+        if r.voltage.as_ref().is_some_and(VoltageInfo::is_current_zero_dc_earth)
+            && let Some(id) = r.net_id
+        {
+            return_uuids.insert(id);
+        }
+    }
+    let mut nets = BTreeSet::new();
+    for (idx, maybe_id) in net_ids.iter().enumerate() {
+        if maybe_id.is_some_and(|id| return_uuids.contains(&id)) {
+            nets.insert(idx);
+        }
+    }
+    nets
+}
+
+/// Whether following up to `MAX_FUSE_HOPS` fitted series fuses from `start_net` (without
+/// re-entering `start_net`) reaches a net with a populated non-power-symbol `PowerOut` pin
+/// belonging to a component other than `connector_ord`.
+fn fuse_reaches_driven_net(
+    start_net: usize,
+    connector_ord: u64,
+    fuse_neighbors: &BTreeMap<usize, BTreeSet<usize>>,
+    power_out_on_net: &BTreeMap<usize, BTreeSet<u64>>,
+) -> bool {
+    let Some(first_hops) = fuse_neighbors.get(&start_net) else { return false };
+    let mut visited = BTreeSet::from([start_net]);
+    let mut queue = VecDeque::new();
+    for &nb in first_hops {
+        if visited.insert(nb) {
+            queue.push_back((nb, 1usize));
+        }
+    }
+    while let Some((net, depth)) = queue.pop_front() {
+        if power_out_on_net.get(&net).is_some_and(|set| set.iter().any(|&other| other != connector_ord)) {
+            return true;
+        }
+        if depth >= MAX_FUSE_HOPS {
+            continue;
+        }
+        if let Some(next_hops) = fuse_neighbors.get(&net) {
+            for &nb in next_hops {
+                if visited.insert(nb) {
+                    queue.push_back((nb, depth + 1));
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether following up to `MAX_FUSE_HOPS` fitted series fuses from `start_net` (without
+/// re-entering `start_net`) reaches a supply rail or a net carrying a populated non-power-symbol,
+/// non-fuse component other than `connector_ord`.
+fn fuse_reaches_board_side(
+    start_net: usize,
+    connector_ord: u64,
+    direct_rails: &BTreeSet<usize>,
+    fuse_neighbors: &BTreeMap<usize, BTreeSet<usize>>,
+    supply_rails: &BTreeMap<usize, &Rail>,
+    non_fuse_components_on_net: &BTreeMap<usize, BTreeSet<u64>>,
+) -> bool {
+    let Some(first_hops) = fuse_neighbors.get(&start_net) else { return false };
+    let mut visited = BTreeSet::from([start_net]);
+    let mut queue = VecDeque::new();
+    for &nb in first_hops {
+        if visited.insert(nb) {
+            queue.push_back((nb, 1usize));
+        }
+    }
+    while let Some((net, depth)) = queue.pop_front() {
+        if (supply_rails.contains_key(&net) && !direct_rails.contains(&net))
+            || non_fuse_components_on_net.get(&net).is_some_and(|set| set.iter().any(|&other| other != connector_ord))
+        {
+            return true;
+        }
+        if depth >= MAX_FUSE_HOPS {
+            continue;
+        }
+        if let Some(next_hops) = fuse_neighbors.get(&net) {
+            for &nb in next_hops {
+                if visited.insert(nb) {
+                    queue.push_back((nb, depth + 1));
+                }
+            }
+        }
+    }
+    false
+}
+
 fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, report: &mut Report) {
     let electrical = project.borrowed_electrical_connectivity();
     let supply_rails = map_supply_rails(project, tree);
     if supply_rails.is_empty() {
         return;
     }
+    let return_nets = map_return_nets(project, tree);
     let returns = return_states(tree);
 
     let mut owners = HashMap::<u64, u64>::new();
@@ -387,40 +491,61 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
         owners.insert(symbol.ordinal, symbol.component);
     }
 
-    // Map each component to the nets its terminals touch, and track which nets have populated
-    // power_in/power_out participants.
+    // Map each component to the nets its terminals touch, and track populated supply drivers,
+    // loads, connectors, and non-fuse components per net (ignoring power symbols).
     let mut comp_nets = BTreeMap::<u64, BTreeMap<usize, BTreeSet<String>>>::new();
-    let mut power_participants_on_net = BTreeMap::<usize, BTreeSet<u64>>::new();
+    let mut power_out_on_net = BTreeMap::<usize, BTreeSet<u64>>::new();
+    let mut power_in_on_net = BTreeMap::<usize, BTreeSet<u64>>::new();
+    let mut connectors_on_net = BTreeMap::<usize, BTreeSet<u64>>::new();
+    let mut non_fuse_components_on_net = BTreeMap::<usize, BTreeSet<u64>>::new();
     let parts_by_ord: BTreeMap<u64, &PartInstance> = project.components().map(|p| (p.ordinal, p)).collect();
+    let fitted_fuses: BTreeSet<u64> =
+        parts_by_ord.iter().filter_map(|(&ord, &part)| is_fitted_overcurrent_protection(project, part).then_some(ord)).collect();
 
     for (net_idx, group) in electrical.nets.iter().enumerate() {
         for terminal in group {
             let Some(&comp_ord) = owners.get(&terminal.symbol) else { continue };
             let Some(&part) = parts_by_ord.get(&comp_ord) else { continue };
             comp_nets.entry(comp_ord).or_default().entry(net_idx).or_default().insert(terminal.number().to_owned());
-            if !part.metadata.attributes.do_not_populate
-                && let Some(pin) = part.definition.pins().iter().find(|p| p.number == terminal.number())
-            {
+            if part.metadata.attributes.do_not_populate {
+                continue;
+            }
+            if classify_connector(part) == ConnectorClass::Yes {
+                connectors_on_net.entry(net_idx).or_default().insert(comp_ord);
+            }
+            if let Some(pin) = part.definition.pins().iter().find(|p| p.number == terminal.number()) {
+                if part.definition.power_terminal() == Some(pin.number.as_str()) {
+                    continue;
+                }
+                if !fitted_fuses.contains(&comp_ord) {
+                    non_fuse_components_on_net.entry(net_idx).or_default().insert(comp_ord);
+                }
                 let et = project.effective_pin(part, pin).1;
-                if matches!(et, ElectricalType::PowerIn | ElectricalType::PowerOut) {
-                    power_participants_on_net.entry(net_idx).or_default().insert(comp_ord);
+                match et {
+                    ElectricalType::PowerOut => {
+                        power_out_on_net.entry(net_idx).or_default().insert(comp_ord);
+                    }
+                    ElectricalType::PowerIn => {
+                        power_in_on_net.entry(net_idx).or_default().insert(comp_ord);
+                    }
+                    _ => {}
                 }
             }
         }
     }
 
-    // Collect fitted series overcurrent protection edges between distinct nets.
+    // Collect fitted series overcurrent protection edges between distinct non-return nets.
     let mut fuse_neighbors = BTreeMap::<usize, BTreeSet<usize>>::new();
-    for (&comp_ord, &part) in &parts_by_ord {
-        if !is_fitted_overcurrent_protection(project, part) {
-            continue;
-        }
+    for &comp_ord in &fitted_fuses {
+        let Some(&part) = parts_by_ord.get(&comp_ord) else { continue };
         let [first, second] = part.definition.pins() else { continue };
         let Some(nets) = comp_nets.get(&comp_ord) else { continue };
         let net_a = nets.iter().find_map(|(&n, terms)| terms.contains(&first.number).then_some(n));
         let net_b = nets.iter().find_map(|(&n, terms)| terms.contains(&second.number).then_some(n));
         if let (Some(a), Some(b)) = (net_a, net_b)
             && a != b
+            && !return_nets.contains(&a)
+            && !return_nets.contains(&b)
         {
             fuse_neighbors.entry(a).or_default().insert(b);
             fuse_neighbors.entry(b).or_default().insert(a);
@@ -500,11 +625,26 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
                 }
             };
 
-            // If this rail has a series fuse to another net and no other populated power
-            // participant shares the connector's net, the connector is isolated by the fuse.
-            let has_fuse = fuse_neighbors.get(&net_idx).is_some_and(|n| !n.is_empty());
-            let other_power_participants = power_participants_on_net.get(&net_idx).is_some_and(|set| set.iter().any(|&other| other != comp_ord));
-            if has_fuse && !other_power_participants {
+            // A fitted series fuse protects the connector on this rail when no other populated
+            // supply driver (`power_out`) shares the connector's own net and either:
+            //   1. the fuse leads to a driven supply side (`power_out` on the far side of the
+            //      fuse — power symbols and `power_in` loads on the fused net do not cancel it),
+            //   2. or, on an undriven/input rail with no `power_out` across the fuse, the fuse
+            //      isolates this connector from the board side with no other connector or
+            //      `power_in` load sharing the connector's unfused net.
+            let other_power_out = power_out_on_net.get(&net_idx).is_some_and(|set| set.iter().any(|&other| other != comp_ord));
+            let protected_by_fuse = if other_power_out {
+                false
+            } else if fuse_reaches_driven_net(net_idx, comp_ord, &fuse_neighbors, &power_out_on_net) {
+                true
+            } else {
+                let other_power_in = power_in_on_net.get(&net_idx).is_some_and(|set| set.iter().any(|&other| other != comp_ord));
+                let other_connectors = connectors_on_net.get(&net_idx).is_some_and(|set| set.iter().any(|&other| other != comp_ord));
+                !other_power_in
+                    && !other_connectors
+                    && fuse_reaches_board_side(net_idx, comp_ord, &direct_rails, &fuse_neighbors, &supply_rails, &non_fuse_components_on_net)
+            };
+            if protected_by_fuse {
                 report.total_protected += 1;
                 continue;
             }
@@ -538,23 +678,43 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
             }
         }
 
-        // Series-fused connections: connector on a non-rail net bridged by a fitted fuse to a
-        // valid DC supply rail that the connector does not also touch directly.
+        // Series-fused connections: connector on a non-rail net bridged by fitted series fuses
+        // (up to MAX_FUSE_HOPS) to a valid DC supply rail that the connector does not also touch
+        // directly.
         if class == ConnectorClass::Yes && !part.metadata.attributes.do_not_populate {
             let mut protected_rails = BTreeSet::<usize>::new();
             for &net_idx in nets.keys() {
                 if supply_rails.contains_key(&net_idx) {
                     continue;
                 }
-                if let Some(neighbors) = fuse_neighbors.get(&net_idx) {
-                    for &neighbor in neighbors {
-                        if direct_rails.contains(&neighbor) {
-                            continue;
+                let other_connectors = connectors_on_net.get(&net_idx).is_some_and(|set| set.iter().any(|&other| other != comp_ord));
+                let driven_across_fuse = fuse_reaches_driven_net(net_idx, comp_ord, &fuse_neighbors, &power_out_on_net);
+                if other_connectors && !driven_across_fuse {
+                    continue;
+                }
+                let Some(first_hops) = fuse_neighbors.get(&net_idx) else { continue };
+                let mut visited = BTreeSet::from([net_idx]);
+                let mut queue = VecDeque::new();
+                for &nb in first_hops {
+                    if visited.insert(nb) {
+                        queue.push_back((nb, 1usize));
+                    }
+                }
+                while let Some((cur, depth)) = queue.pop_front() {
+                    if let Some(&rail) = supply_rails.get(&cur) {
+                        if !direct_rails.contains(&cur) && valid_rail_voltage(rail, &returns).is_ok() {
+                            protected_rails.insert(cur);
                         }
-                        if let Some(&rail) = supply_rails.get(&neighbor)
-                            && valid_rail_voltage(rail, &returns).is_ok()
-                        {
-                            protected_rails.insert(neighbor);
+                        continue;
+                    }
+                    if depth >= MAX_FUSE_HOPS {
+                        continue;
+                    }
+                    if let Some(next_hops) = fuse_neighbors.get(&cur) {
+                        for &nb in next_hops {
+                            if visited.insert(nb) {
+                                queue.push_back((nb, depth + 1));
+                            }
                         }
                     }
                 }

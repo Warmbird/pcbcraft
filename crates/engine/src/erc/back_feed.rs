@@ -13,7 +13,7 @@
 //! `not_checked` entry is emitted.
 
 use super::{
-    power_protection::{is_fitted_overcurrent_protection, map_supply_rails},
+    power_protection::{is_fitted_overcurrent_protection, map_return_nets, map_supply_rails},
     power_tree::{PowerTree, Rail, VoltageInfo, VoltageRefInfo, VoltageStatus},
     waivers::{self, Screen},
 };
@@ -293,34 +293,6 @@ fn finding_key(from_rail: &str, to_rail: &str) -> String {
     }
 }
 
-fn map_return_nets(project: &Project, tree: &PowerTree) -> BTreeSet<usize> {
-    let electrical = project.borrowed_electrical_connectivity();
-    let net_ids = project.persistent_net_ids().unwrap_or_default();
-    let return_rails = tree.return_rails();
-    let mut return_uuids = BTreeSet::<Uuid>::new();
-    for rail in &tree.rails {
-        if return_rails.contains(rail.rail.as_str())
-            && let Some(id) = rail.net_id
-        {
-            return_uuids.insert(id);
-        }
-    }
-    for r in &tree.reference_nets {
-        if r.voltage.as_ref().is_some_and(VoltageInfo::is_current_zero_dc_earth)
-            && let Some(id) = r.net_id
-        {
-            return_uuids.insert(id);
-        }
-    }
-    let mut nets = BTreeSet::new();
-    for (idx, maybe_id) in net_ids.iter().enumerate() {
-        if maybe_id.is_some_and(|id| return_uuids.contains(&id)) {
-            nets.insert(idx);
-        }
-    }
-    let _ = electrical;
-    nets
-}
 
 fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, report: &mut Report) {
     let electrical = project.borrowed_electrical_connectivity();

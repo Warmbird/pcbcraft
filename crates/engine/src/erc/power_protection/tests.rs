@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
-    CONNECT_PINS, PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session,
+    CONNECT_PINS, DRAW_WIRE, PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session,
     authoring::{Action, Item, Kind, Primitive, Session as AuthoringSession, publishing::new_library},
     erc,
+    hierarchy::{ADD_LABEL, CREATE_CHILD},
     library::{
         parts::{CATEGORY_FORMAT, Category, CategoryBinding, Field, FieldType, Package, Reference},
         sources,
@@ -11,7 +12,7 @@ use crate::{
     part_authoring::Record as Draft,
     part_instances::PLACE_PART,
     persistence::{decode_documents, encode_documents},
-    schematic::{ElectricalType, Point},
+    schematic::{ElectricalType, Point, WireEndpoint},
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -164,6 +165,32 @@ impl Harness {
         self.next_x += 30_480_000;
         let rev = self.session.revision();
         self.session.apply(PLACE_SYMBOL, &json!({"definition": definition, "x_nm": x_nm, "y_nm": 0, "expected_revision": rev})).unwrap();
+        self.session.project().unwrap().symbols().last().unwrap().id()
+    }
+
+    fn place_power_symbol(&mut self, id: &str, value: &str) -> String {
+        let x_nm = self.next_x;
+        self.next_x += 30_480_000;
+        let definition = self.session.libraries().latest_symbol("power", id).unwrap();
+        let digest = sources::symbol_digest(&definition).unwrap();
+        let sheet = self.session.project().unwrap().sheet_target();
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                PLACE_SYMBOL,
+                &json!({
+                    "sheet": sheet.id(),
+                    "library": "power",
+                    "definition": id,
+                    "definition_revision": definition.revision(),
+                    "definition_digest": digest,
+                    "value": value,
+                    "x_nm": x_nm,
+                    "y_nm": 0,
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
         self.session.project().unwrap().symbols().last().unwrap().id()
     }
 
@@ -399,4 +426,210 @@ fn explicit_fields_return_nets_and_not_checked_reasons() {
     let protected = erc::run(h.session.project().unwrap(), h.session.revision());
     assert_eq!(protected.power_protection().unwrap().total_findings, 0);
     assert_eq!(protected.power_protection().unwrap().total_protected, 1);
+}
+
+#[test]
+fn fused_rail_with_power_symbol_protects_connector() {
+    let mut h = Harness::new();
+    h.register_part("psu24", "24V Supply", &[("1", "VOUT", ElectricalType::PowerOut)], BTreeMap::new());
+    let psu = h.place_part("psu24", "U1", "24V Supply");
+    let fuse = h.place_bundled("fuse");
+    let conn = h.place_bundled("connector");
+    let pwr = h.place_power_symbol("vcc", "+24V_FUSED");
+
+    h.connect(&psu, "1", &fuse, "1");
+    h.connect(&fuse, "2", &conn, "1");
+    h.connect(&conn, "1", &pwr, "1");
+    h.label_pin(&psu, "1", "+24V_RAW");
+    let raw = h.promote_pin(&psu, "1");
+    let fused = h.promote_pin(&conn, "1");
+    h.set_net_voltage_vs_earth(raw, "24");
+    h.set_net_voltage_vs_earth(fused, "24");
+
+    // The power symbol makes the fused side a rail, but must not cancel F1.
+    let report = erc::run(h.session.project().unwrap(), h.session.revision());
+    let prot = report.power_protection().unwrap();
+    assert_eq!(prot.total_findings, 0);
+    assert_eq!(prot.total_protected, 1);
+    assert_eq!(prot.total_not_checked, 0);
+
+    // Marking the fuse DNP exposes the connector on the declared +24V_FUSED rail.
+    h.mark_dnp(&fuse, true);
+    let dnp = erc::run(h.session.project().unwrap(), h.session.revision());
+    let dnp_prot = dnp.power_protection().unwrap();
+    assert_eq!(dnp_prot.total_findings, 1);
+    assert_eq!(dnp_prot.total_protected, 0);
+}
+
+#[test]
+fn fused_rail_with_power_in_load_protects_connector() {
+    let mut h = Harness::new();
+    h.register_part("psu24", "24V Supply", &[("1", "VOUT", ElectricalType::PowerOut)], BTreeMap::new());
+    h.register_part("load24", "24V Load", &[("1", "VIN", ElectricalType::PowerIn)], BTreeMap::new());
+    let psu = h.place_part("psu24", "U1", "24V Supply");
+    let fuse = h.place_bundled("fuse");
+    let conn = h.place_bundled("connector");
+    let load = h.place_part("load24", "U2", "24V Load");
+
+    h.connect(&psu, "1", &fuse, "1");
+    h.connect(&fuse, "2", &conn, "1");
+    h.connect(&conn, "1", &load, "1");
+    h.label_pin(&psu, "1", "+24V_RAW");
+    h.label_pin(&load, "1", "+24V_FUSED");
+    let raw = h.promote_pin(&psu, "1");
+    let fused = h.promote_pin(&load, "1");
+    h.set_net_voltage_vs_earth(raw, "24");
+    h.set_net_voltage_vs_earth(fused, "24");
+
+    // A power_in load on the fused rail must not cancel the series fuse from the power_out supply.
+    let report = erc::run(h.session.project().unwrap(), h.session.revision());
+    let prot = report.power_protection().unwrap();
+    assert_eq!(prot.total_findings, 0);
+    assert_eq!(prot.total_protected, 1);
+    assert_eq!(prot.total_not_checked, 0);
+}
+
+#[test]
+fn side_branch_fuse_on_driven_rail_still_reports_unprotected_connector() {
+    let mut h = Harness::new();
+    h.register_part("psu24", "24V Supply", &[("1", "VOUT", ElectricalType::PowerOut)], BTreeMap::new());
+    h.register_part("load24", "24V Load", &[("1", "VIN", ElectricalType::PowerIn)], BTreeMap::new());
+    let psu = h.place_part("psu24", "U1", "24V Supply");
+    let conn = h.place_bundled("connector");
+    let fuse = h.place_bundled("fuse");
+    let load = h.place_part("load24", "U2", "24V Load");
+
+    // Supply, J1, and F1 all share +24V_RAW; F1 only feeds a side branch to U2.
+    h.connect(&psu, "1", &conn, "1");
+    h.connect(&psu, "1", &fuse, "1");
+    h.connect(&fuse, "2", &load, "1");
+    h.label_pin(&psu, "1", "+24V_RAW");
+    let raw = h.promote_pin(&psu, "1");
+    h.set_net_voltage_vs_earth(raw, "24");
+
+    let report = erc::run(h.session.project().unwrap(), h.session.revision());
+    let prot = report.power_protection().unwrap();
+    assert_eq!(prot.total_findings, 1);
+    assert_eq!(prot.total_protected, 0);
+    assert_eq!(prot.findings[0].rail.name, "+24V_RAW");
+}
+
+#[test]
+fn undriven_input_rail_with_fuse_protects_single_connector_but_reports_two_shared_connectors() {
+    let mut h = Harness::new();
+    h.register_part("load24", "24V Load", &[("1", "VIN", ElectricalType::PowerIn)], BTreeMap::new());
+    let conn1 = h.place_bundled("connector");
+    let pwr = h.place_power_symbol("vcc", "+24V_IN");
+    let fuse = h.place_bundled("fuse");
+    let load = h.place_part("load24", "U1", "24V Load");
+
+    // Single passive input connector on undriven rail +24V_IN, isolated from board load by F1.
+    h.connect(&conn1, "1", &pwr, "1");
+    h.connect(&conn1, "1", &fuse, "1");
+    h.connect(&fuse, "2", &load, "1");
+    h.label_pin(&load, "1", "+24V_BOARD");
+    let v_in = h.promote_pin(&conn1, "1");
+    let v_board = h.promote_pin(&load, "1");
+    h.set_net_voltage_vs_earth(v_in, "24");
+    h.set_net_voltage_vs_earth(v_board, "24");
+
+    let single = erc::run(h.session.project().unwrap(), h.session.revision());
+    let single_prot = single.power_protection().unwrap();
+    assert_eq!(single_prot.total_findings, 0);
+    assert_eq!(single_prot.total_protected, 1);
+
+    // Adding a second connector directly to +24V_IN leaves both connectors unfused to each other.
+    let conn2 = h.place_bundled("connector");
+    h.connect(&conn1, "1", &conn2, "1");
+    let shared = erc::run(h.session.project().unwrap(), h.session.revision());
+    let shared_prot = shared.power_protection().unwrap();
+    assert_eq!(shared_prot.total_findings, 2);
+    assert_eq!(shared_prot.total_protected, 0);
+}
+
+#[test]
+fn hierarchical_child_sheet_connector_reports_child_appearance() {
+    let mut h = Harness::new();
+    h.register_part("psu24", "24V Supply", &[("1", "VOUT", ElectricalType::PowerOut)], BTreeMap::new());
+    let parent = h.session.project().unwrap().sheet_target();
+
+    let psu = h.place_part("psu24", "U1", "24V Supply");
+    let rev = h.session.revision();
+    h.session
+        .apply(CREATE_CHILD, &json!({"sheet": parent.id(), "name": "PowerIO", "x_nm": 60_960_000, "y_nm": 0, "expected_revision": rev}))
+        .unwrap();
+    let child = h.session.project().unwrap().sheets().nth(1).unwrap().target;
+    let rev = h.session.revision();
+    h.session
+        .apply(ADD_LABEL, &json!({"sheet": child.id(), "name": "V24_IO", "direction": "input", "x_nm": 0, "y_nm": 0, "expected_revision": rev}))
+        .unwrap();
+    let label_id = h.session.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+
+    // Wire parent supply U1.1 to the sheet pin for V24_IO.
+    let (parent_pin, sheet_pin, bends) = {
+        let view = h.session.project().unwrap().for_sheet(parent).unwrap();
+        let sym = view.symbols().iter().find(|s| s.id() == psu).unwrap();
+        let pin = sym.terminals()[0];
+        let sp = WireEndpoint::SheetPin(label_id);
+        let from = view.terminal_position(pin).unwrap();
+        let to = view.endpoint_position(sp).unwrap();
+        let bends = if from.x_nm != to.x_nm && from.y_nm != to.y_nm { vec![Point { x_nm: from.x_nm, y_nm: to.y_nm }] } else { vec![] };
+        (pin, sp, bends)
+    };
+    let rev = h.session.revision();
+    h.session
+        .apply(
+            DRAW_WIRE,
+            &json!({
+                "sheet": parent.id(),
+                "from": parent_pin.inspect(),
+                "to": sheet_pin.inspect(),
+                "bends": bends,
+                "auto_heal": false,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+
+    // Place a connector on the child sheet and wire pin 1 to the hierarchical label V24_IO.
+    let rev = h.session.revision();
+    h.session
+        .apply(PLACE_SYMBOL, &json!({"sheet": child.id(), "definition": "connector", "x_nm": 30_480_000, "y_nm": 0, "expected_revision": rev}))
+        .unwrap();
+    let (child_pin, child_label, child_bends) = {
+        let view = h.session.project().unwrap().for_sheet(child).unwrap();
+        let conn_sym = view.symbols().last().unwrap();
+        let pin = conn_sym.terminals()[0];
+        let lbl = WireEndpoint::Label(label_id);
+        let from = view.terminal_position(pin).unwrap();
+        let to = view.endpoint_position(lbl).unwrap();
+        let bends = if from.x_nm != to.x_nm && from.y_nm != to.y_nm { vec![Point { x_nm: from.x_nm, y_nm: to.y_nm }] } else { vec![] };
+        (pin, lbl, bends)
+    };
+    let rev = h.session.revision();
+    h.session
+        .apply(
+            DRAW_WIRE,
+            &json!({
+                "sheet": child.id(),
+                "from": child_pin.inspect(),
+                "to": child_label.inspect(),
+                "bends": child_bends,
+                "auto_heal": false,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+
+    h.label_pin(&psu, "1", "V24_HIER");
+    let v24 = h.promote_pin(&psu, "1");
+    h.set_net_voltage_vs_earth(v24, "24");
+
+    let report = erc::run(h.session.project().unwrap(), h.session.revision());
+    let prot = report.power_protection().unwrap();
+    assert_eq!(prot.total_findings, 1);
+    assert_eq!(prot.total_protected, 0);
+    assert_eq!(prot.findings[0].rail.name, "V24_HIER");
+    assert_eq!(prot.findings[0].appearances.len(), 1);
+    assert_eq!(prot.findings[0].appearances[0].sheet, child);
 }

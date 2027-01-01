@@ -21,6 +21,19 @@ rail has series overcurrent protection.
 - **Overcurrent protection** is a fitted two-pin passive bundled `fuse` symbol
   or any fitted two-pin passive part with `pcbcraft:overcurrent-protection = true`.
   Parts marked Do Not Populate (DNP) do not provide protection.
+- **How series protection is checked**:
+  - A fitted series fuse isolates a connector from a driven supply rail
+    (`power_out` on the far side of the fuse, up to 8 series fuse hops) even
+    when power symbols or `power_in` loads share the fused net. A populated
+    `power_out` driver on the connector's own net bypasses a side-branch fuse
+    and still emits a finding.
+  - On an undriven input rail with no `power_out` across the fuse, a series
+    fuse to the board side protects the connector only when no other populated
+    connector or `power_in` load shares the connector's unfused net.
+  - Only direct connections to supply rails and series fuse hops are followed
+    for `power_protection` (ferrite beads are not traversed), so a connector
+    fed only through a ferrite bead—or through a fuse followed by a ferrite
+    bead—does not appear in findings, `total_protected`, or `not_checked`.
 - Declared `0 V DC` Earth return nets are skipped.
 - Missing, stale (`needs_review`), AC, conflicting, or non-return-referenced
   rail voltages, invalid `pcbcraft:external-connector` field types, and DNP
@@ -47,7 +60,9 @@ through diodes and MOSFET intrinsic body diodes.
   (up to 8 hops total).
 - Declared `0 V DC` Earth return nets are excluded, and paths never transit
   through a third supply rail.
-- Each path emits one waivable `warning` finding (`back_feed/<from_rail>/<to_rail>`).
+- Each ordered pair of rails with a conduction path emits one waivable
+  `warning` finding (`back_feed/<from_rail>/<to_rail>`), reporting the shortest
+  path found (and binding its waiver fingerprint to that reported path).
   When either endpoint rail lacks a valid current DC working voltage, an
   explicit `not_checked` entry is emitted instead.
 
