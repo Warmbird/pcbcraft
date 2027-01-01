@@ -98,7 +98,7 @@ while `passive_only_net` and its waivers are opt-in and only evaluated in strict
 no-connect rule and ignores waivers, so it still reports a waived no-connect finding. Use it when a
 decision about open pins, markers and wire ends must ignore waivers. It does not run the bus,
 hierarchy, driver, pin conflict, voltage rating, capacitor polarity, net name, missing pull resistor,
-single-pin net, passive-only net, label name, power budget or supply range rules. For a count of every registered rule (including `single_pin_net`, `passive_only_net` and
+single-pin net, passive-only net, label name, power budget, supply range, power protection or back-feed rules. For a count of every registered rule (including `single_pin_net`, `passive_only_net` and
 `lone_global_label`) that ignores waivers, run `schematic.run_erc` with
 `{"strict":true,"severities":{"lone_global_label":"warning"}}` (or `"error"`) and add the entries in
 `waived` to `total_findings`, unless `waived_truncated` is true; on a default run,

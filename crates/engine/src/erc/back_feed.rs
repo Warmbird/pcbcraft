@@ -13,7 +13,7 @@
 //! `not_checked` entry is emitted.
 
 use super::{
-    power_protection::{is_fitted_overcurrent_protection, map_return_nets, map_supply_rails},
+    power_protection::{is_fitted_overcurrent_protection, map_power_nets},
     power_tree::{PowerTree, Rail, ReturnState, VoltageRefInfo, VoltageStatus},
     waivers::{self, Screen},
 };
@@ -338,11 +338,10 @@ fn shortest_paths<'a>(
 
 fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, report: &mut Report) {
     let electrical = project.borrowed_electrical_connectivity();
-    let supply_rails = map_supply_rails(project, tree);
+    let (supply_rails, return_nets) = map_power_nets(project, tree);
     if supply_rails.len() < 2 {
         return;
     }
-    let return_nets = map_return_nets(project, tree);
     let returns = tree.return_states();
 
     let mut owners = HashMap::<u64, u64>::new();

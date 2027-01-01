@@ -276,8 +276,9 @@ fn finding_key(comp_id: &str, rail_key: &str) -> String {
     }
 }
 
-/// Map each non-return `PowerTree` rail to its electrical connectivity net index.
-pub(super) fn map_supply_rails<'a>(project: &Project, tree: &'a PowerTree) -> BTreeMap<usize, &'a Rail> {
+/// Map non-return `PowerTree` supply rails and declared `0 V DC` Earth return nets to disjoint
+/// electrical connectivity net indices.
+pub(super) fn map_power_nets<'a>(project: &Project, tree: &'a PowerTree) -> (BTreeMap<usize, &'a Rail>, BTreeSet<usize>) {
     let electrical = project.borrowed_electrical_connectivity();
     let net_ids = project.persistent_net_ids().unwrap_or_default();
     let return_rails = tree.return_rails();
@@ -333,48 +334,33 @@ pub(super) fn map_supply_rails<'a>(project: &Project, tree: &'a PowerTree) -> BT
         }
     }
 
-    let mut by_net = BTreeMap::new();
+    let mut supply_rails = BTreeMap::new();
+    let mut return_nets = BTreeSet::new();
     for rail in &tree.rails {
-        if return_rails.contains(rail.rail.as_str()) {
-            continue;
-        }
         let net_idx = rail
             .net_id
             .and_then(|id| net_by_uuid.get(&id).copied())
             .or_else(|| pin_hint_by_rail.get(rail.rail.as_str()).and_then(|&(ord, term)| comp_term_net.get(&(ord, term.to_owned())).copied()));
-        if let Some(idx) = net_idx {
-            by_net.insert(idx, rail);
+        if return_rails.contains(rail.rail.as_str()) {
+            if let Some(idx) = net_idx {
+                return_nets.insert(idx);
+            }
+            continue;
         }
-    }
-    by_net
-}
-
-/// Map each declared `0 V DC` Earth return net in `tree` to its electrical connectivity net index.
-pub(super) fn map_return_nets(project: &Project, tree: &PowerTree) -> BTreeSet<usize> {
-    let net_ids = project.persistent_net_ids().unwrap_or_default();
-    let return_rails = tree.return_rails();
-    let mut return_uuids = BTreeSet::<Uuid>::new();
-    for rail in &tree.rails {
-        if return_rails.contains(rail.rail.as_str())
-            && let Some(id) = rail.net_id
-        {
-            return_uuids.insert(id);
+        if let Some(idx) = net_idx {
+            supply_rails.insert(idx, rail);
         }
     }
     for r in &tree.reference_nets {
-        if r.voltage.as_ref().is_some_and(VoltageInfo::is_current_zero_dc_earth)
-            && let Some(id) = r.net_id
+        if r.voltage_status == VoltageStatus::Declared
+            && r.voltage.as_ref().is_some_and(VoltageInfo::is_current_zero_dc_earth)
+            && let Some(idx) = r.net_id.and_then(|id| net_by_uuid.get(&id).copied())
+            && !supply_rails.contains_key(&idx)
         {
-            return_uuids.insert(id);
+            return_nets.insert(idx);
         }
     }
-    let mut nets = BTreeSet::new();
-    for (idx, maybe_id) in net_ids.iter().enumerate() {
-        if maybe_id.is_some_and(|id| return_uuids.contains(&id)) {
-            nets.insert(idx);
-        }
-    }
-    nets
+    (supply_rails, return_nets)
 }
 
 /// Whether following up to `MAX_FUSE_HOPS` fitted series fuses from `start_net` (without
@@ -451,13 +437,24 @@ fn fuse_reaches_board_side(
     false
 }
 
+enum ContactKind {
+    Direct,
+    Fused { unprotected: Vec<String> },
+}
+
+struct RailContact<'a> {
+    rail: &'a Rail,
+    net_idx: usize,
+    terminals: Vec<String>,
+    kind: ContactKind,
+}
+
 fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, report: &mut Report) {
     let electrical = project.borrowed_electrical_connectivity();
-    let supply_rails = map_supply_rails(project, tree);
+    let (supply_rails, return_nets) = map_power_nets(project, tree);
     if supply_rails.is_empty() {
         return;
     }
-    let return_nets = map_return_nets(project, tree);
     let returns = tree.return_states();
 
     let mut owners = HashMap::<u64, u64>::new();
@@ -545,32 +542,34 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
 
         // Direct connections to non-return supply rails.
         let mut direct_rails = BTreeSet::<usize>::new();
-        let mut rail_entries: Vec<(&Rail, usize, Vec<String>)> = nets
+        let mut rail_entries: Vec<RailContact<'_>> = nets
             .iter()
             .filter_map(|(&net_idx, terms)| {
                 let &rail = supply_rails.get(&net_idx)?;
                 direct_rails.insert(net_idx);
-                Some((rail, net_idx, terms.iter().cloned().collect()))
+                Some(RailContact { rail, net_idx, terminals: terms.iter().cloned().collect(), kind: ContactKind::Direct })
             })
             .collect();
         // Group indirect contacts before checking voltage, so the same rail reached
         // through several pins or fuses gets one result with the relevant terminals.
         if class == ConnectorClass::Yes && !part.metadata.attributes.do_not_populate {
-            let mut fused = BTreeMap::<usize, Vec<String>>::new();
+            let mut fused = BTreeMap::<usize, (BTreeSet<String>, BTreeSet<String>)>::new();
             for (&net_idx, terms) in nets {
                 if direct_rails.contains(&net_idx) || !fuse_neighbors.contains_key(&net_idx) {
                     continue;
                 }
                 let other_connectors = connectors_on_net.get(&net_idx).is_some_and(|set| set.iter().any(|&other| other != comp_ord));
-                if other_connectors && !fuse_reaches_driven_net(net_idx, comp_ord, &fuse_neighbors, &power_out_on_net) {
-                    continue;
-                }
+                let isolated = !other_connectors || fuse_reaches_driven_net(net_idx, comp_ord, &fuse_neighbors, &power_out_on_net);
                 let mut visited = BTreeSet::from([net_idx]);
                 let mut queue = VecDeque::from([(net_idx, 0usize)]);
                 while let Some((cur, depth)) = queue.pop_front() {
                     if supply_rails.contains_key(&cur) {
                         if !direct_rails.contains(&cur) {
-                            fused.entry(cur).or_default().extend(terms.iter().cloned());
+                            let (all_terms, unprotected) = fused.entry(cur).or_default();
+                            all_terms.extend(terms.iter().cloned());
+                            if !isolated {
+                                unprotected.extend(terms.iter().cloned());
+                            }
                         }
                         continue;
                     }
@@ -585,12 +584,17 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
                     }
                 }
             }
-            rail_entries.extend(fused.into_iter().map(|(net, terms)| (supply_rails[&net], net, terms)));
+            rail_entries.extend(fused.into_iter().map(|(net, (all_terms, unprotected))| RailContact {
+                rail: supply_rails[&net],
+                net_idx: net,
+                terminals: all_terms.into_iter().collect(),
+                kind: ContactKind::Fused { unprotected: unprotected.into_iter().collect() },
+            }));
         }
-        rail_entries.sort_by(|(a, _, _), (b, _, _)| a.name.cmp(&b.name).then_with(|| a.rail.cmp(&b.rail)));
+        rail_entries.sort_by(|a, b| a.rail.name.cmp(&b.rail.name).then_with(|| a.rail.rail.cmp(&b.rail.rail)));
 
-        for (rail, net_idx, terminals) in rail_entries {
-            let apps = || terminals_appearances(project, comp_ord, &terminals);
+        for RailContact { rail, net_idx, terminals, kind } in rail_entries {
+            let apps = |terms: &[String]| terminals_appearances(project, comp_ord, terms);
             if class == ConnectorClass::InvalidField {
                 push_not_checked(report, || NotChecked {
                     component: Some(comp_id.clone()),
@@ -599,7 +603,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
                     rail_name: Some(rail.name.clone()),
                     reason: Reason::InvalidExternalConnector,
                     message: format!("{reference} on rail {} not checked: {EXTERNAL_CONNECTOR_FIELD} must be a boolean", rail.name),
-                    appearances: apps(),
+                    appearances: apps(&terminals),
                 });
                 continue;
             }
@@ -611,7 +615,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
                     rail_name: Some(rail.name.clone()),
                     reason: Reason::DoNotPopulate,
                     message: format!("{reference} on rail {} not checked: part is marked do not populate", rail.name),
-                    appearances: apps(),
+                    appearances: apps(&terminals),
                 });
                 continue;
             }
@@ -634,40 +638,47 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
                         rail_name: Some(rail.name.clone()),
                         reason,
                         message: format!("{reference} on rail {} not checked: {why}", rail.name),
-                        appearances: apps(),
+                        appearances: apps(&terminals),
                     });
                     continue;
                 }
             };
 
-            if !direct_rails.contains(&net_idx) {
-                report.total_protected += 1;
-                continue;
-            }
-
-            // A fitted series fuse protects the connector on this rail when no other populated
-            // supply driver (`power_out`) shares the connector's own net and either:
-            //   1. the fuse leads to a driven supply side (`power_out` on the far side of the
-            //      fuse — power symbols and `power_in` loads on the fused net do not cancel it),
-            //   2. or, on an undriven/input rail with no `power_out` across the fuse, the fuse
-            //      isolates this connector from the board side with no other connector or
-            //      `power_in` load sharing the connector's unfused net.
-            let other_power_out = power_out_on_net.get(&net_idx).is_some_and(|set| set.iter().any(|&other| other != comp_ord));
-            let protected_by_fuse = if other_power_out {
-                false
-            } else if fuse_reaches_driven_net(net_idx, comp_ord, &fuse_neighbors, &power_out_on_net) {
-                true
-            } else {
-                let other_power_in = power_in_on_net.get(&net_idx).is_some_and(|set| set.iter().any(|&other| other != comp_ord));
-                let other_connectors = connectors_on_net.get(&net_idx).is_some_and(|set| set.iter().any(|&other| other != comp_ord));
-                !other_power_in
-                    && !other_connectors
-                    && fuse_reaches_board_side(net_idx, comp_ord, &direct_rails, &fuse_neighbors, &supply_rails, &non_fuse_components_on_net)
+            let terminals = match kind {
+                ContactKind::Fused { unprotected } => {
+                    if unprotected.is_empty() {
+                        report.total_protected += 1;
+                        continue;
+                    }
+                    unprotected
+                }
+                ContactKind::Direct => {
+                    // A fitted series fuse protects the connector on this rail when no other populated
+                    // supply driver (`power_out`) shares the connector's own net and either:
+                    //   1. the fuse leads to a driven supply side (`power_out` on the far side of the
+                    //      fuse — power symbols and `power_in` loads on the fused net do not cancel it),
+                    //   2. or, on an undriven/input rail with no `power_out` across the fuse, the fuse
+                    //      isolates this connector from the board side with no other connector or
+                    //      `power_in` load sharing the connector's unfused net.
+                    let other_power_out = power_out_on_net.get(&net_idx).is_some_and(|set| set.iter().any(|&other| other != comp_ord));
+                    let protected_by_fuse = if other_power_out {
+                        false
+                    } else if fuse_reaches_driven_net(net_idx, comp_ord, &fuse_neighbors, &power_out_on_net) {
+                        true
+                    } else {
+                        let other_power_in = power_in_on_net.get(&net_idx).is_some_and(|set| set.iter().any(|&other| other != comp_ord));
+                        let other_connectors = connectors_on_net.get(&net_idx).is_some_and(|set| set.iter().any(|&other| other != comp_ord));
+                        !other_power_in
+                            && !other_connectors
+                            && fuse_reaches_board_side(net_idx, comp_ord, &direct_rails, &fuse_neighbors, &supply_rails, &non_fuse_components_on_net)
+                    };
+                    if protected_by_fuse {
+                        report.total_protected += 1;
+                        continue;
+                    }
+                    terminals
+                }
             };
-            if protected_by_fuse {
-                report.total_protected += 1;
-                continue;
-            }
 
             let key = finding_key(&comp_id, &rail.rail);
             let rail_disp = display_quantity(rail_volts, "V");
@@ -688,7 +699,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
                 terminals: terminals.clone(),
                 rail: RailInfo { rail: rail.rail.clone(), net_id: rail.net_id, name: rail.name.clone(), voltage_volts: rail_volts.to_owned() },
                 message: message.clone(),
-                appearances: apps(),
+                appearances: apps(&terminals),
             };
             if !screen.covers(&key, None, circuit, || waivers::Finding::PowerProtection(build())) {
                 report.total_findings += 1;

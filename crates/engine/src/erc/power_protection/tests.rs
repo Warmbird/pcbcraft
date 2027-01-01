@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    CONNECT_PINS, DRAW_WIRE, PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session,
+    CONNECT_PINS, DELETE_SYMBOL, DRAW_WIRE, PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session,
     authoring::{Action, Item, Kind, Primitive, Session as AuthoringSession, publishing::new_library},
     erc,
     hierarchy::{ADD_LABEL, CREATE_CHILD},
@@ -74,6 +74,17 @@ impl Harness {
     }
 
     fn register_part(&mut self, id: &str, name: &str, pins: &[(&str, &str, ElectricalType)], fields: BTreeMap<String, Value>) {
+        self.register_part_with_ranges(id, name, pins, fields, &[]);
+    }
+
+    fn register_part_with_ranges(
+        &mut self,
+        id: &str,
+        name: &str,
+        pins: &[(&str, &str, ElectricalType)],
+        fields: BTreeMap<String, Value>,
+        ranges: &[(&str, &str, &str)],
+    ) {
         let mut symbol = Item::new(Kind::Symbol).unwrap();
         symbol.id = id.into();
         symbol.name = name.into();
@@ -99,6 +110,9 @@ impl Harness {
         part.name = name.into();
         part.category = Some(CategoryBinding { definition: Reference { library: LIB.into(), id: "power".into(), revision: 1 }, primary_value: None });
         part.fixed_parameters = fields;
+        for &(terminal, min, max) in ranges {
+            part.set_supply_range(terminal, min, max).unwrap();
+        }
         let mut mapping = BTreeMap::new();
         let mut mapped_pads = BTreeSet::new();
         for (idx, &(number, _, _)) in pins.iter().enumerate() {
@@ -745,4 +759,159 @@ fn hierarchical_child_sheet_connector_reports_child_appearance() {
     assert_eq!(prot.findings[0].rail.name, "V24_HIER");
     assert_eq!(prot.findings[0].appearances.len(), 1);
     assert_eq!(prot.findings[0].appearances[0].sheet, child);
+}
+
+#[test]
+fn shared_passive_connectors_behind_fuse_report_unchecked_and_warnings() {
+    let mut h = Harness::new();
+    h.register_part("load24", "24V Load", &[("1", "VIN", ElectricalType::PowerIn)], BTreeMap::new());
+    let conn1 = h.place_bundled("connector");
+    let conn2 = h.place_bundled("connector");
+    let fuse = h.place_bundled("fuse");
+    let load = h.place_part("load24", "U1", "24V Load");
+
+    // Two fitted passive connectors share non-rail net IN behind F1 to undriven rail BOARD (no input-side power symbol).
+    h.label_pin(&conn1, "1", "IN");
+    h.label_pin(&conn2, "1", "IN");
+    h.label_pin(&fuse, "1", "IN");
+    h.label_pin(&fuse, "2", "BOARD");
+    h.label_pin(&load, "1", "BOARD");
+
+    // Without a voltage on BOARD, both connectors appear in not_checked with addresses.
+    let missing = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!((missing.total_protected, missing.total_findings, missing.total_not_checked), (0, 0, 2));
+    for (item, symbol) in missing.not_checked.iter().zip([&conn1, &conn2]) {
+        assert_eq!(item.reason, Reason::MissingRailVoltage);
+        assert_eq!(item.rail_name.as_deref(), Some("BOARD"));
+        assert!(item.rail.is_some() && item.component.is_some() && item.reference.is_some());
+        assert_eq!(item.appearances.len(), 1);
+        assert_eq!(&item.appearances[0].symbol, symbol);
+    }
+
+    // With a valid 24 V declaration on BOARD, both unisolated connectors emit warnings.
+    let board = h.promote_pin(&load, "1");
+    h.set_net_voltage_vs_earth(board, "24");
+    let warned = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!((warned.total_protected, warned.total_findings, warned.total_not_checked), (0, 2, 0));
+    for (finding, symbol) in warned.findings.iter().zip([&conn1, &conn2]) {
+        assert_eq!(finding.severity, "warning");
+        assert_eq!(finding.rail.name, "BOARD");
+        assert_eq!(finding.rail.voltage_volts, "24");
+        assert_eq!(finding.terminals, ["1"]);
+        assert_eq!(&finding.appearances[0].symbol, symbol);
+    }
+
+    // Removing the second connector leaves the remaining connector isolated behind F1.
+    let rev = h.session.revision();
+    h.session.apply(DELETE_SYMBOL, &json!({"symbol": conn2, "expected_revision": rev})).unwrap();
+    let protected = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!((protected.total_protected, protected.total_findings, protected.total_not_checked), (1, 0, 0));
+}
+
+#[test]
+fn zero_volt_supplies_keep_fused_and_diode_edges_while_true_returns_stay_excluded() {
+    let mut h = Harness::new();
+    h.register_part("src", "Supply", &[("1", "VOUT", ElectricalType::PowerOut)], BTreeMap::new());
+    h.register_part_with_ranges("rated-load", "Rated 0V Load", &[("1", "VIN", ElectricalType::PowerIn)], BTreeMap::new(), &[("1", "0 V", "5 V")]);
+    h.register_part("plain-load", "Unrated Load", &[("1", "GND", ElectricalType::PowerIn)], BTreeMap::new());
+
+    // 5 V source rail referenced to a reference-only true return (REF_GND, absent from tree.rails).
+    let src5 = h.place_part("src", "U1", "5V");
+    let src3 = h.place_part("src", "U2", "3V3");
+    let ref_gnd_load = h.place_part("plain-load", "U3", "Return");
+    h.label_pin(&src5, "1", "V5");
+    h.label_pin(&src3, "1", "V3");
+    h.label_pin(&ref_gnd_load, "1", "REF_GND");
+
+    // 1. Populated 0 V DC Earth source (ZERO_SRC) with fused connector and incoming diode from V5.
+    let src0 = h.place_part("src", "U4", "0V Source");
+    let fuse0 = h.place_bundled("fuse");
+    let conn0 = h.place_bundled("connector");
+    let diode0 = h.place_bundled("diode");
+    h.label_pin(&src0, "1", "ZERO_SRC");
+    h.label_pin(&fuse0, "1", "ZERO_SRC");
+    h.label_pin(&fuse0, "2", "ZERO_SRC_IN");
+    h.label_pin(&conn0, "1", "ZERO_SRC_IN");
+    h.label_pin(&diode0, "2", "V5");
+    h.label_pin(&diode0, "1", "ZERO_SRC");
+
+    // 2. Populated rated 0 V DC Earth input (ZERO_RATED) with fused connector and incoming diode from V5.
+    let rated0 = h.place_part("rated-load", "U5", "0V Rated");
+    let fuse_r = h.place_bundled("fuse");
+    let conn_r = h.place_bundled("connector");
+    let diode_r = h.place_bundled("diode");
+    h.label_pin(&rated0, "1", "ZERO_RATED");
+    h.label_pin(&fuse_r, "1", "ZERO_RATED");
+    h.label_pin(&fuse_r, "2", "ZERO_RATED_IN");
+    h.label_pin(&conn_r, "1", "ZERO_RATED_IN");
+    h.label_pin(&diode_r, "2", "V5");
+    h.label_pin(&diode_r, "1", "ZERO_RATED");
+
+    // 3. True return controls: REF_GND (reference-only, excluded from tree.rails) and RAIL_GND (in tree.rails).
+    // Neither should check connectors or allow diode/fuse transit from V5 into V3.
+    let rail_gnd_load = h.place_part("plain-load", "U6", "Rail Return");
+    h.label_pin(&rail_gnd_load, "1", "RAIL_GND");
+    for (gnd, tag) in [("REF_GND", "A"), ("RAIL_GND", "B")] {
+        let direct_conn = h.place_bundled("connector");
+        h.label_pin(&direct_conn, "1", gnd);
+        let fused_conn = h.place_bundled("connector");
+        let gnd_fuse = h.place_bundled("fuse");
+        h.label_pin(&gnd_fuse, "1", gnd);
+        h.label_pin(&gnd_fuse, "2", &format!("GND_IN_{tag}"));
+        h.label_pin(&fused_conn, "1", &format!("GND_IN_{tag}"));
+        let d_in = h.place_bundled("diode");
+        h.label_pin(&d_in, "2", "V5");
+        h.label_pin(&d_in, "1", gnd);
+        let d_out = h.place_bundled("diode");
+        h.label_pin(&d_out, "2", gnd);
+        h.label_pin(&d_out, "1", "V3");
+    }
+
+    let ref_gnd = h.promote_pin(&ref_gnd_load, "1");
+    let rail_gnd = h.promote_pin(&rail_gnd_load, "1");
+    let v5 = h.promote_pin(&src5, "1");
+    let v3 = h.promote_pin(&src3, "1");
+    let zero_src = h.promote_pin(&src0, "1");
+    let zero_rated = h.promote_pin(&rated0, "1");
+    h.set_net_voltage_vs_earth(ref_gnd, "0");
+    h.set_net_voltage_vs_earth(rail_gnd, "0");
+    h.set_net_voltage_vs_earth(zero_src, "0");
+    h.set_net_voltage_vs_earth(zero_rated, "0");
+    h.set_net_voltage_vs_earth(v3, "3.3");
+
+    let project_id = h.session.project().unwrap().id();
+    let scope = h.session.project().unwrap().net_scope();
+    let rev = h.session.revision();
+    h.session
+        .apply(
+            nets::intent::SET,
+            &json!({
+                "version": 1,
+                "target": {"kind": "net", "address": {"project": project_id, "scope": scope, "net": v5}},
+                "intent": {
+                    "working_voltage": {
+                        "magnitude": {"value": "5", "unit": "V"},
+                        "basis": "dc",
+                        "reference": {"kind": "net", "address": {"project": project_id, "scope": scope, "net": ref_gnd}}
+                    }
+                },
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+
+    let tree = h.session.project().unwrap().power_tree(h.session.revision()).unwrap();
+    assert!(!tree.rails.iter().any(|r| r.name == "REF_GND"), "REF_GND must be reference-only and absent from tree.rails");
+    assert!(tree.rails.iter().any(|r| r.name == "RAIL_GND"), "RAIL_GND must be present in tree.rails as a return rail");
+    assert!(tree.rails.iter().any(|r| r.name == "ZERO_SRC") && tree.reference_nets.iter().any(|r| r.name == "ZERO_SRC"));
+    assert!(tree.rails.iter().any(|r| r.name == "ZERO_RATED") && tree.reference_nets.iter().any(|r| r.name == "ZERO_RATED"));
+
+    let report = erc::run(h.session.project().unwrap(), h.session.revision());
+    let prot = report.power_protection().unwrap();
+    assert_eq!((prot.total_protected, prot.total_findings, prot.total_not_checked), (2, 0, 0));
+
+    let feed = report.back_feed().unwrap();
+    assert_eq!((feed.total_findings, feed.total_not_checked), (2, 0));
+    let pairs: Vec<(&str, &str)> = feed.findings.iter().map(|f| (f.from_rail.name.as_str(), f.to_rail.name.as_str())).collect();
+    assert_eq!(pairs, [("V5", "ZERO_RATED"), ("V5", "ZERO_SRC")]);
 }
