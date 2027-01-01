@@ -293,7 +293,6 @@ fn finding_key(from_rail: &str, to_rail: &str) -> String {
     }
 }
 
-
 fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, report: &mut Report) {
     let electrical = project.borrowed_electrical_connectivity();
     let supply_rails = map_supply_rails(project, tree);
