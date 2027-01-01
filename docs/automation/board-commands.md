@@ -840,14 +840,18 @@ are millidegrees: a slot at 90 degrees has `"rotation_mdeg": 90000`.
 ```
 
 All seven properties in the example are required. `number`, `center` and
-`copper` must match the pad in the footprint definition. The remaining
-properties are optional; leave one out instead of sending null. An optional
-property that you leave out is removed from the pad, so repeat the ones to keep.
+`copper` must match the pad in the footprint definition. If the definition
+marks the pad for direct metal-base contact, include `"core_contact": true`;
+otherwise omit `core_contact`. Change this mark in the footprint definition,
+not on a placed pad.
+
+The remaining properties are optional; leave one out instead of sending null.
+Omitting an optional property removes it, so repeat the ones to keep.
 `process` and `finished_hole` are the exception: they come from the footprint
 definition, stay in effect when you leave them out, and can only be changed there.
 
 `describe_command` lists the properties. `$defs/pad` in the
-[footprint schema](../schemas/footprint-v26.schema.json) defines the structure of
+[footprint schema](../schemas/footprint-v27.schema.json) defines the structure of
 all of them except `opposite_copper`, which that format replaces with `pad_stack`.
 The command still takes it; its structure is `$defs/land` in the
 [format 14 schema](../schemas/footprint-v14.schema.json).

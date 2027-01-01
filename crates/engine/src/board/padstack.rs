@@ -538,6 +538,7 @@ A pad with copper all_copper needs drill_nm (round hole) or plated_slot {width_n
 a component_side pad has neither. \
 Optional: opposite_copper {width_nm, height_nm, rotation, shape, corner_radius_nm}, machining, and pad_stack with copper, mounting_mask, opposite_mask, \
 mounting_paste, opposite_paste, mounting_paste_openings and opposite_paste_openings. Omit an optional property instead of sending null. \
+If the footprint definition marks the pad for metal-base contact, include core_contact: true; otherwise omit core_contact. \
 process and finished_hole come from the footprint definition: they stay in effect when omitted and can't be changed here. \
 A castellated pad takes no replacement. \
 Example: {\"number\":\"1\",\"center\":{\"x_nm\":-825000,\"y_nm\":0},\"width_nm\":800000,\"height_nm\":950000,\"rotation\":0,\"shape\":\"rectangle\",\"copper\":\"component_side\"}";
@@ -745,7 +746,7 @@ pub(super) fn validate_topology_change(board: &super::Board, before: &BoardSetup
 
 impl crate::Session {
     /// Set or reset a single board-local pad override in one verified, undoable edit. A
-    /// replacement keeps the definition's number, center and copper; a refusal names the one that differs.
+    /// replacement keeps the definition's number, center, copper and core contact; a refusal names the one that differs.
     pub(crate) fn set_pad_properties(&mut self, params: &serde_json::Value) -> Result<(), crate::CommandError> {
         use crate::CommandError;
         self.check_revision(params)?;
