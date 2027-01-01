@@ -293,10 +293,10 @@ struct VoltageInput {
     reference: ReferenceInput,
 }
 
-/// Optional subset of `IntentV1` for `electrical_intent.set`. Omitted replaces the whole
-/// intent (preserving sizing when both sizing keys are omitted); when supplied, only that
-/// section is updated and the other section keeps its stored values and split-review baseline
-/// untouched.
+/// Optional subset of `IntentV1` for `electrical_intent.set`. Omitted replaces voltage
+/// (preserving sizing when both sizing keys are omitted and length limits when both length keys
+/// are omitted); when supplied, only that section is updated and the other section keeps its
+/// stored values and split-review baseline untouched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum IntentSection {
