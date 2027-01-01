@@ -4639,6 +4639,7 @@ fn a_restarted_session_keeps_its_pending_reviews_until_an_inspection() {
         pcbcraft_engine::PREVIEW_BOARD_SETUP,
         pcbcraft_engine::PREVIEW_STACKUP_IPC2581,
         pcbcraft_engine::PREVIEW_UPDATE,
+        pcbcraft_engine::PREVIEW_SWAP,
         pcbcraft_engine::annotation::PREVIEW,
         pcbcraft_engine::library::sources::PREVIEW_ADOPTION,
     ];
