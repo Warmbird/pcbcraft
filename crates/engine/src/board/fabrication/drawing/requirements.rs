@@ -1,5 +1,6 @@
 //! Fabrication requirements are a report of authored values, not inferred process choices.
 use super::*;
+use crate::board::materials::Material;
 use crate::board::setup::{CopperRole, LayerPurpose, via_types::Kind};
 
 /// Keep long material descriptions and via requirements in the wrapping value column.
@@ -25,6 +26,98 @@ fn board_requirements(setup: Option<&BoardSetup>) -> Table {
         rows.push(fact(field, UNKNOWN));
     }
     section("Board requirements", rows)
+}
+
+/// Describe a pinned material from the board catalog without collapsing distinct pins that share
+/// a display name.
+fn pinned_material(setup: &BoardSetup, reference: MaterialRef) -> String {
+    let Some(material) = setup.materials().iter().find(|entry| entry.reference() == reference) else {
+        return format!("{} (rev {})", reference.id, reference.revision);
+    };
+    let base = |entry: &Material| {
+        [Some(&entry.name), entry.family.as_ref(), entry.manufacturer.as_ref(), entry.product.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let label = base(material);
+    let same_label: Vec<_> = setup.materials().iter().filter(|entry| base(entry) == label).collect();
+    if same_label.len() == 1 {
+        return label;
+    }
+    let rev_label = format!("{label} (rev {})", material.revision);
+    if same_label.iter().all(|entry| entry.id == material.id)
+        && !setup.materials().iter().any(|entry| entry.reference() != reference && base(entry) == rev_label)
+    {
+        return rev_label;
+    }
+    format!("{label} ({}, rev {})", material.id, material.revision)
+}
+
+/// Resin fraction in exact percent without trailing zeros.
+fn resin(ppm: u32) -> String {
+    let text = format!("{}.{:04}", ppm / 10_000, ppm % 10_000);
+    format!("resin {}%", text.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// Exact ply specification identity; distinct ply UUIDs with equal authored values group together.
+fn ply_key(ply: &PrepregPly) -> (Option<MaterialRef>, Option<&str>, Option<u32>, Option<i64>) {
+    let PrepregPly { id: _, material, glass_style, resin_content_ppm, nominal_thickness_nm } = ply;
+    (*material, glass_style.as_deref(), *resin_content_ppm, *nominal_thickness_nm)
+}
+
+/// All authored facts of one prepreg ply; nominal stock thickness is labeled apart from finished gap thickness.
+fn ply_spec(setup: &BoardSetup, ply: &PrepregPly) -> String {
+    let PrepregPly { id: _, material, glass_style, resin_content_ppm, nominal_thickness_nm } = ply;
+    let parts: Vec<String> = [
+        (*material).map(|reference| pinned_material(setup, reference)),
+        glass_style.as_ref().map(|style| format!("glass {style}")),
+        (*resin_content_ppm).map(resin),
+        (*nominal_thickness_nm).map(|nm| format!("stock {}", length(nm))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if parts.is_empty() { UNKNOWN.to_owned() } else { parts.join(", ") }
+}
+
+/// Full authored dielectric construction for the requirements page, keeping ply order, per-ply
+/// stock/resin specifications and pinned material identities distinct while never summing stock
+/// thicknesses into the finished gap thickness.
+fn dielectric_requirements(setup: &BoardSetup, construction: Option<&Construction>, label: Option<&String>) -> String {
+    let detail = match construction {
+        None => return label.cloned().unwrap_or_else(|| UNKNOWN.to_owned()),
+        Some(Construction::Core { material, glass_construction }) => {
+            let parts: Vec<String> = [
+                (*material).map(|reference| pinned_material(setup, reference)),
+                glass_construction.as_ref().map(|glass| format!("glass {glass}")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            format!("Core: {}", if parts.is_empty() { UNKNOWN.to_owned() } else { parts.join(", ") })
+        }
+        Some(Construction::Prepreg { plies }) => {
+            let groups: Vec<_> = plies
+                .chunk_by(|a, b| ply_key(a) == ply_key(b))
+                .map(|group| {
+                    let spec = ply_spec(setup, &group[0]);
+                    match group.len() {
+                        1 => spec,
+                        count if spec.contains(", ") => format!("{count} × ({spec})"),
+                        count => format!("{count} × {spec}"),
+                    }
+                })
+                .collect();
+            format!("Prepreg: {}", if groups.is_empty() { UNKNOWN.to_owned() } else { groups.join(" + ") })
+        }
+    };
+    match label {
+        Some(label) => format!("{label}; {detail}"),
+        None => detail,
+    }
 }
 
 /// Number copper in drill-file order. Do not infer finished copper from the foil weight.
@@ -58,10 +151,10 @@ fn construction(setup: &BoardSetup) -> Table {
                 ));
             }
             Stratum::Dielectric { material, construction, thickness_nm, thickness_tolerance_nm, .. } => {
-                let description = dielectric(setup, construction.as_ref(), material.as_ref());
+                let description = dielectric_requirements(setup, construction.as_ref(), material.as_ref());
                 rows.push(fact(
                     format!("Dielectric L{number}-L{}", number + 1),
-                    format!("{description}; thickness {}, tolerance {}", stated(*thickness_nm), tolerance(*thickness_tolerance_nm)),
+                    format!("{description}; finished {}, tolerance {}", stated(*thickness_nm), tolerance(*thickness_tolerance_nm)),
                 ));
             }
         }

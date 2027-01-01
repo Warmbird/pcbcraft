@@ -448,3 +448,95 @@ fn fiducial_openings_measure_physical_contours_in_local_axes() {
     }
     assert!(!joined.contains("1.095336"), "board-axis width leaked: {joined}");
 }
+
+/// The requirements page keeps ordered prepreg ply recipes, stock/resin facts and distinct pinned
+/// materials apart from finished gap thickness while the compact stackup legend stays abbreviated.
+#[test]
+fn requirements_page_preserves_ordered_prepreg_constructions_and_pinned_materials() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "expected_revision": s.revision()})).unwrap();
+    outline(&mut s);
+
+    let id_a = Uuid::from_u128(5001);
+    let id_b = Uuid::from_u128(5002);
+    let id_c = Uuid::from_u128(5003);
+    let mat_ref = |id: Uuid, revision: u32| json!({"id": id, "revision": revision});
+    let mut setup = serde_json::to_value(view(&s).setup().unwrap()).unwrap();
+    setup["materials"] = json!([
+        {"id": id_a, "revision": 1, "name": "FR-4"},
+        {"id": id_a, "revision": 2, "name": "FR-4"},
+        {"id": id_b, "revision": 1, "name": "FR-4"},
+        {"id": id_c, "revision": 1, "name": "CoreMat"},
+        {"id": id_c, "revision": 2, "name": "CoreMat"},
+    ]);
+
+    let ply_thin = json!({"id": Uuid::from_u128(6001), "glass_style": "1080", "resin_content_ppm": 550_000, "nominal_thickness_nm": 75_000});
+    let ply_thick = json!({"id": Uuid::from_u128(6002), "glass_style": "1080", "resin_content_ppm": 625_000, "nominal_thickness_nm": 100_000});
+    let stock_a = json!({"id": Uuid::from_u128(6003), "nominal_thickness_nm": 75_000});
+    let stock_b = json!({"id": Uuid::from_u128(6004), "nominal_thickness_nm": 100_000});
+    let pinned_ply = |id: u128, mat: Value| {
+        json!({"id": Uuid::from_u128(id), "material": mat, "glass_style": "1080", "resin_content_ppm": 550_000, "nominal_thickness_nm": 75_000})
+    };
+
+    let strata = setup["stackup"]["strata"].as_array_mut().unwrap();
+    strata[1]["construction"] = json!({"kind": "prepreg", "plies": [ply_thin.clone(), ply_thick.clone()]});
+    strata[1]["thickness_nm"] = json!(160_000);
+    strata[1]["thickness_tolerance_nm"] = json!(20_000);
+
+    strata[3]["construction"] = json!({"kind": "prepreg", "plies": [stock_a, stock_b]});
+
+    strata[5]["construction"] = json!({
+        "kind": "prepreg",
+        "plies": [
+            pinned_ply(6005, mat_ref(id_a, 1)),
+            pinned_ply(6006, mat_ref(id_a, 1)),
+            pinned_ply(6007, mat_ref(id_a, 2)),
+            pinned_ply(6008, mat_ref(id_b, 1)),
+            {"id": Uuid::from_u128(6009), "material": mat_ref(id_c, 1), "glass_style": "2116"},
+            {"id": Uuid::from_u128(6010), "material": mat_ref(id_c, 2), "glass_style": "2116"},
+        ]
+    });
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup": setup, "expected_revision": s.revision()})).unwrap();
+
+    let requirements_text = |drawing: &FabricationDrawing| -> String {
+        let words: Vec<_> = (0..drawing.pages).flat_map(|page| texts(&drawing.bytes, page)).map(|(text, _)| text).collect();
+        let start = words.iter().position(|text| text.starts_with("Fabrication requirements")).unwrap();
+        words[start..].join(" ")
+    };
+
+    let forward = view(&s).fabrication_drawing().unwrap();
+    let page_one = texts(&forward.bytes, 0).into_iter().map(|(text, _)| text).collect::<Vec<_>>().join(" ");
+    assert!(page_one.contains("Prepreg: 2 × 1080"), "compact stackup legend preserved: {page_one}");
+
+    let req = requirements_text(&forward);
+    let expected_l1_l2 = "Prepreg: glass 1080, resin 55%, stock 0.075 + glass 1080, resin 62.5%, stock 0.1; finished 0.16, tolerance ±0.02";
+    assert!(req.contains(expected_l1_l2), "{req}");
+    assert!(!req.contains("0.175"), "stock must never sum into finished gap thickness: {req}");
+    assert!(req.contains("Prepreg: stock 0.075 + stock 0.1; finished Not specified, tolerance Not specified"), "{req}");
+    assert!(!req.contains("2 × Not specified"), "stock-only plies must not print Not specified: {req}");
+
+    let expected_l3_l4 = format!(
+        "Prepreg: 2 × (FR-4 ({id_a}, rev 1), glass 1080, resin 55%, stock 0.075) \
+         + FR-4 ({id_a}, rev 2), glass 1080, resin 55%, stock 0.075 \
+         + FR-4 ({id_b}, rev 1), glass 1080, resin 55%, stock 0.075 \
+         + CoreMat (rev 1), glass 2116 \
+         + CoreMat (rev 2), glass 2116"
+    );
+    assert!(req.contains(&expected_l3_l4), "{expected_l3_l4}\nin:\n{req}");
+
+    // Reversing the two L1-L2 plies changes the requirements order; also verify labeled core rendering.
+    let strata = setup["stackup"]["strata"].as_array_mut().unwrap();
+    strata[1]["construction"] = json!({"kind": "prepreg", "plies": [ply_thick, ply_thin]});
+    strata[3]["material"] = json!("Main core");
+    strata[3]["construction"] = json!({"kind": "core", "material": mat_ref(id_c, 1), "glass_construction": "2x7628"});
+    strata[3]["thickness_nm"] = json!(800_000);
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup": setup, "expected_revision": s.revision()})).unwrap();
+
+    let reversed = view(&s).fabrication_drawing().unwrap();
+    assert_ne!(forward.bytes, reversed.bytes);
+    let rev_req = requirements_text(&reversed);
+    let expected_reversed = "Prepreg: glass 1080, resin 62.5%, stock 0.1 + glass 1080, resin 55%, stock 0.075; finished 0.16, tolerance ±0.02";
+    assert!(rev_req.contains(expected_reversed), "{rev_req}");
+    assert!(rev_req.contains("Main core; Core: CoreMat (rev 1), glass 2x7628; finished 0.8, tolerance Not specified"), "{rev_req}");
+}

@@ -30,12 +30,13 @@ the command too but does not save its file yet, so save the drawing from Output 
   material, finished thickness and tolerance. `min.` marks a copper thickness that is a guaranteed
   minimum.
 - **Fiducials:** registration marks on both faces, in the same top view as the outline. See below.
-- **Fabrication requirements:** a separate page lists declared thicknesses, construction and copper
-  roles, solder mask material and electrical values, configured silkscreen sides, board rule limits,
-  named via types and their requirements, and via protection defaults and overrides. The via types
-  describe available processes, not hole counts. Surface finish, IPC fabrication class, mask and
-  silkscreen ink colors and impedance-control notes are **Not specified**; agree these separately
-  with the fabricator.
+- **Fabrication requirements:** a separate page lists declared thicknesses, copper roles and
+  ordered dielectric ply construction (pinned material, glass, resin and nominal stock thickness,
+  kept separate from finished gap thickness), solder mask material and electrical values,
+  configured silkscreen sides, board rule limits, named via types and their requirements, and via
+  protection defaults and overrides. The via types describe available processes, not hole counts.
+  Surface finish, IPC fabrication class, mask and silkscreen ink colors and impedance-control notes
+  are **Not specified**; agree these separately with the fabricator.
 
 All sizes are in millimeters. A value the board does not state reads **Not specified**. Tables that
 do not fit beside the board continue on more pages; a row taller than a whole column, such as a
