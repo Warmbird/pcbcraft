@@ -973,7 +973,8 @@ pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value, recorder: 
     call_tool_with_context(backend, name, args, recorder, &CallContext::default())
 }
 
-/// Like [`call_tool`], forwarding a [`CallContext`] for cancellation and progress reporting.
+/// Like [`call_tool`], forwarding a [`CallContext`] for cancellation and progress reporting
+/// across both `execute` and `engine.execute_batch`.
 pub(crate) fn call_tool_with_context(
     backend: &mut dyn Backend,
     name: &str,

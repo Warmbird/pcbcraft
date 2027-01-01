@@ -204,12 +204,14 @@ fn raw_checked_commands_stay_disjoint_from_batch_allowlist() {
     }
 }
 
-/// A `notifications/cancelled` notice with `"jsonrpc": "1.0"` does not set the cancellation flag,
-/// so an in-flight batch still commits its staged edits.
+/// Versionless and non-2.0 `notifications/cancelled` notices do not set the cancellation flag,
+/// so an in-flight batch still commits its staged edits, whereas a matching `"jsonrpc": "2.0"`
+/// notice cancels and rolls back a live batch.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn non_jsonrpc_2_0_cancellation_is_ignored_and_batch_commits() {
     use std::{
+        collections::VecDeque,
         io::{BufReader, Cursor, Read},
         sync::{
             Arc,
@@ -219,12 +221,23 @@ fn non_jsonrpc_2_0_cancellation_is_ignored_and_batch_commits() {
         time::Duration,
     };
 
-    /// Wraps a real [`crate::Headless`] backend and waits for the reader to ingest the bad
-    /// cancellation notice before running the batch so any erroneous cancellation would be observed.
-    struct SyncBatchBackend {
-        inner: crate::Headless,
+    struct BatchGate {
         started: mpsc::Sender<()>,
         read_done: mpsc::Receiver<()>,
+        expect_cancelled: bool,
+    }
+
+    struct StagedChunk {
+        done: Option<mpsc::Sender<()>>,
+        wait_start: Option<mpsc::Receiver<()>>,
+        body: Vec<u8>,
+    }
+
+    /// Wraps a real [`crate::Headless`] backend and synchronizes each batch with the reader so
+    /// absent/wrong-version notices are observed before commit and a valid 2.0 notice cancels.
+    struct SyncBatchBackend {
+        inner: crate::Headless,
+        gates: VecDeque<BatchGate>,
     }
 
     impl Backend for SyncBatchBackend {
@@ -238,59 +251,223 @@ fn non_jsonrpc_2_0_cancellation_is_ignored_and_batch_commits() {
             true
         }
         fn execute_batch(&mut self, params: Value, flag: Arc<AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
-            self.started.send(()).unwrap();
-            self.read_done.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert!(!flag.load(Ordering::Acquire), "jsonrpc 1.0 cancellation must not set flag");
+            let gate = self.gates.pop_front().expect("unexpected batch call");
+            gate.started.send(()).unwrap();
+            gate.read_done.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(flag.load(Ordering::Acquire), gate.expect_cancelled, "unexpected cancellation flag state");
             self.inner.execute_batch(params, flag)
         }
     }
 
-    /// Feeds the second frame after the batch starts and signals once the reader drains to EOF.
-    struct SequencedTail {
-        wait_start: mpsc::Receiver<()>,
-        done: Option<mpsc::Sender<()>>,
-        body: Cursor<Vec<u8>>,
+    /// Serves staged chunks, signalling `done` after the reader finishes consuming each chunk and
+    /// waiting on `wait_start` before releasing the next chunk.
+    struct StagedReader {
+        current: Cursor<Vec<u8>>,
+        pending: VecDeque<StagedChunk>,
+        final_done: Option<mpsc::Sender<()>>,
     }
 
-    impl Read for SequencedTail {
+    impl Read for StagedReader {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.body.position() == 0 {
-                self.wait_start.recv_timeout(Duration::from_secs(5)).unwrap();
+            loop {
+                let n = self.current.read(buf)?;
+                if n > 0 {
+                    return Ok(n);
+                }
+                let Some(chunk) = self.pending.pop_front() else {
+                    if let Some(done) = self.final_done.take() {
+                        let _ = done.send(());
+                    }
+                    return Ok(0);
+                };
+                if let Some(done) = chunk.done {
+                    let _ = done.send(());
+                }
+                if let Some(wait) = chunk.wait_start {
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                self.current = Cursor::new(chunk.body);
             }
-            let n = self.body.read(buf)?;
-            if n == 0
-                && let Some(done) = self.done.take()
-            {
-                let _ = done.send(());
-            }
-            Ok(n)
         }
     }
 
     let mut init = pcbcraft_engine::Session::default();
     init.apply("project.new", &json!({"name": "Original"})).unwrap();
     let project = init.snapshot().unwrap();
-    let (start_tx, start_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
-    let mut s = Server::new(Box::new(SyncBatchBackend { inner: crate::Headless::with_project(project), started: start_tx, read_done: done_rx }));
-    let batch_req = json!({
+    let (start1_tx, start1_rx) = mpsc::channel();
+    let (done1_tx, done1_rx) = mpsc::channel();
+    let (start2_tx, start2_rx) = mpsc::channel();
+    let (done2_tx, done2_rx) = mpsc::channel();
+    let gates = VecDeque::from([
+        BatchGate { started: start1_tx, read_done: done1_rx, expect_cancelled: false },
+        BatchGate { started: start2_tx, read_done: done2_rx, expect_cancelled: true },
+    ]);
+    let mut s = Server::new(Box::new(SyncBatchBackend { inner: crate::Headless::with_project(project), gates }));
+    let batch_1 = json!({
         "jsonrpc": "2.0",
         "id": "b1",
         "method": "tools/call",
         "params": {"name": EXECUTE_BATCH, "arguments": {"steps": [{"command": "project.rename", "args": {"name": "Committed"}}]}}
     });
-    let bad_cancel = json!({"jsonrpc": "1.0", "method": "notifications/cancelled", "params": {"requestId": "b1"}});
-    let inspect = json!({"jsonrpc": "2.0", "id": "b2", "method": "tools/call", "params": {"name": "inspect_project", "arguments": {}}});
-    let tail = format!("{bad_cancel}\n{inspect}\n");
-    let tail_reader = SequencedTail { wait_start: start_rx, done: Some(done_tx), body: Cursor::new(tail.into_bytes()) };
-    let input = Cursor::new(format!("{batch_req}\n")).chain(tail_reader);
+    let missing_version_1 = json!({"method": "notifications/cancelled", "params": {"requestId": "b1"}});
+    let wrong_version_1 = json!({"jsonrpc": "1.0", "method": "notifications/cancelled", "params": {"requestId": "b1"}});
+    let inspect_1 = json!({"jsonrpc": "2.0", "id": "b2", "method": "tools/call", "params": {"name": "inspect_project", "arguments": {}}});
+    let batch_2 = json!({
+        "jsonrpc": "2.0",
+        "id": "b3",
+        "method": "tools/call",
+        "params": {"name": EXECUTE_BATCH, "arguments": {"steps": [{"command": "project.rename", "args": {"name": "RolledBack"}}]}}
+    });
+    let missing_version_2 = json!({"method": "notifications/cancelled", "params": {"requestId": "b3"}});
+    let wrong_version_2 = json!({"jsonrpc": "1.0", "method": "notifications/cancelled", "params": {"requestId": "b3"}});
+    let valid_cancel_2 = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "b3"}});
+    let inspect_2 = json!({"jsonrpc": "2.0", "id": "b4", "method": "tools/call", "params": {"name": "inspect_project", "arguments": {}}});
+
+    let input = StagedReader {
+        current: Cursor::new(format!("{batch_1}\n").into_bytes()),
+        pending: VecDeque::from([
+            StagedChunk {
+                done: None,
+                wait_start: Some(start1_rx),
+                body: format!("{missing_version_1}\n{wrong_version_1}\n{inspect_1}\n{batch_2}\n").into_bytes(),
+            },
+            StagedChunk {
+                done: Some(done1_tx),
+                wait_start: Some(start2_rx),
+                body: format!("{missing_version_2}\n{wrong_version_2}\n{valid_cancel_2}\n{inspect_2}\n").into_bytes(),
+            },
+        ]),
+        final_done: Some(done2_tx),
+    };
     let mut out = Vec::new();
     s.serve_cancellable(BufReader::new(input), &mut out, || {}).unwrap();
     let replies: Vec<Value> = serde_json::Deserializer::from_slice(&out).into_iter::<Value>().map(Result::unwrap).collect();
-    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies.len(), 4, "{replies:?}");
     assert_ne!(replies[0]["result"]["isError"], true, "{}", replies[0]);
     assert_eq!(body(&replies[0]["result"])["committed"], true, "{}", replies[0]);
     assert_eq!(body(&replies[1]["result"])["project"]["name"], "Committed", "{}", replies[1]);
+    assert_eq!(replies[2]["result"]["isError"], true, "{}", replies[2]);
+    assert_eq!(replies[2]["result"]["structuredContent"]["error"]["code"], "cancelled", "{}", replies[2]);
+    assert_eq!(replies[2]["result"]["structuredContent"]["error"]["details"]["committed"], false, "{}", replies[2]);
+    assert_eq!(body(&replies[3]["result"])["project"]["name"], "Committed", "{}", replies[3]);
+}
+
+/// Pipelining more than 64 frames behind a held dispatch applies bounded backpressure:
+/// outstanding cancellable work fails closed before waiting for space, every accepted frame
+/// still receives its reply in wire order, and a later request succeeds in both timing modes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn backpressure_preserves_ordered_replies_across_over_64_pipelined_pings_and_later_request() {
+    use std::{
+        io::{BufReader, Cursor, Read},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::{Duration, Instant},
+    };
+
+    struct HeldBatchBackend {
+        inner: crate::Headless,
+        hold_first: bool,
+        started: Option<mpsc::Sender<()>>,
+    }
+
+    impl Backend for HeldBatchBackend {
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+            self.inner.call(method, params)
+        }
+        fn supports_execute_batch(&self) -> bool {
+            true
+        }
+        fn execute_batch(&mut self, params: Value, flag: Arc<AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
+            if self.hold_first {
+                self.hold_first = false;
+                if let Some(started) = self.started.take() {
+                    started.send(()).unwrap();
+                }
+                let start = Instant::now();
+                while !flag.load(Ordering::Acquire) {
+                    assert!(start.elapsed() < Duration::from_secs(5), "backpressure did not cancel held batch");
+                    std::thread::yield_now();
+                }
+            }
+            self.inner.execute_batch(params, flag)
+        }
+        fn set_timing_enabled(&mut self, enabled: bool) {
+            self.inner.set_timing_enabled(enabled);
+        }
+        fn take_timing(&mut self) -> Option<crate::timing::PhaseDetails> {
+            self.inner.take_timing()
+        }
+        fn take_step_timings(&mut self) -> Vec<crate::timing::StepTiming> {
+            self.inner.take_step_timings()
+        }
+    }
+
+    struct AfterStart(mpsc::Receiver<()>, Cursor<Vec<u8>>);
+    impl Read for AfterStart {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.1.position() == 0 {
+                self.0.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            self.1.read(buf)
+        }
+    }
+
+    let ping_count = 70_u64;
+    let held_batch = json!({
+        "jsonrpc": "2.0",
+        "id": "held",
+        "method": "tools/call",
+        "params": {"name": EXECUTE_BATCH, "arguments": {"steps": [{"command": "project.rename", "args": {"name": "Cancelled"}}]}}
+    });
+    let follow_up_batch = json!({
+        "jsonrpc": "2.0",
+        "id": "after",
+        "method": "tools/call",
+        "params": {"name": EXECUTE_BATCH, "arguments": {"steps": [{"command": "project.rename", "args": {"name": "Accepted"}}]}}
+    });
+
+    for timed in [false, true] {
+        let mut init = pcbcraft_engine::Session::default();
+        init.apply("project.new", &json!({"name": "Initial"})).unwrap();
+        let project = init.snapshot().unwrap();
+        let (start_tx, start_rx) = mpsc::channel();
+        let mut s =
+            Server::new(Box::new(HeldBatchBackend { inner: crate::Headless::with_project(project), hold_first: true, started: Some(start_tx) }));
+        if timed {
+            s = s.with_timing(crate::timing::TimingSink::memory().0);
+        }
+        let mut tail = String::new();
+        for id in 1..=ping_count {
+            tail.push_str(&json!({"jsonrpc": "2.0", "id": id, "method": "ping"}).to_string());
+            tail.push('\n');
+        }
+        tail.push_str(&format!("{follow_up_batch}\n"));
+        let input = Cursor::new(format!("{held_batch}\n")).chain(AfterStart(start_rx, Cursor::new(tail.into_bytes())));
+        let mut out = Vec::new();
+        s.serve_cancellable(BufReader::new(input), &mut out, || {}).unwrap();
+
+        let replies: Vec<Value> = serde_json::Deserializer::from_slice(&out).into_iter::<Value>().map(Result::unwrap).collect();
+        assert_eq!(replies.len(), (ping_count + 2) as usize, "timed={timed} replies={}", replies.len());
+        assert_eq!(replies[0]["id"], "held");
+        assert_eq!(replies[0]["result"]["isError"], true, "{}", replies[0]);
+        assert_eq!(replies[0]["result"]["structuredContent"]["error"]["code"], "cancelled", "{}", replies[0]);
+        for id in 1..=ping_count {
+            assert_eq!(replies[id as usize]["id"], id, "out-of-order reply at {id} (timed={timed})");
+        }
+        let after = replies.last().unwrap();
+        assert_eq!(after["id"], "after");
+        assert_ne!(after["result"]["isError"], true, "{after}");
+        assert_eq!(body(&after["result"])["committed"], true, "{after}");
+        let inspected = body(&call(&mut s, "inspect_project", json!({})));
+        assert_eq!(inspected["project"]["name"], "Accepted");
+    }
 }
 
 /// Pipelined frames queued while an earlier batch executes record their queue wait under
