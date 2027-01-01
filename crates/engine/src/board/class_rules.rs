@@ -263,6 +263,10 @@ impl Context {
     pub(crate) fn limits_for(&self, object: &str, baseline: rules::Values) -> rules::Values {
         self.rules_for(object).map_or(baseline, |policy| policy.hard_values(baseline))
     }
+    /// Unclassified objects retain board defaults; classified objects use their indexed hard limits.
+    pub(crate) fn limits_for_object(&self, index: usize, baseline: rules::Values) -> rules::Values {
+        self.object(index).map_or(baseline, |policy| policy.hard_values(baseline))
+    }
     /// Resolve an existing geometry object's policy under this exact snapshot projection.
     pub(crate) fn object(&self, index: usize) -> Option<&Applied> {
         self.by_object.get(index).copied().flatten().and_then(|policy| self.policies.get(policy))

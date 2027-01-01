@@ -2354,17 +2354,23 @@ impl BoardView<'_> {
                 found.flush_pending_crossing();
             }
             let subject = if item.mechanical { "Non-plated hole" } else { "Copper" };
-            let rules = context.map_or(rules, |context| context.limits_for(&item.name, rules));
+            let rules = context.map_or(rules, |context| context.limits_for_object(index, rules));
             if let Some(land) = geometry.lands.get(index)
                 && let Some((bound, _, _)) = &land.contact
             {
-                let plated = land.plated_contour();
+                let plated;
+                let contour = if item.piece.detached {
+                    &item.contour
+                } else {
+                    plated = land.plated_contour();
+                    &plated
+                };
                 let mut worst: Option<(f64, bool)> = None;
                 for (ordinal, edge) in edges.iter().enumerate() {
                     if ordinal == *bound {
                         continue;
                     }
-                    let (gap, crosses) = edge.measure(&plated);
+                    let (gap, crosses) = edge.measure(contour);
                     if crosses || super::clearance::short_of_rule(gap, rules.edge_clearance_nm as f64) {
                         worst = Some(match worst {
                             Some((best_gap, true)) if !crosses => (best_gap, true),
@@ -2376,7 +2382,14 @@ impl BoardView<'_> {
                 if let Some((distance, crosses)) = worst {
                     match &mut found.pending_crossing {
                         Some(pending) if pending.name == item.name => {
-                            let worse = (crosses && !pending.crosses) || (crosses == pending.crosses && distance < pending.distance);
+                            let shortfall = rules.edge_clearance_nm as f64 - distance;
+                            let pending_shortfall = pending.limit_nm as f64 - pending.distance;
+                            let worse = (crosses && !pending.crosses)
+                                || (crosses == pending.crosses
+                                    && (shortfall > pending_shortfall
+                                        || (shortfall == pending_shortfall
+                                            && (distance < pending.distance
+                                                || (distance == pending.distance && rules.edge_clearance_nm > pending.limit_nm)))));
                             if worse {
                                 pending.distance = distance;
                                 pending.crosses = crosses;

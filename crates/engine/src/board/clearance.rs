@@ -1517,7 +1517,8 @@ impl BoardGeometry {
             {
                 tie_clearance.resolved_pads.insert(name.clone(), net);
             }
-            let local_clearance_nm = pad_process.get(&name).and_then(|(process, _)| process.clearance_nm).unwrap_or(0);
+            let local_clearance_nm =
+                if land.barrel_connected { pad_process.get(&name).and_then(|(process, _)| process.clearance_nm).unwrap_or(0) } else { 0 };
             items.push(Object {
                 name,
                 local_clearance_nm,
