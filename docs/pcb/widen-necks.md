@@ -14,7 +14,7 @@ only to the full preferred width, around its own centerline, and only when the
 wider copper:
 
 - keeps the clearance to other copper and holes, with the rule for each pair of
-  net classes;
+  net classes and any board rule areas;
 - keeps the net's edge clearance to the board edge;
 - stays out of footprint rule areas that forbid tracks;
 - touches no copper that the track does not touch already, so connectivity stays

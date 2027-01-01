@@ -90,7 +90,8 @@ fn spacing_area(s: &mut Session, layer: usize, min: Point, max: Point) {
     .unwrap();
 }
 
-/// A protected cap is not an independent copper object for area membership.
+/// A protected cap is not an independent copper object for area membership, including extra legs
+/// projected from an earlier replacement.
 #[test]
 fn board_rule_area_anchor_keeps_track_bounds() {
     for mode in [Mode::Shove, Mode::ShoveVias] {
@@ -106,6 +107,14 @@ fn board_rule_area_anchor_keeps_track_bounds() {
                 assert!(plan.replacements.is_empty());
             }
         }
+        let mut s = board();
+        let rail = add(&mut s, vec![p(0, 0), p(200, 0)], 200_000)[0];
+        spacing_area(&mut s, 0, p(-10, -10), p(10, 10));
+        let prior = vec![Replacement { track: rail, points: vec![p(0, 0), p(100, -5), p(200, 0)] }];
+        let request = Request { head: p(0, 5), target: p(0, 10), width_nm: 200_000, mode, replacements: prior.clone(), ..request(&s) };
+        let plan = s.plan_route(&query(&s), &request, DEFAULT_BUDGET, &|| false).unwrap();
+        assert_eq!(plan.outcome, Outcome::Reached, "{mode:?}: {plan:?}");
+        assert_eq!(plan.replacements, prior, "{mode:?}: extra-leg anchor cap must keep chain bounds");
     }
 }
 

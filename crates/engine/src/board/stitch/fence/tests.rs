@@ -1261,3 +1261,80 @@ fn pair_fence_refuses_adjacent_line_arc_self_crossing_even_for_opposite_side() {
         assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.contains("cross")), "sides={sides}: got {err:?}");
     }
 }
+
+/// On a zoned board with a board rule area and a ready display fill, isolated browser-worker
+/// fencing still dispatches the baseline fill+diagnostics to the worker (since wire fills omit
+/// obstacle projections), honors the rule-area clearance, and matches native fencing.
+#[test]
+fn fence_route_with_rule_area_and_ready_fill_dispatches_browser_baseline_and_matches_native() {
+    let mut fx = fence_fixture(2);
+    add_net_via(&mut fx.session, pt(-5_000_000, 0), &fx.sig_p_target);
+    add_track(&mut fx.session, fx.copper[0], pt(-5_000_000, 0), pt(0, 0));
+    let sig_track = add_track(&mut fx.session, fx.copper[0], pt(0, 0), pt(6_000_000, 0));
+    reference_plane(&mut fx);
+
+    // Tightening area over +Y (y >= 0) raises clearance from 200 um to 300 um, above the 225 um
+    // gap between the 150 um track and 400 um fence vias at 500 um offset; -Y stays at 200 um.
+    let board = view(&fx.session).target.board;
+    let area = json!({
+        "id": Uuid::from_u128(0x00fe_a2ea),
+        "name": "Top fence clearance",
+        "outline": {"min": pt(-1_000_000, 0), "max": pt(7_000_000, 2_000_000)},
+        "layers": [fx.copper[0]],
+        "containment": "center",
+        "clearance_nm": 300_000,
+    });
+    let rules = crate::board::rules::Values::default();
+    let set_rules = json!({"board": board, "rules": rules, "rule_areas": [area], "expected_revision": fx.session.revision()});
+    fx.session.apply(crate::SET_RULES, &set_rules).unwrap();
+
+    // Populate the cached fill before launching the browser-isolated planner.
+    let ready = view(&fx.session).fill_for_check().unwrap();
+    assert!(ready.has_area_obstacles());
+    assert!(matches!(view(&fx.session).filled_zones(), Some(Ok(_))));
+
+    let baseline = findings(&fx.session);
+    let target = fx.session.project().unwrap().board_target().unwrap();
+    let group = Uuid::from_u128(0x00fe_0202);
+    let params = Arc::new(json!({
+        "board": target.board,
+        "expected_revision": fx.session.revision(),
+        "target": fx.gnd_target,
+        "tracks": [sig_track],
+        "offset_nm": 500_000,
+        "pitch_nm": 1_000_000,
+        "via_diameter_nm": 400_000,
+        "via_drill_nm": 200_000,
+        "group": group,
+    }));
+    let canceled = Arc::new(AtomicBool::new(false));
+    let mut planner = Planner::fence_route_with_browser_isolation(fx.session.snapshot().unwrap(), target, params, canceled, true);
+    let mut worker_calls = 0usize;
+    let browser_result = loop {
+        if let Some(done) = planner.step(64) {
+            break done.unwrap();
+        }
+        if let Some(payload) = planner.next_browser_fill_request() {
+            let resp = worker::execute(&payload);
+            planner.accept_browser_fill(&resp).unwrap();
+            worker_calls += 1;
+        }
+    };
+    assert!(worker_calls >= 2, "expected baseline and candidate worker requests even with cached fill, got {worker_calls}");
+
+    let native = fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [sig_track], "group": group})).unwrap();
+    let report = &native["fence"];
+    let skipped = report["skipped"].as_array().unwrap();
+    assert!(
+        skipped.iter().any(|entry| entry["at"]["y_nm"].as_i64() == Some(500_000) && entry["rule"] == json!("clearance")),
+        "expected +Y sites inside rule area to be skipped for clearance: {report:#}"
+    );
+    let placed = report["vias"].as_array().unwrap();
+    assert!(placed.iter().all(|v| v["at"]["y_nm"].as_i64() == Some(-500_000)), "only -Y row should place: {report:#}");
+    assert!(!placed.is_empty());
+    assert_eq!(report["skipped"], browser_result.1["fence"]["skipped"]);
+    let native_pts: Vec<_> = placed.iter().map(|v| v["at"].clone()).collect();
+    let browser_pts: Vec<_> = browser_result.1["fence"]["vias"].as_array().unwrap().iter().map(|v| v["at"].clone()).collect();
+    assert_eq!(native_pts, browser_pts);
+    assert_eq!(findings(&fx.session), baseline);
+}

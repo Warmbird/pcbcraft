@@ -823,14 +823,15 @@ impl<'a> Search<'a> {
             let chain = &chains.units[root];
             let protected: Vec<_> = chain.anchors.iter().filter(|a| a.protected).collect();
             let Some(first) = protected.first() else { continue };
-            first_anchor.insert(*root, first.point);
             let cap = |index: usize, at: Point| Contour::capsule(at, at, query.objects()[index].contour.radius);
             let first_source = chain.members[0].0;
+            let first_bounds = query.objects()[first_source].contour.bounds();
+            first_anchor.insert(*root, (first.point, first_bounds));
             for (source, _) in &chain.members {
                 items[*source] = query.objects()[first_source].clone();
                 items[*source].contour = cap(first_source, first.point);
                 if !query.geometry().areas.is_empty() {
-                    anchor_bounds.insert(*source, query.objects()[first_source].contour.bounds());
+                    anchor_bounds.insert(*source, first_bounds);
                 }
             }
             for point in protected.iter().skip(1) {
@@ -847,8 +848,11 @@ impl<'a> Search<'a> {
             stats.overlay_geometry_bytes += caps * (std::mem::size_of::<Contour>() + std::mem::size_of::<Uuid>());
         }
         for i in chains.owner.len()..query.objects().len() {
-            if let Some(&point) = first_anchor.get(&prior.owner[i]) {
+            if let Some(&(point, bounds)) = first_anchor.get(&prior.owner[i]) {
                 items[i].contour = Contour::capsule(point, point, query.objects()[i].contour.radius);
+                if !query.geometry().areas.is_empty() {
+                    anchor_bounds.insert(i, bounds);
+                }
             }
         }
         let geometry = query.with_anchor_bounds(items, anchor_bounds)?;

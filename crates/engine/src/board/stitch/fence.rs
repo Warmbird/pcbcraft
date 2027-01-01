@@ -334,18 +334,20 @@ pub(super) async fn prepare(
     };
 
     // Obtain baseline fill if the board has zones (zoneless boards skip planar fill altogether).
+    // The browser wire fill carries no obstacle projection, so keep area-bearing baseline
+    // diagnostics with their fill in the worker even when a display fill is ready.
     let (baseline_fill, baseline_problems) = if working_arc.board.zones.is_empty() {
         (None, Vec::new())
     } else {
         match view.filled_zones() {
-            Some(Ok(fill)) => {
+            Some(Ok(fill)) if effective.rule_areas.is_empty() || (browser.is_none() && fill.has_area_obstacles()) => {
                 let problems = diagnostics_for_fill_incremental(view, &fill, &canceled)
                     .await
                     .map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?;
                 (Some(fill), problems)
             }
             Some(Err(msg)) => return Err(CommandError::Unavailable(format!("cannot verify stitching vias: zone fill is unavailable: {msg}"))),
-            None => {
+            Some(Ok(_)) | None => {
                 let (fill, problems) = compute_fill_and_diagnostics(&working_arc, target, &effective, &canceled, browser.as_ref()).await?;
                 if fill.is_none() {
                     let detail = problems.first().map(|p| p.message.as_str()).unwrap_or("zone fill is unavailable");

@@ -4,8 +4,9 @@
 //! net class's preferred width, or the board's when no class gives one. A section widens only to
 //! the full preferred width, on its own centerline, and only when the wider copper keeps every
 //! clearance the same query as routing uses: other copper and holes with the pair's class
-//! clearance, the board edge with the net's edge clearance, and footprint rule areas that forbid
-//! tracks. It may not touch copper it did not touch before, so connectivity stays as it is. When
+//! clearance and any board rule areas, the board edge with the net's edge clearance, and
+//! footprint rule areas that forbid tracks. It may not touch copper it did not touch before, so
+//! connectivity stays as it is. When
 //! the wider copper reaches a zone, the zones are filled with it as a check, and sections that
 //! would separate pads or vias the zones joined stay narrow. Two sections that would only clash
 //! with each other are taken in track-ID order: the first widens and the second is reported.
@@ -294,7 +295,8 @@ fn mutual_limits(query: &ClearanceQuery, sections: &mut [Section]) {
                 if theirs.track.layer != ours.track.layer {
                     continue;
                 }
-                let gap = contour.gap(&theirs.widened());
+                let theirs_contour = theirs.widened();
+                let gap = contour.gap(&theirs_contour);
                 let object = theirs.track.id.to_string();
                 if ours.nets == theirs.nets {
                     let before = query.objects()[ours.index].contour.gap(&query.objects()[theirs.index].contour);
@@ -303,7 +305,8 @@ fn mutual_limits(query: &ClearanceQuery, sections: &mut [Section]) {
                         break;
                     }
                 } else {
-                    let required_nm = query.membership_clearance(&ours.nets, &theirs.nets);
+                    let base = query.membership_clearance(&ours.nets, &theirs.nets);
+                    let required_nm = query.scoped_spacing(base, (&contour, &[ours.track.layer]), (&theirs_contour, &[theirs.track.layer]));
                     // Copper of different nets never touches, even where no clearance applies.
                     if gap < required_nm as f64 || gap <= 0. {
                         limit = Some(Limit::Clearance { object, kind: "track", net: theirs.net.clone(), gap_nm: gap.round() as i64, required_nm });

@@ -264,3 +264,87 @@ fn a_section_held_by_a_zone_does_not_block_its_neighbour() {
     assert_eq!((width(&s, neighbour), width(&s, open)), (MM, NECK_NM));
     assert_eq!(conflicts(&s), before, "the wider neighbour keeps every clearance");
 }
+
+/// Two parallel narrow tracks of different nets that each fit against the other narrow track
+/// (600 um gap) but leave only 450 um when both widen to 500 um, inside an "entire" board rule
+/// area on their layer.
+fn mutual_rule_area_board(board_clearance_nm: i64, area_clearance_nm: i64) -> (Session, Uuid, Uuid) {
+    let mut s = routed_fixture();
+    let (membership, _, target_a) = net_pads(&s);
+    let other_pad = view(&s)
+        .footprints()
+        .find_map(|placed| {
+            let pad = placed.pads.iter().find(|pad| pad.net_membership.is_some_and(|net| net != membership))?;
+            Some(format!("{}:{}", placed.id, pad.number))
+        })
+        .unwrap();
+    let target_b = json!(view(&s).net_class_target_for_copper(&other_pad).unwrap().unwrap());
+    let layer = copper_layers(&s)[0];
+    let pt = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    let a = [pt(0, 20 * MM), pt(8 * MM, 20 * MM)];
+    let b = [pt(2 * MM, 20 * MM + 950_000), pt(10 * MM, 20 * MM + 950_000)];
+    run(&mut s, crate::ADD_VIA, json!({"at":a[0],"target":target_a,"via_diameter_nm":400_000,"via_drill_nm":200_000}));
+    run(&mut s, crate::ADD_VIA, json!({"at":b[1],"target":target_b,"via_diameter_nm":400_000,"via_drill_nm":200_000}));
+    run(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":200_000,"points":a}));
+    run(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":200_000,"points":b}));
+    let track_a = track_between(&s, a[0], a[1]);
+    let track_b = track_between(&s, b[0], b[1]);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let rules = crate::board::rules::Values {
+        clearance_nm: board_clearance_nm,
+        preferred_track_width_nm: 500_000,
+        ..crate::board::rules::Values::default()
+    };
+    let area = json!({
+        "id": Uuid::from_u128(0x4142),
+        "name": "Mutual spacing",
+        "outline": {"min": pt(-2 * MM, 18 * MM), "max": pt(12 * MM, 23 * MM)},
+        "layers": [layer],
+        "containment": "entire",
+        "clearance_nm": area_clearance_nm,
+    });
+    run(&mut s, crate::SET_RULES, json!({"board":board,"rules":rules,"rule_areas":[area]}));
+    (s, track_a.min(track_b), track_a.max(track_b))
+}
+
+/// Two sections widening together inside a tightening board rule area honor the area's minimum:
+/// the first track ID widens and the second stays narrow, reporting the area's required spacing.
+#[test]
+fn mutual_widening_honors_tightening_board_rule_area() {
+    let (mut s, first, second) = mutual_rule_area_board(200_000, 500_000);
+    let before = conflicts(&s);
+
+    let report = preview(&mut s, json!({}));
+    assert_eq!(report["widened"], json!([first]), "{report}");
+    let sections = report["sections"].as_array().unwrap();
+    let row = |id: Uuid| sections.iter().find(|section| section["track"] == json!(id)).unwrap();
+    assert_eq!((&row(first)["widens"], &row(first)["limit"]), (&json!(true), &Value::Null), "{report}");
+    let limited = row(second);
+    assert_eq!(limited["widens"], false, "{report}");
+    let limit = &limited["limit"];
+    assert_eq!(
+        (&limit["kind"], &limit["object"], &limit["object_kind"], &limit["required_nm"], &limit["gap_nm"]),
+        (&json!("clearance"), &json!(first.to_string()), &json!("track"), &json!(500_000), &json!(450_000)),
+        "{report}"
+    );
+
+    let applied = run(&mut s, WIDEN_NECKS, json!({"tracks":[first]}))["widen_necks"].clone();
+    assert_eq!((&applied["changed"], &applied["widened"]), (&json!(true), &json!([first])), "{applied}");
+    assert_eq!((width(&s, first), width(&s, second)), (500_000, 200_000));
+    assert_eq!(conflicts(&s), before, "the wider copper keeps the rule-area clearance");
+}
+
+/// Two sections widening together inside a relaxing board rule area both widen when their mutual
+/// gap satisfies the area's relaxed minimum even though it is under the board's inherited minimum.
+#[test]
+fn mutual_widening_honors_relaxing_board_rule_area() {
+    let (mut s, first, second) = mutual_rule_area_board(500_000, 200_000);
+    let before = conflicts(&s);
+
+    let report = preview(&mut s, json!({}));
+    assert_eq!(report["widened"], json!([first, second]), "{report}");
+    let applied = run(&mut s, WIDEN_NECKS, json!({"tracks":[first, second]}))["widen_necks"].clone();
+    assert_eq!((&applied["changed"], &applied["widened"]), (&json!(true), &json!([first, second])), "{applied}");
+    assert_eq!((width(&s, first), width(&s, second)), (500_000, 500_000));
+    assert_eq!(conflicts(&s), before, "both tracks widen cleanly inside the relaxing area");
+}
