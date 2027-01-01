@@ -204,6 +204,59 @@ fn forty_mm_run_at_015_against_20mm_limit_is_spaced_and_passes() {
     assert_eq!(parallel_findings(&s).len(), 1);
 }
 
+/// The mover spans both areas, while the opposing net has a separate track in each.
+/// The 150 µm gap fails either area's 180 µm rule; vary the original board rule independently.
+fn split_rule_area_run(min_y: i64, limit_mm: i64, clearance_nm: i64) -> Session {
+    let mut s = fixture(2);
+    route(&mut s, 5, &[(8 * MM, 14_800_000), (48 * MM, 14_800_000)]);
+    route(&mut s, 25, &[(8 * MM, 15_200_000), (28 * MM, 15_200_000), (48 * MM, 15_200_000)]);
+    let board = view(&s).target.board;
+    let layer = copper_layers(&s)[0];
+    let rules = Values { clearance_nm, ..Values::default() };
+    let area = |id, left: i64, right: i64| {
+        json!({"id":Uuid::from_u128(id),"name":format!("Half {id}"),"layers":[layer],"containment":"entire",
+            "outline":{"min":{"x_nm":left * MM,"y_nm":min_y},"max":{"x_nm":right * MM,"y_nm":16 * MM}},"clearance_nm":180_000})
+    };
+    let runs = [limit([None, None], "same", 200, limit_mm)];
+    let areas = [area(1, 7, 29), area(2, 27, 49)];
+    apply(&mut s, SET_RULES, json!({"board":board,"rules":rules,"parallel_runs":runs,"rule_areas":areas}));
+    s
+}
+
+fn assert_rule_area_refusal(mut s: Session) {
+    let before = s.check_design(&json!({})).unwrap();
+    assert!(!before["violations"].as_array().unwrap().iter().any(|v| v["kind"] == "clearance"), "{before:#}");
+    let mover = net_target(&s, 0);
+    let params = json!({"nets":[mover,net_target(&s, 1)],"move_net":mover,"dry_run":false});
+    let revision = s.revision();
+    let error = propose(&mut s, params).unwrap_err().to_string();
+    assert!(error.contains("180000 nm clearance"), "{error}");
+    assert_eq!(s.revision(), revision);
+}
+
+#[test]
+fn rule_area_rechecks_shortened_unmoved_parallel_leads() {
+    // Either anchor leaves a lead inside an area. Both jogs and the shifted leg extend
+    // down to y = 14.625 mm, outside the area, so only the shortened lead can block.
+    assert_rule_area_refusal(split_rule_area_run(14_650_000, 20, 100_000));
+}
+
+#[test]
+fn rule_area_rejects_equal_gap_jogs_when_the_original_run_was_legal() {
+    // Moving the full length leaves no unmoved leads. The shifted segment is clear at
+    // 200 µm, but the endpoint of each transition still has only 150 µm of clearance.
+    assert_rule_area_refusal(split_rule_area_run(14_500_000, 0, 100_000));
+}
+
+#[test]
+fn rule_area_preserves_existing_parallel_clearance_violations() {
+    let mut s = split_rule_area_run(14_500_000, 20, 180_000);
+    let mover = net_target(&s, 0);
+    let params = json!({"nets":[mover,net_target(&s, 1)],"move_net":mover,"dry_run":false});
+    propose(&mut s, params).unwrap();
+    assert!(parallel_findings(&s).is_empty());
+}
+
 /// Passing the `items` directly from a `parallel_run` DRC finding via `tracks` produces the same
 /// spacing proposal and resolves the violation.
 #[test]

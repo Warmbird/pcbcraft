@@ -1230,39 +1230,24 @@ impl CandidateRunsBuilder {
     }
 }
 
-/// Resumable monotonic-jog gap scan across `SpaceCheckWork::run_contours`.
+/// Look for an existing violation against this obstacle, one original run item per step.
 struct MonotonicCheck {
     decision: clearance::Decision,
-    contour_idx: usize,
-    min_orig_gap: Option<f64>,
+    last_item: Option<usize>,
 }
 
-/// Resumable candidate-space check over a `JogPath`'s moved segments and probe decisions.
+/// Resumable candidate-space check over a `JogPath`'s segments and probe decisions.
 struct SpaceCheckWork {
     jog: JogPath,
     move_len: f64,
     seg_idx: usize,
-    run_contours: Vec<PadContour>,
-    contours_done: bool,
-    last_item: Option<usize>,
-    decisions: Option<IntoIter<clearance::Decision>>,
+    decisions: Option<(SegmentRole, IntoIter<clearance::Decision>)>,
     monotonic_check: Option<MonotonicCheck>,
-    is_jog: bool,
 }
 
 impl SpaceCheckWork {
-    fn new(jog: JogPath, move_len: f64, run: &StraightRun) -> Self {
-        Self {
-            jog,
-            move_len,
-            seg_idx: 0,
-            run_contours: Vec::with_capacity(run.items.len()),
-            contours_done: false,
-            last_item: None,
-            decisions: None,
-            monotonic_check: None,
-            is_jog: false,
-        }
+    fn new(jog: JogPath, move_len: f64) -> Self {
+        Self { jog, move_len, seg_idx: 0, decisions: None, monotonic_check: None }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1278,44 +1263,33 @@ impl SpaceCheckWork {
         remaining: &mut usize,
     ) -> Result<bool, CommandError> {
         while *remaining > 0 {
-            if !self.contours_done {
-                let next = match self.last_item {
+            if let Some(check) = self.monotonic_check.as_mut() {
+                let next = match check.last_item {
                     None => run.items.first().copied(),
                     Some(prev) => run.items.range((std::ops::Bound::Excluded(prev), std::ops::Bound::Unbounded)).next().copied(),
                 };
-                if let Some(idx) = next {
-                    *remaining -= 1;
-                    self.last_item = Some(idx);
-                    if let Some(obj) = query.objects().get(idx) {
-                        self.run_contours.push(obj.contour.clone());
-                    }
-                    continue;
-                }
-                self.contours_done = true;
-            }
-            if let Some(check) = self.monotonic_check.as_mut() {
-                if check.contour_idx < self.run_contours.len() {
-                    *remaining -= 1;
+                let Some(idx) = next else {
                     let object = &query.objects()[check.decision.second];
-                    let gap = self.run_contours[check.contour_idx].gap(&object.contour);
-                    check.min_orig_gap = Some(check.min_orig_gap.map_or(gap, |cur| cur.min(gap)));
-                    check.contour_idx += 1;
-                    continue;
-                }
-                if let Some(done) = self.monotonic_check.take()
-                    && !done.min_orig_gap.is_some_and(|orig| done.decision.gap_nm + 1. >= orig)
-                {
-                    let object = &query.objects()[done.decision.second];
                     return Err(CommandError::InvalidParams(format!(
                         "no room to space track {} outward: the moved path would {}, inside the {} nm clearance",
                         run.tracks[0],
-                        tune::approach(done.decision.gap_nm, &tune::describe(view, object)),
-                        done.decision.clearance_nm
+                        tune::approach(check.decision.gap_nm, &tune::describe(view, object)),
+                        check.decision.clearance_nm
                     )));
+                };
+                *remaining -= 1;
+                check.last_item = Some(idx);
+                // A shortened segment can enter an area that did not cover the original.
+                // Resolve the original pair with its own bounds, classes and local floors.
+                let authority = query.authority();
+                let base = authority.rules().values.clearance_nm;
+                let old = query.geometry().clearance_decision(idx, check.decision.second, base, authority.class_rules());
+                if old.is_some_and(|old| old.clearance_violation && check.decision.gap_nm + 1. >= old.gap_nm) {
+                    self.monotonic_check = None;
                 }
                 continue;
             }
-            if let Some(decisions) = self.decisions.as_mut() {
+            if let Some((role, decisions)) = self.decisions.as_mut() {
                 if let Some(decision) = decisions.next() {
                     *remaining -= 1;
                     let object = &query.objects()[decision.second];
@@ -1327,8 +1301,9 @@ impl SpaceCheckWork {
                         )));
                     }
                     if decision.clearance_violation {
-                        if same_layer_target && self.is_jog && object.intended_nets.as_slice() == [other_net] {
-                            self.monotonic_check = Some(MonotonicCheck { decision, contour_idx: 0, min_orig_gap: None });
+                        let facing_jog = *role == SegmentRole::Jog && same_layer_target && object.intended_nets.as_slice() == [other_net];
+                        if *role == SegmentRole::Unmoved || facing_jog {
+                            self.monotonic_check = Some(MonotonicCheck { decision, last_item: None });
                             continue;
                         }
                         return Err(CommandError::InvalidParams(format!(
@@ -1348,26 +1323,28 @@ impl SpaceCheckWork {
             let role = self.jog.roles[self.seg_idx];
             let pair = [self.jog.points[self.seg_idx], self.jog.points[self.seg_idx + 1]];
             self.seg_idx += 1;
-            if role == SegmentRole::Unmoved {
+            let moved = role != SegmentRole::Unmoved;
+            if !moved && query.geometry().areas.is_empty() {
                 continue;
             }
             *remaining -= 1;
             let contour = PadContour::capsule(pair[0], pair[1], run.width_nm as f64 / 2.);
-            if let Some(area) = query.authority().restricted_area(&contour, &[run.layer], Restriction::Tracks, &[mover_net])? {
+            // Unmoved leads cover existing copper, but their new bounds can change spacing.
+            if moved && let Some(area) = query.authority().restricted_area(&contour, &[run.layer], Restriction::Tracks, &[mover_net])? {
                 return Err(CommandError::InvalidParams(format!("spacing track {} outward would enter restricted rule area {area}", run.tracks[0])));
             }
-            let is_jog = role == SegmentRole::Jog;
             let probe = query.probe_membership_excluding(&contour, &[run.layer], &[mover_net], |idx| run.items.contains(&idx))?;
-            let base_rules = query.authority().rules().values;
-            let edge_clearance = probe.probe_rules.as_ref().map_or(base_rules, |applied| applied.hard_values(base_rules)).edge_clearance_nm;
-            if !outline.allows_copper(&contour, edge_clearance) {
-                return Err(CommandError::InvalidParams(format!(
-                    "spacing track {} outward would leave the board or come within the {edge_clearance} nm edge clearance",
-                    run.tracks[0]
-                )));
+            if moved {
+                let base_rules = query.authority().rules().values;
+                let edge_clearance = probe.probe_rules.as_ref().map_or(base_rules, |applied| applied.hard_values(base_rules)).edge_clearance_nm;
+                if !outline.allows_copper(&contour, edge_clearance) {
+                    return Err(CommandError::InvalidParams(format!(
+                        "spacing track {} outward would leave the board or come within the {edge_clearance} nm edge clearance",
+                        run.tracks[0]
+                    )));
+                }
             }
-            self.is_jog = is_jog;
-            self.decisions = Some(probe.decisions.into_iter());
+            self.decisions = Some((role, probe.decisions.into_iter()));
         }
         Ok(false)
     }
@@ -2274,7 +2251,7 @@ impl Planner {
                                     search.cursors[side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
                                     continue;
                                 };
-                                *space_check = Some(Box::new(SpaceCheckWork::new(jog, move_len, run)));
+                                *space_check = Some(Box::new(SpaceCheckWork::new(jog, move_len)));
                                 continue;
                             }
                             let Some(outline) = &search.outline else {

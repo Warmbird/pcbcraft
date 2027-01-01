@@ -56,6 +56,8 @@ struct Surroundings<'a> {
     /// Where other copper is joined to a track's centerline, by layer; a via is on every layer.
     joints: Vec<(Point, Option<Uuid>)>,
     joint_index: Tree,
+    /// Start of the shared leg left by the preceding accepted bend, in path order.
+    previous_cut: Option<(usize, Point)>,
 }
 
 /// Round the corners of `route`, the segments that a new path added to `candidate`, in path
@@ -98,7 +100,7 @@ pub(in crate::board) fn round_route(
     }
     let own: BTreeSet<String> = route.iter().map(Uuid::to_string).collect();
     let query = query.ok_or_else(|| CommandError::Unavailable("Missing rounded route contacts".into()))?;
-    let surroundings = Surroundings::new(source, candidate, &own, query)?;
+    let mut surroundings = Surroundings::new(source, candidate, &own, query)?;
     // Held corners consume no tangent length. Release their share before fitting neighbors.
     corners.retain(|corner| {
         if surroundings.held(corner) {
@@ -129,6 +131,9 @@ pub(in crate::board) fn round_route(
         let radius = plan.as_ref().map_or(0, |plan| plan.radius_nm as i64);
         if radius < radius_nm {
             result.reduced.push((corner.outgoing.0, corner.at, radius));
+        }
+        if let Some(plan) = &plan {
+            surroundings.previous_cut = Some((corner.outgoing.0, plan.arc.end));
         }
         planned.extend(plan);
     }
@@ -273,7 +278,8 @@ impl<'a> Surroundings<'a> {
                 })
                 .collect(),
         );
-        Ok(Self { outline: view.outline_edges(), rules: source.effective.values, query, keepouts, own, joined, joints, joint_index })
+        let outline = view.outline_edges();
+        Ok(Self { outline, rules: source.effective.values, query, keepouts, own, joined, joints, joint_index, previous_cut: None })
     }
 
     /// Only joints near the removed portion can be lost when a turn is rounded.
@@ -391,13 +397,13 @@ impl<'a> Surroundings<'a> {
                 }
             }
         }
-        // The arc, and each remaining leg whose new integer end left the segment's line, as
-        // they will be stored.
+        // Even an on-line cut can move a leg's midpoint or bounds into a rule area. When
+        // both ends are rounded, test the actual remainder between the two tangents.
+        let scoped = !self.query.geometry().areas.is_empty();
+        let start = self.previous_cut.filter(|(index, _)| scoped && *index == corner.incoming.0).map_or(incoming.start, |(_, at)| at);
         let mut pieces = vec![arc.clone()];
-        for (track, from, to, tangent) in
-            [(incoming, incoming.start, plan.arc.start, plan.arc.start), (outgoing, plan.arc.end, outgoing.end, plan.arc.end)]
-        {
-            if from != to && off_line(track, tangent) {
+        for (track, from, to, tangent) in [(incoming, start, plan.arc.start, plan.arc.start), (outgoing, plan.arc.end, outgoing.end, plan.arc.end)] {
+            if from != to && (scoped || off_line(track, tangent)) {
                 pieces.push(Contour::segment(from, to, track.width_nm)?);
             }
         }
@@ -405,8 +411,18 @@ impl<'a> Surroundings<'a> {
             let probe = self.query.probe_membership_excluding(piece, &layers, &nets, |index| self.own.contains(&objects[index].name))?;
             let edge = probe.probe_rules.as_ref().map_or(self.rules, |applied| applied.hard_values(self.rules)).edge_clearance_nm;
             let nearer = probe.decisions.iter().any(|decision| {
-                let before = legs.iter().map(|leg| leg.gap(&objects[decision.second].contour)).fold(f64::INFINITY, f64::min);
-                (decision.clearance_violation || decision.conflicting_nets) && comes_nearer(before, decision.gap_nm, decision.clearance_nm as f64)
+                if !decision.clearance_violation && !decision.conflicting_nets {
+                    return false;
+                }
+                // Only an existing violation of the sharp leg's own rule can excuse this gap.
+                let other = &objects[decision.second];
+                let base = self.query.obstacle_clearance(&nets, other);
+                !legs.iter().any(|leg| {
+                    let required = self.query.spacing_to_object(base, leg, &layers, other) as f64;
+                    let gap = leg.clearance_gap(&other.contour, leg.gap(&other.contour), required);
+                    let violated = if decision.conflicting_nets { gap <= 0. } else { gap < required };
+                    violated && gap <= decision.gap_nm + super::CLEARANCE_SLACK_NM
+                })
             });
             if nearer {
                 return Ok(false);

@@ -126,6 +126,55 @@ fn a_straight_remainder_preserves_a_tangent_branch_between_arcs() {
     }
 }
 
+/// A 300 µm gap is legal on the sharp route but not between two objects inside the area.
+fn round_in_rule_area(points: &[Point], obstacle: [Point; 2], min: Point, max: Point, containment: &str) -> Value {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let board = view(&s).target.board;
+    let rules = crate::board::rules::Values { clearance_nm: 200_000, ..Default::default() };
+    let area = json!({"id":Uuid::from_u128(42),"name":"Bend","layers":[layer],"containment":containment,
+        "outline":{"min":min,"max":max},"clearance_nm":500_000});
+    run(&mut s, crate::SET_RULES, json!({"board":board,"rules":rules,"rule_areas":[area]})).unwrap();
+    run(&mut s, ADD_TRACKS, json!({"layer":layer,"points":obstacle,"width_nm":200_000})).unwrap();
+    let params = json!({"layer":layer,"points":points,"width_nm":200_000,"corner_radius_nm":2*MM});
+    let reply = run(&mut s, ADD_TRACKS, params).unwrap();
+    let drc = s.check_design(&json!({})).unwrap();
+    let violations = drc["violations"].as_array().unwrap();
+    assert!(!violations.iter().any(|v| v["kind"] == "clearance" || v["kind"] == "short"), "{violations:#?}");
+    reply["reduced_corners"].clone()
+}
+
+#[test]
+fn rule_area_rechecks_on_line_route_legs_in_both_directions() {
+    let mut path = [p(-60., -30.), p(-50., -30.), p(-50., -35.)];
+    let obstacle = [p(-60., -29.5), p(-52., -29.5)];
+    for (containment, right) in [("entire", -51.), ("center", -55.5)] {
+        for _ in 0..2 {
+            let reduced = round_in_rule_area(&path, obstacle, p(-61., -31.), p(right, -29.), containment);
+            assert!(reduced[0]["radius_nm"].as_i64().unwrap() < 2 * MM, "{reduced}");
+            path.reverse();
+        }
+    }
+}
+
+#[test]
+fn rule_area_rechecks_the_remainder_between_two_route_arcs() {
+    let path = [p(-60., -35.), p(-60., -30.), p(-50., -30.), p(-50., -35.)];
+    let obstacle = [p(-57., -29.5), p(-53., -29.5)];
+    // Neither single cut puts the horizontal leg entirely inside the area. Both together do.
+    let reduced = round_in_rule_area(&path, obstacle, p(-59., -31.), p(-51., -29.), "entire");
+    assert_eq!(reduced[0]["vertex"], 2, "{reduced}");
+}
+
+#[test]
+fn rule_area_rejects_an_arc_at_a_legal_sharp_gap() {
+    let path = [p(-60., -30.), p(-50., -30.), p(-50., -35.)];
+    let obstacle = [p(-52., -29.5), p(-51.5, -29.5)];
+    // At full radius the arc starts underneath the obstacle. Neither sharp leg qualified.
+    let reduced = round_in_rule_area(&path, obstacle, p(-52.5, -32.5), p(-49.5, -29.), "entire");
+    assert!(reduced[0]["radius_nm"].as_i64().unwrap() < 2 * MM, "{reduced}");
+}
+
 /// A via inside the bend makes that arc smaller, down to the clearance, and leaves the other
 /// corner alone.
 #[test]
