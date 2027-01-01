@@ -357,7 +357,7 @@ fn ties_and_review_comments_are_saved_together() {
     profiled.open_snapshot(decode_documents(&saved).unwrap());
     crate::board::fabrication_profile::install_test_profile(&mut profiled);
     let combined = save(&profiled);
-    assert_eq!(header(&combined)["format"], "pcbcraft-project/90");
+    assert_eq!(header(&combined)["format"], "pcbcraft-project/91");
     assert_eq!(header(&combined)["decoupling"], header(&saved)["decoupling"]);
     assert!(project_owns_comments(&combined[ENTRY_POINT]) && combined.contains_key(&path));
     let reopened = decode_documents(&combined).unwrap();

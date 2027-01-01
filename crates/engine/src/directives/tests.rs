@@ -284,7 +284,7 @@ fn geometry_checks_count_saved_directive_bytes_against_the_document_limits() {
 /// setup, review comments, class drill limits, schematic matching groups, sizing targets and
 /// BOM-only parts all round-trip beside directives, omitted-entry byte accounting covers dependent
 /// `"comments": true` and `"simulation_setup": true` flags, and clearing directives restores the
-/// exact earlier bytes. A fabrication profile catalog then keeps all of them in project/90.
+/// exact earlier bytes. A fabrication profile catalog then keeps all of them in project/91.
 #[test]
 fn directives_keep_the_records_of_earlier_project_formats_and_account_for_flag_deltas() {
     use crate::persistence::{omitted_entry_bytes, omitted_instances_bytes, project_owns_comments, project_owns_simulation_setup};

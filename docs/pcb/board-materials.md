@@ -54,7 +54,7 @@ manufacturing-profile/rule editors remain follow-up work.
 Portable manufacturer/process profiles are a separate resource: the
 [fabrication profile document and codec](../formats/fabrication-profiles.md) exist,
 `pcb.set_fabrication_profile` pins immutable profile revisions in the project catalog
-(`pcbcraft-project/90`), and `pcb.pin_fabrication_profile` pins one exact
+(`pcbcraft-project/91`), and `pcb.pin_fabrication_profile` pins one exact
 `(profile, revision, digest)` on a board (`pcbcraft-board/103`). Design checks apply the
 [pinned minima](../formats/fabrication-profiles.md#pinned-minima-in-design-checks).
 Offered-stackup adoption and re-pin rule diff previews remain planned. See

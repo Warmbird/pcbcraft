@@ -40,10 +40,10 @@ pub use documents::{
     BOM_PARTS_PROJECT_FORMAT, CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents,
     DocumentsEncoder, ENTRY_POINT, FABRICATION_PROFILE_BOARD_FORMAT, FABRICATION_PROFILE_PROJECT_FORMAT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS,
     MAX_DOCUMENTS_BYTES, MAX_STORED_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT, PAGE_REFERENCE_PROJECT_FORMAT,
-    SIMULATION_PROJECT_FORMAT, SIMULATION_SETUP_PATH, STORAGE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents,
-    document_format, document_limit, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path,
-    project_instances_path, project_layout_root, project_owns_comments, project_owns_simulation_setup, project_owns_variants,
-    project_registered_board_id,
+    SIMULATION_PROJECT_FORMAT, SIMULATION_SETUP_PATH, STORAGE_PROJECT_FORMAT, VARIANT_MODEL_STORAGE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT,
+    convert_legacy_documents, decode_documents, document_format, document_limit, encode_documents, has_current_write_formats, is_document_path,
+    migrate_board_layout, project_board_path, project_instances_path, project_layout_root, project_owns_comments, project_owns_simulation_setup,
+    project_owns_variants, project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -81,6 +81,8 @@ pub fn adopt_paper(project: Arc<Project>) -> Arc<Project> {
 }
 #[cfg(test)]
 mod split_tests;
+#[cfg(test)]
+pub(crate) use split_tests::embedded_substitution;
 
 /// Explain the intentional app 0.1.0 break when a legacy standalone document is opened.
 pub const UNSUPPORTED_PROJECT_LAYOUT: &str = "Unsupported project layout. Open a split project folder, its project.json or project.pc entry point, or a packed project ZIP. Legacy standalone JSON and container-v1 projects remain unsupported.";

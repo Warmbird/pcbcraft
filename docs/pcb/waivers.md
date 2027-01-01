@@ -51,7 +51,7 @@ Saving a jumper waiver requires `pcbcraft-board/100`, `pcbcraft-board/101` when 
 build that supports format 100, unpin any fabrication profile, break all outline ties, reset any non-default Update PCB removal limit to 10, and save again; this keeps your jumper
 waivers and allows `pcbcraft-board/100`. To return to a build older than format 100, remove **both
 active and stale** jumper waivers, unpin any fabrication profile, break any outline ties, reset any non-default Update PCB removal limit to 10, and save again. The board then uses the
-format required by its remaining features, which may still require a newer format. A fabrication profile catalog, or its revision watermarks, separately keeps the project at `pcbcraft-project/90`.
+format required by its remaining features, which may still require a newer format. A fabrication profile catalog, or its revision watermarks, separately keeps the project at `pcbcraft-project/91`.
 
 ## What cannot be waived
 
