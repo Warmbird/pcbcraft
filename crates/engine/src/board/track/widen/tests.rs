@@ -290,11 +290,8 @@ fn mutual_rule_area_board(board_clearance_nm: i64, area_clearance_nm: i64) -> (S
     let track_a = track_between(&s, a[0], a[1]);
     let track_b = track_between(&s, b[0], b[1]);
     let board = s.project().unwrap().board_target().unwrap().board;
-    let rules = crate::board::rules::Values {
-        clearance_nm: board_clearance_nm,
-        preferred_track_width_nm: 500_000,
-        ..crate::board::rules::Values::default()
-    };
+    let rules =
+        crate::board::rules::Values { clearance_nm: board_clearance_nm, preferred_track_width_nm: 500_000, ..crate::board::rules::Values::default() };
     let area = json!({
         "id": Uuid::from_u128(0x4142),
         "name": "Mutual spacing",
