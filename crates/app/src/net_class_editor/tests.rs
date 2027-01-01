@@ -1112,7 +1112,7 @@ fn net_rules_ui_inspects_via_policies_and_reuses_cached_report() {
     assert!(h.query_by_label(&format!("Project net {net_id}: through, blind")).is_some());
     assert!(h.query_by_label(&format!("Project net_class {class_id}: through")).is_some());
     assert!(h.query_by_label("Conflicting via types").is_none());
-    click(&mut h, "Cancel");
+    click_footer_close(&mut h);
 
     // Add a board with a conflicting board-specific net policy and a conditional rule-area policy.
     let app = h.state_mut();
@@ -1245,7 +1245,7 @@ fn net_rules_ui_and_mcp_report_inherited_class_via_conflicts_under_review() {
     assert!(h.query_by_label("Net and classes (before regions): through").is_none());
     assert!(h.query_by_label(&format!("Project net_class {class}: through, blind · review")).is_some());
     assert!(h.query_by_label(&format!("Board net_class {class}: through · review")).is_some());
-    click(&mut h, "Cancel");
+    click_footer_close(&mut h);
 
     // Incompatible sets on the same inherited class must report conflict alongside review.
     let app = h.state_mut();

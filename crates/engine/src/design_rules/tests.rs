@@ -1019,7 +1019,7 @@ fn routing_vias_retry_compact_memberships_and_refuse_overflow_before_publication
     let before = session.snapshot().unwrap();
     let history = (session.revision(), session.undo.len(), session.redo.len());
     let error = edit(&mut session, layers::SET_VIAS, policy(json!(["through", "blind", "buried", "microvia"]))).unwrap_err();
-    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
+    assert!(matches!(&error, CommandError::InvalidParams(message) if crate::limits::reports_document_overflow(message)), "{error:?}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!((session.revision(), session.undo.len(), session.redo.len()), history);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), tight_saved);
