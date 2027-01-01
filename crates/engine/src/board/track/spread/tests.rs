@@ -33,9 +33,10 @@ fn preview(s: &mut Session, mut scope: Value) -> Value {
     run(s, SPREAD_TRACKS, scope)["spread_tracks"].clone()
 }
 
-/// Apply `selection` of the same request, or return the refusal.
-fn spread(s: &mut Session, mut scope: Value, selection: &Value) -> Result<Value, String> {
+/// Apply `selection` of the same request with its `plan_token`, or return the refusal.
+fn spread(s: &mut Session, mut scope: Value, selection: &Value, plan_token: &Value) -> Result<Value, String> {
     scope["selection"] = selection.clone();
+    scope["plan_token"] = plan_token.clone();
     scope["gap_nm"] = json!(TARGET_NM);
     scope["expected_revision"] = json!(s.revision());
     s.execute(SPREAD_TRACKS, &scope).map(|reply| reply["spread_tracks"].clone()).map_err(|error| error.to_string())
@@ -123,7 +124,7 @@ fn three_tracks_reach_the_target() {
     assert_eq!(report["spread"].as_array().unwrap().len(), 2, "the middle track stays: {report:#}");
     assert_eq!(report["retained"], json!([tracks[1]]));
 
-    let applied = spread(&mut s, scope.clone(), &report["spread"]).unwrap();
+    let applied = spread(&mut s, scope.clone(), &report["spread"], &report["plan_token"]).unwrap();
     assert_eq!(applied["changes"], report["changes"], "the edit is the one previewed");
     assert_eq!(s.revision(), revision + 1);
     assert_eq!(moved(&s, tracks), [-MIN_GAP_NM, 0, MIN_GAP_NM]);
@@ -132,7 +133,7 @@ fn three_tracks_reach_the_target() {
     let after = saved(&s);
     let again = preview(&mut s, scope.clone());
     assert_eq!((&again["changed"], &again["spread"], &again["gaps"]), (&json!(false), &json!([]), &json!([])), "{again:#}");
-    assert_eq!(spread(&mut s, scope, &report["spread"]).unwrap()["changed"], false);
+    assert_eq!(spread(&mut s, scope, &report["spread"], &again["plan_token"]).unwrap()["changed"], false);
     assert_eq!((s.revision(), saved(&s) == after), (revision + 1, true), "a repeat publishes nothing");
 
     s.apply("edit.undo", &json!({})).unwrap();
@@ -179,7 +180,7 @@ fn a_locked_track_stays() {
     let scope = json!({"tracks":tracks});
     let report = preview(&mut s, scope.clone());
     assert_eq!(report["skipped"], json!([{"reason":"locked","tracks":[tracks[0]]}]), "{report:#}");
-    spread(&mut s, scope.clone(), &report["spread"]).unwrap();
+    spread(&mut s, scope.clone(), &report["spread"], &report["plan_token"]).unwrap();
     assert_eq!(moved(&s, tracks), [0, MIN_GAP_NM, 2 * MIN_GAP_NM]);
 }
 
@@ -193,18 +194,18 @@ fn an_unsafe_selection_is_refused() {
     let report = preview(&mut s, scope.clone());
     assert_eq!(report["spread"].as_array().unwrap().len(), 2, "{report:#}");
     let (before, revision) = (saved(&s), s.revision());
-    let refusal = spread(&mut s, scope.clone(), &json!([tracks[1]])).unwrap_err();
+    let refusal = spread(&mut s, scope.clone(), &json!([tracks[1]]), &report["plan_token"]).unwrap_err();
     assert!(refusal.contains("not safe together") && refusal.contains("clearance"), "{refusal}");
-    let refusal = spread(&mut s, scope.clone(), &json!([tracks[0]])).unwrap_err();
+    let refusal = spread(&mut s, scope.clone(), &json!([tracks[0]]), &report["plan_token"]).unwrap_err();
     assert!(refusal.contains("do not move in this preview"), "{refusal}");
     assert_eq!((s.revision(), saved(&s) == before), (revision, true), "a refused edit changes nothing");
 
-    spread(&mut s, scope, &report["spread"]).unwrap();
+    spread(&mut s, scope, &report["spread"], &report["plan_token"]).unwrap();
     assert_eq!(moved(&s, tracks), [0, MIN_GAP_NM, 2 * MIN_GAP_NM]);
 }
 
 /// Leaving a track out keeps it in place and moves the others exactly as previewed. An apply
-/// needs a selection and the preview's revision.
+/// needs a selection, a matching `plan_token` and the preview's revision.
 #[test]
 fn a_selection_moves_only_its_tracks() {
     let (mut s, tracks) = three_tracks();
@@ -214,14 +215,14 @@ fn a_selection_moves_only_its_tracks() {
     let missing = s.execute(SPREAD_TRACKS, &json!({"tracks":tracks,"gap_nm":TARGET_NM,"expected_revision":reviewed})).unwrap_err();
     assert!(missing.to_string().contains("selection"), "{missing}");
 
-    let applied = spread(&mut s, scope, &json!([tracks[2]])).unwrap();
+    let applied = spread(&mut s, scope, &json!([tracks[2]]), &report["plan_token"]).unwrap();
     assert_eq!(moved(&s, tracks), [0, 0, MIN_GAP_NM]);
     assert_eq!((&applied["spread"], &applied["selected"]), (&report["spread"], &json!([tracks[2]])));
     let row = gap(&applied, tracks[0], tracks[1]);
     assert_eq!((&row["proposed_gap_nm"], &row["limit"]["kind"]), (&json!(MIN_GAP_NM), &json!("not_selected")), "{row}");
 
     let before = saved(&s);
-    let stale = json!({"tracks":tracks,"selection":report["spread"],"gap_nm":TARGET_NM,"expected_revision":reviewed});
+    let stale = json!({"tracks":tracks,"selection":report["spread"],"plan_token":report["plan_token"],"gap_nm":TARGET_NM,"expected_revision":reviewed});
     let error = s.execute(SPREAD_TRACKS, &stale).unwrap_err();
     assert!(matches!(error, CommandError::StaleRevision { .. }), "{error}");
     assert_eq!((s.revision(), saved(&s) == before), (reviewed + 1, true), "a stale apply changes nothing");
@@ -251,7 +252,7 @@ fn a_routed_run_keeps_its_connections() {
     let report = preview(&mut s, scope.clone());
     let change = |id: Uuid| report["changes"].as_array().unwrap().iter().find(|row| row["track"] == json!(id)).unwrap()["change"].clone();
     assert_eq!([routed, beside, legs[0], legs[1]].map(change), ["moved", "moved", "reshaped", "reshaped"].map(|change| json!(change)));
-    spread(&mut s, scope.clone(), &report["spread"]).unwrap();
+    spread(&mut s, scope.clone(), &report["spread"], &report["plan_token"]).unwrap();
     let up = y - MIN_GAP_NM / 2;
     assert_eq!(between(&s, p(a.x_nm, up), p(b.x_nm, up)), routed);
     assert_eq!([between(&s, a, p(a.x_nm, up)), between(&s, p(b.x_nm, up), b)], legs);
@@ -288,7 +289,7 @@ fn constrained_nets_stay_as_routed() {
     assert_eq!((&own["old_gap_nm"], &own["proposed_gap_nm"]), (&json!(200_000), &json!(200_000)), "{own}");
     assert_eq!(own["limit"]["reason"], "differential_pair", "{own}");
 
-    let applied = spread(&mut f.s, json!({}), &report["spread"]).unwrap();
+    let applied = spread(&mut f.s, json!({}), &report["spread"], &report["plan_token"]).unwrap();
     assert_eq!(gap(&applied, coupled[1], by_pair)["proposed_gap_nm"], TARGET_NM);
     assert_eq!(gap(&applied, matched, by_matched)["proposed_gap_nm"], TARGET_NM);
     assert!(routed.iter().all(|track| view(&f.s).tracks().contains(track)), "constrained copper is untouched");
@@ -307,7 +308,7 @@ fn diagonal_tracks_reach_the_target() {
     let b = draw(&mut s, p(40 * MM + offset, 40 * MM - offset), p(50 * MM + offset, 50 * MM - offset));
     let scope = json!({"tracks":[a, b]});
     let report = preview(&mut s, scope.clone());
-    spread(&mut s, scope.clone(), &report["spread"]).unwrap();
+    spread(&mut s, scope.clone(), &report["spread"], &report["plan_token"]).unwrap();
     for id in [a, b] {
         let [start, end] = ends(&s, id);
         assert_eq!((end.x_nm - start.x_nm, end.y_nm - start.y_nm), (10 * MM, 10 * MM));
@@ -361,7 +362,7 @@ fn a_new_design_check_finding_is_taken_back() {
     let checked = findings(&mut s);
     let report = preview(&mut s, scope.clone());
     assert!(!place(&report), "{report:#}");
-    spread(&mut s, scope, &report["spread"]).unwrap();
+    spread(&mut s, scope, &report["spread"], &report["plan_token"]).unwrap();
     assert_eq!(moved(&s, tracks), [0, MIN_GAP_NM, 2 * MIN_GAP_NM]);
     assert_eq!(findings(&mut s), checked);
 }
@@ -431,7 +432,7 @@ fn leaving_out_a_shared_corner_track_is_refused() {
     assert!(spread_ids.contains(&horiz) && spread_ids.contains(&vert), "{report:#}");
     let without_vert: Vec<Uuid> = spread_ids.into_iter().filter(|&id| id != vert).collect();
     let (before, revision) = (saved(&s), s.revision());
-    let refusal = spread(&mut s, scope, &json!(without_vert)).unwrap_err();
+    let refusal = spread(&mut s, scope, &json!(without_vert), &report["plan_token"]).unwrap_err();
     assert!(refusal.contains("shares a corner"), "{refusal}");
     assert_eq!((s.revision(), saved(&s) == before), (revision, true));
 }
@@ -499,7 +500,7 @@ fn preview_and_refused_apply_keep_live_zone_fill_intact() {
 
     // Refused apply (middle track does not move in this preview) runs `board_limit` on the
     // whole plan before refusing, and must still leave the live fill slot untouched.
-    let refusal = spread(&mut s, scope, &json!([tracks[1]])).unwrap_err();
+    let refusal = spread(&mut s, scope, &json!([tracks[1]]), &report["plan_token"]).unwrap_err();
     assert!(refusal.contains("do not move in this preview"), "{refusal}");
     assert_eq!(s.zone_fill_status(board_target).unwrap()["zone_fill"]["result"]["state"], "ready");
     let (after_refusal_gen, after_refusal_fill) = view(&s).completed_zone_fill().unwrap();
@@ -576,4 +577,388 @@ fn truncated_design_check_page_refuses_nonempty_candidate() {
     assert!(drc_regression(&paginated, &paginated).is_some());
     assert!(drc_regression(&paginated, &baseline).is_some());
     assert!(drc_regression(&baseline, &paginated).is_some());
+}
+
+/// A standalone `pcb.tune_track_length` meander outside any matching group (both on a routed net
+/// and on an unassigned trace) keeps its tracks, following legs and measured route length intact
+/// while an adjacent parallel track moves away to the target gap.
+#[test]
+fn a_standalone_tuned_meander_keeps_its_length() {
+    use crate::board::route_length::MEASURE_ROUTES;
+
+    let mut s = routed_fixture();
+    set_clearance(&mut s);
+    let (_, pads, target) = net_pads(&s);
+    let ((_, from, a), (_, to, b)) = (pads[0].clone(), pads[2].clone());
+    let y = a.y_nm.max(b.y_nm) + 4 * MM;
+    let (low_a, low_b) = (p(a.x_nm, y), p(b.x_nm, y));
+    let layer = copper_layers(&s)[0];
+    run(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":WIDTH_NM,"points":[a, low_a, low_b, b]}));
+    let middle = between(&s, low_a, low_b);
+    let away = if low_a.x_nm < low_b.x_nm { "right" } else { "left" };
+    run(
+        &mut s,
+        TUNE_TRACK_LENGTH,
+        json!({
+            "track": middle,
+            "add_length_nm": 2_000_000,
+            "spacing_nm": 600_000,
+            "chamfer_nm": 400_000,
+            "amplitude_max_nm": 3_000_000,
+            "side": away,
+        }),
+    );
+    let measure = |s: &mut Session| {
+        s.execute(MEASURE_ROUTES, &json!({"target":target,"from":from,"to":to})).unwrap()["route_length"]["path"]["length_nm"]
+            .as_i64()
+            .unwrap()
+    };
+    let tuned_tracks: Vec<Track> = view(&s).tracks().to_vec();
+    let before_length = measure(&mut s);
+    let top = tuned_tracks
+        .iter()
+        .filter(|t| t.start.y_nm == t.end.y_nm && t.start.y_nm > y)
+        .max_by_key(|t| t.start.y_nm)
+        .expect("tuned bump must have a flat horizontal top")
+        .clone();
+    let top_y = top.start.y_nm;
+    let x0 = top.start.x_nm.min(top.end.x_nm);
+    let x1 = top.start.x_nm.max(top.end.x_nm);
+    let beside = draw(&mut s, p(x0 - MM, top_y + PITCH_NM), p(x1 + MM, top_y + PITCH_NM));
+    let checked = findings(&mut s);
+
+    let report = preview(&mut s, json!({}));
+    assert_eq!(report["spread"], json!([beside]), "only the outside track may move: {report:#}");
+    let skipped = report["skipped"].as_array().unwrap().iter().find(|row| row["reason"] == "length_tuned").expect("tuned route skipped");
+    assert!(skipped["tracks"].as_array().unwrap().contains(&json!(top.id)), "{report:#}");
+    let applied = spread(&mut s, json!({}), &report["spread"], &report["plan_token"]).unwrap();
+    assert_eq!(gap(&applied, top.id, beside)["proposed_gap_nm"], TARGET_NM);
+    assert!(tuned_tracks.iter().all(|track| view(&s).tracks().contains(track)), "tuned route copper is untouched");
+    assert_eq!(measure(&mut s), before_length, "standalone tuned route length is unchanged");
+    assert_eq!(findings(&mut s), checked);
+
+    // Undo restores `beside` to 0.15 mm; locking it leaves the bump top in place and explains why.
+    s.apply("edit.undo", &json!({})).unwrap();
+    lock(&mut s, beside);
+    let blocked = preview(&mut s, json!({}));
+    assert_eq!(blocked["changed"], false, "{blocked:#}");
+    let row = gap(&blocked, top.id, beside);
+    assert_eq!((&row["old_gap_nm"], &row["proposed_gap_nm"]), (&json!(MIN_GAP_NM), &json!(MIN_GAP_NM)), "{row}");
+    assert_eq!(row["limit"], json!({"kind":"fixed_track","track":top.id,"reason":"length_tuned"}), "{row}");
+    assert_eq!(measure(&mut s), before_length);
+
+    // An unassigned track tuned with add_length_nm is also protected without blocking an unrelated
+    // unassigned track beside its bump.
+    let mut u = routed_fixture();
+    set_clearance(&mut u);
+    let base = draw(&mut u, p(40 * MM, 40 * MM), p(55 * MM, 40 * MM));
+    run(
+        &mut u,
+        TUNE_TRACK_LENGTH,
+        json!({"track":base,"add_length_nm":2_000_000,"spacing_nm":600_000,"chamfer_nm":400_000,"amplitude_max_nm":3_000_000,"side":"right"}),
+    );
+    let tuned_unassigned: Vec<Track> = view(&u).tracks().to_vec();
+    let u_top = tuned_unassigned
+        .iter()
+        .filter(|t| t.start.y_nm == t.end.y_nm && t.start.y_nm > 40 * MM)
+        .max_by_key(|t| t.start.y_nm)
+        .unwrap()
+        .clone();
+    let ux0 = u_top.start.x_nm.min(u_top.end.x_nm);
+    let ux1 = u_top.start.x_nm.max(u_top.end.x_nm);
+    let u_beside = draw(&mut u, p(ux0 - MM, u_top.start.y_nm + PITCH_NM), p(ux1 + MM, u_top.start.y_nm + PITCH_NM));
+    let u_report = preview(&mut u, json!({}));
+    assert_eq!(u_report["spread"], json!([u_beside]), "{u_report:#}");
+    spread(&mut u, json!({}), &u_report["spread"], &u_report["plan_token"]).unwrap();
+    assert!(tuned_unassigned.iter().all(|track| view(&u).tracks().contains(track)));
+}
+
+/// Apply requires a `plan_token` matching the reviewed request, target gap, scope and proposed
+/// endpoints (including dependent reshaped legs); mismatches are refused before publishing.
+#[test]
+fn apply_requires_matching_plan_token_for_request_and_edits() {
+    let mut s = routed_fixture();
+    set_clearance(&mut s);
+    let a = draw(&mut s, p(40 * MM, TOP_NM), p(50 * MM, TOP_NM));
+    let b = draw(&mut s, p(40 * MM, TOP_NM + PITCH_NM), p(50 * MM, TOP_NM + PITCH_NM));
+    let scope = json!({"tracks":[a, b]});
+    let report = preview(&mut s, scope.clone());
+    let (before, revision) = (saved(&s), s.revision());
+
+    // Missing plan_token is refused.
+    let missing = s
+        .execute(SPREAD_TRACKS, &json!({"tracks":[a, b],"selection":report["spread"],"gap_nm":TARGET_NM,"expected_revision":revision}))
+        .unwrap_err();
+    assert!(missing.to_string().contains("plan_token"), "{missing}");
+
+    // Supplying plan_token on dry_run is refused.
+    let dry_with_token = s
+        .execute(
+            SPREAD_TRACKS,
+            &json!({"tracks":[a, b],"gap_nm":TARGET_NM,"plan_token":report["plan_token"],"dry_run":true,"expected_revision":revision}),
+        )
+        .unwrap_err();
+    assert!(dry_with_token.to_string().contains("plan_token"), "{dry_with_token}");
+
+    // Changing gap_nm from 0.30 mm to 0.45 mm while reusing revision, selection and token is refused.
+    let bigger_gap = s
+        .execute(
+            SPREAD_TRACKS,
+            &json!({"tracks":[a, b],"selection":report["spread"],"plan_token":report["plan_token"],"gap_nm":450_000,"expected_revision":revision}),
+        )
+        .unwrap_err();
+    assert!(bigger_gap.to_string().contains("plan_token"), "{bigger_gap}");
+
+    // Changing scope from explicit tracks to whole board while reusing revision, selection and token is refused.
+    let other_scope = s
+        .execute(
+            SPREAD_TRACKS,
+            &json!({"selection":report["spread"],"plan_token":report["plan_token"],"gap_nm":TARGET_NM,"expected_revision":revision}),
+        )
+        .unwrap_err();
+    assert!(other_scope.to_string().contains("plan_token"), "{other_scope}");
+    assert_eq!((s.revision(), saved(&s) == before), (revision, true), "mismatched applies change nothing");
+
+    // A reshaped leg shared by two independently moving tracks changes endpoints when one mover is
+    // omitted, so applying that subset with the full preview's token is refused until re-previewed.
+    let mut s = routed_fixture();
+    set_clearance(&mut s);
+    let layer = copper_layers(&s)[0];
+    run(
+        &mut s,
+        ADD_TRACKS,
+        json!({"layer":layer,"width_nm":WIDTH_NM,"points":[p(40 * MM, 40 * MM), p(50 * MM, 40 * MM), p(50 * MM, 45 * MM), p(60 * MM, 45 * MM)]}),
+    );
+    let h1 = between(&s, p(40 * MM, 40 * MM), p(50 * MM, 40 * MM));
+    let leg = between(&s, p(50 * MM, 40 * MM), p(50 * MM, 45 * MM));
+    let h2 = between(&s, p(50 * MM, 45 * MM), p(60 * MM, 45 * MM));
+    let g1 = draw(&mut s, p(40 * MM, 40 * MM + PITCH_NM), p(48 * MM, 40 * MM + PITCH_NM));
+    let g2 = draw(&mut s, p(52 * MM, 45 * MM - PITCH_NM), p(60 * MM, 45 * MM - PITCH_NM));
+    lock(&mut s, g1);
+    lock(&mut s, g2);
+
+    let scope = json!({"tracks":[h1, h2, leg, g1, g2]});
+    let full = preview(&mut s, scope.clone());
+    let mut expected_spread = [h1, h2];
+    expected_spread.sort();
+    assert_eq!(full["spread"], json!(expected_spread), "{full:#}");
+    let (before, revision) = (saved(&s), s.revision());
+    let refusal = spread(&mut s, scope.clone(), &json!([h1]), &full["plan_token"]).unwrap_err();
+    assert!(refusal.contains("dependent track's endpoints"), "{refusal}");
+    assert_eq!((s.revision(), saved(&s) == before), (revision, true));
+
+    // Previewing that reduced selection returns a token matching the reshaped leg's exact endpoints.
+    let reduced = run(
+        &mut s,
+        SPREAD_TRACKS,
+        json!({"tracks":[h1, h2, leg, g1, g2],"selection":[h1],"gap_nm":TARGET_NM,"dry_run":true}),
+    )["spread_tracks"]
+        .clone();
+    assert_ne!(reduced["plan_token"], full["plan_token"]);
+    spread(&mut s, scope, &json!([h1]), &reduced["plan_token"]).unwrap();
+    assert_eq!(ends(&s, h1), [p(40 * MM, 40 * MM - MIN_GAP_NM), p(50 * MM, 40 * MM - MIN_GAP_NM)]);
+    assert_eq!(ends(&s, h2), [p(50 * MM, 45 * MM), p(60 * MM, 45 * MM)]);
+    assert_eq!(ends(&s, leg), [p(50 * MM, 40 * MM - MIN_GAP_NM), p(50 * MM, 45 * MM)]);
+}
+
+/// Selecting only one half of a split opening is refused so a gap never opens partway or shifts
+/// again on repeat; independent exclusions still proceed and repeat as a no-op.
+#[test]
+fn a_partial_split_selection_is_refused_and_independent_pairs_stay_stable() {
+    let mut s = routed_fixture();
+    set_clearance(&mut s);
+    let a = draw(&mut s, p(40 * MM, TOP_NM), p(50 * MM, TOP_NM));
+    let b = draw(&mut s, p(40 * MM, TOP_NM + PITCH_NM), p(50 * MM, TOP_NM + PITCH_NM));
+    let scope = json!({"tracks":[a, b]});
+    let report = preview(&mut s, scope.clone());
+    let (before, revision) = (saved(&s), s.revision());
+
+    // Selecting only one half of the 75 um + 75 um split is refused on both dry_run and apply.
+    let partial_preview = s
+        .execute(SPREAD_TRACKS, &json!({"tracks":[a, b],"selection":[a],"gap_nm":TARGET_NM,"dry_run":true,"expected_revision":revision}))
+        .unwrap_err()
+        .to_string();
+    assert!(partial_preview.contains("only open partway"), "{partial_preview}");
+    let partial_apply = spread(&mut s, scope, &json!([a]), &report["plan_token"]).unwrap_err();
+    assert!(partial_apply.contains("only open partway"), "{partial_apply}");
+    assert_eq!((s.revision(), saved(&s) == before), (revision, true));
+
+    // Add a second independent pair far away: selecting one complete pair succeeds, leaves the
+    // other pair untouched with `not_selected`, and repeating the selected pair changes nothing.
+    let c = draw(&mut s, p(40 * MM, TOP_NM + 5 * MM), p(50 * MM, TOP_NM + 5 * MM));
+    let d = draw(&mut s, p(40 * MM, TOP_NM + 5 * MM + PITCH_NM), p(50 * MM, TOP_NM + 5 * MM + PITCH_NM));
+    let both = json!({"tracks":[a, b, c, d]});
+    let full = preview(&mut s, both.clone());
+    let applied = spread(&mut s, both, &json!([a, b]), &full["plan_token"]).unwrap();
+    assert_eq!(gap(&applied, a, b)["proposed_gap_nm"], TARGET_NM);
+    assert_eq!(gap(&applied, c, d)["proposed_gap_nm"], MIN_GAP_NM);
+    assert_eq!(gap(&applied, c, d)["limit"]["kind"], "not_selected");
+    assert_eq!(ends(&s, c), [p(40 * MM, TOP_NM + 5 * MM), p(50 * MM, TOP_NM + 5 * MM)]);
+    assert_eq!(ends(&s, d), [p(40 * MM, TOP_NM + 5 * MM + PITCH_NM), p(50 * MM, TOP_NM + 5 * MM + PITCH_NM)]);
+
+    let repeat = preview(&mut s, json!({"tracks":[a, b]}));
+    assert_eq!((&repeat["changed"], &repeat["spread"], &repeat["gaps"]), (&json!(false), &json!([]), &json!([])), "{repeat:#}");
+}
+
+/// Initially wider gaps that change when a track is pushed along (such as 0.15 mm / 0.35 mm to a
+/// 0.30 mm target) are reported with both sizes, track IDs and nets in full and reduced previews.
+#[test]
+fn changed_initially_wider_gaps_are_reported() {
+    let mut s = routed_fixture();
+    set_clearance(&mut s);
+    let t0 = draw(&mut s, p(40 * MM, TOP_NM), p(50 * MM, TOP_NM));
+    let t1 = draw(&mut s, p(40 * MM, TOP_NM + PITCH_NM), p(50 * MM, TOP_NM + PITCH_NM));
+    let t2 = draw(&mut s, p(40 * MM, TOP_NM + PITCH_NM + WIDTH_NM + 350_000), p(50 * MM, TOP_NM + PITCH_NM + WIDTH_NM + 350_000));
+    let scope = json!({"tracks":[t0, t1, t2]});
+    let report = preview(&mut s, scope);
+    assert_eq!(report["gaps"].as_array().unwrap().len(), 2, "{report:#}");
+    let first = gap(&report, t0, t1);
+    assert_eq!((&first["old_gap_nm"], &first["proposed_gap_nm"], &first["reached_target"]), (&json!(150_000), &json!(300_000), &json!(true)), "{first}");
+    let second = gap(&report, t1, t2);
+    assert_eq!(
+        (&second["old_gap_nm"], &second["proposed_gap_nm"], &second["reached_target"], &second["limit"]),
+        (&json!(350_000), &json!(300_000), &json!(true), &Value::Null),
+        "{second}"
+    );
+    assert_eq!(second["nets"], json!([null, null]), "{second}");
+
+    // Add an independent pair and verify the changed 0.35 -> 0.30 mm gap is also reported in a
+    // reduced preview and on apply.
+    let u0 = draw(&mut s, p(40 * MM, TOP_NM + 5 * MM), p(50 * MM, TOP_NM + 5 * MM));
+    let u1 = draw(&mut s, p(40 * MM, TOP_NM + 5 * MM + PITCH_NM), p(50 * MM, TOP_NM + 5 * MM + PITCH_NM));
+    let reduced = run(
+        &mut s,
+        SPREAD_TRACKS,
+        json!({"tracks":[t0, t1, t2, u0, u1],"selection":[t0, t1, t2],"gap_nm":TARGET_NM,"dry_run":true}),
+    )["spread_tracks"]
+        .clone();
+    let reduced_second = gap(&reduced, t1, t2);
+    assert_eq!((&reduced_second["old_gap_nm"], &reduced_second["proposed_gap_nm"]), (&json!(350_000), &json!(300_000)), "{reduced_second}");
+    assert_eq!(gap(&reduced, u0, u1)["limit"]["kind"], "not_selected");
+
+    let applied = spread(&mut s, json!({"tracks":[t0, t1, t2, u0, u1]}), &json!([t0, t1, t2]), &reduced["plan_token"]).unwrap();
+    let applied_second = gap(&applied, t1, t2);
+    assert_eq!((&applied_second["old_gap_nm"], &applied_second["proposed_gap_nm"]), (&json!(350_000), &json!(300_000)), "{applied_second}");
+}
+
+/// Dense parallel locked tracks hit `CapExceeded` early while enumerating pairs, before
+/// materializing quadratic candidate/limit/JSON tables, leaving board and history untouched.
+#[test]
+fn dense_locked_tracks_hit_early_report_cap() {
+    let make_dense = |count: usize| {
+        let mut s = routed_fixture();
+        set_clearance(&mut s);
+        let layer = copper_layers(&s)[0];
+        let mut project = (*s.snapshot().unwrap()).clone();
+        let board = Arc::make_mut(&mut project.board);
+        board.tracks.reserve(count);
+        for i in 0..count {
+            let y = 20 * MM + (i as i64) * 200_000;
+            board.tracks.push(Track {
+                id: Uuid::from_u128(0x1000_0000 + i as u128),
+                layer,
+                start: p(40 * MM, y),
+                end: p(50 * MM, y),
+                width_nm: 100_000,
+                locked: true,
+            });
+        }
+        board.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(Arc::new(project));
+        s
+    };
+
+    // Exercise early cap refusal with a small injected byte budget (2,048 bytes -> 9 gap rows) on
+    // 50 dense locked tracks (1,225 tight pairs).
+    let mut s = make_dense(50);
+    let _ = draw(&mut s, p(10 * MM, 10 * MM), p(12 * MM, 10 * MM));
+    let state_current = saved(&s);
+    let _ = draw(&mut s, p(10 * MM, 12 * MM), p(12 * MM, 12 * MM));
+    let state_redo = saved(&s);
+    s.apply("edit.undo", &json!({})).unwrap();
+    let revision = s.revision();
+    let params = json!({"gap_nm": 900 * MM, "dry_run": true, "expected_revision": revision});
+    let err = s.spread_tracks_with_budget(&params, 2_048).unwrap_err();
+    assert!(matches!(err, CommandError::CapExceeded(_)), "{err}");
+    assert_eq!((s.revision(), saved(&s) == state_current), (revision, true));
+    assert_eq!(s.inspect()["can_redo"], true);
+    s.apply("edit.redo", &json!({})).unwrap();
+    assert!(saved(&s) == state_redo);
+
+    // Exercise the production 15 MiB budget on 500 dense locked tracks (124,750 pairs > 71,493).
+    let mut large = make_dense(500);
+    let large_before = saved(&large);
+    let large_rev = large.revision();
+    let err = large
+        .execute(SPREAD_TRACKS, &json!({"gap_nm": 900 * MM, "dry_run": true, "expected_revision": large_rev}))
+        .unwrap_err();
+    assert!(matches!(err, CommandError::CapExceeded(_)), "{err}");
+    assert_eq!((large.revision(), saved(&large) == large_before), (large_rev, true));
+}
+
+/// Abandoning a preview, stale revisions, mismatched tokens/parameters, unsafe selections and
+/// partial split selections leave both Undo and Redo history entries completely intact.
+#[test]
+fn preview_abandonment_and_refused_applies_preserve_undo_and_redo_history() {
+    let (mut s, tracks) = three_tracks();
+    outline_square(&mut s, 30, 40, 40);
+    let f0 = draw(&mut s, p(40 * MM, 55 * MM), p(50 * MM, 55 * MM));
+    let f1 = draw(&mut s, p(40 * MM, 55 * MM + PITCH_NM), p(50 * MM, 55 * MM + PITCH_NM));
+
+    // Seed Undo (before marker1) and Redo (marker2) stacks around `state_current`.
+    let state_undo = saved(&s);
+    let _marker1 = draw(&mut s, p(32 * MM, 65 * MM), p(35 * MM, 65 * MM));
+    let state_current = saved(&s);
+    let _marker2 = draw(&mut s, p(32 * MM, 67 * MM), p(35 * MM, 67 * MM));
+    let state_redo = saved(&s);
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert!(saved(&s) == state_current);
+    assert_eq!((&s.inspect()["can_undo"], &s.inspect()["can_redo"]), (&json!(true), &json!(true)));
+    let revision = s.revision();
+
+    // 1. Abandon a dry-run preview without applying it.
+    let scope = json!({"tracks":tracks});
+    let report = preview(&mut s, scope.clone());
+    assert_eq!(report["changed"], true);
+
+    // 2. Stale revision apply.
+    let stale = s
+        .execute(
+            SPREAD_TRACKS,
+            &json!({"tracks":tracks,"selection":report["spread"],"plan_token":report["plan_token"],"gap_nm":TARGET_NM,"expected_revision":revision - 1}),
+        )
+        .unwrap_err();
+    assert!(matches!(stale, CommandError::StaleRevision { .. }), "{stale}");
+
+    // 3. Mismatched gap_nm / plan_token apply.
+    let mismatch = s
+        .execute(
+            SPREAD_TRACKS,
+            &json!({"tracks":tracks,"selection":report["spread"],"plan_token":report["plan_token"],"gap_nm":450_000,"expected_revision":revision}),
+        )
+        .unwrap_err();
+    assert!(matches!(mismatch, CommandError::InvalidParams(_)), "{mismatch}");
+
+    // 4. Unsafe selection apply (tracks[1] without pushed tracks[2]).
+    let unsafe_err = spread(&mut s, scope, &json!([tracks[1]]), &report["plan_token"]).unwrap_err();
+    assert!(unsafe_err.contains("not safe together"), "{unsafe_err}");
+
+    // 5. Partial split-opening apply (only f0 of the free pair [f0, f1]).
+    let pair_scope = json!({"tracks":[f0, f1]});
+    let pair_report = preview(&mut s, pair_scope.clone());
+    let partial_err = spread(&mut s, pair_scope, &json!([f0]), &pair_report["plan_token"]).unwrap_err();
+    assert!(partial_err.contains("only open partway"), "{partial_err}");
+
+    // Verify revision, current board, and full traversal of both Redo and Undo history.
+    assert_eq!(s.revision(), revision);
+    assert!(saved(&s) == state_current);
+    assert_eq!((&s.inspect()["can_undo"], &s.inspect()["can_redo"]), (&json!(true), &json!(true)));
+    s.apply("edit.redo", &json!({})).unwrap();
+    assert!(saved(&s) == state_redo, "Redo entry survived abandoned preview and all refusals");
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert!(saved(&s) == state_current);
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert!(saved(&s) == state_undo, "Undo entry survived abandoned preview and all refusals");
+    s.apply("edit.redo", &json!({})).unwrap();
+    assert!(saved(&s) == state_current);
 }

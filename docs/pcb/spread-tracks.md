@@ -8,8 +8,9 @@ edge-to-edge gap you ask for. It has no menu item yet; agents use it through the
 ## What moves
 
 Two straight tracks of different nets on one layer have a gap when they run in
-the same direction, at a multiple of 45 degrees, beside each other. A gap below
-the target opens to the full target, or stays exactly as it is:
+the same direction, at a multiple of 45 degrees, beside each other. The full
+plan opens each gap below the target to the full target, or explains why it
+stays unchanged:
 
 - Both tracks move half of the missing distance. If that is blocked, one of them
   moves all of it.
@@ -35,13 +36,14 @@ These tracks never move. The report lists them under `skipped`:
 | `locked` | Locked tracks |
 | `differential_pair` | Tracks of a net in a differential pair |
 | `length_matched` | Tracks of a net in a matching group, also as part of a signal path |
+| `length_tuned` | Tracks belonging to a standalone length-tuning meander or serpentine route |
 | `conflicting_nets` | Tracks whose copper joins more than one net |
 | `unsupported_angle` | Tracks that do not run at a multiple of 45 degrees |
 | `target_below_clearance` | Tracks whose net needs a clearance larger than `gap_nm` |
 | `component_connection` | Tracks that touch a pad |
 | `via_connection` | Tracks that touch a via |
 | `branch_connection` | Tracks joined by an arc or by another track other than at a plain corner |
-| `held_corner` | Tracks whose neighbour at a corner is locked, runs at another angle or continues in the same line |
+| `held_corner` | Tracks whose neighbour at a corner is locked, tuned, runs at another angle or continues in the same line |
 
 Arcs do not move, and gaps to them are not listed.
 
@@ -50,19 +52,26 @@ Arcs do not move, and gaps to them are not listed.
 1. Preview with `dry_run: true`, `gap_nm` and `expected_revision`, for the whole
    board, for listed `tracks`, or for one `target` net. Only the tracks you
    address may move.
-2. Review the reply. `gaps` lists each gap below the target with its old and
-   proposed size, and the `limit` that keeps it. `changes` lists every moved or
-   reshaped track with its old and new ends, `retained` the addressed tracks that
-   do not change, and `spread` the tracks you can select.
-3. Apply the same request with `selection` set to the tracks to move and
-   `expected_revision` set to the preview's revision. Add `selection` to a
-   preview to see a smaller selection first.
+2. Review the reply. `gaps` lists below-target gaps beside addressed tracks and
+   directly facing gaps whose spacing changes, each with its old and proposed
+   size, track IDs, nets and any `limit` that keeps it below target. `changes`
+   lists every moved or reshaped track with its old and new ends, `retained` the
+   addressed tracks that do not change, `spread` the tracks you can select, and
+   `plan_token` the token binding that preview's request and proposed edits.
+3. Apply the same request with `selection` set to the tracks to move,
+   `plan_token` from the preview, and `expected_revision` set to the preview's
+   revision. Add `selection` to a preview (`dry_run: true`) to review a smaller
+   selection and obtain its `plan_token`.
 
-Tracks left out of `selection` stay in place, and the selected ones move exactly
-as previewed. The remaining changes are checked together again. If they are not
-safe, or a track left out would have to change at a shared corner, the whole
-edit is refused. A stale revision is refused too. A refusal leaves the board and
-its history unchanged.
+Tracks left out of `selection` stay in place, and the selected ones move on
+their previewed lines. The remaining changes are checked together again. If the
+`plan_token` does not match the request or proposed endpoints, if the remaining
+set is unsafe, if a track left out would have to change at a shared corner, or
+if omitting one side of a split opening would leave a gap only partway open, the
+whole edit is refused. A stale revision or an oversized report (`cap_exceeded`,
+enforced early while enumerating pairs) is refused too. A refusal or abandoned
+preview leaves the board and its Undo/Redo history unchanged.
 
-The edit is one Undo step, and repeating it changes nothing. The command runs to
-its end without a cancel step; to abandon a preview, don't apply it.
+The edit is one Undo step, and repeating an applied selection at the resulting
+revision changes nothing. The command runs to its end without a cancel step; to
+abandon a preview, don't apply it.

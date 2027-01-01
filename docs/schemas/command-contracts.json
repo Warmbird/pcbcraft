@@ -34516,6 +34516,9 @@
             "minimum": 1,
             "type": "integer"
           },
+          "plan_token": {
+            "type": "string"
+          },
           "selection": {
             "items": {
               "format": "uuid",

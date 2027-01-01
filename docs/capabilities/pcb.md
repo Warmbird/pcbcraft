@@ -231,10 +231,12 @@
   selected tracks, or from a whole net through the command, between the points a route must keep.
   The change of each net is shown first. See [Straighten tracks](../pcb/straighten-tracks.md).
 - `pcb.spread_tracks` moves existing parallel straight tracks apart to a target edge-to-edge
-  `gap_nm` where the board has room. A gap opens fully or stays as it is with its reason. Locked
-  tracks, differential pairs, length-matched nets and tracks held by a pad, via or branch stay.
-  A preview lists every gap and changed track; applying takes the selected tracks and the
-  preview's revision in one undo step. It has no menu item yet. See
+  `gap_nm` where the board has room. The full plan opens each gap to the target or explains why
+  it stays unchanged; reduced selections refuse partial split openings or unsafe subsets. Locked
+  tracks, differential pairs, length-matched nets, standalone tuned routes and tracks held by a
+  pad, via or branch stay. A preview lists below-target and changed directly facing gaps,
+  changed tracks, exclusions and a `plan_token`; applying takes the selected tracks, `plan_token`
+  and the preview's revision in one undo step. It has no menu item yet. See
   [Spread tracks](../pcb/spread-tracks.md).
 - `pcb.widen_necks` returns straight segments narrower than their net's preferred width to that
   width where the full width keeps every clearance, the board edge and rule areas, without moving

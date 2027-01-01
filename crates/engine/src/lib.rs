@@ -6964,7 +6964,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: SPREAD_TRACKS,
         title: "Spread Tracks to Target Spacing",
-        summary: "Spread parallel tracks apart to a target edge-to-edge gap. Existing straight tracks move where the board has room, in one undo step. A gap opens fully or stays as it is with its reason. Keeps clearances, connections, locked copper, differential pairs and length-matched nets. Preview with dry_run (whole board, tracks or one target net), then apply the same request at the preview revision with selection.",
+        summary: "Spread parallel tracks apart to a target edge-to-edge gap. Existing straight tracks move where the board has room, in one undo step. The full plan opens each gap to the target or explains why it stays unchanged. Keeps clearances, connections, locked copper, differential pairs, length-matched nets and standalone tuning. Preview with dry_run (whole board, tracks or one target net), then apply with selection and plan_token at the preview revision; reduced selections refuse partial split openings or changed dependent endpoints.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -6991,6 +6991,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Tracks to move, from spread in the preview; required to apply. Tracks left out stay in place",
                 kind: ParamKind::TrackIds,
+            },
+            Param {
+                name: "plan_token",
+                required: false,
+                summary: "Preview token from dry_run; required to apply so the request and proposed edits match",
+                kind: ParamKind::Text,
             },
             Param {
                 name: "dry_run",

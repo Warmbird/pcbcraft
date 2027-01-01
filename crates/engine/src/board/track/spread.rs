@@ -1,12 +1,12 @@
 //! Spread existing parallel tracks to a target edge-to-edge gap where the board has room.
 //!
 //! Two straight tracks on one layer face each other when they run in the same direction, a multiple
-//! of 45 degrees, and overlap along it. A facing pair of different nets closer than the target is
-//! opened to the full target or left exactly as it is: both tracks move half of the missing
-//! distance, or one of them moves all of it. A track in the way is pushed along when it may move,
-//! so no facing gap ends up below both the target and its earlier value. A track moves sideways only.
-//! At a corner with one other track of its net, that track is lengthened or shortened on its
-//! own line to the new corner; the report lists it as reshaped.
+//! of 45 degrees, and overlap along it. The full plan opens each facing pair of different nets
+//! closer than the target to the full target or leaves it as it is: both tracks move half of the
+//! missing distance, or one of them moves all of it. A track in the way is pushed along when it may
+//! move, so no facing gap ends up below both the target and its earlier value. A track moves
+//! sideways only. At a corner with one other track of its net, that track is lengthened or
+//! shortened on its own line to the new corner; the report lists it as reshaped.
 //!
 //! Every changed track is checked with the query that routing uses: copper and hole clearances
 //! by net class, the board edge, and footprint rule areas that forbid tracks. It must keep every
@@ -18,11 +18,15 @@
 //! run limits and matching groups. Changes that fail those last two checks are taken back, and
 //! the rest is planned again.
 //!
-//! Locked tracks, differential pairs, length-matched nets and tracks held by a pad, a via or a
-//! branch never move and are reported with the reason. A preview edits nothing. Applying plans the
-//! same request again at the preview's revision and keeps only the tracks named in `selection`, on
-//! exactly their previewed lines. What remains is checked together once more, and the whole edit
-//! is refused if it is unsafe or would change a track that was left out. It is one undo step.
+//! Locked tracks, differential pairs, length-matched nets, standalone length-tuned meanders and
+//! their routes, and tracks held by a pad, a via or a branch never move and are reported with the
+//! reason. A preview edits nothing and returns a `plan_token` binding the board, revision, target
+//! gap, scope and proposed endpoints (including reshaped corner legs), plus both below-target and
+//! changed directly facing gaps. Applying requires that `plan_token`, `selection` and the preview's
+//! revision, rechecks the remaining changes together (refusing unsafe edits, shared-corner omissions,
+//! incomplete halves of split openings or mismatched parameters/endpoints) and commits one undo
+//! step. Pair enumeration and report construction enforce the byte budget incrementally so oversized
+//! boards refuse with `CapExceeded` before materializing quadratic rows.
 use super::{
     bundle_route::places_across,
     straighten::{Accepted, Reserved, Skip, same_islands},
@@ -36,7 +40,8 @@ use crate::board::{
     view::BoardTarget,
 };
 use crate::nets::ClassTarget;
-use std::{collections::VecDeque, sync::Arc};
+use sha2::{Digest, Sha256};
+use std::{collections::VecDeque, io::Write, sync::Arc};
 
 /// Preview or apply the spreading of existing parallel tracks to a target gap.
 pub const SPREAD_TRACKS: &str = "pcb.spread_tracks";
@@ -51,6 +56,30 @@ const MAX_ROUNDS: usize = 64;
 /// Plans that a zone or design check may refuse, taking back the changes it names. After the last
 /// one nothing moves.
 const MAX_REPLANS: usize = 8;
+/// Conservative lower bound on the compact JSON bytes of one `gaps` entry (three UUIDs, null nets,
+/// null limit and keys is at least 227 bytes), used to refuse oversized boards before materializing
+/// pairs, limits or JSON rows.
+const MIN_GAP_ROW_BYTES: usize = 220;
+
+/// Running byte budget that stops report construction before oversized JSON is allocated.
+struct ReportBudget(usize);
+
+impl ReportBudget {
+    fn charge(&mut self, value: &Value) -> bool {
+        serde_json::to_writer(&mut *self, value).is_ok()
+    }
+}
+
+impl Write for ReportBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.checked_sub(bytes.len()).ok_or_else(|| std::io::Error::other("spread report byte limit exceeded"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Why a track may not move. The reason names are stable for command callers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -58,6 +87,8 @@ enum Fixed {
     Locked,
     DifferentialPair,
     LengthMatched,
+    /// Part of a standalone length-tuning meander or serpentine route whose length must stay intact.
+    LengthTuned,
     /// The track's copper joins more than one net.
     ConflictingNets,
     /// The track does not run at a multiple of 45 degrees.
@@ -69,8 +100,8 @@ enum Fixed {
     ViaConnection,
     /// Another track or an arc joins it other than at a plain corner.
     BranchConnection,
-    /// The track beside it at a corner can't follow: it is locked, runs at an unsupported angle, or
-    /// continues in the same line.
+    /// The track beside it at a corner can't follow: it is locked, tuned, runs at an unsupported
+    /// angle, or continues in the same line.
     HeldCorner,
     /// The request does not address the track.
     NotAddressed,
@@ -83,6 +114,7 @@ impl Fixed {
             Self::Locked => "locked",
             Self::DifferentialPair => "differential_pair",
             Self::LengthMatched => "length_matched",
+            Self::LengthTuned => "length_tuned",
             Self::ConflictingNets => "conflicting_nets",
             Self::UnsupportedAngle => "unsupported_angle",
             Self::TargetBelowClearance => "target_below_clearance",
@@ -285,7 +317,10 @@ enum Scope {
     Board,
     Tracks(BTreeSet<Uuid>),
     /// Every accepted net of the target; see [`Accepted`].
-    Nets(Vec<usize>),
+    Nets {
+        target: ClassTarget,
+        memberships: Vec<usize>,
+    },
 }
 
 impl Scope {
@@ -294,16 +329,18 @@ impl Scope {
             (None, None) => Ok(Self::Board),
             (Some(_), None) => Ok(Self::Tracks(named(view, params, "tracks")?)),
             (None, Some(target)) => {
-                let target = ClassTarget::parse(target)?;
-                let resolved = crate::board::power::resolve_net_membership(project, view, &target);
-                let memberships = match &target {
+                let parsed = ClassTarget::parse(target)?;
+                let resolved = crate::board::power::resolve_net_membership(project, view, &parsed);
+                let mut memberships = match &parsed {
                     ClassTarget::Persistent { project: owner, scope, net } if *owner == project.id && *scope == project.net_scope() => {
                         let accepted = accepted.of(project, view, *net);
                         if accepted.is_empty() { vec![resolved?.0] } else { accepted }
                     }
                     _ => vec![resolved?.0],
                 };
-                Ok(Self::Nets(memberships))
+                memberships.sort_unstable();
+                memberships.dedup();
+                Ok(Self::Nets { target: parsed, memberships })
             }
             (Some(_), Some(_)) => Err(CommandError::InvalidParams("give tracks or target, not both".into())),
         }
@@ -313,8 +350,33 @@ impl Scope {
         match self {
             Self::Board => true,
             Self::Tracks(listed) => listed.contains(&id),
-            Self::Nets(memberships) => object.intended_nets.iter().any(|net| memberships.contains(net)),
+            Self::Nets { memberships, .. } => object.intended_nets.iter().any(|net| memberships.contains(net)),
         }
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        match self {
+            Self::Board => hasher.update([0u8]),
+            Self::Tracks(listed) => {
+                hasher.update([1u8]);
+                hasher.update((listed.len() as u64).to_le_bytes());
+                for id in listed {
+                    hasher.update(id.as_bytes());
+                }
+            }
+            Self::Nets { target, memberships } => {
+                hasher.update([2u8]);
+                let canonical = serde_json::to_string(target).unwrap_or_default();
+                hasher.update((canonical.len() as u64).to_le_bytes());
+                hasher.update(canonical.as_bytes());
+                hasher.update((memberships.len() as u64).to_le_bytes());
+                for &m in memberships {
+                    hasher.update((m as u64).to_le_bytes());
+                }
+            }
+        }
+        hasher.finalize().into()
     }
 }
 
@@ -362,11 +424,15 @@ struct Scene<'a> {
     query: &'a ClearanceQuery,
     outline: Outline,
     target_gap_nm: i64,
+    report_max_bytes: usize,
+    scope_digest: [u8; 32],
     tracks: &'a [Track],
     /// Each track's object in `query`.
     objects: Vec<usize>,
     dirs: Vec<Option<Dir>>,
     addressed: Vec<bool>,
+    /// Tracks belonging to a standalone length-tuning meander/serpentine or its connected route.
+    tuned: Vec<bool>,
     /// Why a track may not move; `None` for one that may.
     fixed: Vec<Option<Fixed>>,
     /// The other track at an end that is a plain corner, by track and end (0 start, 1 end).
@@ -378,10 +444,18 @@ struct Scene<'a> {
 }
 
 impl<'a> Scene<'a> {
-    fn new(project: &'a Project, view: BoardView<'a>, target: BoardTarget, query: &'a ClearanceQuery, params: &Value) -> Result<Self, CommandError> {
+    fn new(
+        project: &'a Project,
+        view: BoardView<'a>,
+        target: BoardTarget,
+        query: &'a ClearanceQuery,
+        params: &Value,
+        report_max_bytes: usize,
+    ) -> Result<Self, CommandError> {
         let target_gap_nm: i64 = param(params, "gap_nm")?;
         let accepted = Accepted::new(project)?;
         let scope = Scope::new(project, view, &accepted, params)?;
+        let scope_digest = scope.digest();
         let reserved = Reserved::new(project, view, query, &accepted)?;
         let tracks = view.tracks();
         let named: BTreeMap<&str, usize> = query
@@ -419,22 +493,121 @@ impl<'a> Scene<'a> {
             query,
             outline: view.outline_edges(),
             target_gap_nm,
+            report_max_bytes,
+            scope_digest,
             tracks,
             objects,
             dirs,
             addressed,
+            tuned: Vec::new(),
             fixed: Vec::new(),
             corners: BTreeMap::new(),
             groups,
             across,
             widest_nm,
         };
+        scene.tuned = scene.detect_tuning_structures();
         let by_object: BTreeMap<usize, usize> = scene.objects.iter().enumerate().map(|(track, &object)| (object, track)).collect();
         for at in 0..tracks.len() {
             let fixed = if scene.addressed[at] { scene.held(at, &reserved, &by_object)? } else { Some(Fixed::NotAddressed) };
             scene.fixed.push(fixed);
         }
         Ok(scene)
+    }
+
+    fn max_gap_rows(&self) -> usize {
+        self.report_max_bytes / MIN_GAP_ROW_BYTES
+    }
+
+    fn cap_exceeded(&self) -> CommandError {
+        CommandError::CapExceeded(format!("the report would exceed {} bytes; spread fewer tracks at a time", self.report_max_bytes))
+    }
+
+    /// Detect standalone length-tuning structures (meander bumps returning to a collinear baseline,
+    /// such as those created by `pcb.tune_track_length`, and multi-bend serpentines) and protect
+    /// every track on the same connected copper island (and same single net, when assigned) so
+    /// spreading never alters a tuned route's length.
+    fn detect_tuning_structures(&self) -> Vec<bool> {
+        let count = self.tracks.len();
+        if count < 5 {
+            return vec![false; count];
+        }
+        let mut endpoints: BTreeMap<(Uuid, Point), Vec<(usize, usize)>> = BTreeMap::new();
+        for (at, track) in self.tracks.iter().enumerate() {
+            endpoints.entry((track.layer, track.start)).or_default().push((at, 0));
+            endpoints.entry((track.layer, track.end)).or_default().push((at, 1));
+        }
+        // Degree-2 internal joints connecting two straight segments of the same layer, width and
+        // intended net set.
+        let mut link: Vec<[Option<(usize, usize)>; 2]> = vec![[None; 2]; count];
+        for list in endpoints.values() {
+            if let [(a, ea), (b, eb)] = *list.as_slice()
+                && a != b
+                && self.tracks[a].width_nm == self.tracks[b].width_nm
+                && self.object(a).intended_nets == self.object(b).intended_nets
+            {
+                link[a][ea] = Some((b, eb));
+                link[b][eb] = Some((a, ea));
+            }
+        }
+        let mut visited = vec![false; count];
+        let mut seeded = vec![false; count];
+        let mut walk_chain = |start: usize, start_end: usize| {
+            let mut segs: Vec<(usize, Point, Point)> = Vec::new();
+            let mut cur = start;
+            let mut entry_end = start_end;
+            while !visited[cur] {
+                visited[cur] = true;
+                let exit_end = 1 - entry_end;
+                let track = &self.tracks[cur];
+                let (p0, p1) = if entry_end == 0 { (track.start, track.end) } else { (track.end, track.start) };
+                segs.push((cur, p0, p1));
+                let Some((next, next_entry)) = link[cur][exit_end] else { break };
+                cur = next;
+                entry_end = next_entry;
+            }
+            mark_tuned_chain(&segs, &mut seeded);
+        };
+        // Walk open chains from their degree-1 / branch / pad ends first.
+        for at in 0..count {
+            if visited[at] {
+                continue;
+            }
+            match link[at] {
+                [None, Some(_)] => walk_chain(at, 0),
+                [Some(_), None] => walk_chain(at, 1),
+                _ => {}
+            }
+        }
+        // Walk any remaining closed loops.
+        for at in 0..count {
+            if !visited[at] && link[at][0].is_some() && link[at][1].is_some() {
+                walk_chain(at, 0);
+            }
+        }
+        let mut tuned_islands = BTreeSet::new();
+        let mut tuned_nets = BTreeSet::new();
+        for (at, &hit) in seeded.iter().enumerate() {
+            if hit {
+                let obj = self.object(at);
+                tuned_islands.insert(obj.island);
+                if obj.intended_nets.len() == 1 {
+                    tuned_nets.insert(obj.intended_nets[0]);
+                }
+            }
+        }
+        if tuned_islands.is_empty() && tuned_nets.is_empty() {
+            return seeded;
+        }
+        (0..count)
+            .map(|at| {
+                if seeded[at] {
+                    return true;
+                }
+                let obj = self.object(at);
+                tuned_islands.contains(&obj.island) || (obj.intended_nets.len() == 1 && tuned_nets.contains(&obj.intended_nets[0]))
+            })
+            .collect()
     }
 
     /// Why the track may not move, noting its corners when it may.
@@ -451,6 +624,9 @@ impl<'a> Scene<'a> {
             Some(Skip::DifferentialPair) => return Ok(Some(Fixed::DifferentialPair)),
             Some(_) => return Ok(Some(Fixed::LengthMatched)),
             None => {}
+        }
+        if self.tuned[at] {
+            return Ok(Some(Fixed::LengthTuned));
         }
         let Some(dir) = self.dirs[at] else { return Ok(Some(Fixed::UnsupportedAngle)) };
         let rules = self.query.authority().rules().values;
@@ -475,6 +651,7 @@ impl<'a> Scene<'a> {
                 (ObjectKind::Via, _) => Fixed::ViaConnection,
                 (_, Some((other, end))) if corners[end].is_none() => {
                     let follows = !self.tracks[other].locked
+                        && !self.tuned[other]
                         && self.dirs[other].is_some_and(|leg| leg != dir)
                         && self.object(other).intended_nets == object.intended_nets;
                     if follows {
@@ -563,35 +740,193 @@ impl<'a> Scene<'a> {
     }
 
     /// The facing tracks within `reach_nm` of a track's edge on one side (1 left, -1 right).
-    fn neighbours(&self, layout: &Layout, row: &[usize], track: usize, side: i64, reach_nm: f64) -> Vec<usize> {
+    fn neighbours<'b>(
+        &'b self,
+        layout: &'b Layout,
+        row: &'b [usize],
+        track: usize,
+        side: i64,
+        reach_nm: f64,
+    ) -> impl Iterator<Item = usize> + 'b {
         let from = self.place(layout, track);
         let within = reach_nm + (self.tracks[track].width_nm + self.widest_nm) as f64 / 2.;
-        let distance = |other: usize| (self.place(layout, other) - from) * side as f64;
         let (low, high) = if side > 0 { (from, from + within) } else { (from - within, from) };
         let first = row.partition_point(|&other| self.place(layout, other) < low);
         row[first..]
             .iter()
             .copied()
-            .take_while(|&other| self.place(layout, other) <= high)
-            .filter(|&other| other != track && distance(other) > 0. && self.gap(layout, track, other) <= reach_nm && self.faces(layout, track, other))
-            .collect()
+            .take_while(move |&other| self.place(layout, other) <= high)
+            .filter(move |&other| {
+                other != track
+                    && (self.place(layout, other) - from) * side as f64 > 0.
+                    && self.gap(layout, track, other) <= reach_nm
+                    && self.faces(layout, track, other)
+            })
     }
 
     /// The facing pairs below the target with at least one addressed track, in a stable order.
-    fn tight(&self, layout: &Layout, rows: &BTreeMap<(Uuid, Dir), Vec<usize>>) -> Vec<Tight> {
+    /// Enforces `max_gap_rows` incrementally so dense boards return `CapExceeded` before
+    /// materializing quadratic candidates.
+    fn tight(&self, layout: &Layout, rows: &BTreeMap<(Uuid, Dir), Vec<usize>>) -> Result<Vec<Tight>, CommandError> {
         let target = self.target_gap_nm as f64;
+        let max_rows = self.max_gap_rows();
         let mut found = Vec::new();
         for row in rows.values() {
             for &a in row {
                 for b in self.neighbours(layout, row, a, 1, target) {
                     let gap_nm = self.gap(layout, a, b);
                     if gap_nm < target - EPSILON_NM && (self.addressed[a] || self.addressed[b]) {
+                        if found.len() >= max_rows {
+                            return Err(self.cap_exceeded());
+                        }
                         found.push(Tight { pair: [a, b], gap_nm });
                     }
                 }
             }
         }
-        found
+        Ok(found)
+    }
+
+    /// Whether two facing parallel tracks are directly adjacent along at least part of their
+    /// shared longitudinal overlap (not completely occluded by intervening tracks in `row`).
+    fn directly_faces(&self, layout: &Layout, row: &[usize], a: usize, b: usize) -> bool {
+        let Some(dir) = self.dirs[a] else { return false };
+        let span = |ends: Ends| {
+            let [p0, p1] = ends.map(|end| dir.along(end));
+            (p0.min(p1), p0.max(p1))
+        };
+        let overlap = |state: &Layout| {
+            let (a0, a1) = span(self.ends(state, a));
+            let (b0, b1) = span(self.ends(state, b));
+            let (lo, hi) = (a0.max(b0), a1.min(b1));
+            (lo < hi).then_some((lo, hi))
+        };
+        let original = Layout::default();
+        let Some((lo, hi)) = overlap(layout).or_else(|| overlap(&original)) else { return false };
+        let (pa, pb) = (self.place(layout, a), self.place(layout, b));
+        let (p_lo, p_hi) = if pa <= pb { (pa, pb) } else { (pb, pa) };
+        let first = row.partition_point(|&other| self.place(layout, other) <= p_lo + EPSILON_NM);
+        let mut covers: Vec<(i64, i64)> = Vec::new();
+        for &c in &row[first..] {
+            if self.place(layout, c) >= p_hi - EPSILON_NM {
+                break;
+            }
+            if c == a || c == b {
+                continue;
+            }
+            let (c0, c1) = span(self.ends(layout, c));
+            let (cl, ch) = (c0.max(lo), c1.min(hi));
+            if cl < ch {
+                covers.push((cl, ch));
+            }
+        }
+        if covers.is_empty() {
+            return true;
+        }
+        covers.sort_unstable();
+        let mut covered = lo;
+        for (cl, ch) in covers {
+            if cl > covered {
+                return true;
+            }
+            covered = covered.max(ch);
+            if covered >= hi {
+                return false;
+            }
+        }
+        covered < hi
+    }
+
+    /// Originally tight facing pairs touching an addressed track, plus directly facing pairs
+    /// involving a moved track whose spacing changed within spread/push reach, capped early by
+    /// `max_gap_rows`.
+    fn reported_gaps(&self, layout: &Layout) -> Result<Vec<[usize; 2]>, CommandError> {
+        let original = Layout::default();
+        let orig_rows = self.rows(&original);
+        let new_rows = self.rows(layout);
+        let target = self.target_gap_nm as f64;
+        let max_rows = self.max_gap_rows();
+        let mut pairs: BTreeSet<[usize; 2]> = BTreeSet::new();
+        let canonical = |a: usize, b: usize| {
+            if self.place(&original, a).total_cmp(&self.place(&original, b)).then(a.cmp(&b)).is_le() {
+                [a, b]
+            } else {
+                [b, a]
+            }
+        };
+        for tight in self.tight(&original, &orig_rows)? {
+            if !pairs.contains(&tight.pair) {
+                if pairs.len() >= max_rows {
+                    return Err(self.cap_exceeded());
+                }
+                pairs.insert(tight.pair);
+            }
+        }
+        for (&track, &steps) in &layout.shifts {
+            let Some(dir) = self.dirs[track] else { continue };
+            let key = (self.tracks[track].layer, dir);
+            let reach = target + steps.abs() as f64 * self.step_nm(track) + EPSILON_NM;
+            for (state, row) in [(&original, &orig_rows[&key]), (layout, &new_rows[&key])] {
+                for side in [-1, 1] {
+                    for other in self.neighbours(state, row, track, side, reach) {
+                        let old_gap = self.gap(&original, track, other);
+                        let new_gap = self.gap(layout, track, other);
+                        if (new_gap - old_gap).abs() <= EPSILON_NM {
+                            continue;
+                        }
+                        let pair = canonical(track, other);
+                        if pairs.contains(&pair) {
+                            continue;
+                        }
+                        if self.directly_faces(state, row, track, other) {
+                            if pairs.len() >= max_rows {
+                                return Err(self.cap_exceeded());
+                            }
+                            pairs.insert(pair);
+                        }
+                    }
+                }
+            }
+        }
+        let mut ordered: Vec<[usize; 2]> = pairs.into_iter().collect();
+        ordered.sort_by(|&[a1, b1], &[a2, b2]| {
+            (self.tracks[a1].layer, self.dirs[a1])
+                .cmp(&(self.tracks[a2].layer, self.dirs[a2]))
+                .then_with(|| self.place(&original, a1).total_cmp(&self.place(&original, a2)))
+                .then(a1.cmp(&a2))
+                .then_with(|| self.place(&original, b1).total_cmp(&self.place(&original, b2)))
+                .then(b1.cmp(&b2))
+        });
+        Ok(ordered)
+    }
+
+    /// Deterministic SHA-256 token binding the board, revision, target gap, scope, addressed tracks
+    /// and every proposed track edit (moved and reshaped endpoints) in `layout`.
+    fn plan_token(&self, revision: u64, layout: &Layout) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"pcb.spread_tracks.v1\0");
+        hasher.update(self.target.board.as_bytes());
+        hasher.update(revision.to_le_bytes());
+        hasher.update(self.target_gap_nm.to_le_bytes());
+        hasher.update(self.scope_digest);
+        let addressed_count = self.addressed.iter().filter(|&&yes| yes).count() as u64;
+        hasher.update(addressed_count.to_le_bytes());
+        for (at, &yes) in self.addressed.iter().enumerate() {
+            if yes {
+                hasher.update(self.tracks[at].id.as_bytes());
+            }
+        }
+        hasher.update((layout.placed.len() as u64).to_le_bytes());
+        for (&at, &[start, end]) in &layout.placed {
+            let track = &self.tracks[at];
+            hasher.update(track.id.as_bytes());
+            hasher.update(layout.steps(at).to_le_bytes());
+            for pt in [track.start, track.end, start, end] {
+                hasher.update(pt.x_nm.to_le_bytes());
+                hasher.update(pt.y_nm.to_le_bytes());
+            }
+        }
+        format!("{:x}", hasher.finalize())
     }
 
     /// The moves that open `tight` by the given steps to its right and left, with every track they push.
@@ -807,7 +1142,7 @@ impl<'a> Scene<'a> {
             let mut rows = self.rows(&layout);
             let mut opened = false;
             limits.clear();
-            for Tight { pair, .. } in self.tight(&layout, &rows) {
+            for Tight { pair, .. } in self.tight(&layout, &rows)? {
                 // An earlier gap of this round may have opened this one too.
                 let gap_nm = self.gap(&layout, pair[0], pair[1]);
                 let Some(dir) = self.dirs[pair[0]].filter(|_| gap_nm < self.target_gap_nm as f64 - EPSILON_NM) else { continue };
@@ -943,7 +1278,9 @@ impl<'a> Scene<'a> {
         let id = |track: &usize| self.tracks[*track].id;
         let spread: Vec<Uuid> = whole.shifts.keys().map(id).collect();
         // With nothing left to spread, repeating an applied selection changes nothing.
-        let Some(selection) = selection.filter(|_| !spread.is_empty()) else { return Ok(Plan { layout: whole, spread, limits }) };
+        let Some(selection) = selection.filter(|_| !spread.is_empty()) else {
+            return Ok(Plan { layout: whole.clone(), whole, spread, limits });
+        };
         let refuse = |reason: String| CommandError::InvalidParams(format!("The selection can't be applied, so nothing was changed. {reason}"));
         let unknown: Vec<String> = selection.iter().filter(|id| !spread.contains(id)).map(Uuid::to_string).collect();
         if !unknown.is_empty() {
@@ -951,7 +1288,7 @@ impl<'a> Scene<'a> {
         }
         let kept: Shifts = whole.shifts.iter().filter(|(track, _)| selection.contains(&id(track))).map(|(&track, &steps)| (track, steps)).collect();
         if kept.len() == whole.shifts.len() {
-            return Ok(Plan { layout: whole, spread, limits });
+            return Ok(Plan { layout: whole.clone(), whole, spread, limits });
         }
         let explain = |limit: &Limit| refuse(format!("The remaining changes are not safe together: {}.", limit.value()));
         let placed = self.placed(&kept).map_err(|limit| explain(&limit))?;
@@ -963,23 +1300,165 @@ impl<'a> Scene<'a> {
             return Err(explain(&limit));
         }
         let (original, target) = (Layout::default(), self.target_gap_nm as f64);
+        let orig_rows = self.rows(&original);
         let rows = self.rows(&layout);
         for &track in layout.shifts.keys() {
             let Some(dir) = self.dirs[track] else { continue };
-            let row = &rows[&(self.tracks[track].layer, dir)];
-            for other in [-1, 1].into_iter().flat_map(|side| self.neighbours(&layout, row, track, side, target)) {
-                if self.gap(&layout, track, other) < self.gap(&original, track, other).min(target) - EPSILON_NM {
+            let key = (self.tracks[track].layer, dir);
+            let orig_row = &orig_rows[&key];
+            let row = &rows[&key];
+            let mut nearby = BTreeSet::new();
+            for side in [-1, 1] {
+                nearby.extend(self.neighbours(&original, orig_row, track, side, target));
+                nearby.extend(self.neighbours(&layout, row, track, side, target));
+            }
+            for other in nearby {
+                let old_gap = self.gap(&original, track, other);
+                let new_gap = self.gap(&layout, track, other);
+                if new_gap < old_gap.min(target) - EPSILON_NM {
                     return Err(refuse(format!("The gap between {} and {} would become smaller.", id(&track), id(&other))));
+                }
+                if old_gap < target - EPSILON_NM && new_gap < target - EPSILON_NM && (new_gap - old_gap).abs() > EPSILON_NM {
+                    return Err(refuse(format!(
+                        "The gap between {} and {} would only open partway to {} nm because {} was left out; include both tracks or leave both out.",
+                        id(&track),
+                        id(&other),
+                        new_gap.round() as i64,
+                        id(&other),
+                    )));
                 }
             }
         }
         if let Some((limit, _)) = self.board_limit(&layout, &mut before)? {
             return Err(explain(&limit));
         }
-        for tight in self.tight(&layout, &rows) {
+        for tight in self.tight(&layout, &rows)? {
             limits.entry(tight.pair).or_insert(Limit::NotSelected);
         }
-        Ok(Plan { layout, spread, limits })
+        Ok(Plan { whole, layout, spread, limits })
+    }
+}
+
+/// Marks segments of one unbranched same-layer, same-width, same-net chain that form a standalone
+/// length-tuning structure: either a return-to-collinear-baseline meander bump (with perpendicular
+/// rising/falling legs, as `pcb.tune_track_length` generates) or consecutive 180-degree serpentine
+/// U-turns.
+fn mark_tuned_chain(segs: &[(usize, Point, Point)], seeded: &mut [bool]) {
+    let m = segs.len();
+    if m < 5 {
+        return;
+    }
+    let units: Vec<Option<(f64, f64)>> = segs
+        .iter()
+        .map(|&(_, p0, p1)| {
+            let (dx, dy) = ((p1.x_nm - p0.x_nm) as f64, (p1.y_nm - p0.y_nm) as f64);
+            let len = dx.hypot(dy);
+            (len > 0.).then_some((dx / len, dy / len))
+        })
+        .collect();
+    let dot = |a: (f64, f64), b: (f64, f64)| a.0 * b.0 + a.1 * b.1;
+    let cross = |a: (f64, f64), b: (f64, f64)| a.0 * b.1 - a.1 * b.0;
+
+    // Detector A: Return-to-baseline bump (3 to 7 intervening segments between collinear
+    // co-directional entry/exit baseline segments, with rising perp leg -> parallel top -> falling
+    // perp leg).
+    for i in 0..m {
+        let Some(ui) = units[i] else { continue };
+        let normal = (ui.1, -ui.0);
+        let origin = segs[i].2;
+        let offset = |pt: Point| {
+            let (dx, dy) = ((pt.x_nm - origin.x_nm) as f64, (pt.y_nm - origin.y_nm) as f64);
+            (dx * ui.0 + dy * ui.1, dx * normal.0 + dy * normal.1)
+        };
+        for j in (i + 4)..=(i + 8).min(m - 1) {
+            let Some(uj) = units[j] else { continue };
+            if dot(ui, uj) <= 0.99 {
+                continue;
+            }
+            let (along_start, perp_start) = offset(segs[j].1);
+            let (_, perp_end) = offset(segs[j].2);
+            if along_start <= 0. || perp_start.abs() > 4. || perp_end.abs() > 4. {
+                continue;
+            }
+            let mut side = 0.0_f64;
+            let mut one_sided = true;
+            for seg in &segs[(i + 1)..(j - 1)] {
+                let (_, perp) = offset(seg.2);
+                if perp.abs() <= 4. {
+                    one_sided = false;
+                    break;
+                }
+                if side == 0. {
+                    side = perp.signum();
+                } else if perp * side <= 0. {
+                    one_sided = false;
+                    break;
+                }
+            }
+            if !one_sided || side == 0. {
+                continue;
+            }
+            let rise_dir = (normal.0 * side, normal.1 * side);
+            let fall_dir = (-rise_dir.0, -rise_dir.1);
+            let mut stage = 0u8;
+            for u in &units[(i + 1)..j] {
+                let Some(uk) = *u else { continue };
+                match stage {
+                    0 if dot(uk, rise_dir) > 0.99 => stage = 1,
+                    1 if dot(uk, ui) > 0.99 => stage = 2,
+                    2 if dot(uk, fall_dir) > 0.99 => stage = 3,
+                    _ => {}
+                }
+            }
+            if stage == 3 {
+                for (track, _, _) in &segs[i..=j] {
+                    seeded[*track] = true;
+                }
+            }
+        }
+    }
+
+    // Detector B: Consecutive 180-degree hairpin U-turns forming a multi-bend serpentine/trombone.
+    let mut u_turns: Vec<(usize, usize)> = Vec::new();
+    for a in 0..m {
+        let Some(ua) = units[a] else { continue };
+        for b in (a + 2)..=(a + 4).min(m - 1) {
+            let Some(ub) = units[b] else { continue };
+            if dot(ua, ub) >= -0.99 {
+                continue;
+            }
+            let mut turn_sign = 0.0_f64;
+            let mut consistent = true;
+            for k in a..b {
+                let (Some(u0), Some(u1)) = (units[k], units[k + 1]) else {
+                    consistent = false;
+                    break;
+                };
+                let c = cross(u0, u1);
+                if c.abs() <= 0.05 {
+                    consistent = false;
+                    break;
+                }
+                if turn_sign == 0. {
+                    turn_sign = c.signum();
+                } else if c * turn_sign <= 0. {
+                    consistent = false;
+                    break;
+                }
+            }
+            if consistent && turn_sign != 0. {
+                u_turns.push((a, b));
+                break;
+            }
+        }
+    }
+    for pair in u_turns.windows(2) {
+        let ((a1, b1), (a2, b2)) = (pair[0], pair[1]);
+        if a2 >= b1 && a2 - b1 <= 2 {
+            for (track, _, _) in &segs[a1..=b2] {
+                seeded[*track] = true;
+            }
+        }
     }
 }
 
@@ -1011,6 +1490,8 @@ fn drc_regression(before: &Report, after: &Report) -> Option<(Kind, BTreeSet<Str
 
 /// The planned changes of one request.
 struct Plan {
+    /// The full arrangement before any `selection` reduction.
+    whole: Layout,
     /// The arrangement to apply, reduced to the selection when one is given.
     layout: Layout,
     /// Every track that moves when nothing is left out.
@@ -1019,65 +1500,90 @@ struct Plan {
 }
 
 impl Plan {
-    fn report(&self, scene: &Scene<'_>, dry_run: bool) -> Value {
+    fn report(&self, scene: &Scene<'_>, dry_run: bool, plan_token: &str) -> Result<Value, CommandError> {
         let (original, layout) = (Layout::default(), &self.layout);
         let id = |track: usize| scene.tracks[track].id;
-        let changes: Vec<Value> = layout
-            .placed
-            .iter()
-            .map(|(&at, &[start, end])| {
-                let track = &scene.tracks[at];
-                json!({
-                    "track": track.id,
-                    "net": scene.object(at).net,
-                    "layer": track.layer,
-                    "change": if layout.shifts.contains_key(&at) { "moved" } else { "reshaped" },
-                    "shift_nm": (layout.steps(at).abs() as f64 * scene.step_nm(at)).round() as i64,
-                    "start": track.start,
-                    "end": track.end,
-                    "proposed_start": start,
-                    "proposed_end": end,
-                })
-            })
-            .collect();
-        let gaps: Vec<Value> = scene
-            .tight(&original, &scene.rows(&original))
-            .iter()
-            .map(|tight| {
-                let [a, b] = tight.pair;
-                let proposed = scene.gap(layout, a, b);
-                let reached = proposed >= scene.target_gap_nm as f64 - EPSILON_NM;
-                let limit = self.limits.get(&[a, b]).filter(|_| !reached);
-                json!({
-                    "tracks": [id(a), id(b)],
-                    "nets": [scene.object(a).net, scene.object(b).net],
-                    "layer": scene.tracks[a].layer,
-                    "old_gap_nm": tight.gap_nm.round() as i64,
-                    "proposed_gap_nm": proposed.round() as i64,
-                    "reached_target": reached,
-                    "limit": limit.map(Limit::value),
-                })
-            })
-            .collect();
+        let mut budget = ReportBudget(scene.report_max_bytes);
+        let mut charge = |value: &Value| -> Result<(), CommandError> {
+            if !budget.charge(value) {
+                return Err(scene.cap_exceeded());
+            }
+            Ok(())
+        };
+        let mut changes = Vec::with_capacity(layout.placed.len());
+        for (&at, &[start, end]) in &layout.placed {
+            let track = &scene.tracks[at];
+            let row = json!({
+                "track": track.id,
+                "net": scene.object(at).net,
+                "layer": track.layer,
+                "change": if layout.shifts.contains_key(&at) { "moved" } else { "reshaped" },
+                "shift_nm": (layout.steps(at).abs() as f64 * scene.step_nm(at)).round() as i64,
+                "start": track.start,
+                "end": track.end,
+                "proposed_start": start,
+                "proposed_end": end,
+            });
+            charge(&row)?;
+            changes.push(row);
+        }
+        let gap_pairs = scene.reported_gaps(layout)?;
+        let mut gaps = Vec::with_capacity(gap_pairs.len());
+        for [a, b] in gap_pairs {
+            let old_gap = scene.gap(&original, a, b);
+            let proposed = scene.gap(layout, a, b);
+            let reached = proposed >= scene.target_gap_nm as f64 - EPSILON_NM;
+            let limit = self.limits.get(&[a, b]).filter(|_| !reached);
+            let row = json!({
+                "tracks": [id(a), id(b)],
+                "nets": [scene.object(a).net, scene.object(b).net],
+                "layer": scene.tracks[a].layer,
+                "old_gap_nm": old_gap.round() as i64,
+                "proposed_gap_nm": proposed.round() as i64,
+                "reached_target": reached,
+                "limit": limit.map(Limit::value),
+            });
+            charge(&row)?;
+            gaps.push(row);
+        }
         let mut skipped: BTreeMap<Fixed, Vec<Uuid>> = BTreeMap::new();
         for (at, reason) in scene.fixed.iter().enumerate().filter_map(|(at, fixed)| Some((at, (*fixed)?))) {
             if scene.addressed[at] {
                 skipped.entry(reason).or_default().push(id(at));
             }
         }
-        let retained: Vec<Uuid> = (0..scene.tracks.len()).filter(|at| scene.addressed[*at] && !layout.placed.contains_key(at)).map(id).collect();
-        json!({
+        let mut skipped_rows = Vec::with_capacity(skipped.len());
+        for (reason, tracks) in &skipped {
+            let row = json!({"reason": reason.reason(), "tracks": tracks});
+            charge(&row)?;
+            skipped_rows.push(row);
+        }
+        let mut retained = Vec::new();
+        for at in 0..scene.tracks.len() {
+            if scene.addressed[at] && !layout.placed.contains_key(&at) {
+                let entry = json!(id(at));
+                charge(&entry)?;
+                retained.push(entry);
+            }
+        }
+        let selected: Vec<Uuid> = layout.shifts.keys().map(|&at| id(at)).collect();
+        let report = json!({
             "board": scene.target.board,
             "dry_run": dry_run,
             "changed": !layout.placed.is_empty(),
             "target_gap_nm": scene.target_gap_nm,
+            "plan_token": plan_token,
             "spread": self.spread,
-            "selected": layout.shifts.keys().map(|&at| id(at)).collect::<Vec<_>>(),
+            "selected": selected,
             "changes": changes,
             "retained": retained,
             "gaps": gaps,
-            "skipped": skipped.iter().map(|(reason, tracks)| json!({"reason": reason.reason(), "tracks": tracks})).collect::<Vec<_>>(),
-        })
+            "skipped": skipped_rows,
+        });
+        if !super::merge::report_fits(&report, scene.report_max_bytes) {
+            return Err(scene.cap_exceeded());
+        }
+        Ok(report)
     }
 }
 
@@ -1087,28 +1593,63 @@ impl Session {
     ///
     /// # Errors
     /// `StaleRevision` when `expected_revision` is not the current revision, `InvalidParams` for an
-    /// apply without `selection`, bad addressing or a selection that can't be applied exactly,
-    /// `Unavailable` without an open project or when the board can't be checked, and `CapExceeded`
-    /// when the report would be too large for a reply.
+    /// apply without `selection` or matching `plan_token`, bad addressing or a selection that can't
+    /// be applied exactly, `Unavailable` without an open project or when the board can't be checked,
+    /// and `CapExceeded` when the report would be too large for a reply.
     pub(crate) fn spread_tracks(&mut self, params: &Value) -> Result<Value, CommandError> {
+        self.spread_tracks_with_budget(params, MERGE_REPORT_MAX_BYTES)
+    }
+
+    fn spread_tracks_with_budget(&mut self, params: &Value, report_max_bytes: usize) -> Result<Value, CommandError> {
         self.check_revision(params)?;
         let project = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let dry_run = params.get("dry_run").and_then(Value::as_bool) == Some(true);
-        if !dry_run && params.get("selection").is_none() {
-            return Err(CommandError::InvalidParams(
-                "Applying needs `selection`: the tracks to move, from `spread` in a preview with `dry_run: true`.".into(),
-            ));
+        if dry_run && params.get("plan_token").is_some() {
+            return Err(CommandError::InvalidParams("`plan_token` is only used when applying a preview, not with `dry_run: true`.".into()));
         }
+        let supplied_token = if dry_run {
+            None
+        } else {
+            if params.get("selection").is_none() {
+                return Err(CommandError::InvalidParams(
+                    "Applying needs `selection`: the tracks to move, from `spread` in a preview with `dry_run: true`.".into(),
+                ));
+            }
+            let token = params.get("plan_token").and_then(Value::as_str).filter(|token| !token.is_empty()).ok_or_else(|| {
+                CommandError::InvalidParams(
+                    "Applying needs `plan_token` from a preview with `dry_run: true` so the request and proposed edits match.".into(),
+                )
+            })?;
+            Some(token.to_owned())
+        };
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let selection = params.get("selection").map(|_| named(view, params, "selection")).transpose()?;
         let query = self.clearance_query_with_rules(target, &json!({}))?;
-        let scene = Scene::new(&project, view, target, &query, params)?;
+        let scene = Scene::new(&project, view, target, &query, params, report_max_bytes)?;
         let plan = scene.plan(selection.as_ref())?;
-        let report = plan.report(&scene, dry_run);
-        if !super::merge::report_fits(&report, MERGE_REPORT_MAX_BYTES) {
-            return Err(CommandError::CapExceeded(format!("the report would exceed {MERGE_REPORT_MAX_BYTES} bytes; spread fewer tracks at a time")));
+        let revision = self.revision();
+        let whole_token = scene.plan_token(revision, &plan.whole);
+        let layout_token = scene.plan_token(revision, &plan.layout);
+        if let Some(token) = supplied_token {
+            if token == layout_token {
+                // Exact preview match (full preview + full selection, reduced preview + same
+                // selection, or no-op preview).
+            } else if token == whole_token {
+                let matches_whole = plan.layout.placed.iter().all(|(at, ends)| plan.whole.placed.get(at) == Some(ends))
+                    && plan.layout.shifts.iter().all(|(at, steps)| plan.whole.shifts.get(at) == Some(steps));
+                if !matches_whole {
+                    return Err(CommandError::InvalidParams(
+                        "The selection changes a dependent track's endpoints from the full preview; preview with this selection first and apply its `plan_token`.".into(),
+                    ));
+                }
+            } else {
+                return Err(CommandError::InvalidParams(
+                    "`plan_token` does not match this request or its current proposed edits; preview again before applying.".into(),
+                ));
+            }
         }
+        let report = plan.report(&scene, dry_run, &layout_token)?;
         if !dry_run && !plan.layout.placed.is_empty() {
             let next = scene.applied(&plan.layout.placed)?;
             self.change(next)?;
