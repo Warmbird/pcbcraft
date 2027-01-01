@@ -2,6 +2,8 @@
 use super::*;
 use crate::board::materials::Material;
 use crate::board::setup::{CopperRole, LayerPurpose, via_types::Kind};
+use std::collections::BTreeSet;
+use uuid::Uuid;
 
 /// Keep long material descriptions and via requirements in the wrapping value column.
 fn section(title: &'static str, rows: Vec<Vec<Cell>>) -> Table {
@@ -28,11 +30,26 @@ fn board_requirements(setup: Option<&BoardSetup>) -> Table {
     section("Board requirements", rows)
 }
 
+/// Compact, unambiguous identifier for one material UUID among colliding definitions, kept short
+/// enough to fit inside one wrapped table cell without splitting mid-token.
+fn short_material_id(id: Uuid, ids: &BTreeSet<Uuid>) -> String {
+    let hex = |value: Uuid| value.simple().to_string();
+    let mine = hex(id);
+    if ids.iter().filter(|&&other| hex(other)[..8] == mine[..8]).count() == 1 {
+        return mine[..8].to_owned();
+    }
+    if ids.iter().filter(|&&other| hex(other)[24..] == mine[24..]).count() == 1 {
+        return format!("..{}", &mine[24..]);
+    }
+    let rank = ids.iter().position(|&other| other == id).map_or(0, |index| index + 1);
+    format!("{} #{rank}", &mine[..8])
+}
+
 /// Describe a pinned material from the board catalog without collapsing distinct pins that share
 /// a display name.
 fn pinned_material(setup: &BoardSetup, reference: MaterialRef) -> String {
     let Some(material) = setup.materials().iter().find(|entry| entry.reference() == reference) else {
-        return format!("{} (rev {})", reference.id, reference.revision);
+        return format!("{} (rev {})", &reference.id.simple().to_string()[..8], reference.revision);
     };
     let base = |entry: &Material| {
         [Some(&entry.name), entry.family.as_ref(), entry.manufacturer.as_ref(), entry.product.as_ref()]
@@ -53,7 +70,8 @@ fn pinned_material(setup: &BoardSetup, reference: MaterialRef) -> String {
     {
         return rev_label;
     }
-    format!("{label} ({}, rev {})", material.id, material.revision)
+    let ids: BTreeSet<Uuid> = same_label.iter().map(|entry| entry.id).collect();
+    format!("{label} ({}, rev {})", short_material_id(material.id, &ids), material.revision)
 }
 
 /// Resin fraction in exact percent without trailing zeros.

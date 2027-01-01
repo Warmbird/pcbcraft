@@ -461,6 +461,8 @@ fn requirements_page_preserves_ordered_prepreg_constructions_and_pinned_material
     let id_a = Uuid::from_u128(5001);
     let id_b = Uuid::from_u128(5002);
     let id_c = Uuid::from_u128(5003);
+    let id_d = Uuid::from_u128(0xa1b2_c3d4_0000_0000_0000_0000_0000_0001);
+    let id_e = Uuid::from_u128(0xe5f6_0708_0000_0000_0000_0000_0000_0002);
     let mat_ref = |id: Uuid, revision: u32| json!({"id": id, "revision": revision});
     let mut setup = serde_json::to_value(view(&s).setup().unwrap()).unwrap();
     setup["materials"] = json!([
@@ -469,6 +471,8 @@ fn requirements_page_preserves_ordered_prepreg_constructions_and_pinned_material
         {"id": id_b, "revision": 1, "name": "FR-4"},
         {"id": id_c, "revision": 1, "name": "CoreMat"},
         {"id": id_c, "revision": 2, "name": "CoreMat"},
+        {"id": id_d, "revision": 1, "name": "Bond"},
+        {"id": id_e, "revision": 1, "name": "Bond"},
     ]);
 
     let ply_thin = json!({"id": Uuid::from_u128(6001), "glass_style": "1080", "resin_content_ppm": 550_000, "nominal_thickness_nm": 75_000});
@@ -495,6 +499,8 @@ fn requirements_page_preserves_ordered_prepreg_constructions_and_pinned_material
             pinned_ply(6008, mat_ref(id_b, 1)),
             {"id": Uuid::from_u128(6009), "material": mat_ref(id_c, 1), "glass_style": "2116"},
             {"id": Uuid::from_u128(6010), "material": mat_ref(id_c, 2), "glass_style": "2116"},
+            {"id": Uuid::from_u128(6011), "material": mat_ref(id_d, 1), "glass_style": "106"},
+            {"id": Uuid::from_u128(6012), "material": mat_ref(id_e, 1), "glass_style": "106"},
         ]
     });
     s.apply(crate::SET_BOARD_SETUP, &json!({"setup": setup, "expected_revision": s.revision()})).unwrap();
@@ -516,14 +522,14 @@ fn requirements_page_preserves_ordered_prepreg_constructions_and_pinned_material
     assert!(req.contains("Prepreg: stock 0.075 + stock 0.1; finished Not specified, tolerance Not specified"), "{req}");
     assert!(!req.contains("2 × Not specified"), "stock-only plies must not print Not specified: {req}");
 
-    let expected_l3_l4 = format!(
-        "Prepreg: 2 × (FR-4 ({id_a}, rev 1), glass 1080, resin 55%, stock 0.075) \
-         + FR-4 ({id_a}, rev 2), glass 1080, resin 55%, stock 0.075 \
-         + FR-4 ({id_b}, rev 1), glass 1080, resin 55%, stock 0.075 \
+    let expected_l3_l4 = "Prepreg: 2 × (FR-4 (..00001389, rev 1), glass 1080, resin 55%, stock 0.075) \
+         + FR-4 (..00001389, rev 2), glass 1080, resin 55%, stock 0.075 \
+         + FR-4 (..0000138a, rev 1), glass 1080, resin 55%, stock 0.075 \
          + CoreMat (rev 1), glass 2116 \
-         + CoreMat (rev 2), glass 2116"
-    );
-    assert!(req.contains(&expected_l3_l4), "{expected_l3_l4}\nin:\n{req}");
+         + CoreMat (rev 2), glass 2116 \
+         + Bond (a1b2c3d4, rev 1), glass 106 \
+         + Bond (e5f60708, rev 1), glass 106";
+    assert!(req.contains(expected_l3_l4), "{expected_l3_l4}\nin:\n{req}");
 
     // Reversing the two L1-L2 plies changes the requirements order; also verify labeled core rendering.
     let strata = setup["stackup"]["strata"].as_array_mut().unwrap();
