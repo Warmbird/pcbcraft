@@ -214,10 +214,12 @@ and reaches past the thermal gap into copper that survives minimum-area removal.
 A pad that one spoke reaches still joins the zone, and DRC reports it as
 `thermal_spokes` with the found and required counts. A pad that no spoke reaches
 gets no copper from the zone, and its airwire stays. The spokes of a bound castellated
-pad start at its hole's center and count only through the copper left on the board. A
-hole centered on a board-axis edge therefore usually has one spoke; a 45-degree spoke
-angle on the pad gives it two, and a solid connection needs none. Retired or ambiguous
-net identities produce no conductive fill and remain explicit findings.
+pad start at its hole's center and count only through the copper left on the board.
+For example, with a round pad centered on a vertical edge, horizontal and vertical
+spokes give one of the two required connections. Spokes at 45 degrees to the edge
+give two when the pour has room. The angle setting is relative to the pad, so its
+rotation matters. A solid connection needs no spokes. Retired or ambiguous net
+identities produce no conductive fill and remain explicit findings.
 
 ### Reading the 2D copper warnings
 

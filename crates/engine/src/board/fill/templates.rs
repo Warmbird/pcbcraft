@@ -134,7 +134,11 @@ impl Spokes {
         let at = position(object.at);
         let [x, y] = at.map(|value| value as f64);
         let size = (x1 - x0).max(y1 - y0);
-        let far = (x1 - x).max(x - x0).max(y1 - y).max(y - y0);
+        // An oblique arm can reach farther than either axis span of a clipped pad.
+        // The farthest bounding-box corner covers every direction from the drill.
+        let dx = (x1 - x).max(x - x0);
+        let dy = (y1 - y).max(y - y0);
+        let far = if angle_mdeg.is_multiple_of(90_000) { dx.max(dy) } else { dx.hypot(dy) };
         let length = size.max(far).ceil() as i64 + gap + width;
         Self { at, length, width, angle_mdeg }
     }
@@ -1025,7 +1029,7 @@ mod tests {
         let memo = Memo::default();
         let thermals = [Thermal::new(pad, 300_000, gap, angle_mdeg, &memo).unwrap()];
         let rules = dead_ends::Rules { min_width_nm: 250_000, own: &[pad] };
-        let (cuts, joined) = thermal_cuts(&stock, foreign, &thermals, &rules, &memo, None).unwrap();
+        let (cuts, joined) = thermal_cuts(&stock, foreign, &thermals, &rules, &memo, 1, None).unwrap();
         (cuts.subtract(stock, None).unwrap(), joined.counts[0])
     }
 

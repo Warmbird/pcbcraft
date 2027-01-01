@@ -94,6 +94,58 @@ fn castellated_pad_gets_no_dead_end_spoke() {
     assert!(fill.zones[0].islands.iter().all(|island| !island.contacts.contains(&pad)));
 }
 
+/// The diagonal half-land reaches 6 mm inland, farther than either of its 5.09 mm
+/// axis spans. Only the inward arm can pass the 0.3 mm board-edge clearance.
+#[test]
+fn castellated_turned_spoke_crosses_the_gap_unless_blocked() {
+    let (mut s, module) = crate::board::definition::tests::split_castellation(true);
+    let mut snapshot = s.snapshot().unwrap();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+    let key = board.footprints().iter().find(|f| format!("footprint-{}", f.id) == module).unwrap().key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    for pad in &mut definition.pads {
+        pad.center.x_nm = pad.center.y_nm - 1_900_000;
+        if pad.number == "1" {
+            pad.shape = crate::board::definition::PadShape::Rectangle;
+            pad.width_nm = 12_000_000;
+            pad.height_nm = 1_200_000;
+            pad.rotation = 45;
+            pad.process = Some(Process { thermal_spoke_angle_mdeg: Some(0), ..Process::default() });
+        }
+    }
+    s.open_snapshot(snapshot);
+    let outline = view(&s).drawings().into_iter().find(|d| d.closed).unwrap().id;
+    let points = [[-6_000_000, -4_100_000], [10_000_000, -20_100_000], [36_000_000, 5_900_000], [20_000_000, 21_900_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(SET_DRAWING, &json!({"drawing":outline,"points":points,"closed":true,"expected_revision":s.revision()})).unwrap();
+    let name = format!("{module}:1");
+    let target = view(&s).net_class_target_for_copper(&name).unwrap().unwrap();
+    let layer = copper_layers(&s)[0];
+    s.apply(ADD_ZONE, &json!({"layer":layer,"target":target,"points":points,"expected_revision":s.revision()})).unwrap();
+    let lands = crate::board::track::lands(view(&s));
+    let pad = lands.iter().position(|land| land.key == (module.clone(), "1".into())).unwrap();
+    assert!(lands[pad].contact.is_some());
+    let at = |inward: i64, along: i64| {
+        let project = |nm: i64| (nm as f64 * std::f64::consts::FRAC_1_SQRT_2).round() as i64;
+        Point { x_nm: project(inward + along), y_nm: 1_900_000 + project(along - inward) }
+    };
+    let gap = at(6_150_000, 0);
+    let holds = |island: &Island| island.region.contains([gap.x_nm, gap.y_nm]).unwrap() == Some(true);
+    let fill = compute(view(&s)).unwrap();
+    assert_eq!(fill.zones[0].edge_clearance_nm, 300_000);
+    assert!(fill.zones[0].islands.iter().any(|island| holds(island) && island.contacts.contains(&pad)));
+    let problem = fill.problems.iter().find(|p| p.kind == ProblemKind::ThermalSpokes && p.items.contains(&name)).unwrap();
+    assert_eq!(problem.measure.as_ref().map(|m| (m.value, m.limit)), Some((1, 2)));
+
+    // Start the foreign clearance 0.25 mm beyond the land, still inside its gap.
+    let distance = 6_250_000 + view(&s).effective_rules().values.clearance_nm + 75_000;
+    let points = [-1_500_000, 1_500_000].map(|along| at(distance, along));
+    s.apply(crate::ADD_TRACKS, &json!({"layer":layer,"width_nm":150_000,"points":points,"expected_revision":s.revision()})).unwrap();
+    let blocked = compute(view(&s)).unwrap();
+    assert!(blocked.zones[0].islands.iter().all(|island| !holds(island) && !island.contacts.contains(&pad)));
+    assert!(!blocked.problems.iter().any(|p| p.kind == ProblemKind::ThermalSpokes && p.items.contains(&name)));
+}
+
 #[test]
 fn pour_center_avoids_concavities_holes_and_removed_copper() {
     let session = fixture(Connection::Solid, 0);
