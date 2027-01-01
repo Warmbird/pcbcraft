@@ -637,7 +637,8 @@ fn length_limits_keep_the_records_of_earlier_project_formats() {
         let before = encode_documents(session.snapshot().unwrap()).unwrap();
         let before_entry: Value = serde_json::from_slice(&before[ENTRY_POINT]).unwrap();
         assert_eq!(before_entry["format"], format);
-        let args = json!({"version":1,"expected_revision":session.revision(),"target":target,"only":"length_limits","intent":{"max_length_nm":25_000_000}});
+        let args =
+            json!({"version":1,"expected_revision":session.revision(),"target":target,"only":"length_limits","intent":{"max_length_nm":25_000_000}});
         session.apply(SET, &args).unwrap();
         let saved = encode_documents(session.snapshot().unwrap()).unwrap();
         // Clipboard validation drops the registry and its length limits before encoding.

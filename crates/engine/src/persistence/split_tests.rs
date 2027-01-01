@@ -1578,11 +1578,9 @@ fn a_format_91_project_with_length_limits_is_refused_by_earlier_readers() {
     edit(&mut forged, ENTRY_POINT, |v| v["format"] = json!(LENGTH_LIMITS_PROJECT_FORMAT));
     assert!(decode_documents(&forged).unwrap_err().contains("require pcbcraft-project/91"));
 
-    for limits in [
-        json!({"min_length_nm":10_000_000}),
-        json!({"max_length_nm":25_000_000}),
-        json!({"min_length_nm":10_000_000,"max_length_nm":25_000_000}),
-    ] {
+    for limits in
+        [json!({"min_length_nm":10_000_000}), json!({"max_length_nm":25_000_000}), json!({"min_length_nm":10_000_000,"max_length_nm":25_000_000})]
+    {
         apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"only":"length_limits","intent":limits}));
         let saved = documents(&s);
         let format = document_format(&saved[ENTRY_POINT]).unwrap();

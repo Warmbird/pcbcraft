@@ -1435,7 +1435,10 @@ fn legacy_voltage_replay_preserves_length_limits_on_both_hosts() {
     assert_eq!(headless.call("engine.execute", query).unwrap(), after_read);
     assert_eq!(after_read["intent"], initial);
     assert_eq!(after_read["requirement"]["reasons"], json!(["net_split"]));
-    assert_eq!(after_read["length_requirement"], json!({"source":"authored_on_net","verification":"unverified","review":"needs_review","reasons":["net_split"]}));
+    assert_eq!(
+        after_read["length_requirement"],
+        json!({"source":"authored_on_net","verification":"unverified","review":"needs_review","reasons":["net_split"]})
+    );
 }
 
 /// Wire appearance uses the same catalog, scoped targets, revision checks and blocked-editor
