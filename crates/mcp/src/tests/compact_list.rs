@@ -235,6 +235,16 @@ impl Backend for Fixed {
     }
 }
 
+/// Native builds have the engine's descriptor contracts even without the optional WASM runtime.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn plugin_discovery_uses_filtered_compact_list_and_full_descriptions() {
+    let mut commands = headless(SessionScope::Edit).commands().to_vec();
+    commands.extend(pcbcraft_engine::plugin_host::plugin_descriptors());
+    let mut server = Server::new(Box::new(Fixed(commands))).with_timing(crate::TimingSink::memory().0);
+    super::assert_plugin_discovery(&mut server);
+}
+
 /// `count` synthetic commands spread over `namespaces` namespaces, each with a title and a
 /// two-sentence summary, followed by the first three seeded commands.
 fn synthetic(count: usize, namespaces: usize) -> Vec<Value> {
