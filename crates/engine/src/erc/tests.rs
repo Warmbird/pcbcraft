@@ -1622,7 +1622,14 @@ fn wrong_physical_partner_is_error_under_all_policies_and_ignores_invalid_metada
             {"id": "7", "name": "TARGET", "electrical_type": "bidirectional"},
             {"id": "8", "name": "SAME_A", "electrical_type": "bidirectional", "partner_terminal_id": "9", "role": "positive"},
             {"id": "9", "name": "SAME_B", "electrical_type": "bidirectional", "partner_terminal_id": "8", "role": "positive"},
-            {"id": "10", "name": "SELF", "electrical_type": "bidirectional", "partner_terminal_id": "10", "role": "negative"}
+            {"id": "10", "name": "SELF", "electrical_type": "bidirectional", "partner_terminal_id": "10", "role": "negative"},
+            {"id": "11", "electrical_type": "bidirectional", "partner_terminal_id": "99", "role": "positive"},
+            {"id": "12", "electrical_type": "bidirectional", "partner_terminal_id": "13"},
+            {"id": "13", "electrical_type": "bidirectional", "partner_terminal_id": "12", "role": "positive"},
+            {"id": "14", "electrical_type": "bidirectional", "partner_terminal_id": "15", "role": "positive"},
+            {"id": "15", "electrical_type": "bidirectional", "partner_terminal_id": "14", "role": "negative"},
+            {"id": "16", "electrical_type": "bidirectional", "partner_terminal_id": "15", "role": "positive"},
+            {"id": "17", "electrical_type": "bidirectional", "role": "positive"}
         ],
         "units": [{
             "id": "main",
@@ -1637,7 +1644,14 @@ fn wrong_physical_partner_is_error_under_all_policies_and_ignores_invalid_metada
                 {"terminal": "7", "at_nm": [-5_080_000, 5_080_000]},
                 {"terminal": "8", "at_nm": [-5_080_000, 7_620_000]},
                 {"terminal": "9", "at_nm": [-5_080_000, 10_160_000]},
-                {"terminal": "10", "at_nm": [-5_080_000, 12_700_000]}
+                {"terminal": "10", "at_nm": [-5_080_000, 12_700_000]},
+                {"terminal": "11", "at_nm": [5_080_000, -7_620_000]},
+                {"terminal": "12", "at_nm": [5_080_000, -5_080_000]},
+                {"terminal": "13", "at_nm": [5_080_000, -2_540_000]},
+                {"terminal": "14", "at_nm": [5_080_000, 0]},
+                {"terminal": "15", "at_nm": [5_080_000, 2_540_000]},
+                {"terminal": "16", "at_nm": [5_080_000, 5_080_000]},
+                {"terminal": "17", "at_nm": [5_080_000, 7_620_000]}
             ]
         }]
     });
@@ -1703,7 +1717,8 @@ fn wrong_physical_partner_is_error_under_all_policies_and_ignores_invalid_metada
 
     // Keep a valid positive terminal but move the negative net to an unmarked or broken
     // terminal. Neither case establishes a different fixed pair, even with a valid first end.
-    for pin in [pins[4], pins[5], pins[9], pins[7]] {
+    // Include a missing target, a missing role, a contested reciprocal link and a role without a partner.
+    for pin in &pins[4..] {
         let params = json!({
             "id": neg_label, "name": "LINK_N", "style": "local",
             "x_nm": pin.x_nm, "y_nm": pin.y_nm, "expected_revision": s.revision()

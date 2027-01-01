@@ -827,7 +827,7 @@ fn pair_polarity_policy_selects_project_91_and_round_trips_in_both_storage_homes
         let path = session.project().unwrap().instances_document_path().unwrap_or_else(|| ENTRY_POINT.into());
         assert_eq!(session.project().unwrap().differential_pairs()[0].polarity_policy, None);
         assert_eq!(session.project().unwrap().differential_pairs()[0].effective_polarity_policy(), PolarityPolicy::Unspecified);
-        let inspected_plain = session.project().unwrap().inspect_net_registry().unwrap();
+        let inspected_plain = &session.inspect()["project"]["net_registry"];
         assert!(inspected_plain["pairs"][0].get("polarity_policy").is_none());
         assert_eq!(inspected_plain["pairs"][0]["effective_polarity_policy"], "unspecified");
 
@@ -849,7 +849,7 @@ fn pair_polarity_policy_selects_project_91_and_round_trips_in_both_storage_homes
             assert_eq!(stored["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
         }
         round_trip(&session);
-        let inspected_req = session.project().unwrap().inspect_net_registry().unwrap();
+        let inspected_req = &session.inspect()["project"]["net_registry"];
         assert_eq!(inspected_req["pairs"][0]["polarity_policy"], "required");
         assert_eq!(inspected_req["pairs"][0]["effective_polarity_policy"], "required");
 

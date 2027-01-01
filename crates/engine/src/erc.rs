@@ -524,7 +524,7 @@ impl Report {
         if self.project == project && self.revision == revision { Status::Current } else { Status::Stale }
     }
 
-    /// How many findings of every rule are errors; the rest of `total_findings` are warnings.
+    /// Errors across all rules, excluding warnings and informational findings.
     pub fn total_errors(&self) -> usize {
         self.rules.iter().map(|run| run.result.total_errors()).sum()
     }
