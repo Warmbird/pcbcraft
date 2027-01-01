@@ -423,6 +423,10 @@ async fn build_membership_cooperative<'a>(
     let mut membership = Vec::with_capacity(lands.len() + tracks.len() + vias.len());
     for land in lands {
         plan_unit().await;
+        if !land.barrel_connected {
+            membership.push(None);
+            continue;
+        }
         let net = super::super::Pad::parse(&land.key.0, &land.key.1)
             .and_then(|pad| {
                 local

@@ -323,6 +323,7 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                         for &member in &comp {
                             yield_unit().await;
                             if let Some(land) = lands.get(member)
+                                && land.barrel_connected
                                 && (land.key.0 != footprint || !comp_pads.contains(&land.key.1))
                             {
                                 connected_pads.insert(PadRef { footprint: land.key.0.clone(), pad: land.key.1.clone() });
@@ -1037,7 +1038,10 @@ fn protected_site(lands: &[Land], tracks: &[Track], vias: &[Via], protected_node
     let track = |node: usize| node.checked_sub(pads).and_then(|index| tracks.get(index));
     let via = |node: usize| node.checked_sub(pads + tracks.len()).and_then(|index| vias.get(index));
     let trunk = track(protected_node);
-    let center = lands.get(protected_node).map(|land| land.center).or_else(|| via(protected_node).map(|via| via.at));
+    // The drill of a clipped land is not a junction witness. The pad-junction path
+    // can still certify a contact against the actual retained contour.
+    let center =
+        lands.get(protected_node).filter(|land| land.contact.is_none()).map(|land| land.center).or_else(|| via(protected_node).map(|via| via.at));
     if let Some(arm) = track(arm_node) {
         trunk.and_then(|trunk| junction_site(trunk, arm)).or_else(|| center.filter(|p| *p == arm.start || *p == arm.end))
     } else if let Some(arm) = via(arm_node) {

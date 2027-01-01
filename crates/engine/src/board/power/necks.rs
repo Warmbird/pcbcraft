@@ -686,7 +686,7 @@ impl Session {
                 let mut checked = false;
                 let mut unchecked = false;
                 for &layer in layers {
-                    let Some(land) = pad.copper_land_on(layer) else { continue };
+                    let Some(land) = pad.joined_land_on(layer) else { continue };
                     // Polygon sizes are envelopes; pad-owned artwork can also change material
                     // without changing the base size. Neither is a measured land width.
                     let ordinary = matches!(land.shape, PadShape::Rectangle | PadShape::RoundedRectangle | PadShape::Circle | PadShape::Oval);
@@ -755,7 +755,7 @@ impl Session {
                         for pad in &footprint.pads {
                             let Some(membership) = pad.net_membership else { continue };
                             for &(_, layer) in zone_pad_keys.range((membership, Uuid::nil())..=(membership, Uuid::max())) {
-                                let Some(land) = pad.copper_land_on(layer) else { continue };
+                                let Some(land) = pad.joined_land_on(layer) else { continue };
                                 let entry = zone_pads.entry((membership, layer)).or_insert_with(|| Ok(Vec::new()));
                                 if let Ok(list) = entry {
                                     match pad_region(&land).and_then(|region| {
