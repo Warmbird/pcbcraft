@@ -1907,11 +1907,8 @@ fn castellated_detached_finger_uses_its_own_net_edge_clearance() {
         s.apply(crate::SET_DRAWING, &json!({"drawing":outline_id,"closed":true,"points":points,"expected_revision":s.revision()})).unwrap();
     };
     set_top(&mut s, 22_700_000);
-    s.apply(
-        crate::net_classes::CREATE,
-        &json!({"name":"StrictEdge","rules":{"edge_clearance_nm":600_000},"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    s.apply(crate::net_classes::CREATE, &json!({"name":"StrictEdge","rules":{"edge_clearance_nm":600_000},"expected_revision":s.revision()}))
+        .unwrap();
     let strict = s.project().unwrap().net_classes().definitions.last().unwrap().id;
     let pad1_target = view(&s).net_class_target_for_copper(&format!("{module}:1")).unwrap().unwrap();
     s.apply(crate::nets::SET_CLASSES, &json!({"target":pad1_target,"classes":[strict],"expected_revision":s.revision()})).unwrap();
