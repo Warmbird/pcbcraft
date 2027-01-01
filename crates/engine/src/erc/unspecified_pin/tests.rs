@@ -235,6 +235,24 @@ fn one_connected_unspecified_pin_with_multiple_peers_yields_one_warning_per_pin(
     assert_eq!(report_two.warning_count, 2);
     let refs: Vec<_> = report_two.findings.iter().map(|f| f.reference.as_str()).collect();
     assert_eq!(refs, ["U1", "U3"]);
+
+    // Two independent waiver keys share one net. Changing membership invalidates both,
+    // even if the net's names and the two pins' own functions did not change.
+    for finding in &report_two.findings {
+        apply(&mut session, erc::waivers::WAIVE, json!({"finding": {"key": finding.key}, "reason": "Accepted library pin"}));
+    }
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = crate::persistence::decode_documents(&saved).unwrap();
+    let waived = erc::run(&reopened, session.revision());
+    assert_eq!(waived.waived.len(), 2);
+    assert_eq!(waived.unspecified_pin().unwrap().total_findings, 0);
+    let u3 = place_typed_symbol(&mut session, sheet, "single-uns", &digest, 0, 76_200_000);
+    let u3_sig = pin_of(&session, sheet, u3, "SIG");
+    wire_endpoints(&mut session, sheet, WireEndpoint::Terminal(u2_sig), WireEndpoint::Terminal(u3_sig));
+    let changed = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(changed.unspecified_pin().unwrap().total_findings, 3);
+    assert_eq!(changed.stale_waivers.len(), 2);
+    assert!(changed.stale_waivers.iter().all(|waiver| waiver.status == erc::waivers::Stale::Changed));
 }
 
 /// Wiring an `unspecified` pin to a `no_connect` pin keeps the default `unspecified:no_connect`
@@ -265,6 +283,14 @@ fn wired_no_connect_and_unspecified_emits_both_conflict_error_and_unspecified_wa
     assert_eq!(unspecified.total_findings, 1);
     assert_eq!(unspecified.warning_count, 1);
     assert_eq!(unspecified.findings[0].reference, "U1");
+
+    // An authored marker on the wired pin must not suppress either independent rule.
+    let target = &unspecified.findings[0].target;
+    apply(&mut session, SET_NO_CONNECT, json!({"target": target, "marked": true}));
+    let marked = erc::run(session.project().unwrap(), session.revision());
+    assert!(marked.no_connect().unwrap().findings.iter().any(|item| item.rule == "no_connect_connected"));
+    assert_eq!(marked.pin_conflict().unwrap().error_count, 1);
+    assert_eq!(marked.unspecified_pin().unwrap().warning_count, 1);
 }
 
 /// Named contacts, dangling wire stubs, hierarchical child-sheet wires and power-rail wiring

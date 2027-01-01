@@ -12,6 +12,7 @@ use crate::{
     Project,
     erc::{
         ConflictSeverity,
+        net_pins::PinIndex,
         waivers::{self, Screen},
     },
     no_connect::{Appearance, Target},
@@ -140,6 +141,8 @@ impl Project {
         let mut findings = Vec::with_capacity(connected.len().min(MAX_FINDINGS));
         if !connected.is_empty() {
             let net_ids = self.persistent_net_ids().unwrap_or_default();
+            let mut pin_index_for_waivers = None;
+            let mut net_circuits = BTreeMap::new();
             for ((part_ordinal, pin_index), (net_index, appearances)) in connected {
                 let Some(part) = self.components.get(&part_ordinal) else {
                     continue;
@@ -156,9 +159,18 @@ impl Project {
                 let target = Target { part: part.id(), terminal: pin.number.clone() };
                 let key = format!("{RULE_ID}/{}/{}", target.part, target.terminal);
                 let circuit = || {
-                    let mut parts = vec![json!(self.effective_pin(part, pin)).to_string()];
-                    parts.extend(waivers::counted(electrical.net_names(net_index), waivers::pins_on_net(self, electrical, net_index)));
-                    parts
+                    // A large net can have many waived pins. Index only on a waiver hit and
+                    // fingerprint its names and logical membership once, not once per pin.
+                    let net = net_circuits.entry(net_index).or_insert_with(|| {
+                        let index = pin_index_for_waivers.get_or_insert_with(|| PinIndex::new(self));
+                        let members = electrical.nets[net_index]
+                            .iter()
+                            .filter_map(|terminal| index.logical(terminal))
+                            .map(|(owner, _, member)| format!("{}/{}", owner.id(), member.number))
+                            .collect::<BTreeSet<_>>();
+                        waivers::fingerprint(&waivers::counted(electrical.net_names(net_index), members.into_iter().collect()))
+                    });
+                    vec![json!(self.effective_pin(part, pin)).to_string(), net.clone()]
                 };
                 let build = |appearances| Finding {
                     key: key.clone(),
