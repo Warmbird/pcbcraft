@@ -479,9 +479,7 @@ fn requirements_page_preserves_ordered_prepreg_constructions_and_pinned_material
     let ply_thick = json!({"id": Uuid::from_u128(6002), "glass_style": "1080", "resin_content_ppm": 625_000, "nominal_thickness_nm": 100_000});
     let stock_a = json!({"id": Uuid::from_u128(6003), "nominal_thickness_nm": 75_000});
     let stock_b = json!({"id": Uuid::from_u128(6004), "nominal_thickness_nm": 100_000});
-    let pinned_ply = |id: u128, mat: Value| {
-        json!({"id": Uuid::from_u128(id), "material": mat, "glass_style": "1080", "resin_content_ppm": 550_000, "nominal_thickness_nm": 75_000})
-    };
+    let pinned_ply = |id: u128, mat: Value| json!({"id": Uuid::from_u128(id), "material": mat, "glass_style": "1080", "resin_content_ppm": 550_000, "nominal_thickness_nm": 75_000});
 
     let strata = setup["stackup"]["strata"].as_array_mut().unwrap();
     strata[1]["construction"] = json!({"kind": "prepreg", "plies": [ply_thin.clone(), ply_thick.clone()]});

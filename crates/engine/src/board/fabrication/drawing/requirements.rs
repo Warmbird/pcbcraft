@@ -108,13 +108,11 @@ fn dielectric_requirements(setup: &BoardSetup, construction: Option<&Constructio
     let detail = match construction {
         None => return label.cloned().unwrap_or_else(|| UNKNOWN.to_owned()),
         Some(Construction::Core { material, glass_construction }) => {
-            let parts: Vec<String> = [
-                (*material).map(|reference| pinned_material(setup, reference)),
-                glass_construction.as_ref().map(|glass| format!("glass {glass}")),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
+            let parts: Vec<String> =
+                [(*material).map(|reference| pinned_material(setup, reference)), glass_construction.as_ref().map(|glass| format!("glass {glass}"))]
+                    .into_iter()
+                    .flatten()
+                    .collect();
             format!("Core: {}", if parts.is_empty() { UNKNOWN.to_owned() } else { parts.join(", ") })
         }
         Some(Construction::Prepreg { plies }) => {
