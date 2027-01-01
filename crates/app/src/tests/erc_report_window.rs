@@ -75,7 +75,8 @@ fn wheel(h: &mut Harness<'_, PcbApp>, at: egui::Pos2, unit: egui::MouseWheelUnit
 /// Scroll the report until the control is fully in view, as a person would, and return its rect.
 fn reach(h: &mut Harness<'_, PcbApp>, label: &str) -> egui::Rect {
     let area = window(h);
-    let body = egui::Rect::from_min_max(area.min + egui::vec2(0., 70.), area.max - egui::vec2(0., 110.));
+    let bottom = (h.get_by_label("Lone global label").rect().top() - 8.).min(area.bottom() - 110.);
+    let body = egui::Rect::from_min_max(area.min + egui::vec2(0., 70.), egui::pos2(area.right(), bottom));
     wheel(h, area.center(), egui::MouseWheelUnit::Point, 10_000.);
     for _ in 0..80 {
         if let Some(found) = h.query_by_label(label).map(|node| node.rect())

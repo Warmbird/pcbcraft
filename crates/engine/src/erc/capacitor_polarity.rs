@@ -5,15 +5,30 @@ use super::{
     waivers::{self, Screen},
 };
 use crate::{PartInstance, Project, library::parts::CapacitorPolarity, no_connect::Appearance};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use uuid::Uuid;
 
 /// Stable ERC rule identifier for reversed polarized capacitors.
 pub const RULE_ID: &str = "capacitor_polarity";
 const MAX_LISTED: usize = 256;
 
+/// Validated static reasons emitted in [`NotChecked::reason`], shared with browser worker decoding.
+pub(super) const REASONS: &[&str] = &[
+    "unknown terminal roles",
+    "missing or ambiguous terminal roles",
+    "unconnected terminal",
+    "ambiguous terminal connectivity",
+    "unresolved net registry",
+    "missing persistent net or DC declaration",
+    "circular voltage references",
+    "ambiguous voltage declaration",
+    "voltage outside the exact comparison range",
+    "peak AC does not establish DC polarity",
+    "missing DC voltage or no common reference",
+];
+
 /// Connected terminal, net identity, and signed DC potential for one capacitor lead.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct Terminal {
     pub terminal: String,
     pub net: String,
@@ -22,7 +37,7 @@ pub struct Terminal {
 }
 
 /// One unwaived reversed polarized capacitor finding with navigable symbol appearances.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct Finding {
     pub key: String,
     #[serde(deserialize_with = "super::transport::label")]
@@ -38,18 +53,18 @@ pub struct Finding {
 }
 
 /// One declared polarized capacitor whose orientation could not be verified.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct NotChecked {
     pub part: String,
     pub reference: String,
-    #[serde(deserialize_with = "super::transport::label")]
+    #[serde(deserialize_with = "super::transport::polarity_reason")]
     pub reason: super::transport::Label,
     pub message: String,
     pub appearances: Vec<Appearance>,
 }
 
 /// Per-project capacitor-polarity ERC results, totals, and bounded detail lists.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct Report {
     pub project: Uuid,
     pub revision: u64,
@@ -60,20 +75,30 @@ pub struct Report {
     pub truncated: bool,
 }
 
-/// The polarity the selected part declares, the only selection data this check reads.
-pub(super) fn declared(part: &PartInstance) -> Option<&CapacitorPolarity> {
-    part.part.as_ref()?.resolved.definition.capacitor_polarity.as_ref()
+/// Compact polarity roles extracted before browser transport strips package definitions.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub(super) enum Input {
+    Unknown,
+    Terminals([String; 2]),
 }
 
 /// Return two-terminal polarity roles (`Some(Some([+, -]))`), unknown/ineligible polarized roles
 /// (`Some(None)`), or `None` for non-polarized parts.
-fn roles<'a>(part: &PartInstance, declared: Option<&'a CapacitorPolarity>) -> Option<Option<[&'a str; 2]>> {
+fn roles(part: &PartInstance) -> Option<Option<[&str; 2]>> {
     if part.definition.bundled_polarized_capacitor() {
         return Some((part.definition.pins().len() == 2).then_some(["1", "2"]));
     }
-    match declared? {
+    match part.part.as_ref()?.resolved.definition.capacitor_polarity.as_ref()? {
         CapacitorPolarity::Unknown {} => Some(None),
         CapacitorPolarity::Terminals { positive, negative } => Some((part.definition.pins().len() == 2).then_some([positive, negative])),
+    }
+}
+
+/// Extract declared polarity roles from one part before browser transport drops `part`.
+pub(super) fn input(part: &PartInstance) -> Option<Input> {
+    match roles(part)? {
+        None => Some(Input::Unknown),
+        Some([positive, negative]) => Some(Input::Terminals([positive.into(), negative.into()])),
     }
 }
 
@@ -84,30 +109,32 @@ fn roles<'a>(part: &PartInstance, declared: Option<&'a CapacitorPolarity>) -> Op
 /// `screen` before counting, and both detail lists are capped at `MAX_LISTED` while totals count
 /// every item.
 pub(super) fn evaluate(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
-    evaluate_declared(project, revision, screen, declared)
+    let parts = project.components().filter_map(|part| Some((part, input(part)?)));
+    RuleResult::CapacitorPolarity(screen_parts(project, revision, screen, parts))
 }
 
-/// The same check with each part's declaration from `declared`, for a worker whose snapshot
-/// leaves out part selections.
-pub(super) fn evaluate_declared<'a>(
-    project: &'a Project,
+pub(super) fn screen_parts<'a>(
+    project: &Project,
     revision: u64,
     screen: &mut Screen,
-    declared: impl Fn(&'a PartInstance) -> Option<&'a CapacitorPolarity>,
-) -> RuleResult {
+    parts: impl Iterator<Item = (&'a PartInstance, Input)>,
+) -> Report {
     let mut report =
         Report { project: project.id(), revision, total_findings: 0, findings: vec![], total_not_checked: 0, not_checked: vec![], truncated: false };
-    let mut parts = project.components().filter_map(|part| Some((part, roles(part, declared(part))?))).peekable();
+    let mut parts = parts.peekable();
     if parts.peek().is_none() {
-        return RuleResult::CapacitorPolarity(report);
+        return report;
     }
     let graph = project.borrowed_electrical_connectivity();
     let persistent = project.persistent_terminal_nets();
     // Decoupling banks often repeat the same pair of rails. Follow that pair only once.
     let mut potentials = std::collections::HashMap::new();
-    for (part, roles) in parts {
+    for (part, input) in parts {
         let mut compare = || {
-            let [positive, negative] = roles.ok_or("unknown terminal roles")?;
+            let [positive, negative] = match &input {
+                Input::Unknown => return Err("unknown terminal roles"),
+                Input::Terminals([positive, negative]) => [positive.as_str(), negative.as_str()],
+            };
             let connect = |id: &str| {
                 if part.definition.pin_index(id).is_none() || positive == negative {
                     return Err("missing or ambiguous terminal roles");
@@ -173,5 +200,5 @@ pub(super) fn evaluate_declared<'a>(
         }
     }
     report.truncated = report.findings.len() < report.total_findings || report.not_checked.len() < report.total_not_checked;
-    RuleResult::CapacitorPolarity(report)
+    report
 }

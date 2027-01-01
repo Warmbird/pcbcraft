@@ -50,9 +50,10 @@ pub(crate) struct ErcCheck {
 }
 
 impl ErcCheck {
-    /// Capture a full manual run of the open project without evaluating any rule here.
-    pub(crate) fn start(&mut self, session: &Session) -> Result<(), String> {
-        let job = session.erc_job().map_err(|e| e.to_string())?;
+    /// Capture a full manual run of the open project with the requested strict-mode setting and
+    /// severities, without evaluating any rule here.
+    pub(crate) fn start_with(&mut self, session: &Session, strict: bool, severities: erc::Severities) -> Result<(), String> {
+        let job = session.erc_job_with(strict, severities).map_err(|e| e.to_string())?;
         let source = job.source().clone();
         self.generation = self.generation.wrapping_add(1);
         self.waiting = Some(source.revision());
@@ -65,10 +66,14 @@ impl ErcCheck {
     }
 
     /// Capture an incremental background live run for the open project, reusing the kept
-    /// `erc::Live` state when available.
+    /// `erc::Live` state and the project's latest report options when available.
     fn start_live(&mut self, session: &Session) -> bool {
         let live = self.live.take().unwrap_or_default();
-        let Ok(job) = session.erc_live_job(live) else {
+        let (strict, severities) = session
+            .erc_report()
+            .filter(|(report, _)| session.project().is_some_and(|project| project.id() == report.project))
+            .map_or((false, erc::Severities::default()), |(report, _)| (report.strict, report.severities));
+        let Ok(job) = session.erc_live_job_with(live, strict, severities) else {
             return false;
         };
         let source = job.source().clone();

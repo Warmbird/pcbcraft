@@ -2,7 +2,7 @@
 use crate::{Dialog, PcbApp, Selection, Tool, ViewInput, Workspace, editor_view::DocumentTarget, erc_waivers, schematic_canvas::Camera};
 use egui::{Painter, Pos2, Rect, Stroke, StrokeKind, Ui, vec2};
 use pcbcraft_chrome::{
-    Tokens, controls,
+    Tokens, automation, controls,
     pcb_update::Kind,
     report_window::{self, Entry, Group, List, ListState},
     shell,
@@ -10,7 +10,7 @@ use pcbcraft_chrome::{
 use pcbcraft_engine::{
     Project,
     erc::{
-        self,
+        self, label_names,
         pin_conflict::Endpoint,
         waivers::{Finding, FindingId, REMOVE, Stale, StaleWaiver, Waived},
     },
@@ -55,6 +55,7 @@ impl std::fmt::Debug for CachedRows {
 pub(super) struct Inspection {
     pub(super) source: ViewInput,
     project: Option<uuid::Uuid>,
+    next_lone_label: Option<erc::Severity>,
     cached: Option<CachedRows>,
     /// Counts the row lists built, so the window measures each once.
     generation: u64,
@@ -75,11 +76,34 @@ pub(super) struct Inspection {
     pub(super) row_builds: usize,
 }
 
+/// Select the severity for the next run without changing the document or the kept report.
+fn lone_label_severity_choice(ui: &mut Ui, severity: &mut erc::Severity) {
+    use erc::Severity;
+    let text = match *severity {
+        Severity::Ignore => "Ignore",
+        Severity::Warning => "Warning",
+        Severity::Error => "Error",
+    };
+    let response = controls::Choice::from_label("Lone global label").selected_text(text).show_ui(ui, |ui| {
+        for (value, label) in [(Severity::Ignore, "Ignore"), (Severity::Warning, "Warning"), (Severity::Error, "Error")] {
+            if pcbcraft_chrome::MenuItem::new(label)
+                .named(&format!("erc_report:lone_global_label:{}", value.label().unwrap_or("ignore")))
+                .choice(*severity == value)
+                .show(ui)
+            {
+                *severity = value;
+            }
+        }
+    });
+    automation::publish(ui, &response.response, "erc_report:lone_global_label");
+}
+
 impl Inspection {
     fn new(source: ViewInput, project: Option<uuid::Uuid>) -> Self {
         Self {
             source,
             project,
+            next_lone_label: None,
             cached: None,
             generation: 0,
             current: None,
@@ -184,6 +208,8 @@ struct Request {
     waive: Option<erc_waivers::Draft>,
     unwaive: Option<FindingId>,
     rerun: bool,
+    strict: bool,
+    lone_label: erc::Severity,
     ratings: bool,
     close: bool,
 }
@@ -212,6 +238,30 @@ impl From<&Appearance> for Navigation {
 impl From<&WireAppearance> for Navigation {
     fn from(at: &WireAppearance) -> Self {
         Self { sheet: at.sheet, selection: Selection::one_wire(at.wire.clone()), at: at.at }
+    }
+}
+
+impl Navigation {
+    /// An unrecognized label ID still centres on the anchor.
+    fn named(sheet: pcbcraft_engine::SheetTarget, at: Point, object: &str, power: bool) -> Self {
+        let selection = if power {
+            Selection::one_symbol(object.to_owned())
+        } else {
+            object.strip_prefix("net-label-").and_then(|id| id.parse::<u64>().ok()).map_or_else(Selection::default, Selection::one_net_label)
+        };
+        Self { sheet, selection, at }
+    }
+}
+
+impl From<&erc::multiple_net_names::Anchor> for Navigation {
+    fn from(anchor: &erc::multiple_net_names::Anchor) -> Self {
+        Self::named(anchor.sheet, anchor.at, &anchor.object, anchor.kind == erc::multiple_net_names::AnchorKind::Power)
+    }
+}
+
+impl From<&label_names::Placement> for Navigation {
+    fn from(at: &label_names::Placement) -> Self {
+        Self::named(at.sheet, at.at, &at.object, at.source == label_names::Source::Power)
     }
 }
 
@@ -528,6 +578,26 @@ fn located(report: &erc::Report, project: &Project, mut mark: impl FnMut(egui::I
     for finding in report.multiply_driven().into_iter().flat_map(|check| &check.findings) {
         pins(&finding.key, finding.rule, &finding.net_name, &finding.drivers);
     }
+    for finding in report.missing_pull().into_iter().flat_map(|check| &check.findings) {
+        pins(&finding.key, finding.rule, &finding.net_name, &finding.open_pins);
+    }
+    for finding in [report.single_pin_net(), report.passive_only_net()].into_iter().flatten().flat_map(|check| &check.findings) {
+        pins(&finding.key, finding.rule, &finding.net_name, &finding.pins);
+    }
+    for finding in report.multiple_net_names().into_iter().flat_map(|check| &check.findings) {
+        for anchor in &finding.anchors {
+            let id = egui::Id::unique(("erc_finding_net_name", &finding.key, &anchor.object, anchor.at.x_nm, anchor.at.y_nm));
+            mark(id, anchor.sheet, anchor.at, &|| format!("ERC: {} · {}", finding.names.join(" / "), rule_label(finding.rule)));
+        }
+    }
+    for finding in report.label_names().into_iter().flat_map(|check| &check.findings) {
+        for usage in &finding.names {
+            for at in &usage.placements {
+                let id = egui::Id::unique(("erc_finding_label_name", &finding.key, &usage.name, &at.object, at.at.x_nm, at.at.y_nm));
+                mark(id, at.sheet, at.at, &|| format!("ERC: {} · {}", usage.name, rule_label(finding.rule)));
+            }
+        }
+    }
     for finding in report.no_connect().into_iter().flat_map(|check| &check.findings) {
         for at in &finding.appearances {
             let id = egui::Id::unique(("erc_finding_pin", &finding.key, &at.symbol, at.at.x_nm, at.at.y_nm));
@@ -763,6 +833,13 @@ fn rule_label(rule: &str) -> &'static str {
         erc::pin_conflict::RULE_ID => "Connection types conflict",
         erc::voltage_rating::VOLTAGE_RATING_EXCEEDED => "Voltage rating exceeded",
         erc::capacitor_polarity::RULE_ID => "Reversed capacitor",
+        erc::multiple_net_names::RULE_ID => "Net has more than one name",
+        label_names::CASE_ONLY => "Names differ only in case",
+        label_names::LOCAL_GLOBAL => "Same name used by local and global labels",
+        label_names::LONE_GLOBAL => "Global label used only once",
+        erc::missing_pull::RULE_ID => "Open-collector/emitter net has no pull resistor",
+        "single_pin_net" => "Net has only one pin",
+        "passive_only_net" => "Net has only passive pins",
         "bus_unnamed" => "Bus has no label",
         "bus_label_conflict" => "Bus labels name different members",
         "bus_entry_unlabeled" => "Wire at the bus entry has no name",
@@ -942,6 +1019,43 @@ impl<'a> Rows<'a> {
                 let (reference, message) = (finding.reference.clone(), finding.message.clone());
                 row(finding.severity, reference, message, component(&finding.reference), positions, finding.rule)
             }
+            Finding::MultipleNetNames(finding) => {
+                let label = finding.names.join(" / ");
+                let summary = format!(
+                    "{label} · resolved as {} ({}) · {} ({})",
+                    finding.net_name,
+                    finding.resolution,
+                    rule_label(finding.rule),
+                    finding.severity
+                );
+                let subject = Subject { net: Some(finding.net_name.clone()), ..Default::default() };
+                row(finding.severity, label, summary, subject, finding.anchors.iter().map(Navigation::from).collect(), finding.rule)
+            }
+            Finding::LabelNames(finding) => {
+                let names = finding.names.iter().map(|usage| usage.name.as_str()).collect::<Vec<_>>().join(", ");
+                let summary = format!("{names} · {} ({})", rule_label(finding.rule), finding.severity);
+                let label = finding.names.first().map(|usage| usage.name.clone()).unwrap_or_default();
+                let positions = finding.names.iter().flat_map(|usage| &usage.placements).map(Navigation::from).collect();
+                row(finding.severity, label, summary, Subject::default(), positions, finding.rule)
+            }
+            Finding::MissingPull(finding) => {
+                let label = finding.net_name.clone();
+                let summary = format!("{label} · {} open-collector/emitter pin(s) without a pull resistor (warning)", finding.total_open_pins);
+                let positions = finding.open_pins.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
+                let subject = on_net(&finding.net_name, &finding.open_pins, finding.total_open_pins);
+                row(finding.severity, label, summary, subject, positions, finding.rule)
+            }
+            Finding::NetPopulation(finding) => {
+                let label = finding.net_name.clone();
+                let summary = if finding.rule == erc::SINGLE_PIN_NET.id {
+                    format!("{label} · Only one pin (warning)")
+                } else {
+                    format!("{label} · {} passive pins only (warning)", finding.total_pins)
+                };
+                let positions = finding.pins.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
+                let subject = on_net(&finding.net_name, &finding.pins, finding.total_pins);
+                row(finding.severity, label, summary, subject, positions, finding.rule)
+            }
         }
     }
 
@@ -1022,6 +1136,18 @@ impl<'a> Rows<'a> {
         if let Some(check) = report.multiply_driven() {
             rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::MultiplyDriven(found.clone()))));
         }
+        if let Some(check) = report.multiple_net_names() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::MultipleNetNames(found.clone()))));
+        }
+        if let Some(check) = report.missing_pull() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::MissingPull(found.clone()))));
+        }
+        for check in [report.single_pin_net(), report.passive_only_net()].into_iter().flatten() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::NetPopulation(found.clone()))));
+        }
+        if let Some(check) = report.label_names() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::LabelNames(found.clone()))));
+        }
         if let Some(ratings) = report.voltage_rating() {
             rows.extend(ratings.findings.iter().map(|found| self.open(&found.key, None, &Finding::VoltageRating(found.clone()))));
             rows.extend(ratings.not_checked.iter().map(|p| Self::unchecked("rating", &p.part, &p.reference, &p.message, &p.appearances)));
@@ -1046,8 +1172,17 @@ fn summary_lines(ran: &erc::Report, waived: usize) -> Vec<String> {
     let (no_connect, conflicts, polarity) = (ran.no_connect(), ran.pin_conflict(), ran.capacitor_polarity());
     // Without a part to compare, the report does not claim that ratings were checked.
     let ratings = ran.voltage_rating().filter(|report| report.total_within_limit + report.total_findings + report.total_not_checked > 0);
-    let rated = ran.rules.iter().filter(|rule| ratings.is_some() || rule.result.voltage_rating().is_none());
-    let rule_titles = rated.map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
+    let rule_titles = ran
+        .rules
+        .iter()
+        .filter(|rule| match &rule.result {
+            erc::RuleResult::VoltageRating(_) => ratings.is_some(),
+            erc::RuleResult::PassiveOnlyNetCheck(report) => report.enabled,
+            _ => true,
+        })
+        .map(|rule| rule.title)
+        .collect::<Vec<_>>()
+        .join(" · ");
     let total_markers = no_connect.map_or(0, |report| report.total_markers);
     let mut lines =
         vec![format!("Revision {} · {rule_titles}", ran.revision), format!("No-connect markers: {total_markers} · Findings: {}", ran.total_findings)];
@@ -1056,6 +1191,17 @@ fn summary_lines(ran: &erc::Report, waived: usize) -> Vec<String> {
         if conflicts.findings.len() < conflicts.total_findings {
             lines.push(format!("Showing {} of {} pin conflicts.", conflicts.findings.len(), conflicts.total_findings));
         }
+    }
+    let labels = ran.label_names();
+    if let Some(labels) = labels.filter(|report| report.total_findings > 0) {
+        lines.push(format!("{}: {}", erc::LABEL_NAMES.title, labels.total_findings));
+    }
+    let omitted = |finding: &label_names::Finding| {
+        finding.names.len() < finding.total_names || finding.names.iter().any(|u| u.placements.len() < u.total_placements)
+    };
+    let waived_omitted = ran.waived.iter().any(|w| matches!(&w.finding, Finding::LabelNames(finding) if omitted(finding)));
+    if labels.is_some_and(|report| report.truncated || report.findings.iter().any(omitted)) || waived_omitted {
+        lines.push("Some label findings, names or placements are omitted.".into());
     }
     let not_checked = ratings.map_or(0, |report| report.total_not_checked);
     if let Some(ratings) = ratings {
@@ -1085,7 +1231,12 @@ fn summary_lines(ran: &erc::Report, waived: usize) -> Vec<String> {
             + ran.multiply_driven().map_or(0, |report| report.findings.len())
             + ran.undriven_input().map_or(0, |report| report.findings.len())
             + polarity.map_or(0, |report| report.findings.len())
-            + ratings.map_or(0, |report| report.findings.len());
+            + ran.multiple_net_names().map_or(0, |report| report.findings.len())
+            + ran.label_names().map_or(0, |report| report.findings.len())
+            + ratings.map_or(0, |report| report.findings.len())
+            + ran.missing_pull().map_or(0, |report| report.findings.len())
+            + ran.single_pin_net().map_or(0, |report| report.findings.len())
+            + ran.passive_only_net().map_or(0, |report| report.findings.len());
         lines.push(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
         // Unchecked parts are not findings, so their own list says when it is cut short.
         if let Some(ratings) = ratings.filter(|report| report.not_checked.len() < report.total_not_checked) {
@@ -1151,13 +1302,17 @@ impl PcbApp {
     /// is the session's, the one MCP's `schematic.erc_report` returns.
     pub(super) fn run_erc(&mut self) {
         let Some(source) = self.views.active.input(&self.session) else { return };
-        self.run_erc_from(source);
+        self.run_erc_with(source, false, erc::Severity::Ignore);
     }
 
-    /// Run ERC and show its report as [`Self::run_erc`] does, for a given sheet view.
-    pub(super) fn run_erc_from(&mut self, source: ViewInput) {
-        self.message = self.erc.start(&self.session).err();
+    /// Start ERC with the requested strict-mode setting and lone-label severity and show the
+    /// report window at once.
+    pub(super) fn run_erc_with(&mut self, source: ViewInput, strict: bool, severity: erc::Severity) {
+        self.message = self.erc.start_with(&self.session, strict, erc::Severities { lone_global_label: severity }).err();
         if self.message.is_none() {
+            if let Some(report) = self.erc_report.as_mut() {
+                report.next_lone_label = None;
+            }
             self.show_erc_report(source);
         }
     }
@@ -1238,12 +1393,18 @@ impl PcbApp {
         }
         let ran = self.session.erc_report();
         let current = ran.as_ref().is_some_and(|(_, status)| *status == erc::Status::Current);
+        let used_lone_label = ran.as_ref().map_or(erc::Severity::Ignore, |(report, _)| report.severities.lone_global_label);
         inspection.refresh(ran.as_ref().map(|(report, _)| report), current, self.session.snapshot());
         let pending = self.erc.pending();
         let ready = input.is_some() && pending.is_none();
         let enabled = self.erc_report_enabled();
         let raise = inspection.raise;
-        let mut state = (inspection, Request::default());
+        let request = Request {
+            strict: ran.as_ref().is_some_and(|(report, _)| report.strict),
+            lone_label: inspection.next_lone_label.unwrap_or(used_lone_label),
+            ..Default::default()
+        };
+        let mut state = (inspection, request);
         let shown = report_window::show(
             ctx,
             "erc_report",
@@ -1315,7 +1476,12 @@ impl PcbApp {
                 request.show = request.show.or(clicked);
             },
             |ui, (_, request)| {
+                ui.add_enabled_ui(ready, |ui| lone_label_severity_choice(ui, &mut request.lone_label));
+                if request.lone_label != used_lone_label {
+                    ui.label(shell::dim("Run again to apply the selected severity."));
+                }
                 request.rerun = controls::named_button(ui, ready, "Run again", "erc_report:run_again").clicked();
+                request.rerun |= ui.add_enabled_ui(ready, |ui| controls::checkbox(ui, &mut request.strict, "Strict (passive-only nets)").changed()).inner;
                 let ratings = crate::dialog_target!("no_connect_check", "voltage_ratings");
                 request.ratings = controls::named_button(ui, ready, "Voltage ratings…", ratings).clicked();
                 request.close = controls::named_button(ui, true, "Close", "erc_report:close").clicked();
@@ -1350,6 +1516,7 @@ impl PcbApp {
             self.repaint_editors(ctx);
             return;
         }
+        inspection.next_lone_label = (request.lone_label != used_lone_label && !(request.rerun && ready)).then_some(request.lone_label);
         let place = request.show.and_then(|index| {
             let cached = inspection.cached.as_mut()?;
             let key = cached.rows.get(index)?.key.clone();
@@ -1358,13 +1525,21 @@ impl PcbApp {
             cached.rows.get(index)?.positions.first().cloned()
         });
         self.erc_report = Some(inspection);
-        self.act_on_erc_report(ctx, input.filter(|_| pending.is_none()), current, place, request);
+        self.act_on_erc_report(ctx, input.filter(|_| pending.is_none()), current, used_lone_label, place, request);
     }
 
     /// Carry out what was asked in the report window for a sheet view with current input.
     /// The window stays open, and the main host keeps or restores its focused pane.
-    fn act_on_erc_report(&mut self, ctx: &egui::Context, source: Option<ViewInput>, current: bool, place: Option<Navigation>, request: Request) {
-        let Request { show, remove, waive, unwaive, rerun, ratings, .. } = request;
+    fn act_on_erc_report(
+        &mut self,
+        ctx: &egui::Context,
+        source: Option<ViewInput>,
+        current: bool,
+        used_lone_label: erc::Severity,
+        place: Option<Navigation>,
+        request: Request,
+    ) {
+        let Request { show, remove, waive, unwaive, rerun, strict, lone_label, ratings, .. } = request;
         let Some(source) = source.filter(|_| {
             let edits = remove.is_some() || waive.is_some() || unwaive.is_some();
             rerun || ratings || (current && (show.is_some() || edits))
@@ -1375,7 +1550,7 @@ impl PcbApp {
         let focus = |app: &Self| app.views.hosts.values().map(|host| host.focused).collect::<Vec<_>>();
         let before = focus(self);
         if rerun {
-            self.message = self.erc.start(&self.session).err();
+            self.message = self.erc.start_with(&self.session, strict, erc::Severities { lone_global_label: lone_label }).err();
         } else if ratings {
             self.begin_rating_rules(source);
         } else if let Some(draft) = waive {
@@ -1384,7 +1559,7 @@ impl PcbApp {
         } else if let Some(finding) = unwaive {
             self.run(REMOVE, &json!({"finding":finding,"expected_revision":self.session.revision()}));
             if self.message.is_none() {
-                self.message = self.erc.start(&self.session).err();
+                self.message = self.erc.start_with(&self.session, strict, erc::Severities { lone_global_label: used_lone_label }).err();
             }
         } else if let Some(target) = remove {
             self.erc.clear_notice();
@@ -1426,9 +1601,28 @@ fn row_actions(ui: &mut Ui, report: &Arc<erc::Report>, row: &Row, index: usize, 
     };
     let handle = |action: &str| format!("erc_report:report:{}:row:{index}:{action}", report.revision);
     if !label.is_empty() {
-        let show = button("Show", source.is_some() && !positions.is_empty(), handle("show"));
+        let text = format!("Show {label}");
+        let show = if matches!(issue, Some(label_names::CASE_ONLY | label_names::LOCAL_GLOBAL | label_names::LONE_GLOBAL)) {
+            let show = controls::enabled_button(ui, current && source.is_some() && !positions.is_empty(), "Show")
+                .on_hover_text(&text)
+                .on_disabled_hover_text(&text);
+            if current {
+                let target = match waiver {
+                    Some(Waiver::Add(id)) => report
+                        .label_names()
+                        .and_then(|labels| labels.findings.binary_search_by(|finding| finding.key.cmp(&id.key)).ok())
+                        .map(|i| format!("erc_report:report:{}:label:{i}:show", report.revision))
+                        .unwrap_or_else(|| handle("show")),
+                    _ => handle("show"),
+                };
+                automation::publish(ui, &show, target);
+            }
+            show
+        } else {
+            button("Show", source.is_some() && !positions.is_empty(), handle("show"))
+        };
         // The visible name is short; the accessible one says which finding it shows.
-        show.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, show.enabled(), format!("Show {label}")));
+        show.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, show.enabled(), text));
         if show.clicked() {
             request.show = Some(index);
         }

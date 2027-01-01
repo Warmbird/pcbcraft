@@ -9,7 +9,8 @@ use std::sync::Arc;
 const MAX_PARTS: usize = 4000;
 
 /// Build the measured schematic through shared commands: `parts` resistors on a grid, each with
-/// one pin wired to an open end, so the no-connect rule has findings to order (two per part).
+/// one pin wired to an open end, giving three ERC findings per part (unconnected pin, dangling
+/// wire, and single-pin net).
 pub fn fixture(parts: usize) -> Result<Session> {
     if !(1..=MAX_PARTS).contains(&parts) {
         return Err(format!("ERC fixture parts must be between 1 and {MAX_PARTS}"));
@@ -52,7 +53,9 @@ pub fn run(parts: usize, environment: Environment, iterations: usize) -> Result<
     let snapshot = session.snapshot().ok_or("fixture project closed")?;
     let bytes = pcbcraft_engine::persistence::encode_documents(snapshot.clone())?;
     let fixture_sha256 = bytes.iter().fold(Sha256::new(), |hash, (path, data)| hash.chain_update(path.as_bytes()).chain_update(data)).finalize();
-    let expected = serde_json::to_vec(&session.execute(erc::RUN, &json!({})).map_err(|e| e.to_string())?["erc_report"]).map_err(|e| e.to_string())?;
+    let expected_report = session.execute(erc::RUN, &json!({})).map_err(|e| e.to_string())?["erc_report"].clone();
+    let expected_findings = expected_report["total_findings"].as_u64().ok_or("ERC report missing total_findings")?;
+    let expected = serde_json::to_vec(&expected_report).map_err(|e| e.to_string())?;
     let mut samples = BTreeMap::new();
     let mut queue_stats = Vec::new();
     for _ in 0..iterations {
@@ -110,7 +113,7 @@ pub fn run(parts: usize, environment: Environment, iterations: usize) -> Result<
         "schema": "pcbcraft-erc-jobs-performance/1",
         "environment": environment,
         "target": if cfg!(target_arch = "wasm32") { "browser-erc-cpu" } else { "native-erc-cpu" },
-        "fixture": {"recipe": "resistor-grid-open-pin", "parts": parts, "findings": parts * 2, "documents_sha256": format!("{fixture_sha256:x}")},
+        "fixture": {"recipe": "resistor-grid-open-pin", "parts": parts, "findings": expected_findings, "documents_sha256": format!("{fixture_sha256:x}")},
         "iterations": iterations,
         "step_units": "one rule",
         "metrics": samples.into_iter().map(|(id, s)| Metric::new(&id, s)).collect::<Vec<_>>(),
@@ -153,7 +156,7 @@ mod tests {
         let report = run(16, environment(), 2).unwrap();
         assert_eq!(report["schema"], "pcbcraft-erc-jobs-performance/1");
         assert_eq!(report["fixture"]["parts"], 16);
-        assert_eq!(report["fixture"]["findings"], 32);
+        assert_eq!(report["fixture"]["findings"], 48);
         assert_eq!(report["iterations"], 2);
         let ids: BTreeSet<_> = report["metrics"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
         for id in [

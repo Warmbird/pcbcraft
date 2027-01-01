@@ -130,4 +130,28 @@ fn a_format_polarized_part_reopens_with_custom_roles_without_a_rating() {
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(json!(erc::run(&reopened, s.revision()).capacitor_polarity()), json!(reversed));
     assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    // Direct, stepped job and disposable browser worker runs agree on custom roles, unknown
+    // polarity reasons, and waived reversed capacitors.
+    for waived in [false, true] {
+        if waived {
+            let key = &reversed.findings[0].key;
+            apply(&mut s, erc::waivers::WAIVE, json!({"finding":{"key":key},"reason":"Checked on bench"})).unwrap();
+        }
+        let direct = run(&s);
+        let mut stepped = s.erc_job().unwrap();
+        while !stepped.step(1) {}
+        let stepped = stepped.take_report().unwrap();
+        let mut worker = s.erc_job().unwrap();
+        let request = loop {
+            if let Some(request) = worker.worker_batch().unwrap() {
+                break request;
+            }
+        };
+        let response = erc::execute_worker(request.strip_prefix("erc:").unwrap(), &mut |_| {}).unwrap();
+        let done = worker.worker_completed(&response).unwrap();
+        assert_eq!(serde_json::to_vec(&stepped).unwrap(), serde_json::to_vec(&direct).unwrap());
+        assert_eq!(serde_json::to_vec(done.report()).unwrap(), serde_json::to_vec(&direct).unwrap());
+        assert_eq!(done.report().total_errors(), direct.total_errors());
+    }
 }

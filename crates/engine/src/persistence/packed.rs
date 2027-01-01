@@ -194,7 +194,7 @@ fn options(method: CompressionMethod) -> SimpleFileOptions {
 /// are allowed, but malformed or mismatched ones are never ignored. Only manifest-less archives discard ordinary OS
 /// metadata, after validating its ZIP paths, types, CRCs and size limits along with every entry.
 pub fn decode_packed(bytes: &[u8]) -> Result<PackedProject, String> {
-    decode_layout(bytes, FORMAT, super::ENTRY_POINT).or_else(|current_error| decode_legacy_packed(bytes).map_err(|_| current_error))
+    decode_layout(bytes, FORMAT, super::ENTRY_POINT, Vec::new()).or_else(|current_error| decode_legacy_packed(bytes).map_err(|_| current_error))
 }
 
 /// Read a previous split container-v2 archive for automatic migration or explicit conversion. Manifest hashes
@@ -202,7 +202,12 @@ pub fn decode_packed(bytes: &[u8]) -> Result<PackedProject, String> {
 /// unaffected document bytes survive.
 /// Manifest-less previous split ZIPs are also accepted, but standalone containers remain refused.
 pub fn decode_legacy_packed(bytes: &[u8]) -> Result<PackedProject, String> {
-    decode_layout(bytes, "pcbcraft-container/2", "project.pc")
+    decode_layout(bytes, "pcbcraft-container/2", LEGACY_ENTRY_POINT, Vec::new())
+}
+
+/// The same-build worker receives a current archive and stripped selections' display values.
+pub(crate) fn decode_erc_snapshot(bytes: &[u8], values: Vec<(u64, String)>) -> Result<Arc<Project>, String> {
+    Ok(decode_layout(bytes, FORMAT, super::ENTRY_POINT, values)?.project)
 }
 
 /// Check a manifest's container format before its fields are read. A format from a newer
@@ -249,8 +254,10 @@ fn manifest_not_json(error: serde_json::Error) -> String {
     format!("This ZIP is not a readable PCBCraft project: its manifest.json is not valid JSON ({error}).")
 }
 
+const LEGACY_ENTRY_POINT: &str = "project.pc";
+
 /// Share ZIP bounds, safe-path and integrity validation across explicit layout boundaries.
-fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<PackedProject, String> {
+fn decode_layout(bytes: &[u8], format: &str, entry_point: &str, values: Vec<(u64, String)>) -> Result<PackedProject, String> {
     if bytes.len() > MAX_ARCHIVE_BYTES {
         return Err("project ZIP exceeds its size limit".to_owned());
     }
@@ -298,17 +305,38 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
         deflated &= entry.compression() == CompressionMethod::Deflated;
         // Model assets, possibly under one top-level folder, have their own entry and total bounds.
         let model = is_model_asset_path(path) || path.split_once('/').is_some_and(|(_, inner)| is_model_asset_path(inner));
+        let is_asset_entry = !is_apple_metadata(path)
+            && (super::assets::is_asset_path(path) || path.split_once('/').is_some_and(|(_, relative)| super::assets::is_asset_path(relative)));
         let limit = if path.ends_with(MANIFEST) {
             MANIFEST_LIMIT
         } else if model {
             MAX_MODEL_ASSET_BYTES
+        } else if is_asset_entry {
+            super::assets::MAX_ASSET_BYTES
         } else {
             MAX_DOCUMENT_BYTES
         };
         let size = entry.size();
+        if size > limit as u64 {
+            if model {
+                return Err(format!("{name}: ZIP payload exceeds its size limit"));
+            }
+            if is_asset_entry {
+                return Err(format!("{name}: asset payload is empty or exceeds its size limit"));
+            }
+            // Name both supported entry points in size refusals, even before layout selection.
+            let is_document = |path| path == LEGACY_ENTRY_POINT || (super::is_document_path(path) && !super::assets::is_asset_path(path));
+            if !path.ends_with(MANIFEST)
+                && !is_apple_metadata(path)
+                && (is_document(path) || path.split_once('/').is_some_and(|(_, relative)| is_document(relative)))
+            {
+                crate::limits::check_declared("document_bytes", limit, size).map_err(|error| format!("{name}: {error}"))?;
+            }
+            return Err(format!("{name}: ZIP payload exceeds its size limit"));
+        }
         let over_total =
             if model { model_total + size > MAX_MODEL_ASSETS_BYTES as u64 } else { total + size > (MAX_DOCUMENTS_BYTES + MANIFEST_LIMIT) as u64 };
-        if size > limit as u64 || over_total {
+        if over_total {
             return Err(format!("{name}: ZIP payload exceeds its size limit"));
         }
         let mut payload = Vec::new();
@@ -412,7 +440,11 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
     let original_documents = documents.clone();
     let documents = if legacy { super::convert_legacy_documents(documents)? } else { super::migrate_power_markers(documents)? };
     let migrated = documents != original_documents;
-    let mut project = decode_documents(&documents)?;
+    let mut project = if values.is_empty() {
+        decode_documents(&documents)?
+    } else {
+        super::documents::decode_with_values(&documents, super::documents::READ_EARLY_RELATION_HEADERS, values)?
+    };
     if !mismatched.is_empty() {
         Arc::make_mut(&mut project).reject_model_assets(mismatched);
     }

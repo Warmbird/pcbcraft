@@ -14,14 +14,18 @@ pub mod net_changes;
 pub mod overlaps;
 pub mod pins;
 pub mod place_fields;
+pub mod quarter_turn;
 pub mod replace_text;
 pub mod sheet_inspect;
 pub mod source;
 mod swap_groups;
+pub mod swap_units;
 pub use pins::{PinAppearance, PinOrientation, PinStyle};
 pub use swap_groups::{GateMember, SwapGroups};
 #[cfg(test)]
 mod swap_groups_tests;
+#[cfg(test)]
+mod swap_units_tests;
 
 pub use wiring::{Connectivity, PinNumber, Terminal, Wire, WireEndpoint, orthogonal_path};
 
@@ -375,6 +379,8 @@ pub fn rotate(x: i64, y: i64, turns: u8) -> (i64, i64) {
     }
 }
 
+pub use quarter_turn::QuarterTurn;
+
 /// Which screen-space axis a mirror action reflects a placed symbol across, about its center.
 /// Horizontal flips left and right; vertical flips top and bottom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -435,6 +441,8 @@ pub struct PartInstance {
     pub(crate) reference_number: usize,
     pub(crate) reference: String,
     pub(crate) value: String,
+    /// Only a stripped ERC snapshot can carry a frozen display value in lieu of a selection.
+    pub(crate) projected_display_value: Option<Box<str>>,
     pub(crate) designator_locked: bool,
     pub metadata: fields::Metadata,
     /// An explicit simulation source configuration for this placed component.
@@ -446,6 +454,10 @@ pub struct PartInstance {
     /// Ranked alternate manufacturer parts after the first choice in the Manufacturer and MPN
     /// fields. They add BOM columns only; the symbol, footprint and other outputs never read them.
     pub alternates: Vec<crate::part_instances::alternates::Alternate>,
+    /// BOM-only parts (screws, standoffs, mechanical hardware) attached to this component. They
+    /// appear in BOM views and exports with their quantities, disappear when this component is
+    /// deleted, and never enter the schematic netlist, board or placement file.
+    pub bom_parts: Vec<crate::part_instances::bom_parts::BomPart>,
 }
 
 impl PartInstance {
@@ -481,7 +493,7 @@ impl PartInstance {
         self.part
             .as_ref()
             .and_then(crate::part_instances::Selection::display_primary_value)
-            .map_or(std::borrow::Cow::Borrowed(&self.value), Into::into)
+            .map_or(std::borrow::Cow::Borrowed(self.projected_display_value.as_deref().unwrap_or(&self.value)), Into::into)
     }
 
     /// Publish component-owned fields independently of schematic placement geometry.
@@ -500,6 +512,9 @@ impl PartInstance {
         }
         if !self.alternates.is_empty() {
             value["alternates"] = json!(self.alternates);
+        }
+        if !self.bom_parts.is_empty() {
+            value["bom_parts"] = json!(self.bom_parts);
         }
         value
     }

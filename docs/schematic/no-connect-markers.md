@@ -136,7 +136,9 @@ and draws diamonds at the places of current findings on the displayed sheet. Nat
 incremental no-connect results where safe; browser workers run a full check. Turning it off in
 **Preferences → Schematic** or **Analyze → Electrical** preserves manual checks.
 Marking a wire end suppresses only that endpoint's `dangling_wire` warning;
-`no_connect_not_dangling` reports retained connected ends from older projects. Normal netlist inspection
+`no_connect_not_dangling` reports a marked end that is connected anyway: retained ends from older
+projects that gained another wire, and ends a label, power port or sheet pin sits exactly on.
+The canvas draws those marks in the conflict colour from the same decision. Normal netlist inspection
 and physical board DRC continue to describe the actual connectivity.
 There are at most 1,024 marker records per part and 4,096 per project. All
 transactions, including compound pastes, validate these limits before publication.
