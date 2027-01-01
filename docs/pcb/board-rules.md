@@ -103,6 +103,8 @@ marks the narrowest spot. Equality passes.
   sections still counts as a neck under a 0.150 mm rule.
 - **Minimum copper sliver** (`min_copper_sliver_nm`, finding `copper_sliver`) flags
   narrow isolated copper strips and sharp protruding copper wedges on copper layers.
+  A bend in a uniform strip can hold a wider disk than either arm. That local widening
+  does not split the strip into separate findings or hide it. Locate marks a narrow arm.
   Normal 90° and 45° corners do not trigger it, and solder-mask slivers are not
   checked by this rule.
 

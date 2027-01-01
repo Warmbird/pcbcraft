@@ -15,9 +15,9 @@
 //!   straight edge interiors. Wider copper on both sides can anchor a throat even if the
 //!   rule opening removes the entire island. For a constant-width bend, reopen just above
 //!   its width, or trace tangent centerlines when no integer opening separates the ends.
-//! - An isolated copper island with no part as wide as the sliver limit, or a single-contact
-//!   protruding copper wedge/finger extending further than the sliver limit beyond the opened
-//!   body, is a copper sliver. Normal rectangular (90°), chamfered (135°) and 45° corners
+//! - An isolated strip narrower than the sliver limit (discounting the local widening at
+//!   equal-width elbows), or a single-contact copper wedge/finger extending further than the
+//!   sliver limit beyond the opened body, is a copper sliver. Normal rectangular (90°), chamfered (135°) and 45° corners
 //!   never protrude far enough to trigger it.
 //!
 //! A unit visits one record, pair or edge, or invokes one indivisible planar operation.
@@ -439,18 +439,21 @@ async fn inspect_island(
     let mut conn_primary_empty = false;
     let mut conn_primary_large_diff = false;
     let mut conn_fallback_non_empty = false;
-    let mut boundaries = Vec::new();
-    let mut elbows = Vec::new();
-    if let Some(limit) = conn {
-        yield_unit().await;
-        boundaries = island.boundaries().unwrap_or_default();
-        elbows = equal_width_elbows(&boundaries, limit).await;
-    }
+    yield_unit().await;
+    let boundaries = island.boundaries().unwrap_or_default();
+    let elbows = match conn {
+        Some(limit) => equal_width_elbows(&boundaries, limit).await,
+        None => Vec::new(),
+    };
+    let other_elbows = match sliver {
+        Some(limit) if sliver != conn => Some(equal_width_elbows(&boundaries, limit).await),
+        _ => None,
+    };
+    let sliver_elbows = other_elbows.as_deref().unwrap_or(&elbows);
 
-    // Run primary and standard recovery openings first. Suppress duplicates locally,
-    // not across the island: another bridge on the same island may need a smaller probe.
-    // Only the connection check discounts elbow cores. Do not change the material
-    // used for slivers when the two rule limits happen to coincide.
+    // A connection can run through elbows between real lands. For slivers only
+    // ignore elbows when they are the sole survivors of the opening; otherwise
+    // keep the original contacts for protruding fingers and wedges.
     let shared = sliver == conn && elbows.is_empty();
     let probes = [(conn, false, true), (sliver.filter(|_| !shared), false, false), (conn, true, true)];
     for (limit, recover_contacts, connection) in probes {
@@ -458,8 +461,8 @@ async fn inspect_island(
         yield_unit().await;
         let primary_radius = opening_radius(limit);
         let radius = if recover_contacts { primary_radius - OPENING_RETRY_STEP_NM.min(primary_radius / 2) } else { primary_radius };
-        let exclude = if connection { elbows.as_slice() } else { &[] };
-        let Some(mut result) = open_and_diff(island, radius, OPENING_RETRIES, exclude).await else {
+        let filter = if connection { ElbowFilter::All(&elbows) } else { ElbowFilter::OnlyIfIsolated(sliver_elbows) };
+        let Some(mut result) = open_and_diff(island, radius, OPENING_RETRIES, filter).await else {
             continue;
         };
         let opened = &result.opened;
@@ -506,7 +509,8 @@ async fn inspect_island(
                 if !isolated && !is_protruding_sliver(opened, &result.opened_islands, target, members, limit).await {
                     continue;
                 }
-                if let Some((width, at)) = measure_sliver(island, target, (!isolated).then_some(opened), limit).await {
+                let exclude = if isolated { sliver_elbows } else { &[] };
+                if let Some((width, at)) = measure_sliver(island, target, (!isolated).then_some(opened), limit, exclude).await {
                     let items = attribute_items(target, members).await;
                     publish(found, width_finding(Kind::CopperSliver, layer, width, limit, at, items)).await;
                 }
@@ -536,7 +540,7 @@ async fn inspect_island(
                 }
                 prev = radius;
                 yield_unit().await;
-                let Some(mut result) = open_and_diff(island, radius, 0, &elbows).await else {
+                let Some(mut result) = open_and_diff(island, radius, 0, ElbowFilter::All(&elbows)).await else {
                     continue;
                 };
                 let opened = &result.opened;
@@ -571,6 +575,8 @@ async fn inspect_island(
         // copper into wider shoulders at both ends.
         let ctx = StraightNeckContext { island, members, limit, layer, reported_regions: &reported_regions, elbows: &elbows };
         straight_necks(&ctx, boundaries, found, &mut markers).await;
+    } else {
+        release_boundaries(boundaries).await;
     }
 
     while reported_regions.pop().is_some() {
@@ -1199,7 +1205,7 @@ async fn recover_bent_necks(
     let mut recovered = Vec::new();
     while let Some((radius, mids)) = bends.pop_first() {
         yield_unit().await;
-        let Some(mut result) = open_and_diff(ctx.island, radius, 0, ctx.elbows).await else { continue };
+        let Some(mut result) = open_and_diff(ctx.island, radius, 0, ElbowFilter::All(ctx.elbows)).await else { continue };
         for d in result.diff {
             yield_unit().await;
             let candidate = d.component;
@@ -2773,10 +2779,17 @@ async fn region_in_elbow_triangle(part: &Regions, elbow: &Elbow) -> bool {
     inside
 }
 
+#[derive(Clone, Copy)]
+enum ElbowFilter<'a> {
+    All(&'a [Elbow]),
+    OnlyIfIsolated(&'a [Elbow]),
+}
+
 /// Above the track half-width a miter can leave a small isolated erosion
 /// core inside the triangle `(cap, start, end)` of the elbow. Discard only such
 /// cores before dilation; a component extending into a land stays intact.
-async fn without_elbow_cores(core: Regions, erosion: i64, elbows: &[Elbow]) -> Option<Regions> {
+async fn without_elbow_cores(core: Regions, erosion: i64, filter: ElbowFilter<'_>) -> Option<Regions> {
+    let (ElbowFilter::All(elbows) | ElbowFilter::OnlyIfIsolated(elbows)) = filter;
     if elbows.is_empty() || core.is_empty() {
         return Some(core);
     }
@@ -2796,8 +2809,14 @@ async fn without_elbow_cores(core: Regions, erosion: i64, elbows: &[Elbow]) -> O
             }
         }
         retained.push(part);
+        if matches!(filter, ElbowFilter::OnlyIfIsolated(_)) {
+            break;
+        }
     }
-    if retained.len() == core.region_count() {
+    if retained.is_empty() {
+        return Some(Regions::default());
+    }
+    if matches!(filter, ElbowFilter::OnlyIfIsolated(_)) || retained.len() == core.region_count() {
         return Some(core);
     }
     yield_unit().await;
@@ -2811,7 +2830,7 @@ fn opening_radius(limit_nm: i64) -> i64 {
 }
 
 /// Morphologically open `island` at `radius` and compute its difference `island \ opened`.
-async fn open_and_diff(island: &Regions, radius: i64, retries: i64, elbows: &[Elbow]) -> Option<OpenedIsland> {
+async fn open_and_diff(island: &Regions, radius: i64, retries: i64, filter: ElbowFilter<'_>) -> Option<OpenedIsland> {
     if radius <= 0 {
         return None;
     }
@@ -2823,7 +2842,7 @@ async fn open_and_diff(island: &Regions, radius: i64, retries: i64, elbows: &[El
         }
         yield_unit().await;
         let Ok(core) = island.offset_line_arc(-r) else { continue };
-        let Some(core) = without_elbow_cores(core, r, elbows).await else { continue };
+        let Some(core) = without_elbow_cores(core, r, filter).await else { continue };
         if core.is_empty() {
             opened = Some(Regions::default());
             break;
@@ -3446,11 +3465,11 @@ impl StripDomain {
     }
 }
 
-/// A legal disk suffices anywhere for isolated slivers, in the strip for coalescing,
+/// A legal disk suffices outside elbow pockets for isolated slivers, in the strip for coalescing,
 /// or on the outgoing side with an unobstructed copper path for a direct neck.
 #[derive(Clone, Copy)]
 enum WitnessDomain<'a> {
-    Anywhere,
+    OutsideElbows(&'a [Elbow]),
     Strip(StripDomain),
     Shoulder { probe: &'a ShoulderProbe, boundaries: &'a [Boundary] },
 }
@@ -3458,7 +3477,7 @@ enum WitnessDomain<'a> {
 impl WitnessDomain<'_> {
     fn contains(self, pt: [f64; 2]) -> bool {
         match self {
-            Self::Anywhere => true,
+            Self::OutsideElbows(_) => true,
             Self::Strip(strip) => strip.contains(pt),
             Self::Shoulder { probe, .. } => dot(sub(pt, probe.end), probe.dir) > 1e-6,
         }
@@ -3467,7 +3486,16 @@ impl WitnessDomain<'_> {
     async fn visible(self, island: &Regions, pt: [f64; 2]) -> bool {
         match self {
             Self::Shoulder { probe, boundaries } => probe.connected(island, boundaries, probe.end, pt).await,
-            Self::Anywhere | Self::Strip(_) => true,
+            Self::OutsideElbows(elbows) => {
+                for elbow in elbows {
+                    yield_unit().await;
+                    if elbow.planes.iter().all(|&(n, limit)| dot(pt, n) <= limit + 1e-4) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Self::Strip(_) => true,
         }
     }
 }
@@ -3940,10 +3968,6 @@ async fn probe_center(ctx: &MedialProbeCtx<'_>, pt: [f64; 2], refined: &mut BTre
 
 /// Search the eroded core for a disk witness. Release neighbor rows and refinement
 /// keys cooperatively even if a probe succeeds or the kernel returns an error.
-async fn medial_axis_witness(island: &Regions, core: &Regions, required: f64, delta: f64, max_core_r: f64) -> Option<bool> {
-    medial_axis_witness_in_domain(island, core, required, delta, max_core_r, WitnessDomain::Anywhere).await
-}
-
 async fn medial_axis_witness_in_domain(
     island: &Regions,
     core: &Regions,
@@ -4100,62 +4124,45 @@ async fn probe_core(
     Some(false)
 }
 
-/// If the spatial split budget runs out, try a larger erosion for a quick disk
-/// witness. An empty upper erosion narrows the radius range for the search.
-/// Use the last successful smaller erosion (or the original island if both fail)
-/// to generate medial candidates; check their clearance against the original copper.
-async fn isolated_fallback_below_limit(island: &Regions, required: f64) -> Option<bool> {
+/// Search for legal disks outside elbow pockets, or resolve an inconclusive spatial search.
+/// Generate medial candidates from a smaller erosion and test them on the original copper.
+/// An empty upper erosion narrows the radius range for the search.
+async fn isolated_fallback_below_limit(island: &Regions, required: f64, elbows: &[Elbow]) -> Option<bool> {
+    let Some((core, r_core)) = legal_disk_center_core(island, required).await else { return Some(true) };
+    let core = without_elbow_cores(core, r_core, ElbowFilter::All(elbows)).await?;
+    if core.is_empty() {
+        return Some(true);
+    }
+    // Near equality the smaller erosion may still connect a bend to its arms.
+    // Test individual disk centers too, not just disconnected erosion cores.
+    let domain = WitnessDomain::OutsideElbows(elbows);
     let r_hi = (required + CORE_EROSION_MARGIN_NM).ceil() as i64;
     let mut hi_empty = false;
-    if r_hi >= 1 {
+    yield_unit().await;
+    if let Ok(eroded) = island.offset_line_arc(-r_hi)
+        && let Some(upper) = without_elbow_cores(eroded, r_hi, ElbowFilter::All(elbows)).await
+    {
+        hi_empty = upper.is_empty();
         yield_unit().await;
-        match island.offset_line_arc(-r_hi) {
-            Ok(eroded_hi) if eroded_hi.is_empty() => hi_empty = true,
-            Ok(eroded_hi) => {
+        for part in upper.islands() {
+            yield_unit().await;
+            if let Some(pt) = interior_point(&part).await {
                 yield_unit().await;
-                for part in eroded_hi.islands() {
-                    yield_unit().await;
-                    if let Some(pt) = interior_point(&part).await {
-                        yield_unit().await;
-                        if -island.signed_point_margin_nm(pt).ok().flatten()? >= required {
-                            return Some(false);
-                        }
-                    }
+                if -island.signed_point_margin_nm(pt).ok().flatten()? >= required && domain.visible(island, pt).await {
+                    return Some(false);
                 }
             }
-            Err(_) => {}
         }
     }
-
-    let mut core: Option<(Regions, i64)> = None;
-    let mut prev_r = 0_i64;
-    for margin in [50.0_f64, CORE_EROSION_MARGIN_NM] {
-        let r = (required - margin).floor() as i64;
-        if r < 1 || r <= prev_r {
-            continue;
-        }
-        prev_r = r;
-        yield_unit().await;
-        match island.offset_line_arc(-r) {
-            Ok(eroded) if eroded.is_empty() => return Some(true),
-            Ok(eroded) => core = Some((eroded, r)),
-            Err(_) => {}
-        }
-    }
-
-    let (core_ref, r_core) = match &core {
-        Some((eroded, r)) => (eroded, *r),
-        None => (island, 0),
-    };
     let delta = (required - r_core as f64).max(0.0);
     let max_core_r = if hi_empty {
         (r_hi - r_core).max(1) as f64 + 1.0
     } else {
         yield_unit().await;
-        let b = core_ref.bounds_nm()?;
+        let b = core.bounds_nm()?;
         (b[2] - b[0]).hypot(b[3] - b[1]) * 0.5
     };
-    let found_witness = medial_axis_witness(island, core_ref, required, delta, max_core_r).await?;
+    let found_witness = medial_axis_witness_in_domain(island, &core, required, delta, max_core_r, domain).await?;
     Some(!found_witness)
 }
 
@@ -4165,11 +4172,16 @@ async fn isolated_fallback_below_limit(island: &Regions, required: f64) -> Optio
 /// strips immediately), then run a strictly bounded best-first branch-and-bound search
 /// (at most `ISOLATED_SEARCH_CAP` splits, using 1-Lipschitz clearance bounds), falling back
 /// to [`isolated_fallback_below_limit`] if unresolved cells remain at the split cap.
-async fn isolated_below_limit(island: &Regions, limit_nm: i64) -> Option<bool> {
+async fn isolated_below_limit(island: &Regions, limit_nm: i64, elbows: &[Elbow]) -> Option<bool> {
     if slab_below_limit(island, limit_nm).await? {
         return Some(true);
     }
     let required = (limit_nm as f64 - WIDTH_TOL_NM) * 0.5;
+    // A spatial search can stop at the widened disk in a bend. Search the
+    // filtered center domain directly when a sub-limit elbow is present.
+    if !elbows.is_empty() {
+        return isolated_fallback_below_limit(island, required, elbows).await;
+    }
     yield_unit().await;
     let [x0, y0, x1, y1] = island.bounds_nm()?;
     // A qualifying disk must fit entirely inside the island's bounding box.
@@ -4223,7 +4235,7 @@ async fn isolated_below_limit(island: &Regions, limit_nm: i64) -> Option<bool> {
     if heap.is_empty() {
         return Some(true);
     }
-    isolated_fallback_below_limit(island, required).await
+    isolated_fallback_below_limit(island, required, elbows).await
 }
 
 #[derive(Clone, Copy)]
@@ -4472,8 +4484,8 @@ async fn sliver_wall_section(ctx: SliverContext<'_>) -> Option<(f64, Point)> {
 /// For strips with opposing physical copper walls (straight or concentric), prefer the
 /// narrowest validated cross-section instead of the widest surviving elbow disk; fall back
 /// to the medial core search for tapered or non-parallel shapes (such as sharp wedges).
-async fn measure_sliver(parent: &Regions, target: &Regions, opened: Option<&Regions>, limit_nm: i64) -> Option<(f64, Point)> {
-    if !isolated_below_limit(target, limit_nm).await? {
+async fn measure_sliver(parent: &Regions, target: &Regions, opened: Option<&Regions>, limit_nm: i64, elbows: &[Elbow]) -> Option<(f64, Point)> {
+    if !isolated_below_limit(target, limit_nm, elbows).await? {
         return None;
     }
     if let Some(measured) = sliver_wall_section(SliverContext { parent, target, opened, limit_nm }).await {

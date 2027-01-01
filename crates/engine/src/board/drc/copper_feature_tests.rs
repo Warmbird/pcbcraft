@@ -1136,9 +1136,18 @@ fn copper_features_equal_width_elbows_do_not_anchor_necks() {
             }
             let revision = s.revision();
             for limit in [150_000, 140_000, 110_000, 102_000, 100_000] {
-                let params = json!({"board":board,"min_connection_width_nm":limit});
+                let mut params = json!({"board":board,"min_connection_width_nm":limit});
+                // The 140,000 nm terminal lands survive the 110,000 nm opening.
+                // Unlike a bare elbow, the connecting bridge is not an isolated sliver.
+                let check_sliver = land == Some(140_000) && limit == 110_000;
+                if check_sliver {
+                    params["min_copper_sliver_nm"] = json!(limit);
+                }
                 let response = s.execute(CHECK_DESIGN, &params).unwrap();
                 let report = &response["design_check"];
+                if check_sliver {
+                    assert!(findings(report, "copper_sliver").is_empty(), "{route:?}: {report:#}");
+                }
                 let necks = findings(report, "connection_width");
                 let expected = usize::from(land.is_some() && limit > 100_000);
                 assert_eq!(necks.len(), expected, "route={route:?}, land={land:?}, limit={limit}: {report:#}");
@@ -1454,6 +1463,65 @@ fn isolated_track_sliver_matches_command_and_budget_one_job() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Require a marker on a physical centerline, away from the widened bends.
+fn on_strip_arm(points: &[Point], at: &serde_json::Value, inset: f64) -> bool {
+    let x = at["x_nm"].as_i64().unwrap() as f64;
+    let y = at["y_nm"].as_i64().unwrap() as f64;
+    points.windows(2).any(|pair| {
+        let a = [pair[0].x_nm as f64, pair[0].y_nm as f64];
+        let b = [pair[1].x_nm as f64, pair[1].y_nm as f64];
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let len = d[0].hypot(d[1]);
+        let u = [d[0] / len, d[1] / len];
+        let rel = [x - a[0], y - a[1]];
+        let along = rel[0] * u[0] + rel[1] * u[1];
+        let perp = (u[0] * rel[1] - u[1] * rel[0]).abs();
+        perp <= 1.0 && along > inset && along < len - inset
+    })
+}
+
+/// The triangle has two opening contacts per arm and the open turn has two
+/// separate tails if the widened bends are mistaken for lands.
+#[test]
+fn isolated_sliver_elbows_neither_hide_nor_split_a_strip() {
+    let triangle = [[5 * MM, 5 * MM], [9 * MM, 5 * MM], [7 * MM, 8_464_102], [5 * MM, 5 * MM]];
+    let turn = [[7 * MM, 3 * MM], [5 * MM, 5 * MM], [9 * MM, 5 * MM]];
+    for route in [triangle.as_slice(), turn.as_slice()] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+        let top = copper_layers(&s)[0];
+        let board = view(&s).target.board;
+        let points: Vec<_> = route.iter().map(|&[x_nm, y_nm]| Point { x_nm, y_nm }).collect();
+        s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":80_000,"points":points,"expected_revision":s.revision()})).unwrap();
+        let revision = s.revision();
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        for (limit, expected) in [(100_000, 1), (80_001, 1), (80_000, 0)] {
+            for connection in [None, Some(limit), Some(150_000)] {
+                let mut params = json!({"board":board,"min_copper_sliver_nm":limit});
+                if let Some(width) = connection {
+                    params["min_connection_width_nm"] = json!(width);
+                }
+                let report = &s.execute(CHECK_DESIGN, &params).unwrap()["design_check"];
+                assert!(findings(report, "connection_width").is_empty(), "{route:?} {params}: {report:#}");
+                let strips = findings(report, "copper_sliver");
+                assert_eq!(strips.len(), expected, "{route:?} {params}: {report:#}");
+                if let Some(strip) = strips.first() {
+                    assert_eq!(strip["measure"], json!({"value":80_000,"limit":limit,"layer":top}));
+                    assert_eq!(strip["items"].as_array().unwrap().len(), points.len() - 1);
+                    // Even the 135° turn widens for less than 97,000 nm along an arm.
+                    assert!(on_strip_arm(&points, &strip["at"], 100_000.0), "{route:?}: {strip:#}");
+                }
+                let mut job = s.design_check_job(&params).unwrap();
+                while !job.step(1) {}
+                assert_eq!(&serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+            }
+        }
+        assert_eq!(s.revision(), revision);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// The four elbows survive erosion after the straight sections disappear. Their
 /// combined centre is in air, and the surviving elbow cores are wider (>0.093 mm)
 /// than the 0.080 mm arms. The finding must still report the true 0.080 mm arm width
@@ -1472,23 +1540,7 @@ fn open_square_sliver_marks_copper_after_erosion_splits() {
     assert_eq!(strip["measure"], json!({"value":80_000,"limit":100_000,"layer":top}), "{strip}");
     assert_eq!(strip["message"], "Copper sliver width 0.080 mm on Top is below the 0.100 mm rule", "{strip}");
     assert!(!strip["items"].as_array().unwrap().is_empty(), "{strip}");
-    let x = strip["at"]["x_nm"].as_i64().unwrap() as f64;
-    let y = strip["at"]["y_nm"].as_i64().unwrap() as f64;
-    // Each 90° corner widens within 40,000 nm of the vertex; require the marker on an arm centerline outside those corners.
-    let on_narrow_arm = points.windows(2).enumerate().any(|(k, pair)| {
-        let a = [pair[0].x_nm as f64, pair[0].y_nm as f64];
-        let b = [pair[1].x_nm as f64, pair[1].y_nm as f64];
-        let d = [b[0] - a[0], b[1] - a[1]];
-        let len = d[0].hypot(d[1]);
-        let u = [d[0] / len, d[1] / len];
-        let rel = [x - a[0], y - a[1]];
-        let along = rel[0] * u[0] + rel[1] * u[1];
-        let perp = (u[0] * rel[1] - u[1] * rel[0]).abs();
-        let lo = if k == 0 { 0.0 } else { 40_000.0 };
-        let hi = if k + 2 == points.len() { len } else { len - 40_000.0 };
-        perp <= 1.0 && along >= lo + 1.0 && along <= hi - 1.0
-    });
-    assert!(on_narrow_arm, "marker must sit on a narrow arm outside the widened elbows: {strip}");
+    assert!(on_strip_arm(&points, &strip["at"], 40_000.0), "marker must sit on a narrow arm outside the widened elbows: {strip}");
     let mut job = s.design_check_job(&params).unwrap();
     while !job.step(1) {}
     assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
