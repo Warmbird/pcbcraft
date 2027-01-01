@@ -154,7 +154,12 @@ fn equal_tools_link_to_distinct_copper_spans() {
     let left = at("L1")[4];
     for (dx, name, start, end) in [(50., "PTH T1", "L1", "L4"), (110., "PTH L1-L2 T1", "L1", "L2"), (170., "PTH L2-L3 T1", "L2", "L3")] {
         let x = left + dx;
-        assert!(runs.iter().any(|(t, m)| t == name && (m[5] + TEXT / 2. - y("L1") - 12.).abs() < 0.01 && (m[4] - x).abs() < 28.));
+        // The PDF matrix gives the lower left, not the center. Long labels fit a 56-point cell.
+        let width = Page::new(PAPER).text_width(TEXT, name).unwrap();
+        let height = TEXT * (56. / width).min(1.);
+        let left = x - width.min(56.) / 2.;
+        let baseline = y("L1") + 12. - height / 2.;
+        assert!(runs.iter().any(|(t, m)| t == name && (m[5] - baseline).abs() < 0.01 && (m[4] - left).abs() < 0.01), "{name}");
         assert!(ink.contains(&format!("2.00000 w\n{x:.5} {:.5} m\n{x:.5} {:.5} l", y(start), y(end))), "{name}");
     }
     assert_eq!(ink.matches("\n2.00000 w\n").count(), 9, "three strokes with two caps each");
