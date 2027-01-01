@@ -18,16 +18,39 @@ use pcbcraft_engine::{
 use serde_json::json;
 use std::collections::HashMap;
 
-/// The ERC dialog remembers only the view that asked for it. Its findings are always the
+/// The ERC dialog remembers the view and any pending severity choice. Its findings are the
 /// session's one ERC report, the same results MCP reads, so the two cannot disagree.
 #[derive(Debug)]
 pub(super) struct Inspection {
     pub(super) source: ViewInput,
+    next_lone_label: Option<erc::Severity>,
+}
+
+/// Select the severity for the next run without changing the document or the kept report.
+fn lone_label_severity_choice(ui: &mut Ui, severity: &mut erc::Severity) {
+    use erc::Severity;
+    let text = match *severity {
+        Severity::Ignore => "Ignore",
+        Severity::Warning => "Warning",
+        Severity::Error => "Error",
+    };
+    let response = controls::Choice::from_label("Lone global label").selected_text(text).show_ui(ui, |ui| {
+        for (value, label) in [(Severity::Ignore, "Ignore"), (Severity::Warning, "Warning"), (Severity::Error, "Error")] {
+            if pcbcraft_chrome::MenuItem::new(label)
+                .named(&format!("erc_report:lone_global_label:{}", value.label().unwrap_or("ignore")))
+                .choice(*severity == value)
+                .show(ui)
+            {
+                *severity = value;
+            }
+        }
+    });
+    automation::publish(ui, &response.response, "erc_report:lone_global_label");
 }
 
 impl Inspection {
     pub(super) fn new(source: ViewInput) -> Self {
-        Self { source }
+        Self { source, next_lone_label: None }
     }
 }
 
@@ -339,6 +362,7 @@ fn rule_label(rule: &str) -> &'static str {
         erc::multiple_net_names::RULE_ID => "Net has more than one name",
         label_names::CASE_ONLY => "Names differ only in case",
         label_names::LOCAL_GLOBAL => "Same name used by local and global labels",
+        label_names::LONE_GLOBAL => "Global label used only once",
         erc::missing_pull::RULE_ID => "Open-collector/emitter net has no pull resistor",
         "single_pin_net" => "Net has only one pin",
         "passive_only_net" => "Net has only passive pins",
@@ -476,7 +500,7 @@ impl<'a> Rows<'a> {
             }
             Finding::LabelNames(finding) => {
                 let names = finding.names.iter().map(|usage| usage.name.as_str()).collect::<Vec<_>>().join(", ");
-                let summary = format!("{names} · {} (warning)", rule_label(finding.rule));
+                let summary = format!("{names} · {} ({})", rule_label(finding.rule), finding.severity);
                 let label = finding.names.first().map(|usage| usage.name.clone()).unwrap_or_default();
                 let first = finding.names.iter().find_map(|usage| usage.placements.first());
                 row(label, summary, first.map(Navigation::from).into_iter().collect(), finding.rule)
@@ -644,12 +668,12 @@ impl PcbApp {
     /// Only current results are published to the dialog and MCP's `schematic.erc_report`.
     pub(super) fn run_erc(&mut self) {
         let Some(source) = self.views.active.input(&self.session) else { return };
-        self.run_erc_strict(source, false);
+        self.run_erc_with(source, false, erc::Severity::Ignore);
     }
 
-    /// Run ERC with the requested strict-mode setting and show its report.
-    pub(super) fn run_erc_strict(&mut self, source: ViewInput, strict: bool) {
-        match self.erc.start(&self.session, strict, None) {
+    /// Run ERC with the requested strict mode and lone-label severity and show its report.
+    pub(super) fn run_erc_with(&mut self, source: ViewInput, strict: bool, severity: erc::Severity) {
+        match self.erc.start(&self.session, strict, severity, None) {
             Ok(()) => {
                 self.message = None;
                 self.dialog = Dialog::NoConnects(Box::new(Inspection::new(source)));
@@ -680,6 +704,8 @@ impl PcbApp {
         let ran = self.session.erc_report();
         let current = !running && ran.as_ref().is_some_and(|(_, status)| *status == erc::Status::Current);
         let current_report = ran.as_ref().filter(|_| current).map(|(report, _)| report);
+        let used_lone_label = ran.as_ref().map_or(erc::Severity::Ignore, |(report, _)| report.severities.lone_global_label);
+        let mut next_lone_label = inspection.next_lone_label.unwrap_or(used_lone_label);
         let no_connect = current_report.and_then(|report| report.no_connect());
         let pairing = current_report.and_then(|report| report.hierarchy_pairing());
         let conflicts = current_report.and_then(|report| report.pin_conflict());
@@ -821,7 +847,7 @@ impl PcbApp {
                     ui.horizontal(|ui| {
                         // A stale waiver has no finding to show.
                         let show = input.is_some() && !positions.is_empty();
-                        let clicked = if matches!(issue, Some(label_names::CASE_ONLY | label_names::LOCAL_GLOBAL)) {
+                        let clicked = if matches!(issue, Some(label_names::CASE_ONLY | label_names::LOCAL_GLOBAL | label_names::LONE_GLOBAL)) {
                             let text = format!("Show {label}");
                             let response = controls::bounded_button(ui, ("show_label", index), &text, 260., show)
                                 .on_hover_text(&text)
@@ -866,11 +892,13 @@ impl PcbApp {
                     });
                 }
             });
+            ui.add_enabled_ui(input.is_some(), |ui| lone_label_severity_choice(ui, &mut next_lone_label));
+            if next_lone_label != used_lone_label {
+                ui.label(shell::dim("Run again to apply the selected severity."));
+            }
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(input.is_some(), |ui| {
-                    rerun = controls::button(ui, "Run again").clicked();
-                    rerun |= controls::checkbox(ui, &mut strict, "Strict (passive-only nets)").changed();
-                });
+                rerun = controls::named_button(ui, input.is_some(), "Run again", "erc_report:run_again").clicked();
+                rerun |= ui.add_enabled_ui(input.is_some(), |ui| controls::checkbox(ui, &mut strict, "Strict (passive-only nets)").changed()).inner;
                 ratings_form =
                     controls::named_button(ui, input.is_some(), "Voltage ratings…", crate::dialog_target!("no_connect_check", "voltage_ratings"))
                         .clicked();
@@ -888,9 +916,11 @@ impl PcbApp {
             self.dialog = Dialog::NoConnects(inspection);
             return;
         }
+        inspection.next_lone_label = (next_lone_label != used_lone_label).then_some(next_lone_label);
         if rerun && input.is_some() {
-            if let Err(error) = self.erc.start(&self.session, strict, Some(ctx.clone())) {
-                self.message = Some(error);
+            match self.erc.start(&self.session, strict, next_lone_label, Some(ctx.clone())) {
+                Ok(()) => inspection.next_lone_label = None,
+                Err(error) => self.message = Some(error),
             }
             self.dialog = Dialog::NoConnects(inspection);
             return;
@@ -903,7 +933,7 @@ impl PcbApp {
         if let Some(finding) = unwaive {
             self.run(REMOVE, &json!({"finding":finding,"expected_revision":self.session.revision()}));
             if self.message.is_none() {
-                self.run(erc::RUN, &json!({"strict": strict}));
+                self.run(erc::RUN, &json!({"strict": strict, "severities": {"lone_global_label": used_lone_label}}));
             }
             self.dialog = Dialog::NoConnects(inspection);
             return;
