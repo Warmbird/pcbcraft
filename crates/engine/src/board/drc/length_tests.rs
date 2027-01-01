@@ -516,6 +516,24 @@ fn three_pad_limited_net_is_reported_as_unchecked() {
     assert_eq!(detail.rule, LengthRule { owner: "electrical_intent", kind: intent::LengthKind::Maximum, target: LengthTarget::Net { address } });
     assert_eq!((detail.limit_nm, detail.length_nm, detail.with_vias_nm, detail.deviation_nm), (25_000_000, None, None, None));
     assert!(found[0].message.contains("was not checked (unsupported)") && found[0].message.contains("3 pads"), "{}", found[0].message);
+    assert!(found[0].items.is_empty() && found[0].nets.is_empty());
+
+    // Review filtering matches the addressless 3-pad unchecked finding by its board net name
+    // and validates against the v2 schema across both sync and resumable checkers.
+    let name = crate::board::route_length::measure_two_pad_net(session.project().unwrap(), view(&session), net).name.unwrap();
+    let params = json!({"severities":["warning"],"kinds":["net_length_unchecked"],"nets":[name]});
+    let filtered = session.check_design(&params).unwrap();
+    super::finding_tests::validate_report(&filtered);
+    assert_eq!(filtered["total"], 1, "{filtered:#}");
+    assert_eq!(filtered["overall"]["counts"]["net_length_unchecked"], 1);
+    assert_eq!(filtered["violations"][0]["kind"], "net_length_unchecked");
+    let mut job = session.design_check_job(&params).unwrap();
+    while !job.step(16) {}
+    assert_eq!(json!(job.take_report().unwrap()), filtered);
+    let missed = session.check_design(&json!({"kinds":["net_length_unchecked"],"nets":["other-net"]})).unwrap();
+    super::finding_tests::validate_report(&missed);
+    assert_eq!(missed["total"], 0);
+    assert_eq!(missed["overall"]["counts"]["net_length_unchecked"], 1);
 }
 
 /// An ambiguous limited net (split with no surviving identity) is reported as not checked rather

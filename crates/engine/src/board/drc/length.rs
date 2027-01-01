@@ -149,7 +149,7 @@ impl LengthCheck {
             for &(kind, limit_nm) in &entry.limits {
                 let rule = LengthRule { owner: OWNER, kind, target: LengthTarget::Net { address } };
                 if let Some(finding) = finding(geometry, &measured, address.net, rule, limit_nm) {
-                    found.push(finding);
+                    found.push_for_net(finding, measured.name.as_deref());
                 }
             }
         }
@@ -159,12 +159,25 @@ impl LengthCheck {
 }
 
 /// Board-wide geometry refusal must also account for the specific limits not checked.
-pub(super) fn unsupported(effective: &crate::board::rules::Effective, reason: &str, found: &mut Findings) {
+pub(super) fn unsupported(view: BoardView<'_>, effective: &crate::board::rules::Effective, reason: &str, found: &mut Findings) {
+    let counterparts = (!effective.net_lengths.is_empty() && found.filter.as_ref().is_some_and(|filter| !filter.nets.is_empty()))
+        .then(|| view.net_counterparts());
+    let project = view.project();
     for entry in &effective.net_lengths {
+        let net_name = counterparts.as_ref().and_then(|counterparts| {
+            let target = crate::nets::ClassTarget::Persistent {
+                project: entry.address.project,
+                scope: entry.address.scope,
+                net: entry.address.net,
+            };
+            crate::board::power::resolve_net_membership_using(project, &target, |index| counterparts.schematic_to_board(index))
+                .ok()
+                .and_then(|(membership, _)| view.net_membership_name(membership))
+        });
         for &(kind, limit_nm) in &entry.limits {
             let rule = LengthRule { owner: OWNER, kind, target: LengthTarget::Net { address: entry.address } };
             let message = format!("Rule {} ({limit_nm} nm) was not checked (unsupported): {reason}. {BASIS}.", rule.selector());
-            found.push(unchecked(rule, limit_nm, message, Point { x_nm: 0, y_nm: 0 }, Vec::new()));
+            found.push_for_net(unchecked(rule, limit_nm, message, Point { x_nm: 0, y_nm: 0 }, Vec::new()), net_name.as_deref());
         }
     }
 }
