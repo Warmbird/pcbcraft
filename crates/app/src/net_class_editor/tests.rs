@@ -834,6 +834,13 @@ fn split_owner(app: &mut PcbApp, intent: Value) -> Value {
     target
 }
 
+/// Dismiss Rules before reopening the project or issuing Undo outside the dialog.
+fn close_rules(h: &mut Harness<'_, PcbApp>) {
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+}
+
 #[test]
 fn length_review_is_independent_of_sizing_in_schematic_and_reopened_pcb_rules() {
     let mut h = harness(1200.);
@@ -864,7 +871,7 @@ fn length_review_is_independent_of_sizing_in_schematic_and_reopened_pcb_rules() 
         assert!(status_shown(&h, "Review: Current"));
         assert!(h.query_by_label("Needs review").is_none());
         assert!(h.get_by_role_and_label(egui::Role::Button, "Save length limits").accesskit_node().is_disabled());
-        click(&mut h, "Cancel");
+        close_rules(&mut h);
     }
 }
 
@@ -911,7 +918,7 @@ fn working_voltage_page_preserves_length_split_review_across_save_and_reopen() {
     let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&saved).unwrap().inspect_electrical_intent(&target).unwrap();
     assert_eq!(reopened, report);
-    click(&mut h, "Cancel");
+    close_rules(&mut h);
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert_eq!(h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap(), before);
@@ -963,7 +970,7 @@ fn working_voltage_page_clears_voltage_on_retired_and_ambiguous_nets_with_length
     assert_eq!(report["requirement"]["reasons"], json!(["net_retired"]));
     let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     assert_eq!(decode_documents(&saved).unwrap().inspect_electrical_intent(&target).unwrap(), report);
-    click(&mut h, "Cancel");
+    close_rules(&mut h);
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     let undone = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
@@ -1020,7 +1027,7 @@ fn working_voltage_page_clears_voltage_on_retired_and_ambiguous_nets_with_length
     assert_eq!(report["requirement"]["reasons"], json!(["net_ambiguous"]));
     let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     assert_eq!(decode_documents(&saved).unwrap().inspect_electrical_intent(&target).unwrap(), report);
-    click(&mut h, "Cancel");
+    close_rules(&mut h);
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     let undone = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
