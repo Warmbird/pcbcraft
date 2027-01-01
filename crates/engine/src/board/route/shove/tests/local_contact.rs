@@ -235,9 +235,8 @@ fn board_rule_area_keeps_local_zero_spacing_contact() {
         let pickup = pickup(&query, &request).unwrap();
         let progress = Arc::new(AtomicUsize::new(0));
         let empty = BTreeSet::new();
-        let search = Search::prepare(&query, &chains, &request, DEFAULT_BUDGET, progress, pickup, PriorView::plain(&chains, &empty, &empty))
-            .await
-            .unwrap();
+        let search =
+            Search::prepare(&query, &chains, &request, DEFAULT_BUDGET, progress, pickup, PriorView::plain(&chains, &empty, &empty)).await.unwrap();
         let source = query.objects().iter().position(|o| o.name == track.to_string()).unwrap();
         let chain = &chains.units[&source];
         assert!(search.keeps_local_contacts(chain, &parts, &BTreeSet::from([source]), &[], &mut None).await.unwrap());

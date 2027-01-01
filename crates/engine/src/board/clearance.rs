@@ -428,7 +428,12 @@ impl ClearanceQuery {
     }
 
     /// Construct a disposable projection with optional per-item net-tie source proof flags.
-    fn with_objects_inner(&self, items: Vec<Object>, anchor_bounds: BTreeMap<usize, [f64; 4]>, tie_probe_unchanged: Option<Vec<bool>>) -> Result<Self, CommandError> {
+    fn with_objects_inner(
+        &self,
+        items: Vec<Object>,
+        anchor_bounds: BTreeMap<usize, [f64; 4]>,
+        tie_probe_unchanged: Option<Vec<bool>>,
+    ) -> Result<Self, CommandError> {
         let source = super::work::Source {
             snapshot: self.authority.snapshot.clone(),
             fill_authority: self.authority.fill_authority.clone(),
