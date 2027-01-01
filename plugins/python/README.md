@@ -23,7 +23,18 @@ cargo build --locked -p pcbcraft --features plugins
 
 `pcbcraft_commands.py` (pure Python, no imports) and `pcbcraft_commands.pyi` (type stub for editors and type checkers) are generated from `docs/schemas/command-contracts.json` and the plugin allowlist constant `COMMANDS` in `crates/engine/src/plugin_host.rs`. Window commands and commands outside `COMMANDS` are omitted. The guest compiles and registers `pcbcraft_commands` in `sys.modules` inside `wizer.initialize`.
 
-Regenerate and check freshness after changing `command-contracts.json` or `plugin_host::COMMANDS`:
+Import a namespace inside the guest, for example:
+
+```python
+from pcbcraft_commands import project, schematic
+
+sheet = schematic.inspect_sheet()
+project.rename(name="Demo")
+```
+
+Add `plugins/python` to your editor's Python search path for the stub (Python 3.11+). Omit optional keywords to leave them out of the JSON request; pass `None` only where a type includes `None`. The host still checks values, permissions and revisions. The contracts describe parameters, not result fields, so replies are typed as `dict[str, Any]`.
+
+Regenerate and check freshness from the repository root after changing `command-contracts.json` or `plugin_host::COMMANDS`. Review the package grants in `manifest.json` separately when the allowlist changes; the tests require them to match the generated interface.
 
 ```sh
 python -B scripts/generate_python_command_bindings.py --write

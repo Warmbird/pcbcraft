@@ -196,7 +196,7 @@ fn python_typed_command_bindings_read_edit_one_undo_and_refusals() {
     let hash = approval_hash(&package.manifest_bytes, &package.component_bytes);
 
     let script = concat!(
-        "from pcbcraft_commands import project, schematic\n",
+        "from pcbcraft_commands import COMMANDS, project, schematic\n",
         "sheet = schematic.inspect_sheet()\n",
         "refusals = []\n",
         "for call in (\n",
@@ -215,12 +215,15 @@ fn python_typed_command_bindings_read_edit_one_undo_and_refusals() {
         "    y_nm=0,\n",
         "    expected_revision=renamed['revision'],\n",
         ")\n",
-        "{'sheet_ok': isinstance(sheet, dict) and len(sheet) > 0, 'refusals': refusals, 'revision': placed['revision']}\n",
+        "{'sheet_ok': isinstance(sheet, dict) and len(sheet) > 0, 'refusals': refusals, 'commands': list(COMMANDS)}\n",
     );
     let input = json!({"script": script});
     let outcome = run_package_on_session(&mut session, &package, &hash, "run", &input, Arc::default(), |_| {}).unwrap();
     assert!(outcome.changed);
     assert_eq!(outcome.report.usage.unwrap().host_calls, 3);
+    let mut expected = COMMANDS.to_vec();
+    expected.sort_unstable();
+    assert_eq!(outcome.result["commands"], json!(expected));
     assert_eq!(outcome.result["sheet_ok"], json!(true));
     let refusals = outcome.result["refusals"].as_array().unwrap();
     assert_eq!(refusals.len(), 3, "{refusals:?}");

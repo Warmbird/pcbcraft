@@ -250,7 +250,9 @@ def _expand_use_tree(tree: str, prefix: tuple[str, ...] = ()) -> list[tuple[str,
 def _parse_rust_uses(clean_source: str) -> dict[str, tuple[str, ...]]:
     """Collect `use` and `pub use` imports from a comment-stripped Rust source file."""
     imports: dict[str, tuple[str, ...]] = {}
-    for match in re.finditer(r"(?:^|[;\n}])\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);", clean_source):
+    # Only module-level import trees, not prose such as `; use pcb.set_zone` in
+    # command descriptions or function-local imports that shadow a re-export.
+    for match in re.finditer(r"(?m)^(?:pub(?:\([^)]*\))?\s+)?use\s+([\w\s:{},*]+);", clean_source):
         for local, path in _expand_use_tree(match.group(1)):
             imports[local] = path
     return imports
@@ -488,8 +490,8 @@ def _merge_object_schemas(base: dict[str, Any], branch: dict[str, Any]) -> dict[
     return merged
 
 
-def collect_top_level_params(params_schema: dict[str, Any]) -> tuple[dict[str, Any], set[str], bool]:
-    """Collect top-level parameter schemas, unconditionally required names, and allow_extra flag."""
+def collect_top_level_params(params_schema: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
+    """Collect declared keywords and unconditionally required names only."""
     if not isinstance(params_schema, dict):
         raise ValueError(f"Command params schema must be an object, got {params_schema!r}")
 
@@ -526,8 +528,7 @@ def collect_top_level_params(params_schema: dict[str, Any]) -> tuple[dict[str, A
     for key in sorted(required):
         props.setdefault(key, True)
 
-    allow_extra = params_schema.get("additionalProperties", True) is not False
-    return props, required, allow_extra
+    return props, required
 
 
 class StubTypeBuilder:
@@ -834,10 +835,10 @@ def generate_bindings(
     all_command_ids = [cid for cid, _ in selected]
 
     # Collect parameter metadata for every command once so .py and .pyi stay in lockstep.
-    command_specs: dict[str, tuple[list[tuple[str, str]], list[str], bool, dict[str, Any]]] = {}
+    command_specs: dict[str, tuple[list[tuple[str, str]], list[str], dict[str, Any]]] = {}
     for command_id, entry in selected:
         params_schema = entry["params"]
-        props, required_set, allow_extra = collect_top_level_params(params_schema)
+        props, required_set = collect_top_level_params(params_schema)
         param_pairs: list[tuple[str, str]] = []
         seen_py: set[str] = set()
         for contract_key in sorted(props):
@@ -847,7 +848,7 @@ def generate_bindings(
             seen_py.add(py_key)
             param_pairs.append((py_key, contract_key))
         required_sorted = sorted(required_set)
-        command_specs[command_id] = (param_pairs, required_sorted, allow_extra, props)
+        command_specs[command_id] = (param_pairs, required_sorted, props)
 
     source_note = (
         f"all non-window commands"
@@ -879,7 +880,7 @@ def generate_bindings(
         '    return ", ".join(parts)',
         "",
         "",
-        "def _call(command, positional, given, names, required, allow_extra=False):",
+        "def _call(command, positional, given, names, required):",
         "    if positional:",
         "        raise TypeError(",
         '            command + ": positional arguments are not accepted; expected keyword arguments: " + _expected_text(names)',
@@ -892,8 +893,6 @@ def generate_bindings(
         "    for key in given:",
         "        if key in by_python:",
         "            args[by_python[key]] = given[key]",
-        "        elif allow_extra:",
-        "            args[key] = given[key]",
         "        else:",
         "            unknown.append(key)",
         "    if unknown:",
@@ -925,7 +924,7 @@ def generate_bindings(
 
     # Parameter metadata tables (deterministic, constant tuples).
     for command_id, _ in selected:
-        param_pairs, required_sorted, allow_extra, _ = command_specs[command_id]
+        param_pairs, required_sorted, _ = command_specs[command_id]
         ident = command_id.replace(".", "_")
         py_lines.append(f"_P_{ident} = {tuple(param_pairs)!r}")
         if required_sorted:
@@ -936,13 +935,12 @@ def generate_bindings(
         py_lines.append("")
         py_lines.append(f"class _{namespace}(_Namespace):")
         for command_id, method, _ in by_namespace[namespace]:
-            _, required_sorted, allow_extra, _ = command_specs[command_id]
+            _, required_sorted, _ = command_specs[command_id]
             ident = command_id.replace(".", "_")
             req_expr = f"_R_{ident}" if required_sorted else "()"
-            extra_arg = ", True" if allow_extra else ""
-            py_lines.append(f"    def {method}(self, *positional, **kwargs):")
+            py_lines.append(f"    def {method}(self, /, *positional, **kwargs):")
             py_lines.append(
-                f"        return _call({command_id!r}, positional, kwargs, _P_{ident}, {req_expr}{extra_arg})"
+                f"        return _call({command_id!r}, positional, kwargs, _P_{ident}, {req_expr})"
             )
             py_lines.append("")
         if py_lines[-1] == "":
@@ -963,7 +961,7 @@ def generate_bindings(
         cls_name = f"_{pascal_case(namespace)}Namespace"
         cls_lines = [f"class {cls_name}:"]
         for command_id, method, entry in by_namespace[namespace]:
-            param_pairs, required_sorted, allow_extra, props = command_specs[command_id]
+            param_pairs, required_sorted, props = command_specs[command_id]
             required_set = set(required_sorted)
             cmd_prefix = pascal_case(command_id)
             req_params: list[str] = []
@@ -976,8 +974,6 @@ def generate_bindings(
                 else:
                     opt_params.append(f"{py_key}: {py_type} = ...")
             ordered = [*req_params, *opt_params]
-            if allow_extra:
-                ordered.append("**kwargs: Any")
             if ordered:
                 sig = f"def {method}(self, *, {', '.join(ordered)}) -> dict[str, Any]: ..."
             else:
@@ -1037,18 +1033,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--contracts", type=Path, default=DEFAULT_CONTRACTS)
     parser.add_argument("--plugin-host", type=Path, default=DEFAULT_PLUGIN_HOST)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
-    parser.add_argument(
-        "--all-commands",
-        action="store_true",
-        help="emit every non-window command (coverage test mode; ignores plugin allowlist)",
-    )
     args = parser.parse_args(argv)
 
     contracts = json.loads(
         args.contracts.read_text(encoding="utf-8"),
         object_pairs_hook=distinct_object,
     )
-    allowlist = None if args.all_commands else load_plugin_allowlist(args.plugin_host)
+    allowlist = load_plugin_allowlist(args.plugin_host)
     runtime_py, stub_pyi = generate_bindings(contracts, allowlist)
 
     targets = [

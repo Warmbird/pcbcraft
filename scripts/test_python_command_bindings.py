@@ -114,7 +114,9 @@ class PythonCommandBindingsTests(unittest.TestCase):
                     self.assertIsNone(arg.annotation, f"Param annotation in runtime function {node.name}")
 
     def test_allowlist_comes_from_adapter_and_excludes_window_and_unlisted_commands(self) -> None:
-        self.assertGreaterEqual(len(self.allowlist), 5)
+        manifest = json.loads((gen.DEFAULT_OUTPUT_DIR / "manifest.json").read_text(encoding="utf-8"))
+        self.assertCountEqual(manifest["runtime"]["commands"], self.allowlist)
+        self.assertIn("pcb.set_property", self.allowlist)
         self.assertIn("schematic.inspect_sheet", self.allowlist)
         self.assertIn("project.rename", self.allowlist)
         self.assertIn("schematic.place_symbol", self.allowlist)
@@ -125,7 +127,7 @@ class PythonCommandBindingsTests(unittest.TestCase):
         self.assertEqual(list(ns["COMMANDS"]), sorted(self.allowlist))
 
         # Window namespaces and non-allowlisted project commands must be absent.
-        for forbidden_ns in ("app", "pcb", "edit", "library", "plugin"):
+        for forbidden_ns in ("app", "edit", "library", "plugin"):
             self.assertNotIn(forbidden_ns, ns["__all__"])
             self.assertNotIn(f"\n{forbidden_ns}:", self.stub_pyi)
         for forbidden_cmd in ("app.quit", "pcb.add_via", "edit.undo", "project.new", "plugin.run"):
@@ -156,6 +158,7 @@ class PythonCommandBindingsTests(unittest.TestCase):
                         "// pub const COMMANDS: &[&str] = &[\"ignored.comment\"];",
                         "/* nested /* comment */ pub const COMMANDS: &[&str] = &[]; */",
                         "const QUOTE: char = '\"';",
+                        'const SUMMARY: &str = "See this; use pcb.set_zone instead.";',
                         "use crate::{ROOT_CMD, sub};",
                         'pub const COMMANDS: &[&str] = &[ROOT_CMD, "lit.cmd", sub::DIRECT, sub::DEEP];',
                     ]
@@ -213,6 +216,11 @@ class PythonCommandBindingsTests(unittest.TestCase):
         annotate.apply(token="tok-1")
         self.assertEqual(calls[-1], ("annotate.apply", {"token": "tok-1"}))
 
+        args = dict(expected_revision=3, ids=["track"], property="locked", value=False)
+        ns["pcb"].set_property(**args)
+        self.assertEqual(calls[-1], ("pcb.set_property", args))
+        self.assertEqual(len(calls), 6)
+
         # Every refusal below must happen BEFORE run() is called.
         calls.clear()
 
@@ -244,6 +252,10 @@ class PythonCommandBindingsTests(unittest.TestCase):
         self.assertIn("bogus", msg)
         for expected_param in ("bounds", "expected_revision", "kinds", "limit", "max_bytes", "offset", "sheet"):
             self.assertIn(expected_param, msg)
+
+        with self.assertRaisesRegex(TypeError, "unknown.*self.*name"):
+            project.rename(name="Board A", self=1)
+        self.assertEqual(calls, [])
 
         with self.assertRaises(TypeError) as ctx:
             project.rename("Board A")

@@ -1,4 +1,4 @@
-# Generated from docs/schemas/command-contracts.json (command_api_version 4)
+# Generated from docs/schemas/command-contracts.json (command_api_version 5)
 # and crates/engine/src/plugin_host.rs (COMMANDS) by scripts/generate_python_command_bindings.py.
 # Do not edit.
 
@@ -33,6 +33,9 @@ class _AnnotateNamespace:
     def apply(self, *, token: str) -> dict[str, Any]: ...
     def preview(self, *, expected_revision: int = ..., options: AnnotatePreviewOptions = ..., part_instances: list[str] = ..., sheet: str = ...) -> dict[str, Any]: ...
 
+class _PcbNamespace:
+    def set_property(self, *, expected_revision: int, ids: list[str], property: Literal['width_nm', 'diameter_nm', 'drill_nm', 'locked'], value: int | bool, board: str = ..., dry_run: bool = ..., max_objects: int = ...) -> dict[str, Any]: ...
+
 class _ProjectNamespace:
     def rename(self, *, name: str) -> dict[str, Any]: ...
 
@@ -41,6 +44,7 @@ class _SchematicNamespace:
     def place_symbol(self, *, definition: str, expected_revision: int, x_nm: int, y_nm: int, auto_heal: bool = ..., connect_pins: bool = ..., definition_digest: str = ..., definition_revision: int = ..., join_nets: bool = ..., library: str = ..., rotation: Literal[0, 90, 180, 270] = ..., sheet: str = ..., unit: str = ..., value: str = ...) -> dict[str, Any]: ...
 
 annotate: _AnnotateNamespace
+pcb: _PcbNamespace
 project: _ProjectNamespace
 schematic: _SchematicNamespace
 

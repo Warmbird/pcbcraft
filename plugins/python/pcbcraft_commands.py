@@ -1,8 +1,8 @@
-# Generated from docs/schemas/command-contracts.json (command_api_version 4)
+# Generated from docs/schemas/command-contracts.json (command_api_version 5)
 # and crates/engine/src/plugin_host.rs (COMMANDS) by scripts/generate_python_command_bindings.py.
 # Do not edit.
 
-COMMANDS = ('annotate.apply', 'annotate.preview', 'project.rename', 'schematic.inspect_sheet', 'schematic.place_symbol')
+COMMANDS = ('annotate.apply', 'annotate.preview', 'pcb.set_property', 'project.rename', 'schematic.inspect_sheet', 'schematic.place_symbol')
 
 
 def _expected_text(names):
@@ -17,7 +17,7 @@ def _expected_text(names):
     return ", ".join(parts)
 
 
-def _call(command, positional, given, names, required, allow_extra=False):
+def _call(command, positional, given, names, required):
     if positional:
         raise TypeError(
             command + ": positional arguments are not accepted; expected keyword arguments: " + _expected_text(names)
@@ -30,8 +30,6 @@ def _call(command, positional, given, names, required, allow_extra=False):
     for key in given:
         if key in by_python:
             args[by_python[key]] = given[key]
-        elif allow_extra:
-            args[key] = given[key]
         else:
             unknown.append(key)
     if unknown:
@@ -62,6 +60,8 @@ class _Namespace:
 _P_annotate_apply = (('token', 'token'),)
 _R_annotate_apply = ('token',)
 _P_annotate_preview = (('expected_revision', 'expected_revision'), ('options', 'options'), ('part_instances', 'part_instances'), ('sheet', 'sheet'))
+_P_pcb_set_property = (('board', 'board'), ('dry_run', 'dry_run'), ('expected_revision', 'expected_revision'), ('ids', 'ids'), ('max_objects', 'max_objects'), ('property', 'property'), ('value', 'value'))
+_R_pcb_set_property = ('expected_revision', 'ids', 'property', 'value')
 _P_project_rename = (('name', 'name'),)
 _R_project_rename = ('name',)
 _P_schematic_inspect_sheet = (('bounds', 'bounds'), ('expected_revision', 'expected_revision'), ('kinds', 'kinds'), ('limit', 'limit'), ('max_bytes', 'max_bytes'), ('offset', 'offset'), ('sheet', 'sheet'))
@@ -70,28 +70,34 @@ _R_schematic_place_symbol = ('definition', 'expected_revision', 'x_nm', 'y_nm')
 
 
 class _annotate(_Namespace):
-    def apply(self, *positional, **kwargs):
+    def apply(self, /, *positional, **kwargs):
         return _call('annotate.apply', positional, kwargs, _P_annotate_apply, _R_annotate_apply)
 
-    def preview(self, *positional, **kwargs):
+    def preview(self, /, *positional, **kwargs):
         return _call('annotate.preview', positional, kwargs, _P_annotate_preview, ())
 
 
+class _pcb(_Namespace):
+    def set_property(self, /, *positional, **kwargs):
+        return _call('pcb.set_property', positional, kwargs, _P_pcb_set_property, _R_pcb_set_property)
+
+
 class _project(_Namespace):
-    def rename(self, *positional, **kwargs):
+    def rename(self, /, *positional, **kwargs):
         return _call('project.rename', positional, kwargs, _P_project_rename, _R_project_rename)
 
 
 class _schematic(_Namespace):
-    def inspect_sheet(self, *positional, **kwargs):
+    def inspect_sheet(self, /, *positional, **kwargs):
         return _call('schematic.inspect_sheet', positional, kwargs, _P_schematic_inspect_sheet, ())
 
-    def place_symbol(self, *positional, **kwargs):
+    def place_symbol(self, /, *positional, **kwargs):
         return _call('schematic.place_symbol', positional, kwargs, _P_schematic_place_symbol, _R_schematic_place_symbol)
 
 
 annotate = _annotate('annotate')
+pcb = _pcb('pcb')
 project = _project('project')
 schematic = _schematic('schematic')
 
-__all__ = ('annotate', 'project', 'schematic')
+__all__ = ('annotate', 'pcb', 'project', 'schematic')

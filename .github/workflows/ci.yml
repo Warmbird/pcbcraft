@@ -176,6 +176,7 @@ jobs:
           python -B -m unittest discover -s scripts -p 'test_python_command_bindings.py'
           rustup target add wasm32-unknown-unknown
           env -u PCBCRAFT_PYTHON_PLAIN cargo test --locked --profile ci -p pcbcraft-engine --features plugins --lib python_component_contract_and_snapshot_answers
+          env -u PCBCRAFT_PYTHON_PLAIN cargo test --locked --profile ci -p pcbcraft-engine --features plugins --lib python_typed_command_bindings
           python -B plugins/python/build.py --verify
           cargo test --locked --profile ci -p pcbcraft-engine --features plugins --lib plugin_host::runtime_tests::python:: -- --nocapture --test-threads=1
           cargo test --locked --profile ci -p pcbcraft-mcp --features plugins --lib bundled_python_uses_plugin_inspect_and_run
