@@ -4,7 +4,11 @@ use craft_control::loopback::Connection;
 use pcbcraft_engine::{
     PLACE_FOOTPRINT, PLACE_RESISTOR,
     board::{component_clearance::CHECK_COMPONENT_CLEARANCE, model_states::INSPECT_MODEL_STATES},
+    library::sources::{self, NativeSource},
 };
+use std::sync::atomic::AtomicUsize;
+
+const BOX: &[u8] = include_bytes!("../../../geometry/tests/fixtures/step/box.step");
 
 /// Native live component clearance checks run in the deferred check slot and return the same
 /// read-only report as headless execution, without editing the project.
@@ -99,37 +103,12 @@ fn deferred_model_state_check_returns_the_shared_read_only_report() {
     assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
 }
 
-/// Live desktop `model.align_face` and `model.align_auto` run on the deferred background worker
-/// so STEP reading, hashing and geometry parsing never block the editor dispatch frame, return
-/// the same draft/preview as headless execution, and invalidate cleanly when the project or
-/// library catalog changes underneath them.
-#[test]
-fn deferred_model_align_runs_off_editor_thread_and_matches_headless() {
-    use pcbcraft_engine::library::{
-        model_align::{ALIGN_AUTO, ALIGN_FACE},
-        parts::{BOUND_PART_FORMAT, Reference},
-        sources::{self, NativeSource},
-    };
+/// Place a part whose STEP bytes are available only through the installed library reader.
+fn linked_box_app(reads: Arc<AtomicUsize>) -> (PcbApp, sources::Documents) {
+    use pcbcraft_engine::library::parts::{BOUND_PART_FORMAT, Reference};
     use sha2::{Digest, Sha256};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    const BOX: &[u8] = include_bytes!("../../../geometry/tests/fixtures/step/box.step");
-
-    // Socket wait policy classifies both helpers (preview and apply) as deferred jobs.
-    let waits = Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(30) };
-    for command in [ALIGN_FACE, ALIGN_AUTO] {
-        for dry_run in [true, false] {
-            let body = json!({"method":"engine.execute","params":{"command":command,"params":{"dry_run":dry_run}}});
-            assert!(is_deferred_job(&body), "{command} dry_run={dry_run}");
-            assert_eq!(waits.for_request(&body), waits.deferred, "{command} dry_run={dry_run}");
-        }
-    }
-
-    let reads = Arc::new(AtomicUsize::new(0));
-    let reads_clone = Arc::clone(&reads);
 
     let mut app = PcbApp::default();
-    let ctx = egui::Context::default();
     app.session.apply("project.new", &json!({"create_board": true})).unwrap();
     let edit = |session: &mut Session, command, mut params: Value| {
         params["expected_revision"] = json!(session.revision());
@@ -163,7 +142,7 @@ fn deferred_model_align_runs_off_editor_thread_and_matches_headless() {
         .to_string(),
     );
     let source = NativeSource::load(&docs).unwrap().with_model_reader(move |_| {
-        reads_clone.fetch_add(1, Ordering::SeqCst);
+        reads.fetch_add(1, Ordering::SeqCst);
         Ok(BOX.to_vec())
     });
     app.session.install_library_source("native-parts", Arc::new(source)).unwrap();
@@ -185,6 +164,74 @@ fn deferred_model_align_runs_off_editor_thread_and_matches_headless() {
     );
     let component = app.session.project().unwrap().components().last().unwrap().id();
     edit(&mut app.session, "pcb.place_assigned_footprint", json!({"component": component, "x_nm": 0, "y_nm": 0}));
+    (app, docs)
+}
+
+/// Source removal at the same board revision invalidates queued work, not the next request.
+#[test]
+fn deferred_component_clearance_rejects_removed_library_and_retries_as_missing() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (mut app, _) = linked_box_app(Arc::clone(&reads));
+    let ctx = egui::Context::default();
+    app.live_control =
+        Some(LiveControl::start_with_waits(&ctx, Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(10) }).unwrap());
+    let params = json!({"min_clearance_nm":500_000,"max_height_nm":20_000_000});
+    let revision = app.session.revision();
+    let before = app.session.snapshot().unwrap();
+    let resolved = app.session.execute(CHECK_COMPONENT_CLEARANCE, &params).unwrap();
+    assert_eq!(resolved["component_clearance"]["height_checks"][0]["outcome"], "within_limit", "{resolved}");
+    reads.store(0, Ordering::SeqCst);
+    let enqueue = |app: &mut PcbApp| {
+        let body = json!({"method":"engine.execute_versioned","params":{"command":CHECK_COMPONENT_CLEARANCE,
+            "version":pcbcraft_engine::command_api::COMMAND_API_VERSION,"inspect":false,"params":params}});
+        let endpoint = app.live_control.as_ref().unwrap();
+        let client = Connection::connect(endpoint.port(), &endpoint.token, body, Duration::from_secs(10)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.remote_check.request.is_none() {
+            app.poll_live_control(&ctx);
+            assert!(Instant::now() < deadline, "the editor did not defer the clearance check");
+            thread::yield_now();
+        }
+        client
+    };
+    let mut stale = enqueue(&mut app);
+    app.session.execute(sources::REMOVE, &json!({"source":"native-parts"})).unwrap();
+    assert_eq!(app.session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+    app.poll_remote_check(&ctx);
+    let reply = stale.receive(8192).unwrap().unwrap();
+    assert_eq!(reply["code"], "stale_revision", "{reply}");
+    assert!(reply.get("result").is_none(), "{reply}");
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "the queued job must not use the removed reader");
+
+    let mut retry = enqueue(&mut app);
+    app.poll_remote_check(&ctx);
+    let fresh = retry.receive(8192).unwrap().unwrap();
+    assert_eq!(fresh["result"]["revision"], revision, "{fresh}");
+    assert_eq!(fresh["result"]["component_clearance"]["height_checks"][0]["outcome"], "missing", "{fresh}");
+}
+
+/// Live desktop `model.align_face` and `model.align_auto` run on the deferred background worker
+/// so STEP reading, hashing and geometry parsing never block the editor dispatch frame, return
+/// the same draft/preview as headless execution, and invalidate cleanly when the project or
+/// library catalog changes underneath them.
+#[test]
+fn deferred_model_align_runs_off_editor_thread_and_matches_headless() {
+    use pcbcraft_engine::library::model_align::{ALIGN_AUTO, ALIGN_FACE};
+
+    // Socket wait policy classifies both helpers (preview and apply) as deferred jobs.
+    let waits = Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(30) };
+    for command in [ALIGN_FACE, ALIGN_AUTO] {
+        for dry_run in [true, false] {
+            let body = json!({"method":"engine.execute","params":{"command":command,"params":{"dry_run":dry_run}}});
+            assert!(is_deferred_job(&body), "{command} dry_run={dry_run}");
+            assert_eq!(waits.for_request(&body), waits.deferred, "{command} dry_run={dry_run}");
+        }
+    }
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (mut app, docs) = linked_box_app(Arc::clone(&reads));
+    let ctx = egui::Context::default();
     let fp_id = {
         let project = app.session.project().unwrap();
         project.board_view(project.board_target().unwrap()).unwrap().footprints().last().unwrap().id

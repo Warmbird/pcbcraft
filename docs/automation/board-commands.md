@@ -160,6 +160,10 @@ unbound placements, missing records/bytes, hash mismatches, refused solids or
 undeclared board thickness on bottom placements) is reported explicitly as
 `missing` or `unsupported` rather than skipped or promoted to a pass.
 
+If the library catalog changes during a live check, the editor returns
+`stale_revision` instead of results from the old catalog, even when the board
+revision is unchanged. Retry to check against the current model sources.
+
 A check accepts up to 65,536 candidate pairs. The check limits accumulated
 model diagnostics and the encoded report to 16 MiB each. The live 16 MiB
 limit also includes the reply envelope and warnings. A byte-limit refusal

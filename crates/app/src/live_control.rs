@@ -812,9 +812,15 @@ struct PendingCheck {
     kind: CheckKind,
     chat: bool,
     port: u16,
+    catalog_identity: Option<Arc<()>>,
 }
 
 impl PendingCheck {
+    /// Linked clearance geometry can change without a project edit or a new board snapshot.
+    fn catalog_current(&self, session: &Session) -> bool {
+        self.catalog_identity.as_ref().is_none_or(|id| Arc::ptr_eq(id, &session.libraries().cache_identity()))
+    }
+
     /// Retain the same deadline and endpoint/turn checks until the completed report is answered.
     fn valid(&self, live: Option<&LiveControl>, assistant: &crate::assistant::Assistant) -> bool {
         !self.request.expired()
@@ -1680,9 +1686,10 @@ impl PcbApp {
             Ok(job) => {
                 let port = self.live_control.as_ref().map_or(0, LiveControl::port);
                 debug_assert_eq!(pool, job.worker_pool());
+                let catalog_identity = matches!(kind, CheckKind::ComponentClearance).then(|| self.session.libraries().cache_identity());
                 let (queue, pending) = self.remote_check.slot(pool);
                 queue.submit(jobs::Request { id: 0, job });
-                *pending = Some(PendingCheck { request, kind, chat, port });
+                *pending = Some(PendingCheck { request, kind, chat, port, catalog_identity });
                 ctx.request_repaint();
             }
             Err(error) => request.answer(Err(error.into())),
@@ -1704,11 +1711,11 @@ impl PcbApp {
         if let Some(pending) = request.as_ref() {
             let valid = pending.valid(self.live_control.as_ref(), &self.assistant);
             // The captured source validates its board; MCP does not depend on the focused view.
-            if !valid || !queue.authority_current(&self.session) {
+            if !valid || !queue.authority_current(&self.session) || !pending.catalog_current(&self.session) {
                 queue.cancel();
                 if let Some(pending) = request.take() {
                     let subject = pending.kind.subject();
-                    pending.request.answer(Err(obsolete(valid, &format!("{subject} canceled or request expired"), self.session.revision())));
+                    pending.request.answer(Err(obsolete(valid, &format!("{subject} canceled or its source changed"), self.session.revision())));
                 }
             }
         }
@@ -1722,7 +1729,7 @@ impl PcbApp {
             let prep_start = pending.request.timing.is_some().then(Instant::now);
             let valid = pending.valid(self.live_control.as_ref(), &self.assistant);
             let subject = pending.kind.subject();
-            let result = if !valid || !completion.source.is_current(&self.session) {
+            let result = if !valid || !completion.source.is_current(&self.session) || !pending.catalog_current(&self.session) {
                 Err(obsolete(valid, &format!("{subject} canceled or its source changed"), self.session.revision()))
             } else {
                 completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|report| {
