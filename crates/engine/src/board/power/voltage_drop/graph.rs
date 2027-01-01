@@ -890,7 +890,7 @@ impl BoardCopperIndex {
 }
 
 enum PreparedGeometry<'a> {
-    Owned(BoardGeometry),
+    Owned(Box<BoardGeometry>),
     Borrowed(&'a BoardGeometry),
 }
 
@@ -928,13 +928,17 @@ pub(crate) struct PreparedCopper {
 }
 
 impl PreparedCopper {
-    /// Build the board geometry and indexes once with the given zone `fill`, without borrowing
-    /// `view`, so a resumable caller can hold it between steps and bind it via
-    /// [`BoardCopper::attach`].
-    pub(crate) fn prepare_with_fill(view: BoardView<'_>, fill: Option<std::sync::Arc<crate::board::fill::Fill>>) -> Result<Self, CommandError> {
+    /// Build the board geometry and indexes once with the given zone `fill` using at most
+    /// `workers` native threads, without borrowing `view`, so a resumable caller can hold it
+    /// between steps and bind it via [`BoardCopper::attach`].
+    pub(crate) fn prepare_with_fill_and_workers(
+        view: BoardView<'_>,
+        fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
+        workers: usize,
+    ) -> Result<Self, CommandError> {
         #[cfg(test)]
         PREPARED.with(|count| count.set(count.get() + 1));
-        let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
+        let geometry = BoardGeometry::try_with_arcs_with_workers(view, workers).map_err(CommandError::InvalidParams)?;
         let index = BoardCopperIndex::new(view, &geometry);
         Ok(Self { geometry, fill, index })
     }
@@ -956,16 +960,26 @@ impl<'a> BoardCopper<'a> {
     /// Build the board geometry and indexes once, with the board's current zone fill; refuses
     /// a board whose geometry is invalid.
     pub(crate) fn prepare(view: BoardView<'a>) -> Result<Self, CommandError> {
-        Self::prepare_with_fill(view, view.filled_zones().and_then(Result::ok))
+        Self::prepare_with_workers(view, crate::board::parallel::default_worker_count())
+    }
+
+    /// [`Self::prepare`] using at most `workers` native threads.
+    pub(crate) fn prepare_with_workers(view: BoardView<'a>, workers: usize) -> Result<Self, CommandError> {
+        Self::prepare_with_fill_and_workers(view, view.filled_zones().and_then(Result::ok), workers)
     }
 
     /// Build the board geometry and indexes once with the given zone `fill` in place of the
     /// board's current one, so a caller holding a captured fill (the design check) measures
-    /// against the same copper as its other checks. `None` means no completed fill: zones then
-    /// take part by their authored outlines. Refuses a board whose geometry is invalid.
-    pub(crate) fn prepare_with_fill(view: BoardView<'a>, fill: Option<std::sync::Arc<crate::board::fill::Fill>>) -> Result<Self, CommandError> {
-        let PreparedCopper { geometry, fill, index } = PreparedCopper::prepare_with_fill(view, fill)?;
-        Ok(Self { view, geometry: PreparedGeometry::Owned(geometry), fill, index: PreparedIndex::Owned(index) })
+    /// against the same copper as its other checks, using at most `workers` native threads.
+    /// `None` means no completed fill: zones then take part by their authored outlines. Refuses
+    /// a board whose geometry is invalid.
+    pub(crate) fn prepare_with_fill_and_workers(
+        view: BoardView<'a>,
+        fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
+        workers: usize,
+    ) -> Result<Self, CommandError> {
+        let PreparedCopper { geometry, fill, index } = PreparedCopper::prepare_with_fill_and_workers(view, fill, workers)?;
+        Ok(Self { view, geometry: PreparedGeometry::Owned(Box::new(geometry)), fill, index: PreparedIndex::Owned(index) })
     }
 
     /// Bind a [`PreparedCopper`] to `view`, which must show the same board snapshot it was

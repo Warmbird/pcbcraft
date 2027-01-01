@@ -283,9 +283,18 @@ type Inputs = OnceCell<(Result<PreparedCopper, CommandError>, NetCounterparts)>;
 /// Prepare the board-wide measurement inputs of `view` with the zone `fill` given: the board
 /// copper, or why it could not be prepared, and the net correspondence.
 pub(crate) fn prepare_inputs(view: BoardView<'_>, fill: &ZoneFill) -> (Result<PreparedCopper, CommandError>, NetCounterparts) {
+    prepare_inputs_with_workers(view, fill, crate::board::parallel::default_worker_count())
+}
+
+/// [`prepare_inputs`] using at most `workers` native threads for board geometry preparation.
+pub(crate) fn prepare_inputs_with_workers(
+    view: BoardView<'_>,
+    fill: &ZoneFill,
+    workers: usize,
+) -> (Result<PreparedCopper, CommandError>, NetCounterparts) {
     let copper = match fill {
-        ZoneFill::Current => PreparedCopper::prepare_with_fill(view, view.filled_zones().and_then(Result::ok)),
-        ZoneFill::Captured(fill) => PreparedCopper::prepare_with_fill(view, fill.clone()),
+        ZoneFill::Current => PreparedCopper::prepare_with_fill_and_workers(view, view.filled_zones().and_then(Result::ok), workers),
+        ZoneFill::Captured(fill) => PreparedCopper::prepare_with_fill_and_workers(view, fill.clone(), workers),
     };
     (copper, view.net_counterparts())
 }
