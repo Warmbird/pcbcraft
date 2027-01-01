@@ -450,8 +450,8 @@ fn findings_merge_matches_serial_push_and_fingerprint_under_eviction() {
     }
 
     let mut standard = Fingerprint::default();
-    standard.add(&make(Kind::Clearance, Origin::Standard, 400, "a0"));
+    standard.add_digest(&Fingerprint::digest(&make(Kind::Clearance, Origin::Standard, 400, "a0")));
     let mut class_origin = Fingerprint::default();
-    class_origin.add(&make(Kind::Clearance, Origin::Class, 400, "a0"));
+    class_origin.add_digest(&Fingerprint::digest(&make(Kind::Clearance, Origin::Class, 400, "a0")));
     assert_eq!(standard, class_origin);
 }
