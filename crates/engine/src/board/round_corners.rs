@@ -1717,7 +1717,7 @@ fn check_candidate(
 fn check_connections(
     before: BoardView<'_>,
     after: BoardView<'_>,
-    arcs: &[(Uuid, Point, [Uuid; 2])],
+    arcs: &[(Uuid, Point, Vec<Uuid>)],
     removed: &BTreeSet<Uuid>,
 ) -> Result<(), CommandError> {
     let unavailable = CommandError::Unavailable;

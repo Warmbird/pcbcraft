@@ -164,7 +164,10 @@ fn board_rule_area_scopes_earlier_displaced_legs_like_placement() {
             let chains = chains::capture(&query).await.unwrap();
             let pickup = pickup(&query, &request).unwrap();
             let progress = Arc::new(AtomicUsize::new(0));
-            let search = Search::prepare(&query, &chains, &request, DEFAULT_BUDGET, progress, pickup, &BTreeSet::new()).await.unwrap();
+            let empty = BTreeSet::new();
+            let search = Search::prepare(&query, &chains, &request, DEFAULT_BUDGET, progress, pickup, PriorView::plain(&chains, &empty, &empty))
+                .await
+                .unwrap();
             if layer == 0 && top == 17 {
                 // The lower track's protected cap and its displaced horizontal fragment have
                 // the same name. Only the latter is inside the channel.
@@ -231,7 +234,10 @@ fn board_rule_area_keeps_local_zero_spacing_contact() {
         let chains = chains::capture(&query).await.unwrap();
         let pickup = pickup(&query, &request).unwrap();
         let progress = Arc::new(AtomicUsize::new(0));
-        let search = Search::prepare(&query, &chains, &request, DEFAULT_BUDGET, progress, pickup, &BTreeSet::new()).await.unwrap();
+        let empty = BTreeSet::new();
+        let search = Search::prepare(&query, &chains, &request, DEFAULT_BUDGET, progress, pickup, PriorView::plain(&chains, &empty, &empty))
+            .await
+            .unwrap();
         let source = query.objects().iter().position(|o| o.name == track.to_string()).unwrap();
         let chain = &chains.units[&source];
         assert!(search.keeps_local_contacts(chain, &parts, &BTreeSet::from([source]), &[], &mut None).await.unwrap());
@@ -277,7 +283,10 @@ fn board_rule_area_rechecks_split_chain_against_locked_and_incoming_copper() {
                 assert_eq!(legs.len(), 4);
                 let pickup = pickup(&query, &request).unwrap();
                 let progress = Arc::new(AtomicUsize::new(0));
-                let search = Search::prepare(&query, &chains, &request, DEFAULT_BUDGET, progress, pickup, &BTreeSet::new()).await.unwrap();
+                let empty = BTreeSet::new();
+                let search = Search::prepare(&query, &chains, &request, DEFAULT_BUDGET, progress, pickup, PriorView::plain(&chains, &empty, &empty))
+                    .await
+                    .unwrap();
                 let mut overlay = RouteFragments::default();
                 overlay.push(&query, Contour::capsule(head, target, 100_000.), vec![request.layer], None).unwrap();
                 overlay.finish_gesture();
