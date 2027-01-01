@@ -281,6 +281,26 @@ fn parallel_drc_agrees_with_resumable_job() {
     assert_eq!(serde_json::to_string(&parallel).unwrap(), serde_json::to_string(&resumable).unwrap());
 }
 
+#[test]
+fn pinned_profile_clearance_attribution_survives_parallel_collection() {
+    let mut session = parallel_fixture();
+    let profile = crate::board::fabrication_profile::pin_clearance(&mut session, 300_000);
+    let params = json!({"board": session.project().unwrap().board_target().unwrap().board});
+    let parallel = session.check_design_with_workers(&params, 8).unwrap();
+    let source = format!("fabrication profile {profile} r1");
+    assert!(
+        parallel["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| { v["kind"] == "clearance" && v["message"].as_str().is_some_and(|message| message.contains(&source)) })
+    );
+    assert_eq!(parallel, session.check_design_with_workers(&params, 1).unwrap());
+    let mut job = session.design_check_job(&params).unwrap();
+    while !job.step(1024) {}
+    assert_eq!(parallel, json!(job.take_report().unwrap()));
+}
+
 /// Parallel synchronous DRC must honor board waivers identically to single-thread DRC.
 #[test]
 fn parallel_drc_respects_board_waivers() {
