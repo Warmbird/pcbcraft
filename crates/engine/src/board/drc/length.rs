@@ -160,16 +160,12 @@ impl LengthCheck {
 
 /// Board-wide geometry refusal must also account for the specific limits not checked.
 pub(super) fn unsupported(view: BoardView<'_>, effective: &crate::board::rules::Effective, reason: &str, found: &mut Findings) {
-    let counterparts = (!effective.net_lengths.is_empty() && found.filter.as_ref().is_some_and(|filter| !filter.nets.is_empty()))
-        .then(|| view.net_counterparts());
+    let counterparts =
+        (!effective.net_lengths.is_empty() && found.filter.as_ref().is_some_and(|filter| !filter.nets.is_empty())).then(|| view.net_counterparts());
     let project = view.project();
     for entry in &effective.net_lengths {
         let net_name = counterparts.as_ref().and_then(|counterparts| {
-            let target = crate::nets::ClassTarget::Persistent {
-                project: entry.address.project,
-                scope: entry.address.scope,
-                net: entry.address.net,
-            };
+            let target = crate::nets::ClassTarget::Persistent { project: entry.address.project, scope: entry.address.scope, net: entry.address.net };
             crate::board::power::resolve_net_membership_using(project, &target, |index| counterparts.schematic_to_board(index))
                 .ok()
                 .and_then(|(membership, _)| view.net_membership_name(membership))

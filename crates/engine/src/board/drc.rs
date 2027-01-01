@@ -690,9 +690,8 @@ impl Report {
         let row = self.violations.get(local)?;
         let rule = |v: &Violation| v.length.as_ref().map(|length| length.rule);
         let row_rule = rule(row);
-        let start = self.violations[..local].partition_point(|v| {
-            v.kind != row.kind || v.at != row.at || if row_rule.is_some() { rule(v) != row_rule } else { v.items != row.items }
-        });
+        let start = self.violations[..local]
+            .partition_point(|v| v.kind != row.kind || v.at != row.at || if row_rule.is_some() { rule(v) != row_rule } else { v.items != row.items });
         Some(if start == 0 { self.leading_ties + local } else { local - start })
     }
 
