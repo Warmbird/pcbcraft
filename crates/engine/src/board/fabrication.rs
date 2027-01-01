@@ -31,6 +31,8 @@ mod drill_census;
 mod drill_chart;
 mod file_attributes;
 pub mod ipc2581;
+mod job;
+pub use job::FabricationExportJob;
 mod object_attributes;
 pub(crate) mod opening_area;
 mod opening_report;
@@ -44,7 +46,7 @@ pub(super) use pours::{check_island as check_pour_island, min_width_advice};
 
 pub use self::drill_census::{DrillCensus, DrillCensusEntry};
 pub use self::drill_chart::{DrillChart, DrillChartRow};
-use self::object_attributes::{Object, RoutedNets};
+use self::object_attributes::{NetNames, Object, RoutedNets, RoutedNetsBuilder};
 pub use self::outline_view::OutlineView;
 pub use self::run::{CapturedRun, DrcFreshness, GeneratedRun, RunRecord};
 /// The current UTC time as `YYYY-MM-DDThh:mm:ssZ`, or `None` when the clock has no such time.
@@ -66,7 +68,7 @@ use super::{
     output_recipe::{self, Content, Recipe, Units},
     setup::{Layer, LayerPurpose, Side, Stratum},
     view::{BoardTarget, BoardView, PadLand},
-    work::{Progress, Source},
+    work::yield_unit,
 };
 use crate::{CommandError, Session, schematic::Point};
 use serde::{Deserialize, Serialize};
@@ -176,6 +178,9 @@ pub struct Manifest {
     /// The member list was explicitly configured and may describe a partial package.
     #[serde(default, skip_serializing_if = "is_false")]
     pub selected_outputs: bool,
+    /// Nonempty Gerber net names were replaced; the mapping stays private.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub neutral_net_names: bool,
     /// Named build selected for this export. Base retains the legacy manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<Uuid>,
@@ -217,6 +222,7 @@ impl Manifest {
         Self {
             generator_version: env!("CARGO_PKG_VERSION").into(),
             selected_outputs,
+            neutral_net_names: false,
             variant: None,
             skip_unfitted_paste: false,
             origin_record: None,
@@ -856,8 +862,8 @@ fn near_full_arc_split(track: ArcEdge) -> Option<Point> {
 
 /// Whether the Gerber writer can plot this arc: both ends of every plotted sweep are at least
 /// [`MIN_ARC_CHORD_NM`] apart. Output coordinates only shift and flip board ones, so the board
-/// distances decide. Edits that create arcs use it to refuse one that would block export.
-pub(super) fn plottable_arc(track: &ArcTrack) -> bool {
+/// distances decide. Edits and imports that create arcs use it to avoid one that would block export.
+pub(crate) fn plottable_arc(track: &ArcTrack) -> bool {
     plottable_edge(track_edge(track))
 }
 
@@ -1354,23 +1360,24 @@ impl BoardView<'_> {
     /// [`Self::fabrication_selection`], also adding what each Gerber layer draws to `plots`, so
     /// another format can describe the same shapes.
     fn plotted_fabrication(self, selection: Selection<'_>, build: Build<'_>, plots: Option<&mut Vec<plot::Plot>>) -> Result<Fabrication, String> {
-        self.plotted_fabrication_with_drill_hook(selection, build, plots, |_, _| {})
+        job::finish(self.write_fabrication(selection, build, false, plots, |_, _| {}))
     }
 
     /// Perturb the written drill text before it is checked and returned.
     #[cfg(test)]
     fn fabrication_with_drill_hook(self, drill_hook: impl FnOnce(&mut String, &mut Option<String>)) -> Result<Fabrication, String> {
-        self.plotted_fabrication_with_drill_hook(Selection::default(), Build::default(), None, drill_hook)
+        job::finish(self.write_fabrication(Selection::default(), Build::default(), false, None, drill_hook))
     }
 
     /// Write the chosen fabrication files, recording the plots when `plots` is given. Refuses a board
     /// with machining the files cannot describe before writing any. Blind and buried vias get a
     /// plated drill file for each pair of copper layers they run between, and copper only on the
     /// layers they reach.
-    fn plotted_fabrication_with_drill_hook(
+    async fn write_fabrication(
         self,
         selection: Selection<'_>,
         build: Build<'_>,
+        neutral_nets: bool,
         mut plots: Option<&mut Vec<plot::Plot>>,
         drill_hook: impl FnOnce(&mut String, &mut Option<String>),
     ) -> Result<Fabrication, String> {
@@ -1444,7 +1451,15 @@ impl BoardView<'_> {
         let frame_id = same_coordinates_id(origin);
         let base = selection.content().map_or_else(|| file_part(&self.project().name), |content| content.file_stem.clone());
         let snapshot_header = selection.snapshot_header();
-        let routed_nets = if has_copper { RoutedNets::new(self) } else { RoutedNets::default() };
+        let routed_nets = if has_copper {
+            let mut builder = RoutedNetsBuilder::new(self);
+            while !builder.step(256) {
+                yield_unit().await;
+            }
+            builder.finish(self)
+        } else {
+            RoutedNets::default()
+        };
         let nets = &routed_nets;
         let zone_fill = selection.0.and_then(|configured| configured.zone_fill).cloned().unwrap_or_else(|| self.capture_zone_fill());
         let pours = if has_copper {
@@ -1520,6 +1535,24 @@ impl BoardView<'_> {
         let paste_graphics = if without_paste.is_empty() { &process_graphics } else { &fitted_graphics };
         let arcs_by_layer = if has_copper { group_arcs_by_layer(self.arc_tracks()) } else { BTreeMap::new() };
         let mut files = Vec::new();
+        let net_names = if neutral_nets {
+            // Number the names of every copper object on the board, independent of the order
+            // in which layers and objects are written.
+            let pad_names = pads.iter().map(|(.., net, _)| *net);
+            let tracks = self.tracks().iter().map(|track| track.id);
+            let routed = tracks.chain(self.vias().iter().map(|via| via.id)).filter_map(|id| nets.object(id).net);
+            let zones = self.zones().iter().filter_map(|zone| nets.zone(zone.net).net);
+            let mut distinct = BTreeSet::new();
+            for name in pad_names.chain(routed).chain(zones) {
+                if !name.is_empty() && !distinct.contains(name) {
+                    distinct.insert(name.to_owned());
+                }
+                yield_unit().await;
+            }
+            NetNames::from_sorted_set(distinct)
+        } else {
+            NetNames::Design
+        };
 
         for (index, layer_id) in order.iter().enumerate() {
             if !selection.layer(*layer_id) {
@@ -1529,6 +1562,7 @@ impl BoardView<'_> {
             let mut gerber = Gerber::for_layout(frame, &layout, recording);
             let outer = index == 0 || index + 1 == order.len();
             for (pad, placed_cardinal, reference, has_pin, net, _) in &pads {
+                yield_unit().await;
                 let Some(land) = pad.copper_land_on(layer.id) else { continue };
                 // Plated through-hole lands keep their function on inner copper, but .P describes
                 // part pins on outer copper, not inner plated lands (§5.6.14). The pad-derived
@@ -1536,12 +1570,15 @@ impl BoardView<'_> {
                 let function = if pad.through_hole { ApertureFunction::ThroughHolePad } else { ApertureFunction::SmdPad };
                 let number = if *has_pin { pad.number.as_str() } else { "" };
                 let pin = outer.then_some(number);
-                gerber.object(Object { net: Some(net), component: reference.as_ref().map(|reference| (reference.as_ref(), pin)) }, |gerber| {
-                    if let Some(record) = &mut gerber.record {
-                        record.set_pin(number);
-                    }
-                    gerber.pad(&land, *placed_cardinal && land.cardinal, function)
-                })?;
+                gerber.object(
+                    Object { net: net_names.rename(Some(net)), component: reference.as_ref().map(|reference| (reference.as_ref(), pin)) },
+                    |gerber| {
+                        if let Some(record) = &mut gerber.record {
+                            record.set_pin(number);
+                        }
+                        gerber.pad(&land, *placed_cardinal && land.cardinal, function)
+                    },
+                )?;
             }
             for (reference, path) in etched_copper.iter().filter(|(_, path)| path.layer == *layer_id) {
                 gerber.object(Object { net: None, component: Some((reference, None)) }, |gerber| {
@@ -1551,7 +1588,8 @@ impl BoardView<'_> {
             let mut tracks: Vec<_> = self.tracks().iter().filter(|track| track.layer == layer.id).collect();
             tracks.sort_by_key(|track| (track.width_nm, track.id));
             for track in tracks {
-                gerber.object(routed_nets.object(track.id), |gerber| {
+                yield_unit().await;
+                gerber.object(net_names.object(routed_nets.object(track.id)), |gerber| {
                     gerber.stroke(&[track.start, track.end], track.width_nm, Some(ApertureFunction::Conductor));
                 });
             }
@@ -1561,9 +1599,12 @@ impl BoardView<'_> {
                 gerber.object(routed_nets.object(arc.id), |gerber| gerber.arc(arc))?;
             }
             for via in self.vias().iter().filter(|via| via.reaches(layer.id)) {
-                gerber.object(routed_nets.object(via.id), |gerber| gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::ViaPad)));
+                yield_unit().await;
+                gerber.object(net_names.object(routed_nets.object(via.id)), |gerber| {
+                    gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::ViaPad))
+                });
             }
-            pours.write(&mut gerber, layer.id, nets);
+            pours.write(&mut gerber, layer.id, nets, &net_names);
             if index == 0 {
                 gerber.rail_marks(&layout);
             }
@@ -2201,17 +2242,21 @@ impl Session {
             return self.generate_fabrication_recipe(params, recipe, pour_missing)?.into_archive().map_err(CommandError::Unavailable);
         }
         let captured = self.fabrication(params, pour_missing)?;
-        match captured.archive {
-            Some(archive) => Ok(archive),
-            None => {
-                zip_with_manifest(&captured.fabrication.files, &captured.manifest).map(|bytes| Archive { bytes }).map_err(CommandError::Unavailable)
-            }
-        }
+        captured.into_archive()
+    }
+
+    /// Capture and run one saved output recipe as a ZIP archive with an optional non-persisted
+    /// one-off net-name replacement for interactive Output Setup exports. Preserves the captured
+    /// recipe's snapshot headers and provenance without altering public recipe command validation.
+    pub fn export_fabrication_recipe_archive(&self, params: &Value, neutral_net_names: bool) -> Result<Archive, CommandError> {
+        let recipe =
+            requested_recipe(params)?.ok_or_else(|| CommandError::InvalidParams("recipe must identify an output recipe by non-nil UUID".into()))?;
+        self.generate_fabrication_recipe_with_neutral(params, recipe, false, neutral_net_names)?.into_archive().map_err(CommandError::Unavailable)
     }
 
     /// Capture preflight and ZIP from one immutable board. Existing output errors still refuse;
     /// lifecycle warnings never do and never affect the archive bytes.
-    pub fn prepare_fabrication_export(&self, params: &Value) -> Result<PreparedExport, CommandError> {
+    pub fn prepare_fabrication_archive(&self, params: &Value) -> Result<PreparedExport, CommandError> {
         if let Some(recipe) = requested_recipe(params)? {
             let generated = self.generate_fabrication_recipe(params, recipe, false)?;
             let target = generated.record().target;
@@ -2219,18 +2264,10 @@ impl Session {
             let archive = generated.into_archive().map_err(CommandError::Unavailable)?;
             return Ok(PreparedExport { archive, preflight: view.lifecycle_report() });
         }
-        let (target, content) = self.fabrication_request(params)?;
-        let selected_outputs = has_selection(params);
-        let project = self.open_project()?;
-        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        let build = Build::requested(project, params)?;
-        let captured = capture_fabrication(view, content.as_ref(), selected_outputs, false, build)?;
-        let archive = match captured.archive {
-            Some(archive) => archive,
-            None => zip_with_manifest(&captured.fabrication.files, &captured.manifest)
-                .map(|bytes| Archive { bytes })
-                .map_err(CommandError::Unavailable)?,
-        };
+        let (target, _) = self.fabrication_request(params)?;
+        let captured = self.fabrication(params, false)?;
+        let archive = captured.into_archive()?;
+        let view = self.open_project()?.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         Ok(PreparedExport { archive, preflight: view.lifecycle_report() })
     }
 
@@ -2243,7 +2280,7 @@ impl Session {
         self.generate_fabrication_recipe(params, recipe, false)
     }
 
-    /// Capture and run one saved output recipe for the addressed board. With `pour_missing` in a
+    /// Capture one saved output recipe for the addressed board. With `pour_missing` in a
     /// read-only session, a zone fill not yet calculated is poured in memory before the capture,
     /// as [`Self::fabrication`] does for a supplied configuration.
     fn capture_fabrication_recipe(&self, params: &Value, recipe: Uuid, pour_missing: bool) -> Result<CapturedRun, CommandError> {
@@ -2264,8 +2301,20 @@ impl Session {
 
     /// Capture and run one saved output recipe for the addressed board.
     fn generate_fabrication_recipe(&self, params: &Value, recipe: Uuid, pour_missing: bool) -> Result<GeneratedRun, CommandError> {
+        self.generate_fabrication_recipe_with_neutral(params, recipe, pour_missing, false)
+    }
+
+    fn generate_fabrication_recipe_with_neutral(
+        &self,
+        params: &Value,
+        recipe: Uuid,
+        pour_missing: bool,
+        neutral_net_names: bool,
+    ) -> Result<GeneratedRun, CommandError> {
         let build = Build::requested(self.open_project()?, params)?;
-        self.capture_fabrication_recipe(params, recipe, pour_missing)?.generate_for_build(build).map_err(CommandError::Unavailable)
+        self.capture_fabrication_recipe(params, recipe, pour_missing)?
+            .generate_for_build(build, neutral_net_names)
+            .map_err(CommandError::Unavailable)
     }
 
     /// Resolve the addressed board and optional output selection once so preflight and generation
@@ -2301,7 +2350,11 @@ impl Session {
         let project = self.open_project()?;
         let (view, content) = self.output_board(params)?;
         let build = Build::requested(project, params)?;
-        capture_fabrication(view, content.as_ref(), has_selection(params), pour_missing && self.scope() == crate::SessionScope::ReadOnly, build)
+        let selection = Selection::output_setup(content.as_ref());
+        if pour_missing && self.scope() == crate::SessionScope::ReadOnly {
+            pour_missing_fill(view, selection)?;
+        }
+        job::finish(Captured::inline(view, selection, build, params["neutral_net_names"] == true))
     }
 
     /// The name the desktop export suggests for this run's archive: the stem of the saved
@@ -2316,37 +2369,6 @@ impl Session {
         Ok(archive_name(content.as_ref().map_or(project.name.as_str(), |content| content.file_stem.as_str())))
     }
 
-    /// Validate the fabrication command exactly as in a headless session, then capture its
-    /// source without generating outputs or scanning advisory data on the calling thread.
-    pub fn fabrication_report_job(&self, params: &Value) -> Result<ReportJob, CommandError> {
-        self.authorize_command(EXPORT_FABRICATION)?;
-        self.refuse_stale(EXPORT_FABRICATION, params)?;
-        self.validate_project_command(EXPORT_FABRICATION, params)?;
-        let read_only = self.scope() == crate::SessionScope::ReadOnly;
-        let build = Build::requested(self.open_project()?, params)?;
-        let variant = build.variant.map(|build| build.id);
-        let skip_unfitted_paste = build.skip_unfitted_paste;
-        let archive_name = if wants_archive(params) { Some(self.fabrication_archive_name(params)?) } else { None };
-        let (target, mode) = if let Some(recipe) = requested_recipe(params)? {
-            let capture = self.capture_fabrication_recipe(params, recipe, true)?;
-            (capture.target(), ReportMode::Recipe { capture: Box::new(capture), variant, skip_unfitted_paste })
-        } else {
-            let (target, content) = self.fabrication_request(params)?;
-            (
-                target,
-                ReportMode::Direct {
-                    content: content.map(Box::new),
-                    selected_outputs: has_selection(params),
-                    pour_missing: read_only,
-                    variant,
-                    skip_unfitted_paste,
-                },
-            )
-        };
-        let preflight = self.lifecycle_job(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        Ok(ReportJob { preflight, mode, archive_name, generated: None })
-    }
-
     /// Headless execution drives the same captured export to completion synchronously.
     /// Return file text, resolved origin, the drill chart, the drill census, the outline view,
     /// the same member records as the ZIP manifest, and any saved recipe capture provenance.
@@ -2356,8 +2378,13 @@ impl Session {
     /// of the one capture that built that archive.
     pub(crate) fn fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
         let mut job = self.fabrication_report_job(params)?;
+        let revision = job.source().revision();
         while !job.step(256) {}
-        job.take_result().ok_or_else(|| CommandError::Unavailable("fabrication report unavailable".into()))?
+        let fabrication = job.take_result().ok_or_else(|| CommandError::Unavailable("fabrication report unavailable".into()))??;
+        Ok(json!({
+            "revision": revision,
+            "fabrication": fabrication,
+        }))
     }
 }
 
@@ -2388,182 +2415,48 @@ fn pour_missing_fill(view: BoardView<'_>, selection: Selection<'_>) -> Result<()
     Err(CommandError::Unavailable(format!("Copper zones could not be poured: {failure} No fabrication files were generated.")))
 }
 
-/// Generate one board snapshot's selected files and verify assembly packages through the
-/// Manufacturing reader before returning them to any caller.
-fn capture_fabrication(
-    view: BoardView<'_>,
-    content: Option<&Content>,
-    selected_outputs: bool,
-    pour_missing: bool,
-    build: Build<'_>,
-) -> Result<Captured, CommandError> {
-    let selection = Selection::output_setup(content);
-    if pour_missing {
-        pour_missing_fill(view, selection)?;
-    }
-    let fabrication = view.fabrication_selection(selection, build).map_err(CommandError::Unavailable)?;
-    let mut manifest = Manifest::from_outputs(&fabrication.files, selected_outputs);
-    build.record(&mut manifest);
-    manifest.set_fabrication_origin(fabrication.origin.record().map_err(CommandError::Unavailable)?);
-    let archive = match content.filter(|content| content.assembly_layers) {
-        Some(_) => Some(review_assembly_archive(&fabrication.files, &manifest).map_err(CommandError::Unavailable)?),
-        None => None,
-    };
-    Ok(Captured { fabrication, manifest, archive })
-}
-
-enum ReportMode {
-    Direct { content: Option<Box<Content>>, selected_outputs: bool, pour_missing: bool, variant: Option<Uuid>, skip_unfitted_paste: bool },
-    Recipe { capture: Box<CapturedRun>, variant: Option<Uuid>, skip_unfitted_paste: bool },
-}
-
-enum ReportOutput {
-    Direct { fabrication: Box<Fabrication>, manifest: Manifest, archive: Option<Archive> },
-    Recipe(Box<GeneratedRun>),
-}
-
-/// One read-only command result. Existing output generation runs as one worker step;
-/// the added lifecycle scan is resumable and the worker assembles its JSON before returning.
-pub struct ReportJob {
-    preflight: lifecycle::Job,
-    mode: ReportMode,
-    archive_name: Option<String>,
-    generated: Option<Result<ReportOutput, CommandError>>,
-}
-
-impl ReportJob {
-    /// Project opening, revision and board addressed at dispatch.
-    pub fn source(&self) -> &Source {
-        self.preflight.source()
-    }
-
-    /// Describe the active phase without walking the board.
-    pub fn progress(&self) -> Progress {
-        if self.generated.is_none() { Progress { stage: "Generating fabrication files", completed: 0, total: 1 } } else { self.preflight.progress() }
-    }
-
-    /// Allow cancellation between file generation and advisory work, and between advisory batches.
-    pub fn step(&mut self, budget: usize) -> bool {
-        match &self.generated {
-            None => {
-                let source = self.source();
-                let result = match &self.mode {
-                    ReportMode::Direct { content, selected_outputs, pour_missing, variant, skip_unfitted_paste } => {
-                        let build = Build {
-                            variant: variant.and_then(|id| source.snapshot.assembly_variants().iter().find(|build| build.id == id)),
-                            skip_unfitted_paste: *skip_unfitted_paste,
-                        };
-                        source.snapshot.board_view(source.target()).ok_or_else(|| CommandError::Unavailable("board unavailable".into())).and_then(
-                            |board| {
-                                capture_fabrication(board, content.as_deref(), *selected_outputs, *pour_missing, build).map(|captured| {
-                                    ReportOutput::Direct {
-                                        fabrication: Box::new(captured.fabrication),
-                                        manifest: captured.manifest,
-                                        archive: captured.archive,
-                                    }
-                                })
-                            },
-                        )
-                    }
-                    ReportMode::Recipe { capture, variant, skip_unfitted_paste } => {
-                        let build = Build {
-                            variant: variant.and_then(|id| source.snapshot.assembly_variants().iter().find(|build| build.id == id)),
-                            skip_unfitted_paste: *skip_unfitted_paste,
-                        };
-                        capture.generate_for_build(build).map(|run| ReportOutput::Recipe(Box::new(run))).map_err(CommandError::Unavailable)
-                    }
-                };
-                let failed = result.is_err();
-                self.generated = Some(result);
-                failed
-            }
-            Some(Err(_)) => true,
-            Some(Ok(_)) => self.preflight.step(budget),
-        }
-    }
-
-    /// Assemble the complete wire value on the worker, with the same files and refusal
-    /// order as headless execution. Never return a partially assembled warning list.
-    pub fn take_result(&mut self) -> Option<Result<Value, CommandError>> {
-        if self.generated.as_ref()?.is_err() {
-            return self.generated.take().and_then(Result::err).map(Err);
-        }
-        let warnings = self.preflight.take_report()?.warnings;
-        let output = self.generated.take()?.ok()?;
-        let fabrication = if let Some(name) = self.archive_name.take() {
-            match output {
-                ReportOutput::Direct { fabrication, manifest, archive } => {
-                    let archive = match archive {
-                        Some(archive) => archive,
-                        None => match zip_with_manifest(&fabrication.files, &manifest) {
-                            Ok(bytes) => Archive { bytes },
-                            Err(error) => return Some(Err(CommandError::Unavailable(error))),
-                        },
-                    };
-                    match archive_reply(name, &archive, MAX_ARCHIVE_REPLY_BYTES) {
-                        Ok(reply) => reply,
-                        Err(error) => return Some(Err(error)),
-                    }
-                }
-                ReportOutput::Recipe(generated) => {
-                    let run = json!(generated.record());
-                    let archive = match generated.into_archive() {
-                        Ok(archive) => archive,
-                        Err(error) => return Some(Err(CommandError::Unavailable(error))),
-                    };
-                    let mut reply = match archive_reply(name, &archive, MAX_ARCHIVE_REPLY_BYTES) {
-                        Ok(reply) => reply,
-                        Err(error) => return Some(Err(error)),
-                    };
-                    reply["run"] = run;
-                    reply
-                }
-            }
-        } else {
-            match output {
-                ReportOutput::Direct { fabrication, manifest, .. } => {
-                    let mut report = json!({
-                        "files": fabrication.files,
-                        "origin": fabrication.origin,
-                        "drill_chart": fabrication.drill_chart,
-                        "drill_census": fabrication.drill_census,
-                        "outline": fabrication.outline,
-                        "manifest": manifest,
-                        "preflight_warnings": warnings,
-                    });
-                    if !fabrication.panel_findings.is_empty() {
-                        report["panel_findings"] = json!(fabrication.panel_findings);
-                    }
-                    report
-                }
-                ReportOutput::Recipe(generated) => {
-                    let record = generated.record();
-                    let mut report = json!({
-                        "files": generated.files(),
-                        "origin": record.origin,
-                        "drill_chart": generated.drill_chart(),
-                        "drill_census": record.drill_census,
-                        "outline": generated.outline(),
-                        "manifest": record.manifest,
-                        "run": record,
-                        "preflight_warnings": warnings,
-                    });
-                    if !generated.panel_findings.is_empty() {
-                        report["panel_findings"] = json!(generated.panel_findings);
-                    }
-                    report
-                }
-            }
+impl Captured {
+    /// Share the writer, manifest and assembly review between direct and deferred exports.
+    async fn inline(view: BoardView<'_>, selection: Selection<'_>, build: Build<'_>, neutral: bool) -> Result<Self, CommandError> {
+        let fabrication = view.write_fabrication(selection, build, neutral, None, |_, _| {}).await.map_err(CommandError::Unavailable)?;
+        let mut manifest = Manifest::from_outputs(&fabrication.files, selection.content().is_some());
+        build.record(&mut manifest);
+        manifest.neutral_net_names = neutral;
+        manifest.set_fabrication_origin(fabrication.origin.record().map_err(CommandError::Unavailable)?);
+        let archive = match selection.content().filter(|content| content.assembly_layers) {
+            Some(_) => Some(review_assembly_archive(&fabrication.files, &manifest).map_err(CommandError::Unavailable)?),
+            None => None,
         };
-        Some(Ok(json!({
-            "revision": self.source().revision(),
-            "fabrication": fabrication,
-        })))
+        Ok(Self { fabrication, manifest, archive })
+    }
+
+    fn into_archive(self) -> Result<Archive, CommandError> {
+        match self.archive {
+            Some(archive) => Ok(archive),
+            None => zip_with_manifest(&self.fabrication.files, &self.manifest).map(|bytes| Archive { bytes }).map_err(CommandError::Unavailable),
+        }
+    }
+
+    fn report(self) -> Value {
+        let Self { fabrication, manifest, .. } = self;
+        let mut report = json!({
+            "files": fabrication.files,
+            "origin": fabrication.origin,
+            "drill_chart": fabrication.drill_chart,
+            "drill_census": fabrication.drill_census,
+            "outline": fabrication.outline,
+            "manifest": manifest,
+        });
+        if !fabrication.panel_findings.is_empty() {
+            report["panel_findings"] = json!(fabrication.panel_findings);
+        }
+        report
     }
 }
 
 /// Extract an explicit recipe ID, refusing combinations with an inline configuration.
 fn requested_recipe(params: &Value) -> Result<Option<Uuid>, CommandError> {
+    crate::check_params(crate::command(EXPORT_FABRICATION).ok_or_else(|| CommandError::Unknown(EXPORT_FABRICATION.into()))?, params)?;
     let Some(value) = params.get("recipe") else {
         return Ok(None);
     };

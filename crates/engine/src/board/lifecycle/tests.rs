@@ -185,7 +185,7 @@ fn draft_footprint_yields_one_advisory_on_board_and_output() {
         matches!(&finding.paths[..], [DependencyPath::DesiredPartPackage { package, .. }, DependencyPath::AcceptedFootprint { .. }] if package == "0603")
     );
     let args = json!({"board":report.board.board});
-    let prepared = session.prepare_fabrication_export(&args).unwrap();
+    let prepared = session.prepare_fabrication_archive(&args).unwrap();
     assert_eq!(prepared.preflight, report);
     assert_eq!(prepared.archive.bytes(), session.export_fabrication_archive(&args).unwrap().bytes());
     let command = session.execute(EXPORT_FABRICATION, &args).unwrap();
@@ -198,7 +198,7 @@ fn draft_footprint_yields_one_advisory_on_board_and_output() {
     let mut offline = Session::default();
     offline.open_snapshot(decode_documents(&docs).unwrap());
     assert_eq!(offline.libraries().lifecycle_assertion(&draft.address).unwrap_err(), "Lifecycle assertion revision is unavailable");
-    let reopened = offline.prepare_fabrication_export(&args).unwrap();
+    let reopened = offline.prepare_fabrication_archive(&args).unwrap();
     assert_eq!(reopened.preflight, report);
     assert_eq!(reopened.archive.bytes(), prepared.archive.bytes());
 }
@@ -237,7 +237,7 @@ fn mixed_part_severities_survive_offline_board_check_and_export() {
         assert_eq!(row.severity, severity);
     }
     let args = json!({"board":capture.board.board});
-    let prepared = offline.prepare_fabrication_export(&args).unwrap();
+    let prepared = offline.prepare_fabrication_archive(&args).unwrap();
     assert_eq!(prepared.preflight, capture);
     assert!(!prepared.archive.bytes().is_empty());
     let exported = offline.execute(EXPORT_FABRICATION, &args).unwrap();
@@ -256,12 +256,12 @@ fn missing_outline_refuses_export_without_suppressing_board_warnings() {
     let outline = view.drawings()[0].id;
     let expected = view.lifecycle_report();
     assert!(expected.warnings.iter().any(|finding| finding.target() == &draft.target && finding.code() == PLACED_REVISION_STATE));
-    assert_eq!(session.prepare_fabrication_export(&args).unwrap().preflight, expected);
+    assert_eq!(session.prepare_fabrication_archive(&args).unwrap().preflight, expected);
     assert!(session.execute(EXPORT_FABRICATION, &args).is_ok());
 
     session.apply(crate::DELETE_DRAWING, &json!({"board":args["board"],"drawing":outline,"expected_revision":session.revision()})).unwrap();
     let revision = session.revision();
-    for error in [session.prepare_fabrication_export(&args).unwrap_err(), session.execute(EXPORT_FABRICATION, &args).unwrap_err()] {
+    for error in [session.prepare_fabrication_archive(&args).unwrap_err(), session.execute(EXPORT_FABRICATION, &args).unwrap_err()] {
         assert!(matches!(error, crate::CommandError::Unavailable(message) if message.contains("closed Board Outline")));
     }
     assert_eq!(report(&session), expected);
@@ -427,7 +427,7 @@ fn board_only_placement_reports_draft_and_clears_for_released() {
     assert_eq!(finding.paths, [DependencyPath::AcceptedFootprint { footprint: fid1.clone() }]);
 
     let args = json!({"board": capture.board.board});
-    let prepared = session.prepare_fabrication_export(&args).unwrap();
+    let prepared = session.prepare_fabrication_archive(&args).unwrap();
     assert_eq!(prepared.preflight, capture);
     let exported = session.execute(EXPORT_FABRICATION, &args).unwrap();
     let warnings = exported["fabrication"]["preflight_warnings"].as_array().unwrap();
