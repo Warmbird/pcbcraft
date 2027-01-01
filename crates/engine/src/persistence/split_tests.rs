@@ -1608,6 +1608,7 @@ fn a_format_91_project_with_length_limits_is_refused_by_earlier_readers() {
         assert_eq!(encode_packed(unpacked.project).unwrap(), archive);
 
         for earlier in [
+            CURRENT_PROJECT_FORMAT,
             SIZING_PROJECT_FORMAT,
             PANEL_PROJECT_FORMAT,
             BOM_PARTS_PROJECT_FORMAT,
@@ -1616,11 +1617,29 @@ fn a_format_91_project_with_length_limits_is_refused_by_earlier_readers() {
         ] {
             let refused = refuse_newer_format(ENTRY_POINT, &format, earlier).unwrap_err();
             assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/91", earlier));
-            let mut downgraded = saved.clone();
-            edit(&mut downgraded, ENTRY_POINT, |v| v["format"] = json!(earlier));
-            assert!(decode_documents(&downgraded).unwrap_err().contains("require pcbcraft-project/91"), "{earlier}");
         }
+        let mut downgraded = saved.clone();
+        edit(&mut downgraded, ENTRY_POINT, |v| v["format"] = json!(VARIANT_MODEL_STORAGE_PROJECT_FORMAT));
+        assert!(decode_documents(&downgraded).unwrap_err().contains("require pcbcraft-project/91"));
     }
+
+    // A plain project with only a length limit also refuses its `/68` header.
+    let mut plain = Session::default();
+    plain.apply("project.new", &json!({"create_board":false})).unwrap();
+    apply(&mut plain, crate::net_labels::ADD, json!({"name":"CLK","style":"local","x_nm":0,"y_nm":0}));
+    let plain_target = {
+        let project = plain.project().unwrap();
+        let net = project.net_registry.records[0].id;
+        json!({"kind":"net","address":{"project":project.id(),"scope":project.net_scope(),"net":net}})
+    };
+    let plain_before = documents(&plain);
+    assert_eq!(document_format(&plain_before[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
+    let plain_set = json!({"version":1,"target":plain_target,"only":"length_limits","intent":{"max_length_nm":25_000_000}});
+    apply(&mut plain, crate::nets::intent::SET, plain_set);
+    let mut plain_saved = documents(&plain);
+    assert_eq!(document_format(&plain_saved[ENTRY_POINT]).as_deref(), Some(LENGTH_LIMITS_PROJECT_FORMAT));
+    edit(&mut plain_saved, ENTRY_POINT, |v| v["format"] = json!(CURRENT_PROJECT_FORMAT));
+    assert!(decode_documents(&plain_saved).unwrap_err().contains("require pcbcraft-project/91"));
 
     // Ownership flags (comments, simulation_setup, variants) coexist with project/91.
     let sheet = s.project().unwrap().sheet_target().id();
