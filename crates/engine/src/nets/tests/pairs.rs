@@ -815,12 +815,12 @@ fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
 }
 
 /// The shared pair commands set, preserve, and reset a pair's polarity policy. Only a project
-/// with an explicit non-unspecified policy is written as project/86, in both storage homes;
+/// with an explicit non-unspecified policy is written as project/91, in both storage homes;
 /// resetting to `unspecified` clears the stored field and restores the earlier bytes, and readers
-/// refuse `polarity_policy` in an earlier envelope, project/86 without one, an explicit null,
+/// refuse `polarity_policy` in an earlier envelope, project/91 without one, an explicit null,
 /// explicit `"unspecified"`, or an unknown value.
 #[test]
-fn pair_polarity_policy_selects_project_86_and_round_trips_in_both_storage_homes() {
+fn pair_polarity_policy_selects_project_91_and_round_trips_in_both_storage_homes() {
     for board in [false, true] {
         let (mut session, pair, _) = paired(board);
         let plain = encode_documents(session.snapshot().unwrap()).unwrap();
@@ -870,11 +870,11 @@ fn pair_polarity_policy_selects_project_86_and_round_trips_in_both_storage_homes
         assert!(session.apply(UPDATE_PAIR, &unknown).is_err());
         assert_eq!(session.revision(), revision);
 
-        // An earlier envelope cannot hold the policy, and project/86 requires one.
+        // An earlier envelope cannot hold the policy, and project/91 requires one.
         let mut earlier: Value = serde_json::from_slice(&required_docs[ENTRY_POINT]).unwrap();
         earlier["format"] = json!(crate::persistence::CURRENT_PROJECT_FORMAT);
         let error = decode_documents(&replaced(&required_docs, ENTRY_POINT, &earlier)).err().unwrap();
-        assert!(error.contains("requires pcbcraft-project/86"), "{error}");
+        assert!(error.contains("requires pcbcraft-project/91"), "{error}");
         let mut empty: Value = serde_json::from_slice(&plain[ENTRY_POINT]).unwrap();
         empty["format"] = json!(crate::persistence::PAIR_INVERSION_PROJECT_FORMAT);
         let error = decode_documents(&replaced(&plain, ENTRY_POINT, &empty)).err().unwrap();
@@ -887,17 +887,17 @@ fn pair_polarity_policy_selects_project_86_and_round_trips_in_both_storage_homes
     }
 }
 
-/// Project/86 only owns the `comments` folder when `comments` is `true`, so pair polarity policy
+/// Project/91 only owns the `comments` folder when `comments` is `true`, so pair polarity policy
 /// without comments does not claim a user `comments` folder, while a project with both round-trips
 /// its review comments and downgrades cleanly when the last explicit policy is reset.
 #[test]
-fn pair_polarity_policy_and_review_comments_share_project_86_cleanly() {
+fn pair_polarity_policy_and_review_comments_share_project_91_cleanly() {
     use crate::persistence::{PAIR_INVERSION_PROJECT_FORMAT, project_owns_comments};
 
     let (mut session, pair, _) = paired(false);
     let edit = |policy: Value| json!({"pair":pair.id,"name":"Signal","positive":pair.positive,"negative":pair.negative,"polarity_policy":policy});
 
-    // Explicit polarity policy alone selects /86 without claiming the comments folder.
+    // Explicit polarity policy alone selects /91 without claiming the comments folder.
     apply(&mut session, UPDATE_PAIR, edit(json!("inversion_allowed")));
     let policy_only = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&policy_only[ENTRY_POINT]).unwrap();
@@ -905,7 +905,7 @@ fn pair_polarity_policy_and_review_comments_share_project_86_cleanly() {
     assert!(entry.get("comments").is_none());
     assert!(!project_owns_comments(&policy_only[ENTRY_POINT]));
 
-    // Adding a review comment sets `"comments": true` in /86 and preserves both on reopen.
+    // Adding a review comment sets `"comments": true` in /91 and preserves both on reopen.
     apply(&mut session, crate::review_comments::ADD, json!({"text":"Check pair polarity","author":"Ada","at":{"x_nm":0,"y_nm":0}}));
     let both = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();

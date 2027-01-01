@@ -326,6 +326,104 @@ fn erc_lists_label_name_conflicts_in_summary_and_json() {
     assert_eq!(text(&json_run.stderr), summary);
 }
 
+/// A declared differential pair missing its negative net exits with status 3, lists the error in
+/// the ERC text summary without miscounting it as unlisted, and matches `--json` output.
+#[test]
+fn erc_lists_missing_differential_pair_member_in_summary_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": false})).unwrap();
+    for (index, name) in ["USB_P", "USB_N"].iter().enumerate() {
+        let x_nm = index as i64 * 25_400_000;
+        let params = json!({"name": name, "style": "local", "x_nm": x_nm, "y_nm": 0, "expected_revision": session.revision()});
+        session.apply(pcbcraft_engine::net_labels::ADD, &params).unwrap();
+    }
+    let inspected = session.project().unwrap().inspect_net_registry().unwrap();
+    let net_id = |name: &str| {
+        inspected["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["names"].as_array().unwrap().iter().any(|item| item.as_str() == Some(name)))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (pos_id, neg_id) = (net_id("USB_P"), net_id("USB_N"));
+    let neg_label = session.project().unwrap().net_labels().iter().find(|label| label.name == "USB_N").unwrap().object_id();
+    let pair = pcbcraft_engine::nets::new_pair_id().unwrap();
+    let create = json!({"pair": pair, "name": "USB", "positive": pos_id, "negative": neg_id, "expected_revision": session.revision()});
+    session.apply(pcbcraft_engine::nets::CREATE_PAIR, &create).unwrap();
+    session.apply(pcbcraft_engine::net_labels::DELETE, &json!({"id": neg_label, "expected_revision": session.revision()})).unwrap();
+    save(&session, dir.path());
+
+    let output = run(dir.path(), &["check", "board.pc", "--erc"]);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    let summary = text(&output.stdout);
+    assert!(summary.starts_with("ERC: 1 error, 0 warnings\n"), "{summary}");
+    let expected = "  error: missing negative net · Missing negative net for differential pair USB (positive net USB_P).\n";
+    assert!(summary.contains(expected), "{summary}");
+    assert!(!summary.contains("not listed in detail"), "{summary}");
+
+    let json_run = run(dir.path(), &["check", "board.pc", "--erc", "--json", "-"]);
+    assert_eq!(json_run.status.code(), Some(3), "{}", text(&json_run.stderr));
+    let report: Value = serde_json::from_slice(&json_run.stdout).unwrap();
+    assert_eq!((&report["errors"], &report["warnings"], &report["failed"]), (&json!(1), &json!(0), &json!(true)));
+    let rule = report["erc"]["rules"].as_array().unwrap().iter().find(|entry| entry["rule"] == "differential_pair").unwrap();
+    assert_eq!(rule["result"]["differential_pair_check"]["findings"][0]["rule"], "missing_negative_net");
+    assert_eq!(text(&json_run.stderr), summary);
+}
+
+/// Allowed inversions stay visible but do not trigger the CLI warning threshold.
+#[test]
+fn allowed_pair_reversals_are_information_not_warnings() {
+    use pcbcraft_engine::{
+        library::sources::{Documents, LOAD, symbol_digest},
+        net_labels, nets,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":false})).unwrap();
+    let manifest = json!({"format":"pcbcraft-library/1","id":"links","name":"Links","license":"MIT OR Apache-2.0"});
+    let symbol = json!({
+        "format":pcbcraft_engine::library::SYMBOL_FORMAT_V14,"id":"port","revision":1,"name":"Port","reference_prefix":"J","default_value":"Port",
+        "terminals":[
+            {"id":"1","name":"D+","electrical_type":"passive","partner_terminal_id":"2","role":"positive"},
+            {"id":"2","name":"D-","electrical_type":"passive","partner_terminal_id":"1","role":"negative"}
+        ],
+        "units":[{"id":"main","drawing":[{"type":"rect","min_nm":[-2540000,-2540000],"max_nm":[2540000,2540000]}],
+            "pins":[{"terminal":"1","at_nm":[-5080000,-1270000]},{"terminal":"2","at_nm":[-5080000,1270000]}]}]
+    });
+    let docs = Documents::from([("library.json".into(), manifest.to_string()), ("symbols/port.json".into(), symbol.to_string())]);
+    session.execute(LOAD, &json!({"source":"links","documents":docs})).unwrap();
+    let digest = symbol_digest(&session.libraries().symbol("links", "port", 1).unwrap()).unwrap();
+    for (index, names) in [["LINK_P", "LINK_N"], ["LINK_N", "LINK_P"]].into_iter().enumerate() {
+        let place = json!({"library":"links","definition":"port","definition_revision":1,"definition_digest":digest,
+            "x_nm":index as i64 * 25_400_000,"y_nm":0,"expected_revision":session.revision()});
+        session.apply(PLACE_SYMBOL, &place).unwrap();
+        let pins = session.project().unwrap().symbols()[index].pins();
+        for (name, at) in names.into_iter().zip([pins[0], pins[1]]) {
+            let params = json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()});
+            session.apply(net_labels::ADD, &params).unwrap();
+        }
+    }
+    let registry = session.project().unwrap().inspect_net_registry().unwrap();
+    let id = |name: &str| registry["nets"].as_array().unwrap().iter().find(|n| n["names"][0] == name).unwrap()["id"].clone();
+    let create = json!({"pair":nets::new_pair_id().unwrap(),"name":"LINK","positive":id("LINK_P"),"negative":id("LINK_N"),
+        "polarity_policy":"inversion_allowed","expected_revision":session.revision()});
+    session.apply(nets::CREATE_PAIR, &create).unwrap();
+    save(&session, dir.path());
+    let output = run(dir.path(), &["check", "board.pc", "--erc", "--fail-on", "warning", "--json", "-"]);
+    let summary = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{summary}");
+    assert!(summary.starts_with("ERC: 0 errors, 0 warnings, 2 informational findings\n"), "{summary}");
+    assert!(summary.contains("information: polarity swapped") && summary.contains("LINK_P") && summary.contains("D-"), "{summary}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["warnings"], 0);
+    assert_eq!(report["failed"], false);
+}
+
 /// A project without a board has nothing for DRC to check. Asking for DRC by name fails the run,
 /// with or without `--erc` and in either order, and no report is written; only the default
 /// passes on ERC alone.

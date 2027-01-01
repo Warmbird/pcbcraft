@@ -855,6 +855,8 @@ fn symbol_terminal_limits_take_precedence_atomically() {
         name: None,
         electrical_type: ElectricalType::Passive,
         alternates: Vec::new(),
+        partner_terminal_id: None,
+        role: None,
         at,
         appearance: None,
     };

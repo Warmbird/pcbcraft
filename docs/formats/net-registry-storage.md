@@ -72,7 +72,7 @@ member wired to a fixed-function terminal of the opposite explicit role: omitted
 (for receivers that tolerate lane inversion) reports an informational finding. Known wrong
 fixed-function physical partner connections are independent errors under every policy.
 `null`, explicit `"unspecified"`, and unknown values are refused on disk. A project with any
-pair that sets `polarity_policy` is written as `pcbcraft-project/86`, so earlier readers
+pair that sets `polarity_policy` is written as `pcbcraft-project/91`, so earlier readers
 report a newer file; that format requires such a pair, and its instance header is unchanged.
 Resetting a pair to `"unspecified"` via `nets.update_pair` clears the stored field and
 restores the earlier project envelope when no other pair sets an explicit policy.

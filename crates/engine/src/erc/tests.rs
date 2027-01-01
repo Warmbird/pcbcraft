@@ -236,8 +236,15 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     assert_eq!(s.erc_report().unwrap().1, Status::Current);
 
     s.apply("project.rename", &json!({"name":"Changed"})).unwrap();
-    let stale =
-        json!({"revision":s.revision(),"status":"stale","report_revision":revision,"strict":false,"rerun":RUN,"rerun_params":{"strict":false}});
+    let stale = json!({
+        "revision": s.revision(),
+        "status": "stale",
+        "report_revision": revision,
+        "strict": false,
+        "severities": {"lone_global_label": "ignore"},
+        "rerun": RUN,
+        "rerun_params": {"strict": false, "severities": {"lone_global_label": "ignore"}},
+    });
     assert_eq!(s.execute(REPORT, &json!({})).unwrap(), stale);
     assert_eq!(s.erc_report().unwrap().1, Status::Stale);
     assert!(s.execute(REPORT, &json!({})).unwrap().get("erc_report").is_none());
@@ -257,7 +264,15 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     assert_ne!(s.revision(), after_edit, "Redo must not reuse the original edit revision");
     assert_eq!(
         s.execute(REPORT, &json!({})).unwrap(),
-        json!({"revision":s.revision(),"status":"stale","report_revision":after_undo,"strict":false,"rerun":RUN,"rerun_params":{"strict":false}}),
+        json!({
+            "revision": s.revision(),
+            "status": "stale",
+            "report_revision": after_undo,
+            "strict": false,
+            "severities": {"lone_global_label": "ignore"},
+            "rerun": RUN,
+            "rerun_params": {"strict": false, "severities": {"lone_global_label": "ignore"}},
+        }),
         "Redo keeps the last run but no longer exposes its findings"
     );
 
@@ -296,8 +311,9 @@ fn stale_strict_report_preserves_strict_mode_for_rerun() {
             "status": "stale",
             "report_revision": strict_rev,
             "strict": true,
+            "severities": {"lone_global_label": "ignore"},
             "rerun": RUN,
-            "rerun_params": {"strict": true},
+            "rerun_params": {"strict": true, "severities": {"lone_global_label": "ignore"}},
         })
     );
     assert!(stale.get("erc_report").is_none());
@@ -377,12 +393,20 @@ fn undo_across_project_replacement_hides_other_projects_erc_report() -> Result<(
     assert_eq!(s.project().unwrap().id(), second_id);
     assert_eq!(
         s.execute(REPORT, &json!({}))?,
-        json!({"revision":s.revision(),"status":"stale","report_revision":second_rev,"strict":false,"rerun":RUN,"rerun_params":{"strict":false}})
+        json!({
+            "revision": s.revision(),
+            "status": "stale",
+            "report_revision": second_rev,
+            "strict": false,
+            "severities": {"lone_global_label": "ignore"},
+            "rerun": RUN,
+            "rerun_params": {"strict": false, "severities": {"lone_global_label": "ignore"}},
+        })
     );
     Ok(())
 }
 
-/// Both commands need an open project and refuse unknown parameters. A
+/// Both commands need an open project and refuse unknown or invalid parameters. A
 /// refused run leaves the kept report exactly as it was.
 #[test]
 fn erc_commands_need_a_project_and_validate_parameters() {
@@ -653,8 +677,8 @@ fn usb_pair_with_only_usb_p_declared_reports_one_error() {
     assert_eq!(finding.member_state, MemberState::RetiredRemoved);
     assert_eq!(finding.message, "Missing negative net for differential pair USB (positive net USB_P).");
     assert_eq!(ran["erc_report"]["total_findings"], 1);
-    assert_eq!(ran["erc_report"]["rules"][10]["rule"], "differential_pair");
-    assert_eq!(ran["erc_report"]["rules"][10]["total_findings"], 1);
+    assert_eq!(ran["erc_report"]["rules"][13]["rule"], "differential_pair");
+    assert_eq!(ran["erc_report"]["rules"][13]["total_findings"], 1);
 
     // Restoring USB_N through Undo clears the finding on the next run.
     s.apply("edit.undo", &json!({})).unwrap();
@@ -674,7 +698,7 @@ fn frame_budget_trims_differential_pair_details_but_keeps_exact_errors() {
     let limit = serde_json::to_vec(&json!({"result": budget::current(&report)})).unwrap().len() - 1;
     budget::fit(&mut report, limit);
     let pairs = report.differential_pair().unwrap();
-    assert!(pairs.findings.is_empty() && pairs.truncated && report.rules[10].truncated);
+    assert!(pairs.findings.is_empty() && pairs.truncated && report.rules[13].truncated);
     assert_eq!((pairs.total_findings, report.total_findings, report.total_errors()), (1, 1, 1));
     assert!(serde_json::to_vec(&json!({"result": budget::current(&report)})).unwrap().len() <= limit);
 }
@@ -1326,15 +1350,16 @@ fn usb_p_wired_to_d_minus_reports_one_polarity_error_and_swapping_back_clears_it
     assert_eq!(finding.appearances.len(), 1);
     assert_eq!(finding.appearances[0].at, d_minus);
     assert_eq!(finding.message, "Differential pair USB polarity swapped: positive net USB_P connects to negative pin 2 (D-) of U1.");
-    assert_eq!(ran["erc_report"]["rules"][8]["rule"], "differential_pair");
-    assert_eq!(ran["erc_report"]["rules"][8]["total_findings"], 1);
+    let rule = ran["erc_report"]["rules"].as_array().unwrap().iter().find(|r| r["rule"] == DIFFERENTIAL_PAIR.id).unwrap();
+    assert_eq!(rule["total_findings"], 1);
 
     // The shared frame budget must count polarity details as well as missing members.
     let mut shortened = run(s.project().unwrap(), revision);
     let limit = serde_json::to_vec(&json!({"result": budget::current(&shortened)})).unwrap().len() - 1;
     budget::fit(&mut shortened, limit);
     let pairs = shortened.differential_pair().unwrap();
-    assert!(pairs.polarity_findings.is_empty() && pairs.truncated && shortened.rules[8].truncated);
+    assert!(pairs.polarity_findings.is_empty() && pairs.truncated);
+    assert!(shortened.rules.iter().find(|r| r.rule == DIFFERENTIAL_PAIR.id).unwrap().truncated);
     assert_eq!((pairs.total_findings, pairs.total_errors), (1, 1));
 
     // Swap USB_P back to D+ through the shared label-edit command: polarity error disappears.
@@ -1374,6 +1399,7 @@ fn polarity_policies_and_independent_erc_waivers() {
     let dp = report.differential_pair().unwrap();
     assert_eq!((dp.total_findings, dp.total_errors), (1, 0));
     assert_eq!(dp.polarity_findings[0].severity, "warning");
+    assert_eq!(dp.total_information, 0);
     assert_eq!(dp.polarity_findings[0].key, key);
 
     let set_policy = |s: &mut Session, policy: &str| {
@@ -1405,7 +1431,10 @@ fn polarity_policies_and_independent_erc_waivers() {
         dp.polarity_findings[0].message,
         "Differential pair USB polarity swapped: positive net USB_P connects to negative pin 2 (D-) of U1. The pair allows inversion."
     );
-    assert_eq!(ran["erc_report"]["rules"][8]["result"]["differential_pair_check"]["polarity_findings"][0]["severity"], "information");
+    let rule = ran["erc_report"]["rules"].as_array().unwrap().iter().find(|r| r["rule"] == DIFFERENTIAL_PAIR.id).unwrap();
+    let check = &rule["result"]["differential_pair_check"];
+    assert_eq!(check["polarity_findings"][0]["severity"], "information");
+    assert_eq!(check["total_information"], 1);
 
     // 4. Individual ERC waiver suppresses the finding independently of policy, keeps placed
     // appearances on the waived finding, and removing the waiver restores the finding.

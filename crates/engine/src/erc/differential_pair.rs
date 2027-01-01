@@ -141,6 +141,8 @@ pub struct Report {
     pub total_findings: usize,
     /// How many of `total_findings` are errors rather than warnings or informational findings.
     pub total_errors: usize,
+    /// Allowed reversals, including any beyond the detail limit. They do not count as warnings.
+    pub total_information: usize,
     pub truncated: bool,
 }
 
@@ -240,6 +242,7 @@ impl CheckState {
                 polarity_findings: Vec::new(),
                 total_findings: 0,
                 total_errors: 0,
+                total_information: 0,
                 truncated: false,
             },
         }
@@ -443,6 +446,7 @@ impl CheckState {
             } else {
                 self.report.total_findings += 1;
                 self.report.total_errors += usize::from(severity == "error");
+                self.report.total_information += usize::from(severity == "information");
                 if self.report.retained() == MAX_FINDINGS {
                     self.report.truncated = true;
                 } else {

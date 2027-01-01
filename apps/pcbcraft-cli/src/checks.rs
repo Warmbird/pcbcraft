@@ -111,6 +111,7 @@ pub enum Verdict {
 struct Checked {
     errors: usize,
     warnings: usize,
+    information: usize,
     lines: Vec<String>,
     /// Findings that are counted but that the report leaves out, past a rule's listing limit.
     unlisted: usize,
@@ -124,11 +125,15 @@ impl Checked {
     /// sent to `--json` as the full report only when it holds every finding; findings it leaves out
     /// are counted on a line of their own.
     fn summary(&self, title: &str) -> String {
-        let mut text = format!("{title}: {}, {}\n", counted(self.errors, "error"), counted(self.warnings, "warning"));
+        let mut text = format!("{title}: {}, {}", counted(self.errors, "error"), counted(self.warnings, "warning"));
+        if self.information > 0 {
+            let _ = write!(text, ", {}", counted(self.information, "informational finding"));
+        }
+        text.push('\n');
         for line in self.lines.iter().take(PRINTED) {
             let _ = writeln!(text, "  {line}");
         }
-        let hidden = (self.errors + self.warnings).saturating_sub(self.lines.len().min(PRINTED));
+        let hidden = (self.errors + self.warnings + self.information).saturating_sub(self.lines.len().min(PRINTED));
         let in_report = hidden.saturating_sub(self.unlisted);
         if in_report > 0 && self.unlisted == 0 {
             let _ = writeln!(text, "  {in_report} more; use --json for the full report");
@@ -354,6 +359,14 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
         let at = finding.names.iter().flat_map(|name| &name.placements).next().map(|at| (at.sheet, at.at));
         add(finding.severity, finding.rule, &what, at);
     }
+    let pairs = report.differential_pair();
+    for finding in pairs.into_iter().flat_map(|report| &report.findings) {
+        add(finding.severity, finding.rule, &finding.message, None);
+    }
+    for finding in pairs.into_iter().flat_map(|report| &report.polarity_findings) {
+        add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
+    }
+    let information = pairs.map_or(0, |report| report.total_information);
     let unlisted = report.total_findings.saturating_sub(found.len());
     found.sort_by_key(|(severity, _)| *severity != "error");
     let unchecked = ratings.map_or(0, |report| report.total_not_checked);
@@ -367,7 +380,8 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
     let errors = report.total_errors();
     Ok(Checked {
         errors,
-        warnings: report.total_findings.saturating_sub(errors),
+        warnings: report.total_findings.saturating_sub(errors + information),
+        information,
         lines: found.into_iter().map(|(_, line)| line).collect(),
         unlisted,
         notes,
@@ -410,7 +424,7 @@ fn design(session: &mut Session, complete: bool) -> Result<Checked, String> {
     }
     let lines = violations.iter().take(PRINTED).map(violation_line).collect();
     report["violations"] = Value::Array(violations);
-    Ok(Checked { errors: total, warnings: 0, lines, unlisted: 0, notes: Vec::new(), report })
+    Ok(Checked { errors: total, warnings: 0, information: 0, lines, unlisted: 0, notes: Vec::new(), report })
 }
 
 /// One design-check finding: its kind, message and board position.
@@ -471,6 +485,7 @@ mod tests {
         let checked = |listed: usize, unlisted: usize| Checked {
             errors: 0,
             warnings: listed + unlisted,
+            information: 0,
             lines: vec!["warning".into(); listed],
             unlisted,
             notes: Vec::new(),
