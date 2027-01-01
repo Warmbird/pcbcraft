@@ -354,6 +354,9 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
         let at = finding.names.iter().flat_map(|name| &name.placements).next().map(|at| (at.sheet, at.at));
         add(finding.severity, finding.rule, &what, at);
     }
+    for finding in report.differential_pair().into_iter().flat_map(|report| &report.findings) {
+        add(finding.severity, finding.rule, &finding.message, None);
+    }
     let unlisted = report.total_findings.saturating_sub(found.len());
     found.sort_by_key(|(severity, _)| *severity != "error");
     let unchecked = ratings.map_or(0, |report| report.total_not_checked);
