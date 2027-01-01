@@ -28,7 +28,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use web_time::Instant;
 
-use crate::{CommandError, PLACE_SYMBOL, Project, Session, annotation, command, is_read_command, schematic::sheet_inspect::INSPECT_SHEET};
+use crate::{
+    CommandError, PLACE_SYMBOL, Project, SET_PROPERTY, Session, annotation, command, is_read_command, schematic::sheet_inspect::INSPECT_SHEET,
+};
 
 /// Command id for inspecting a WebAssembly plugin package without instantiating it.
 pub const INSPECT_COMMAND: &str = "plugin.inspect";
@@ -43,7 +45,7 @@ pub const NO_EXECUTION_HOST: &str = "no execution host: WebAssembly plugin execu
 /// In particular, an editable session could replace the entire project or load a library.
 /// `plugin.inspect` and `plugin.run` deliberately stay out of this allowlist so a guest
 /// can never invoke them recursively.
-pub const COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW, annotation::APPLY];
+pub const COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW, annotation::APPLY, SET_PROPERTY];
 
 #[cfg(feature = "command-phase-timing")]
 std::thread_local! { static BENCHMARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
@@ -176,7 +178,8 @@ pub fn plugin_descriptors() -> Vec<Value> {
         json!({
             "id": INSPECT_COMMAND,
             "group": "plugin",
-            "description": "Read a plugin package manifest and compute its content approval hash without executing guest code.",
+            "title": "Inspect plugin",
+            "summary": "Read a plugin package manifest and compute its content approval hash without executing guest code.",
             "params": {
                 "type": "object",
                 "properties": {
@@ -202,7 +205,8 @@ pub fn plugin_descriptors() -> Vec<Value> {
         json!({
             "id": RUN_COMMAND,
             "group": "plugin",
-            "description": "Execute an inspected WebAssembly plugin entry against the open project in one validated transaction.",
+            "title": "Run plugin",
+            "summary": "Execute an inspected WebAssembly plugin entry against the open project in one validated transaction.",
             "params": {
                 "type": "object",
                 "required": ["path", "approval", "entry"],
@@ -410,12 +414,14 @@ impl CompletedPluginRun {
             self.report.commit += start.elapsed();
             return Err(Box::new((HostError::Cancelled, self.report)));
         }
-        let changed = self.has_edits();
-        let origin_params = json!({"package_hash": &self.package_hash});
-        if let Err(error) = self.transaction.adopt(live, cancelled, false, RUN_COMMAND, &origin_params) {
-            self.report.commit += start.elapsed();
-            return Err(Box::new((error, self.report)));
-        }
+        let origin_params = json!({"package_hash": self.package_hash});
+        let (changed, _warnings) = match self.transaction.adopt(live, cancelled, false, RUN_COMMAND, &origin_params) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.report.commit += start.elapsed();
+                return Err(Box::new((error, self.report)));
+            }
+        };
         self.report.commit += start.elapsed();
         Ok(PluginRunOutcome { result: self.result, report: self.report, revision: live.revision(), changed, logs: self.logs })
     }
@@ -524,7 +530,14 @@ impl Transaction {
     /// Validate scratch integrity, live snapshot/catalog identity and cancellation, then adopt
     /// edits into `live` as one history entry (or discard them in `dry_run` / read-only mode).
     /// Returns `(committed, warnings)`, carrying any `model_not_embedded` notices.
-    fn adopt(&self, live: &mut Session, cancelled: &AtomicBool, dry_run: bool, origin: &str, origin_params: &Value) -> Result<(bool, Vec<Value>)> {
+    fn adopt(
+        &self,
+        live: &mut Session,
+        cancelled: &AtomicBool,
+        dry_run: bool,
+        origin: &'static str,
+        origin_params: &Value,
+    ) -> Result<(bool, Vec<Value>)> {
         if self.poisoned {
             return Err(refused("a command failed"));
         }
@@ -708,7 +721,7 @@ pub fn run_package_on_detached(
 ) -> std::result::Result<CompletedPluginRun, Box<(HostError, RunReport)>> {
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
-        let _ = (package, approval, entry, params, cancelled, sink);
+        let _ = (tx.transaction, package, approval, entry, params, cancelled, sink);
         Err(Box::new((HostError::Unsupported { reason: NO_EXECUTION_HOST.into() }, RunReport { begin: tx.begin, ..RunReport::default() })))
     }
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]

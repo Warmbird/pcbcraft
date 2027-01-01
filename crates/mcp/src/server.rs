@@ -1,22 +1,16 @@
 //! JSON-RPC 2.0 framing and the MCP lifecycle / tools / resources methods.
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Mutex, mpsc};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     io::{BufRead, Write},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
 };
 
 #[cfg(not(target_arch = "wasm32"))]
 use craft_control::read_frame_timed;
 use craft_control::{Frame, read_frame, write_frame};
 
-use crate::backend::{Backend, CallContext, ProgressCallback};
+use crate::backend::{Backend, CallContext};
 use pcbcraft_engine::{ADD_DRAWING, SET_DRAWING, board::drawing::DrawingArc, error_codes::ErrorCode};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -63,20 +57,15 @@ the view, and leave unrelated panes alone.";
 
 #[cfg(not(target_arch = "wasm32"))]
 mod cancellation;
-
-type CancelFlag = std::sync::Arc<std::sync::atomic::AtomicBool>;
+#[cfg(not(target_arch = "wasm32"))]
+use cancellation::{FrameFlags, SharedOutput};
 
 pub struct Server {
-    batch_flags: Vec<(Value, CancelFlag)>,
-    current_flag: Option<CancelFlag>,
     backend: Box<dyn Backend>,
     initialized: bool,
     timing: Option<TimingSink>,
-    cancelled_ids: PendingCancellations,
     #[cfg(not(target_arch = "wasm32"))]
-    cancellation_reader: bool,
-    #[cfg(not(target_arch = "wasm32"))]
-    progress_transport: Option<(Arc<Mutex<Cancellations>>, SharedOutput)>,
+    batch_transport: Option<(FrameFlags, SharedOutput)>,
 }
 
 fn response(id: Value, result: Value) -> Value {
@@ -310,16 +299,11 @@ fn raw_drawing_arc_error(mut text: &str, path: &[&str]) -> Option<String> {
 impl Server {
     pub fn new(backend: Box<dyn Backend>) -> Self {
         Self {
-            batch_flags: Vec::new(),
-            current_flag: None,
             backend,
             initialized: false,
             timing: None,
-            cancelled_ids: PendingCancellations::default(),
             #[cfg(not(target_arch = "wasm32"))]
-            cancellation_reader: false,
-            #[cfg(not(target_arch = "wasm32"))]
-            progress_transport: None,
+            batch_transport: None,
         }
     }
 
@@ -354,135 +338,6 @@ impl Server {
             return self.serve_timed(input, output);
         }
         self.serve_untimed(input, output)
-    }
-
-    /// Serve newline-delimited JSON-RPC with a background frame reader so `notifications/cancelled`
-    /// cancels an in-flight `plugin.run` or `engine.execute_batch` mid-run and `_meta.progressToken`
-    /// emits JSON-RPC `notifications/progress` frames on `output`.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn serve_cancellable_with_progress<R: BufRead + Send + 'static, W: Write + Send + 'static>(
-        &mut self,
-        mut input: R,
-        output: W,
-    ) -> std::io::Result<()> {
-        let cancellations = Arc::new(Mutex::new(Cancellations::default()));
-        let reader_state = Arc::clone(&cancellations);
-        // Up to 64 queued lines and 64 MiB payload. Never block behind ordinary frames: the next
-        // line may cancel the running guest. On overflow fail the stream closed instead.
-        let (tx, rx) = mpsc::sync_channel::<FrameEnvelope>(64);
-        let reader = std::thread::Builder::new().name("mcp-stdin-reader".into()).spawn(move || {
-            loop {
-                match read_frame_timed(&mut input, MAX_LINE) {
-                    Ok(None) => break,
-                    Ok(Some(timed)) => {
-                        let read_done = Instant::now();
-                        let started = CallStart { instant: timed.started_at, wall: timed.started_wall };
-                        let read_ns = duration_ns(read_done.saturating_duration_since(timed.started_at));
-                        if let Frame::Message(ref bytes) = timed.frame
-                            && let Ok(text) = std::str::from_utf8(bytes)
-                            && consume_cancellations(text, &reader_state)
-                        {
-                            continue;
-                        }
-                        let mut state = reader_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let size = timed.payload_bytes.min(MAX_LINE);
-                        if state.queued_bytes + size <= 4 * MAX_LINE {
-                            match tx.try_send(Ok((timed.frame, started, read_done, read_ns, timed.payload_bytes))) {
-                                Ok(()) => {
-                                    state.queued_bytes += size;
-                                    continue;
-                                }
-                                Err(mpsc::TrySendError::Disconnected(_)) => break,
-                                Err(mpsc::TrySendError::Full(_)) => {}
-                            }
-                        }
-                        state.overloaded = true;
-                        if let Some((_, flag)) = &state.active {
-                            flag.store(true, Ordering::Release);
-                        }
-                        break;
-                    }
-                    Err(error) => {
-                        let _ = tx.send(Err(error));
-                        break;
-                    }
-                }
-            }
-        })?;
-
-        let shared_out: SharedOutput = Arc::new(Mutex::new(Box::new(output)));
-        let mut loop_result: std::io::Result<()> = Ok(());
-        for item in rx {
-            let (frame, started, read_done, read_ns, payload_bytes) = match item {
-                Ok(entry) => entry,
-                Err(error) => {
-                    loop_result = Err(error);
-                    break;
-                }
-            };
-            {
-                let mut state = cancellations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.overloaded {
-                    loop_result = Err(std::io::Error::other("MCP input queue full; cancelling stream"));
-                    break;
-                }
-                state.queued_bytes -= payload_bytes.min(MAX_LINE);
-            }
-            let queue_wait_ns = duration_ns(Instant::now().saturating_duration_since(read_done));
-            let mut out = SharedWriter(Arc::clone(&shared_out));
-            self.progress_transport = Some((Arc::clone(&cancellations), Arc::clone(&shared_out)));
-            let result = if self.timing.is_some() {
-                self.dispatch_timed_frame(frame, started, read_ns, queue_wait_ns, payload_bytes, &mut out)
-            } else {
-                self.dispatch_frame(frame, &mut out)
-            };
-            self.progress_transport = None;
-            if let Err(error) = result {
-                loop_result = Err(error);
-                break;
-            }
-        }
-        // A failed write does not imply EOF: stdin may still be blocked in read_frame_timed.
-        if loop_result.is_ok() {
-            let _ = reader.join();
-        }
-        loop_result
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn register(msg: &Value, cancellations: &Mutex<Cancellations>, shared_out: &SharedOutput) -> CallContext {
-        let req_id = msg.get("id").map(request_id_key);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        if let Some(ref key) = req_id
-            && let Ok(mut state) = cancellations.lock()
-        {
-            if state.overloaded || state.pending.take(key) {
-                cancelled.store(true, Ordering::Release);
-            }
-            state.active = Some((key.clone(), Arc::clone(&cancelled)));
-        }
-        let progress_token = msg.get("params").and_then(|p| p.get("_meta")).and_then(|m| m.get("progressToken")).cloned();
-        let on_progress: Option<ProgressCallback> = progress_token.map(|token| {
-            let out = Arc::clone(shared_out);
-            let cb: ProgressCallback = Arc::new(move |fraction, message| {
-                let frame = json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/progress",
-                    "params": {
-                        "progressToken": token,
-                        "progress": fraction,
-                        "total": 1.0,
-                        "message": message,
-                    }
-                })
-                .to_string();
-                if let Ok(mut guard) = out.lock() {
-                    let _ = write_frame(&mut *guard, frame.as_bytes());
-                }
-            });
-            cb
-        });
-        CallContext { cancelled, on_progress }
     }
 
     /// The serving loop with timing off: no clock reads and no timing checks per call. It is
@@ -550,7 +405,15 @@ impl Server {
 
     /// Check each command's raw wire contract without changing normal request validation.
     fn handle_raw(&mut self, msg: Value, raw: &str) -> Option<Value> {
-        let raw_error = raw_wire_error(&msg, raw);
+        let raw_error = if has_raw_remap_item(&msg) {
+            raw_remap_duplicate(raw).map(str::to_owned)
+        } else if has_raw_intent_edit(&msg) {
+            raw_intent_duplicate(raw).map(str::to_owned)
+        } else if let Some(path) = drawing_arc_params(&msg) {
+            raw_drawing_arc_error(raw, path)
+        } else {
+            None
+        };
         self.handle_message(msg, raw_error.as_deref())
     }
 
@@ -574,29 +437,18 @@ impl Server {
         self.handle_message(msg, None)
     }
 
-    fn notification(&mut self, msg: &Value, method: &str) {
+    fn notification(&mut self, method: &str) {
         if method == "notifications/initialized" {
             self.initialized = true;
-        } else if let Some(id) = cancellation_request_id(msg) {
-            // Both background cancellation readers already applied valid JSON-RPC 2.0
-            // cancellations out of band while keeping the original wire bytes for other
-            // members' duplicate-key checks; never replay them into `cancelled_ids`.
-            #[cfg(not(target_arch = "wasm32"))]
-            if self.progress_transport.is_some() || self.cancellation_reader {
-                return;
-            }
-            self.cancelled_ids.insert(request_id_key(id));
         }
     }
 
     /// Share JSON-RPC handling for programmatic messages and requests parsed from the wire.
     fn handle_message(&mut self, msg: Value, raw_error: Option<&str>) -> Option<Value> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((state, out)) = self.progress_transport.clone() {
-            let context = Self::register(&msg, &state, &out);
-            let reply = self.handle_message_with_context(msg, raw_error, &context);
-            state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active = None;
-            return reply;
+        if let Some((flags, out)) = self.batch_transport.as_mut() {
+            let context = Self::context_for_frame_message(&msg, flags, out);
+            return self.handle_message_with_context(msg, raw_error, &context);
         }
         self.handle_message_with_context(msg, raw_error, &CallContext::default())
     }
@@ -613,22 +465,13 @@ impl Server {
         };
         let params = o.get("params").cloned().unwrap_or(Value::Null);
         let Some(id) = id else {
-            self.notification(&msg, method);
+            self.notification(method);
             return None;
         };
-        if self.cancelled_ids.take(&request_id_key(&id)) {
-            context.cancelled.store(true, Ordering::Release);
-        }
-        self.select_flag(&id);
         Some(match self.request_with_context(method, &params, raw_error, context) {
             Ok(r) => response(id, r),
             Err((code, m)) => error(id, code, m),
         })
-    }
-
-    /// Bind the request-scoped cancellation flag registered for `id`, if this frame tracked one.
-    fn select_flag(&mut self, id: &Value) {
-        self.current_flag = self.batch_flags.iter().find(|(request, _)| request == id).map(|(_, flag)| flag.clone());
     }
 
     /// Answer one JSON-RPC method. A command failure, including malformed raw command input,
@@ -658,17 +501,7 @@ impl Server {
                 if let Some(message) = raw_error {
                     return Ok(failure(&Failure::new(ErrorCode::InvalidParams, message)));
                 }
-                let effective;
-                let call_ctx = if let Some(flag) = self.current_flag.take() {
-                    if context.cancelled.load(Ordering::Acquire) {
-                        flag.store(true, Ordering::Release);
-                    }
-                    effective = CallContext { cancelled: flag, on_progress: context.on_progress.clone() };
-                    &effective
-                } else {
-                    context
-                };
-                Ok(call_tool_with_context(self.backend.as_mut(), name, &args, None, call_ctx))
+                Ok(call_tool_with_context(self.backend.as_mut(), name, &args, None, context))
             }
             "resources/list" => Ok(resource_list()),
             "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
@@ -919,13 +752,13 @@ impl Server {
                     let raw_text = raw_entries.as_ref().and_then(|raw| raw.get(index)).map(|raw| raw.get());
                     let raw_error = if let Some(raw) = raw_text {
                         let raw_start = Instant::now();
-                        let err = raw_wire_error(&msg, raw);
+                        let err = raw_duplicate_error(&msg, raw);
                         details.parse_ns = details.parse_ns.saturating_add(elapsed_ns(raw_start));
                         err
                     } else {
                         None
                     };
-                    let outcome = self.handle_message_timed(msg, raw_error.as_deref(), &mut details);
+                    let outcome = self.handle_message_timed(msg, raw_error, &mut details);
                     let steps = self.backend.take_step_timings();
                     if let Some((reply, ok)) = outcome {
                         replies.push(reply);
@@ -1002,9 +835,9 @@ impl Server {
                 let (method, tool, command) = call_labels(&msg);
                 let mut details = PhaseDetails { stdio_read_ns, stdio_queue_wait_ns, parse_ns, ..PhaseDetails::default() };
                 let raw_start = Instant::now();
-                let raw_error = raw_wire_error(&msg, trimmed);
+                let raw_error = raw_duplicate_error(&msg, trimmed);
                 details.parse_ns = details.parse_ns.saturating_add(elapsed_ns(raw_start));
-                let outcome = self.handle_message_timed(msg, raw_error.as_deref(), &mut details);
+                let outcome = self.handle_message_timed(msg, raw_error, &mut details);
                 let steps = self.backend.take_step_timings();
                 match outcome {
                     Some((reply, ok)) => finish_single(reply, method, tool, command, ok, details, steps, output),
@@ -1029,14 +862,12 @@ impl Server {
 
     /// Share timed JSON-RPC handling and return `(reply_value, ok)`.
     #[cfg(not(target_arch = "wasm32"))]
-    fn handle_message_timed(&mut self, msg: Value, raw_error: Option<&str>, details: &mut PhaseDetails) -> Option<(Value, bool)> {
-        if let Some((state, out)) = self.progress_transport.clone() {
-            let context = Self::register(&msg, &state, &out);
-            let reply = self.handle_message_timed_with_context(msg, raw_error, details, &context);
-            state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active = None;
-            return reply;
+    fn handle_message_timed(&mut self, msg: Value, remap_error: Option<&'static str>, details: &mut PhaseDetails) -> Option<(Value, bool)> {
+        if let Some((flags, out)) = self.batch_transport.as_mut() {
+            let context = Self::context_for_frame_message(&msg, flags, out);
+            return self.handle_message_timed_with_context(msg, remap_error, details, &context);
         }
-        self.handle_message_timed_with_context(msg, raw_error, details, &CallContext::default())
+        self.handle_message_timed_with_context(msg, remap_error, details, &CallContext::default())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1062,14 +893,10 @@ impl Server {
         };
         let params = o.get("params").cloned().unwrap_or(Value::Null);
         let Some(id) = id else {
-            self.notification(&msg, method);
+            self.notification(method);
             return None;
         };
-        if self.cancelled_ids.take(&request_id_key(&id)) {
-            context.cancelled.store(true, Ordering::Release);
-        }
         details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
-        self.select_flag(&id);
         Some(match self.request_timed_with_context(method, &params, remap_error, details, context) {
             Ok((r, ok)) => {
                 let wrap_start = Instant::now();
@@ -1144,17 +971,7 @@ impl Server {
                     details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
                     return Ok((value, false));
                 }
-                let effective;
-                let call_ctx = if let Some(flag) = self.current_flag.take() {
-                    if context.cancelled.load(Ordering::Acquire) {
-                        flag.store(true, Ordering::Release);
-                    }
-                    effective = CallContext { cancelled: flag, on_progress: context.on_progress.clone() };
-                    &effective
-                } else {
-                    context
-                };
-                let result = call_tool_with_context(self.backend.as_mut(), name, &args, Some(&mut *details), call_ctx);
+                let result = call_tool_with_context(self.backend.as_mut(), name, &args, Some(&mut *details), context);
                 let ok = result.get("isError").and_then(Value::as_bool) != Some(true);
                 Ok((result, ok))
             }
@@ -1239,29 +1056,16 @@ fn workflow_guide_contents() -> Value {
     json!({"contents": [{"uri": WORKFLOW_GUIDE_URI, "mimeType": "text/markdown", "text": workflow_guide()}]})
 }
 
-/// Inspect raw wire JSON for duplicate remap/intent keys or invalid drawing arcs.
-fn raw_wire_error(msg: &Value, raw: &str) -> Option<String> {
+/// Inspect raw wire JSON for duplicate remap or electrical intent keys.
+#[cfg(not(target_arch = "wasm32"))]
+fn raw_duplicate_error(msg: &Value, raw: &str) -> Option<&'static str> {
     if has_raw_remap_item(msg) {
-        raw_remap_duplicate(raw).map(str::to_owned)
+        raw_remap_duplicate(raw)
     } else if has_raw_intent_edit(msg) {
-        raw_intent_duplicate(raw).map(str::to_owned)
-    } else if let Some(path) = drawing_arc_params(msg) {
-        raw_drawing_arc_error(raw, path)
+        raw_intent_duplicate(raw)
     } else {
         None
     }
-}
-
-/// Extract `params.requestId` only from a valid JSON-RPC 2.0 `notifications/cancelled`
-/// notification (`"jsonrpc": "2.0"`, no `id`, method `"notifications/cancelled"`).
-fn cancellation_request_id(msg: &Value) -> Option<&Value> {
-    if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
-        || msg.get("id").is_some()
-        || msg.get("method").and_then(Value::as_str) != Some("notifications/cancelled")
-    {
-        return None;
-    }
-    msg.get("params").and_then(|p| p.get("requestId"))
 }
 
 /// Extract `(method, tool, command)` labels from a decoded JSON-RPC request for timing logs.
@@ -1282,68 +1086,9 @@ fn call_labels(msg: &Value) -> (String, Option<String>, Option<String>) {
 }
 
 /// Canonical string key for matching a JSON-RPC `id` against `notifications/cancelled`.
+#[cfg(not(target_arch = "wasm32"))]
 fn request_id_key(id: &Value) -> String {
     id.to_string()
-}
-
-/// Once an id cannot be retained, no subsequent run on this connection can safely
-/// assume it wasn't cancelled. Fail closed until reconnect, including in-band dispatch.
-#[derive(Default)]
-struct PendingCancellations {
-    ids: BTreeSet<String>,
-    bytes: usize,
-    overflow: bool,
-}
-
-impl PendingCancellations {
-    fn insert(&mut self, key: String) {
-        if self.overflow || self.ids.contains(&key) {
-            return;
-        }
-        if self.ids.len() == 256 || key.len() > MAX_LINE - self.bytes {
-            self.overflow = true;
-            return;
-        }
-        self.bytes += key.len();
-        self.ids.insert(key);
-    }
-
-    fn take(&mut self, key: &str) -> bool {
-        if self.overflow {
-            return true;
-        }
-        if self.ids.remove(key) {
-            self.bytes -= key.len();
-            return true;
-        }
-        false
-    }
-}
-
-/// Deliver cancellations out of band. Only pure JSON-RPC 2.0 cancellation frames bypass the queue.
-#[cfg(not(target_arch = "wasm32"))]
-fn consume_cancellations(text: &str, state: &Mutex<Cancellations>) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(text.trim()) else { return false };
-    let messages = match &value {
-        Value::Array(batch) if batch.is_empty() || batch.len() > MAX_BATCH => return false,
-        Value::Array(batch) => batch.as_slice(),
-        _ => std::slice::from_ref(&value),
-    };
-    let mut only_cancellations = true;
-    for msg in messages {
-        if let Some(id) = cancellation_request_id(msg) {
-            let key = request_id_key(id);
-            let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((_, flag)) = state.active.as_ref().filter(|(id, _)| *id == key) {
-                flag.store(true, Ordering::Release);
-            } else {
-                state.pending.insert(key);
-            }
-        } else {
-            only_cancellations = false;
-        }
-    }
-    only_cancellations
 }
 
 /// Adapter so `write_frame` can write through a `&mut dyn Write`.
@@ -1357,84 +1102,5 @@ impl Write for WriteRef<'_> {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         self.0.flush()
-    }
-}
-
-/// Dispatch transfers a request from pending to active under the reader's same lock.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Default)]
-struct Cancellations {
-    queued_bytes: usize,
-    overloaded: bool,
-    active: Option<(String, Arc<AtomicBool>)>,
-    pending: PendingCancellations,
-}
-
-/// Shared stdout writer protected by a mutex for progress notifications and responses.
-#[cfg(not(target_arch = "wasm32"))]
-type SharedOutput = Arc<Mutex<Box<dyn Write + Send>>>;
-
-/// Message passed from the background stdin frame reader to [`Server::serve_cancellable_with_progress`].
-#[cfg(not(target_arch = "wasm32"))]
-type FrameEnvelope = std::io::Result<(Frame, CallStart, Instant, u64, usize)>;
-
-/// Adapter so a shared output mutex can be passed into timed handlers.
-#[cfg(not(target_arch = "wasm32"))]
-struct SharedWriter(SharedOutput);
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Write for SharedWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut guard = self.0.lock().map_err(|_| std::io::Error::other("stdout lock poisoned"))?;
-        guard.write(buf)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        let mut guard = self.0.lock().map_err(|_| std::io::Error::other("stdout lock poisoned"))?;
-        guard.flush()
-    }
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod cancellation_tests {
-    use super::*;
-
-    #[test]
-    fn decoded_notifications_reach_active_and_pending_without_consuming_mixed_batches() {
-        let flag = Arc::new(AtomicBool::new(false));
-        let state = Mutex::new(Cancellations { active: Some(("17".into(), flag.clone())), ..Default::default() });
-        // Non-2.0 and missing-version notices are ignored for both active and pending IDs.
-        let bad_version = r#"{"jsonrpc":"1.0","method":"notifications/cancelled","params":{"requestId":17}}"#;
-        let missing_version = r#"{"method":"notifications/cancelled","params":{"requestId":18}}"#;
-        assert!(!consume_cancellations(bad_version, &state));
-        assert!(!consume_cancellations(missing_version, &state));
-        assert!(!flag.load(Ordering::Acquire));
-        assert!(!state.lock().unwrap().pending.take("18"));
-
-        let mixed = r#"[{"jsonrpc":"2.0","method":"ping","id":1},{"jsonrpc":"2.0","method":"notifications\/cancelled","params":{"requestId":17}}]"#;
-        assert!(!consume_cancellations(mixed, &state));
-        assert!(flag.load(Ordering::Acquire));
-        assert!(consume_cancellations(r#"[{"jsonrpc":"2.0","method":"notifications/\u0063ancelled","params":{"requestId":18}}]"#, &state));
-        let mut state = state.lock().unwrap();
-        assert!(!state.pending.take("17"));
-        assert!(state.pending.take("18"));
-        assert!(!state.pending.take("18"));
-    }
-
-    #[test]
-    fn pending_capacity_fails_closed_only_on_new_overflow() {
-        let mut pending = PendingCancellations::default();
-        for id in 0..256 {
-            pending.insert(id.to_string());
-        }
-        pending.insert("0".into());
-        assert!(!pending.take("256"));
-        assert!(pending.take("1"));
-        pending.insert("256".into());
-        pending.insert("257".into());
-        assert!(pending.take("257"));
-        assert!(pending.take("258"));
-        let mut bytes = PendingCancellations { bytes: MAX_LINE, ..Default::default() };
-        bytes.insert("1".into());
-        assert!(bytes.take("2"));
     }
 }

@@ -212,3 +212,70 @@ pub fn run_on_session(
         Ok((outcome.to_json(), outcome.report))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use pcbcraft_engine::{
+        SessionScope,
+        plugin_host::{INSPECT_COMMAND, RUN_COMMAND, approval_hash},
+    };
+    use serde_json::{Value, json};
+
+    use crate::{Headless, Server, TimingSink};
+
+    #[test]
+    fn headless_with_timing_dispatches_plugin_inspect_and_run_on_all_targets() {
+        let mut server = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, None).with_plugins())).with_timing(TimingSink::memory().0);
+        let manifest = r#"{"id":"inline-check","name":"Inline Check","version":"0.1.0","description":"Check","capabilities":["commands@0.2"],"runtime":{"module":"plugin.wasm","entries":[{"name":"run","effect":"read","input_schema":{"type":"object","additionalProperties":false,"properties":{}}}],"commands":[]}}"#;
+        let wasm = [0x00_u8, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+        let inspect = server
+            .handle(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "execute",
+                    "arguments": {
+                        "command": INSPECT_COMMAND,
+                        "params": {"folder": "inline-check", "manifest": manifest, "component_base64": "AGFzbQ0AAQA="}
+                    }
+                }
+            }))
+            .unwrap();
+        assert_ne!(inspect["result"]["isError"], true, "{inspect}");
+        let body: Value = serde_json::from_str(inspect["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["manifest"]["id"], "inline-check");
+        assert_eq!(body["approval"], approval_hash(manifest.as_bytes(), &wasm));
+
+        let run = server
+            .handle(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "execute",
+                    "arguments": {
+                        "command": RUN_COMMAND,
+                        "params": {}
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(run["result"]["isError"], true, "{run}");
+        #[cfg(target_arch = "wasm32")]
+        {
+            assert_eq!(run["result"]["structuredContent"]["error"]["details"]["kind"], "unsupported", "{run}");
+            assert!(
+                run["result"]["structuredContent"]["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(pcbcraft_engine::plugin_host::NO_EXECUTION_HOST),
+                "{run}"
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert_eq!(run["result"]["structuredContent"]["error"]["code"], "invalid_params", "{run}");
+        }
+    }
+}
