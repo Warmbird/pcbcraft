@@ -69,6 +69,7 @@ const PLAIN_FIELDS: &[&str] = &[
     "at_nm",
     "groups",
     "pollution_degree",
+    "removal_limit",
 ];
 /// Endings of measured values.
 const UNITS: &[&str] = &["_nm", "_nm2", "_ppm", "_hz", "_um", "_mdeg", "_udeg", "_bytes"];

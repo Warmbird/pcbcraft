@@ -28,6 +28,7 @@ const OMITTED_WHEN_EMPTY: &[&str] = &[
     "bus_entries",
     "assembly_variants",
     "part_group_memberships",
+    "schematic_directives",
     TIES,
     INSULATION_REQUIREMENTS,
 ];
