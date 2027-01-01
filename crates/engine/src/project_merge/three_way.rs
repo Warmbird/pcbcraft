@@ -30,6 +30,7 @@ const OMITTED_WHEN_EMPTY: &[&str] = &[
     "assembly_variants",
     "part_group_memberships",
     ROUTING_LAYERS,
+    "schematic_directives",
     TIES,
 ];
 /// One policy per owner. Only a region's identity includes its board.
