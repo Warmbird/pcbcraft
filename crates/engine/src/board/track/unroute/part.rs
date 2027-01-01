@@ -169,7 +169,7 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
     };
     let retained = |node: usize| {
         if node < pads {
-            !selected(node)
+            lands.get(node).is_some_and(|land| land.barrel_connected) && !selected(node)
         } else if node < via_start {
             false
         } else {
@@ -231,7 +231,7 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
             continue;
         }
         let mut cut = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
-        prune_surviving_vias(&contacts, &island, &protected, via_start, selected, &mut cut).await;
+        prune_surviving_vias(&contacts, &lands, &island, &protected, via_start, selected, &mut cut).await;
         for &removed in &cut {
             yield_unit().await;
             if let Some(slot) = in_cut.get_mut(removed) {
@@ -288,7 +288,7 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                             arm_locks.insert(node);
                         }
                     }
-                    prune_surviving_vias(&contacts, &island, &protected, via_start, selected, &mut unlocked_cut).await;
+                    prune_surviving_vias(&contacts, &lands, &island, &protected, via_start, selected, &mut unlocked_cut).await;
                     for comp in locked_comps {
                         let mut comp_pads = BTreeSet::new();
                         let mut locked_tracks = BTreeSet::new();
@@ -338,7 +338,7 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                                 return false;
                             }
                             let mut trial = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
-                            prune_surviving_vias(&contacts, &island, &protected, via_start, selected, &mut trial).await;
+                            prune_surviving_vias(&contacts, &lands, &island, &protected, via_start, selected, &mut trial).await;
                             detached_pads(&contacts, &detached, pads, selected, &trial).await.len() < detached.len()
                         };
                         if !remaining.is_empty() && blocks(&remaining).await {
@@ -502,16 +502,19 @@ async fn finalize_groups(report: BTreeMap<usize, NetCopper>) -> Vec<NetCopper> {
 /// indirectly through another via. Only delete vias that lose those contacts.
 async fn prune_surviving_vias(
     contacts: &Contacts,
+    lands: &[Land],
     island: &[usize],
     protected: &[bool],
     via_start: usize,
     selected: impl Fn(usize) -> bool,
     cut: &mut BTreeSet<usize>,
 ) {
+    let pads = lands.len();
     let mut survivors = Vec::new();
     for &node in island {
         yield_unit().await;
-        if !cut.contains(&node) && (protected.get(node) == Some(&true) || !selected(node)) {
+        let retained_land = lands.get(node).is_some_and(|land| land.barrel_connected) && !selected(node);
+        if !cut.contains(&node) && (protected.get(node) == Some(&true) || node >= pads || retained_land) {
             survivors.push(node);
         }
     }

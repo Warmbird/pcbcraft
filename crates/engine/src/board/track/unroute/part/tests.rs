@@ -29,6 +29,131 @@ fn castellated_part_unroute_does_not_claim_the_detached_finger() {
     assert_eq!(view(&session).tracks().len(), 1);
 }
 
+/// Build `split_castellation(true)` routed from pad 10's barrel to its peer R1, with a front spur
+/// tapping the horizontal segment and reaching pad 10's severed finger. When `split_trunk` is
+/// true, the horizontal run splits at the tap point so pad 10 has an exclusive arm.
+fn castellated_spur_fixture(split_trunk: bool) -> (Session, String, String, Uuid) {
+    let (mut session, module) = crate::board::definition::tests::split_castellation(true);
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let front = copper_layers(&session)[0];
+    let peer = view(&session).footprints().find(|f| f.position == p(5_000_000, 22_000_000)).unwrap();
+    let end = peer.pads.iter().find(|pad| pad.number == "1").unwrap().center;
+    let peer_id = peer.id.clone();
+    let route_points = if split_trunk {
+        vec![p(500_000, 19_000_000), p(1_200_000, 19_000_000), p(end.x_nm, 19_000_000), end]
+    } else {
+        vec![p(500_000, 19_000_000), p(end.x_nm, 19_000_000), end]
+    };
+    let route = json!({"layer":front,"points":route_points,"width_nm":150_000,"expected_revision":session.revision()});
+    session.apply(crate::ADD_TRACKS, &route).unwrap();
+    let spur_points = [p(1_200_000, 19_000_000), p(1_200_000, 22_000_000)];
+    let spur = json!({"layer":front,"points":spur_points,"width_nm":150_000,"expected_revision":session.revision()});
+    session.apply(crate::ADD_TRACKS, &spur).unwrap();
+    let spur = view(&session).tracks().iter().find(|track| track.start == spur_points[0] && track.end == spur_points[1]).unwrap().id;
+    (session, module, peer_id, spur)
+}
+
+/// A severed finger is not a retained pad anchor in part unroute and does not rescue an automatic
+/// via sitting on it. Preview and apply remove all three tracks (and any automatic via) while
+/// leaving the severed finger copper intact; Undo restores the board.
+#[test]
+fn castellated_part_unroute_removes_connected_spur_to_severed_finger() {
+    for auto_via in [false, true] {
+        let (mut session, module, _, _) = castellated_spur_fixture(false);
+        let board = view(&session).target.board;
+        if auto_via {
+            let at = Point { x_nm: 1_200_000, y_nm: 22_000_000 };
+            let add = json!({"board":board,"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":session.revision()});
+            session.apply(ADD_VIA, &add).unwrap();
+        }
+        let mut tracks: Vec<_> = view(&session).tracks().iter().map(|track| track.id).collect();
+        tracks.sort_unstable();
+        assert_eq!(tracks.len(), 3);
+        let mut vias: Vec<_> = view(&session).vias().iter().map(|via| via.id).collect();
+        vias.sort_unstable();
+        assert_eq!(vias.len(), usize::from(auto_via));
+        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        let mut args = json!({"board":board,"footprint":module,"expected_revision":session.revision(),"dry_run":true});
+        let preview = session.execute(UNROUTE_PART, &args).unwrap();
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+        assert_eq!(preview["removed_by_net"].as_array().unwrap().len(), 1);
+        assert_eq!(preview["removed_by_net"][0]["tracks"], json!(tracks));
+        assert_eq!(preview["removed_by_net"][0]["vias"], json!(vias));
+        assert_eq!(preview["kept_by_net"], json!([]));
+        assert_eq!(preview["lock_blocked"], json!([]));
+        args["dry_run"] = json!(false);
+        let applied = session.execute(UNROUTE_PART, &args).unwrap();
+        assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+        assert_eq!(applied["kept_by_net"], json!([]));
+        assert_eq!(applied["lock_blocked"], json!([]));
+        assert!(view(&session).tracks().is_empty());
+        assert!(view(&session).vias().is_empty());
+        assert_eq!(crate::board::track::lands(view(&session)).iter().filter(|land| !land.barrel_connected).count(), 2);
+        session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// Lock-comparison planning also excludes the severed finger from retained anchors, so locking
+/// the spur reports the lock blocking pad 10 with only the real peer pad in `connected_pads`.
+#[test]
+fn castellated_part_unroute_reports_lock_on_spur_without_claiming_severed_finger() {
+    let (mut session, module, peer_id, spur) = castellated_spur_fixture(false);
+    let board = view(&session).target.board;
+    let lock = json!({"board":board,"tracks":[spur],"locked":true,"expected_revision":session.revision()});
+    session.apply(SET_COPPER_LOCKED, &lock).unwrap();
+    let mut tracks: Vec<_> = view(&session).tracks().iter().map(|track| track.id).collect();
+    tracks.sort_unstable();
+    let mut args = json!({"board":board,"footprint":module,"expected_revision":session.revision(),"dry_run":true});
+    for dry_run in [true, false] {
+        args["dry_run"] = json!(dry_run);
+        let report = session.execute(UNROUTE_PART, &args).unwrap();
+        assert_eq!(report["removed_by_net"], json!([]));
+        assert_eq!(report["kept_by_net"][0]["tracks"], json!(tracks));
+        assert_eq!(report["lock_blocked"].as_array().unwrap().len(), 1);
+        assert_eq!(report["lock_blocked"][0]["pads"], json!(["10"]));
+        assert_eq!(report["lock_blocked"][0]["locked_tracks"], json!([spur]));
+        assert_eq!(report["lock_blocked"][0]["locked_vias"], json!([]));
+        assert_eq!(report["lock_blocked"][0]["connected_pads"], json!([{"footprint":peer_id,"pad":"1"}]));
+    }
+    assert_eq!(view(&session).tracks().len(), 3);
+}
+
+/// The severed finger remains in physical traversal: when a real retained pad and an assigned via
+/// connect only through that finger, part unroute preserves the bridging path and removes only the
+/// selected pad's exclusive arm.
+#[test]
+fn castellated_part_unroute_keeps_path_through_severed_finger_to_assigned_via() {
+    let (mut session, module, _, _) = castellated_spur_fixture(true);
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let front = copper_layers(&session)[0];
+    let bridge = [p(500_000, 22_000_000), p(500_000, 24_000_000)];
+    session.apply(crate::ADD_TRACKS, &json!({"layer":front,"points":bridge,"width_nm":150_000,"expected_revision":session.revision()})).unwrap();
+    let target = view(&session).net_class_target_for_copper(&format!("{module}:10")).unwrap().unwrap();
+    session.apply(ADD_VIA, &json!({"at":p(500_000, 24_000_000),"target":target,"expected_revision":session.revision()})).unwrap();
+    let arm_start = p(500_000, 19_000_000);
+    let arm = view(&session).tracks().iter().find(|track| track.start == arm_start && track.end == p(1_200_000, 19_000_000)).unwrap().id;
+    let mut kept_tracks: Vec<_> = view(&session).tracks().iter().filter(|track| track.id != arm).map(|track| track.id).collect();
+    kept_tracks.sort_unstable();
+    assert_eq!(kept_tracks.len(), 4);
+    let via = view(&session).vias()[0].id;
+    let mut args = json!({"board":view(&session).target.board,"footprint":module,"expected_revision":session.revision(),"dry_run":true});
+    let preview = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(preview["removed_by_net"][0]["tracks"], json!([arm]));
+    assert_eq!(preview["removed_by_net"][0]["vias"], json!([]));
+    assert_eq!(preview["kept_by_net"][0]["tracks"], json!(kept_tracks));
+    assert_eq!(preview["kept_by_net"][0]["vias"], json!([via]));
+    assert_eq!(preview["lock_blocked"], json!([]));
+    args["dry_run"] = json!(false);
+    let applied = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+    assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+    assert_eq!(applied["lock_blocked"], json!([]));
+    assert_eq!(view(&session).tracks().len(), 4);
+    assert_eq!(view(&session).vias().len(), 1);
+    assert_eq!(crate::board::track::lands(view(&session)).iter().filter(|land| !land.barrel_connected).count(), 2);
+}
+
 /// Import a board without a schematic: selected part R1 has a front pad at the origin, and R2 has
 /// a pad on the same net at (10, 0) mm on layer `back`. `routing` is KiCad copper, whose vias get
 /// a board-local net. `automatic_vias` lists x positions in nm on y = 0 for native vias without a
