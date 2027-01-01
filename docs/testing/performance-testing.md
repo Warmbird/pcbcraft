@@ -778,7 +778,8 @@ service cost only; route-tool preview and commit latency need the tool integrati
 
 The schematic ERC run adds `board_perf erc_jobs PARTS ENVIRONMENT ITERATIONS REPORT`.
 It builds its fixture through shared commands (PARTS resistors, 1 to 4000, each
-with one pin wired to an open end, two findings per part). Each invocation
+with one pin wired to an open end, three findings per part: unconnected pin,
+dangling wire, and single-pin net). Each invocation
 allocates fresh UUIDs, even for the same PARTS. The saved documents' SHA-256
 identifies this run's input, not a reusable fixture for cross-revision comparisons.
 The `pcbcraft-erc-jobs-performance/1` diagnostic prepares a `schematic.run_erc`
