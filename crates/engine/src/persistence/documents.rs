@@ -4199,14 +4199,10 @@ pub(crate) fn omitted_entry_bytes(full_project: &Project, stripped_project: &Pro
         0
     };
     let has_alternates = full_project.components.values().any(|part| !part.alternates.is_empty());
-    let simulation_delta =
-        if writes_simulation_setup_flag(full_project, has_alternates, full_sizing, has_bom_parts, variant_model_storage, full_lengths)
-            && !writes_simulation_setup_flag(stripped_project, has_alternates, stripped_sizing, has_bom_parts, variant_model_storage, stripped_lengths)
-        {
-        SIMULATION_SETUP_FLAG_FIELD.len()
-    } else {
-        0
-    };
+    let full_setup = writes_simulation_setup_flag(full_project, has_alternates, full_sizing, has_bom_parts, variant_model_storage, full_lengths);
+    let stripped_setup =
+        writes_simulation_setup_flag(stripped_project, has_alternates, stripped_sizing, has_bom_parts, variant_model_storage, stripped_lengths);
+    let simulation_delta = if full_setup && !stripped_setup { SIMULATION_SETUP_FLAG_FIELD.len() } else { 0 };
     Ok(rule_and_directive_bytes
         .saturating_add(watermark_delta)
         .saturating_add(bytes.0)
