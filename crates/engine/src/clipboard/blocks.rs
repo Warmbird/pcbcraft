@@ -226,6 +226,7 @@ fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
     project.design_rules = Arc::default();
     project.routing_layers = Arc::default();
     project.routing_vias = Arc::default();
+    project.schematic_directives = Arc::default();
     project.net_classes = Arc::default();
     project.parameters = Arc::default();
     project.assembly_profiles = Arc::default();
@@ -342,6 +343,7 @@ impl BlockDocument {
             || !root.design_rules().is_empty()
             || !root.routing_layers.is_empty()
             || !root.routing_vias.is_empty()
+            || !root.schematic_directives().is_empty()
             || !root.net_classes.definitions.is_empty()
             || !root.parameters.is_empty()
             || !root.lifecycle.is_empty()
