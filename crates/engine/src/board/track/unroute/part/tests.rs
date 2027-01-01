@@ -985,8 +985,10 @@ fn unroute_part_keeps_locked_copper_and_applies_other_net() {
 fn target_for_member(session: &Session, member: usize) -> Value {
     let project = session.project().unwrap();
     for row in project.inspect_net_registry().unwrap()["nets"].as_array().unwrap() {
+        // Registry inspection exposes UUID owners; the internal via helper expects local keys.
         let target = json!({"kind": "derived", "anchor": row["anchor"]});
-        if let Ok((promoted, address)) = project.with_via_target(&target)
+        let local = crate::nets::ClassTarget::from_command_value(project, &target).unwrap();
+        if let Ok((promoted, address)) = project.with_via_target(&json!(local))
             && promoted.accepted_net_memberships().ids.get(&address.net) == Some(&member)
         {
             return target;
@@ -1380,7 +1382,9 @@ fn unroute_part_skips_conflicting_net_intent_and_retired_via_islands() {
     let kept = kept_tee(&fixture);
     let TwoNets { mut session, mut args, second_net, branch_via, second, .. } = fixture;
     let second_target = target_for_member(&session, second_net);
-    let (promoted, second_address) = session.project().unwrap().with_via_target(&second_target).unwrap();
+    let project = session.project().unwrap();
+    let local = crate::nets::ClassTarget::from_command_value(project, &second_target).unwrap();
+    let (promoted, second_address) = project.with_via_target(&json!(local)).unwrap();
     let mut conflicting = promoted;
     let board = Arc::make_mut(&mut conflicting.board);
     board.vias.iter_mut().find(|v| v.id == branch_via).unwrap().net_assignment = Some(second_address);

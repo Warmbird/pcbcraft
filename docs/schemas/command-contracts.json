@@ -22936,8 +22936,19 @@
                           },
                           "hierarchical_labels": {
                             "items": {
-                              "pattern": "^label-[1-9][0-9]*$",
-                              "type": "string"
+                              "anyOf": [
+                                {
+                                  "pattern": "^label-[1-9][0-9]*$",
+                                  "type": "string"
+                                },
+                                {
+                                  "format": "uuid",
+                                  "maxLength": 36,
+                                  "minLength": 36,
+                                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                                  "type": "string"
+                                }
+                              ]
                             },
                             "maxItems": 64,
                             "type": "array",
@@ -23027,8 +23038,19 @@
                           },
                           "sheet_pins": {
                             "items": {
-                              "pattern": "^label-[1-9][0-9]*$",
-                              "type": "string"
+                              "anyOf": [
+                                {
+                                  "pattern": "^label-[1-9][0-9]*$",
+                                  "type": "string"
+                                },
+                                {
+                                  "format": "uuid",
+                                  "maxLength": 36,
+                                  "minLength": 36,
+                                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                                  "type": "string"
+                                }
+                              ]
                             },
                             "maxItems": 4096,
                             "type": "array",
@@ -23036,8 +23058,19 @@
                           },
                           "sheets": {
                             "items": {
-                              "pattern": "^sheet-symbol-[1-9][0-9]*$",
-                              "type": "string"
+                              "anyOf": [
+                                {
+                                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                                  "type": "string"
+                                },
+                                {
+                                  "format": "uuid",
+                                  "maxLength": 36,
+                                  "minLength": 36,
+                                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                                  "type": "string"
+                                }
+                              ]
                             },
                             "maxItems": 64,
                             "type": "array",
@@ -23177,8 +23210,19 @@
                           },
                           "hierarchical_labels": {
                             "items": {
-                              "pattern": "^label-[1-9][0-9]*$",
-                              "type": "string"
+                              "anyOf": [
+                                {
+                                  "pattern": "^label-[1-9][0-9]*$",
+                                  "type": "string"
+                                },
+                                {
+                                  "format": "uuid",
+                                  "maxLength": 36,
+                                  "minLength": 36,
+                                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                                  "type": "string"
+                                }
+                              ]
                             },
                             "maxItems": 64,
                             "type": "array",
@@ -23268,8 +23312,19 @@
                           },
                           "sheet_pins": {
                             "items": {
-                              "pattern": "^label-[1-9][0-9]*$",
-                              "type": "string"
+                              "anyOf": [
+                                {
+                                  "pattern": "^label-[1-9][0-9]*$",
+                                  "type": "string"
+                                },
+                                {
+                                  "format": "uuid",
+                                  "maxLength": 36,
+                                  "minLength": 36,
+                                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                                  "type": "string"
+                                }
+                              ]
                             },
                             "maxItems": 4096,
                             "type": "array",
@@ -23277,8 +23332,19 @@
                           },
                           "sheets": {
                             "items": {
-                              "pattern": "^sheet-symbol-[1-9][0-9]*$",
-                              "type": "string"
+                              "anyOf": [
+                                {
+                                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                                  "type": "string"
+                                },
+                                {
+                                  "format": "uuid",
+                                  "maxLength": 36,
+                                  "minLength": 36,
+                                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                                  "type": "string"
+                                }
+                              ]
                             },
                             "maxItems": 64,
                             "type": "array",
@@ -39264,8 +39330,19 @@
               },
               "hierarchical_labels": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -39355,8 +39432,19 @@
               },
               "sheet_pins": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -39364,8 +39452,19 @@
               },
               "sheets": {
                 "items": {
-                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -39518,8 +39617,19 @@
               },
               "hierarchical_labels": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -39609,8 +39719,19 @@
               },
               "sheet_pins": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -39618,8 +39739,19 @@
               },
               "sheets": {
                 "items": {
-                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -39843,8 +39975,19 @@
               },
               "hierarchical_labels": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -39934,8 +40077,19 @@
               },
               "sheet_pins": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -39943,8 +40097,19 @@
               },
               "sheets": {
                 "items": {
-                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -40113,8 +40278,19 @@
               },
               "hierarchical_labels": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -40204,8 +40380,19 @@
               },
               "sheet_pins": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -40213,8 +40400,19 @@
               },
               "sheets": {
                 "items": {
-                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -40464,8 +40662,19 @@
               },
               "hierarchical_labels": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -40555,8 +40764,19 @@
               },
               "sheet_pins": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -40564,8 +40784,19 @@
               },
               "sheets": {
                 "items": {
-                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -41638,8 +41869,19 @@
               },
               "hierarchical_labels": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -41729,8 +41971,19 @@
               },
               "sheet_pins": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -41738,8 +41991,19 @@
               },
               "sheets": {
                 "items": {
-                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -42298,8 +42562,19 @@
               },
               "hierarchical_labels": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -42389,8 +42664,19 @@
               },
               "sheet_pins": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -42398,8 +42684,19 @@
               },
               "sheets": {
                 "items": {
-                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -42591,8 +42888,19 @@
               },
               "hierarchical_labels": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -42682,8 +42990,19 @@
               },
               "sheet_pins": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -42691,8 +43010,19 @@
               },
               "sheets": {
                 "items": {
-                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -44319,8 +44649,19 @@
               },
               "hierarchical_labels": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -44410,8 +44751,19 @@
               },
               "sheet_pins": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -44419,8 +44771,19 @@
               },
               "sheets": {
                 "items": {
-                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -44537,8 +44900,19 @@
               },
               "hierarchical_labels": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -44628,8 +45002,19 @@
               },
               "sheet_pins": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -44637,8 +45022,19 @@
               },
               "sheets": {
                 "items": {
-                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -45017,8 +45413,19 @@
               },
               "hierarchical_labels": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -45026,8 +45433,19 @@
               },
               "net_labels": {
                 "items": {
-                  "pattern": "^net-label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^net-label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 256,
                 "type": "array",
@@ -45040,8 +45458,19 @@
                       "additionalProperties": false,
                       "properties": {
                         "part": {
-                          "pattern": "^component-[1-9][0-9]*$",
-                          "type": "string"
+                          "anyOf": [
+                            {
+                              "pattern": "^component-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            {
+                              "format": "uuid",
+                              "maxLength": 36,
+                              "minLength": 36,
+                              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                              "type": "string"
+                            }
+                          ]
                         },
                         "terminal": {
                           "pattern": "^[A-Za-z0-9+_-]{1,8}$",
@@ -45058,8 +45487,19 @@
                       "additionalProperties": false,
                       "properties": {
                         "junction": {
-                          "pattern": "^junction-[1-9][0-9]*$",
-                          "type": "string"
+                          "anyOf": [
+                            {
+                              "pattern": "^junction-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            {
+                              "format": "uuid",
+                              "maxLength": 36,
+                              "minLength": 36,
+                              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                              "type": "string"
+                            }
+                          ]
                         }
                       },
                       "required": [
@@ -45075,8 +45515,19 @@
               },
               "sheet_pins": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -45084,8 +45535,19 @@
               },
               "sheets": {
                 "items": {
-                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -45093,8 +45555,19 @@
               },
               "symbols": {
                 "items": {
-                  "pattern": "^symbol-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^symbol-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -45111,8 +45584,19 @@
               },
               "wires": {
                 "items": {
-                  "pattern": "^wire-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^wire-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -46720,8 +47204,19 @@
               },
               "hierarchical_labels": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -46811,8 +47306,19 @@
               },
               "sheet_pins": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -46820,8 +47326,19 @@
               },
               "sheets": {
                 "items": {
-                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -47003,8 +47520,19 @@
               },
               "hierarchical_labels": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
@@ -47094,8 +47622,19 @@
               },
               "sheet_pins": {
                 "items": {
-                  "pattern": "^label-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^label-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -47103,8 +47642,19 @@
               },
               "sheets": {
                 "items": {
-                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "maxItems": 64,
                 "type": "array",
