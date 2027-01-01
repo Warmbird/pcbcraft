@@ -282,6 +282,76 @@ fn package_completion_rejects_crossed_differential_partners() {
     assert_eq!(session.snapshot().unwrap().components().count(), 1);
 }
 
+/// Package completion must not treat multifunction terminals carrying differential metadata as
+/// authoritative fixed-function pairs, while genuinely fixed pairs on other units still merge.
+#[test]
+fn package_completion_rejects_multifunction_differential_partners() {
+    let build = |alt_pins: &[&str], polarities: &[(&str, &str, &str)]| {
+        let mut symbol: Value = serde_json::from_str(SYMBOL).unwrap();
+        symbol["format"] = json!(library::SYMBOL_FORMAT_V14);
+        symbol["name"] = json!("Illustrative quad amplifier");
+        symbol["default_value"] = json!("Quad amplifier");
+        let template = symbol["units"][0].clone();
+        let mut units = Vec::new();
+        let mut terminals = vec![symbol["terminals"][2].clone(), symbol["terminals"][3].clone()];
+        for (index, id) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            let mut unit = template.clone();
+            unit["id"] = json!(id);
+            for (pin, name, kind) in [(0, "IN", "input"), (1, "OUT", "output")] {
+                let number = (5 + index * 2 + pin).to_string();
+                unit["pins"][pin]["terminal"] = json!(number);
+                let mut terminal = json!({"id":number,"name":name,"electrical_type":kind});
+                if let Some(&(_, partner, role)) = polarities.iter().find(|&&(target, _, _)| target == number) {
+                    terminal["partner_terminal_id"] = json!(partner);
+                    terminal["role"] = json!(role);
+                }
+                if alt_pins.contains(&number.as_str()) {
+                    terminal["alternates"] = json!([{"name":"GPIO","electrical_type":"bidirectional"}]);
+                }
+                terminals.push(terminal);
+            }
+            units.push(unit);
+        }
+        symbol["terminals"] = json!(terminals);
+        symbol["units"] = json!(units);
+        session_with_symbol(&symbol.to_string())
+    };
+
+    // Matching alternates + reciprocal differential metadata on units A (5/6) and B (7/8) are
+    // invalid multifunction pairs and must not transfer.
+    let mut blocked = build(&["6", "8"], &[("5", "6", "positive"), ("6", "5", "negative"), ("7", "8", "positive"), ("8", "7", "negative")]);
+    place_loose(&mut blocked, 1, None);
+    let before = blocked.snapshot().unwrap();
+    for dry_run in [true, false] {
+        let report = complete(&mut blocked, Some("project"), dry_run).unwrap();
+        assert_eq!(report["changes"], json!([]));
+        assert_eq!(report["skipped"], json!([]));
+        assert!(Arc::ptr_eq(&blocked.snapshot().unwrap(), &before));
+    }
+
+    // Genuinely fixed pairs on units A (5/6) and C (9/10) still merge even when unit B carries a
+    // multifunction differential declaration.
+    let mut fixed = build(
+        &["8"],
+        &[
+            ("5", "6", "positive"),
+            ("6", "5", "negative"),
+            ("7", "8", "positive"),
+            ("8", "7", "negative"),
+            ("9", "10", "positive"),
+            ("10", "9", "negative"),
+        ],
+    );
+    place_loose(&mut fixed, 1, None);
+    let preview = complete(&mut fixed, Some("project"), true).unwrap();
+    assert_eq!(preview["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["changes"][0]["to_unit"], "c");
+    assert_eq!(preview["changes"][0]["remapped_terminals"], json!({"5": "9", "6": "10"}));
+    let applied = complete(&mut fixed, Some("project"), false).unwrap();
+    assert_eq!(applied["changes"], preview["changes"]);
+    assert_eq!(fixed.snapshot().unwrap().components().count(), 1);
+}
+
 /// Pin a command-loaded synthetic ten-pad footprint to all three complete logical terminal sets.
 fn place_quad_footprints(session: &mut Session, symbols: &[SymbolPlacement]) {
     let mut footprint: Value = serde_json::from_str(include_str!("../../../../examples/native-parts/footprints/illustrative-six-pad.json")).unwrap();

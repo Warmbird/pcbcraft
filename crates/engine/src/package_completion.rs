@@ -390,15 +390,18 @@ fn pin_map(symbol: &SymbolPlacement, slot: usize) -> Option<Vec<(Terminal, Termi
         let valid_partner = |pin: &crate::schematic::PinDefinition| {
             let partner_id = pin.partner_terminal_id.as_deref()?;
             let role = pin.role?;
-            if partner_id == pin.number
+            if !pin.alternates.is_empty()
+                || partner_id == pin.number
                 || incoming.get(partner_id).copied().unwrap_or(0) != 1
                 || incoming.get(pin.number.as_str()).copied().unwrap_or(0) != 1
             {
                 return None;
             }
             let partner = by_id.get(partner_id)?;
-            (partner.partner_terminal_id.as_deref() == Some(pin.number.as_str()) && partner.role == Some(role.opposite()))
-                .then_some((partner.number.as_str(), role))
+            (partner.alternates.is_empty()
+                && partner.partner_terminal_id.as_deref() == Some(pin.number.as_str())
+                && partner.role == Some(role.opposite()))
+            .then_some((partner.number.as_str(), role))
         };
         for &(pin, candidate) in &pairs {
             let marked = pin.partner_terminal_id.is_some()

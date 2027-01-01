@@ -378,10 +378,12 @@ impl CheckState {
         }
         if let Some(pin) = def_pins.get(pins.validated) {
             if let (Some(partner_id), Some(role)) = (&pin.partner_terminal_id, pin.role)
+                && pin.alternates.is_empty()
                 && partner_id != &pin.number
                 && pins.incoming.get(partner_id).copied().unwrap_or(0) == 1
                 && pins.incoming.get(&pin.number).copied().unwrap_or(0) == 1
-                && let Some((_, Some(back_partner), Some(partner_role))) = pins.raw.get(partner_id)
+                && let Some((partner_index, Some(back_partner), Some(partner_role))) = pins.raw.get(partner_id)
+                && def_pins.get(*partner_index).is_some_and(|partner| partner.alternates.is_empty())
                 && back_partner == &pin.number
                 && *partner_role == role.opposite()
             {
@@ -390,8 +392,8 @@ impl CheckState {
             pins.validated += 1;
             return;
         }
-        // An unmarked or broken link cannot establish a physical mismatch. Discard at most
-        // one such candidate per step, once per component and side, before choosing a witness.
+        // An unmarked, multifunction, or broken link cannot establish a physical mismatch. Discard
+        // at most one such candidate per step, once per component and side, before choosing a witness.
         if let Some(candidates) = other.as_mut().and_then(|scan| scan.by_component.get_mut(&component))
             && candidates.first().is_some_and(|id| !pins.valid.contains_key(id))
         {

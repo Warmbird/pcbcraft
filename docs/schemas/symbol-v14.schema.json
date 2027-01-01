@@ -103,6 +103,27 @@
             "negative"
           ]
         }
+      },
+      "if": {
+        "required": [
+          "alternates"
+        ]
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "partner_terminal_id"
+              ]
+            },
+            {
+              "required": [
+                "role"
+              ]
+            }
+          ]
+        }
       }
     }
   }

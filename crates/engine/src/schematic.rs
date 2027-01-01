@@ -201,6 +201,7 @@ pub enum DifferentialTerminalIssueKind {
     OneSidedLink,
     SameRole,
     ConflictingAssignment,
+    MultifunctionTerminal,
 }
 
 /// One diagnostic on a symbol terminal's explicit differential-pair metadata.
@@ -231,6 +232,15 @@ pub fn diagnose_differential_terminals(pins: &[PinDefinition]) -> Vec<Differenti
             continue;
         }
         let id = pin.number.as_str();
+        if !pin.alternates.is_empty() {
+            issues.push(DifferentialTerminalIssue {
+                terminal: pin.number.clone(),
+                partner_terminal_id: pin.partner_terminal_id.clone(),
+                kind: DifferentialTerminalIssueKind::MultifunctionTerminal,
+                message: format!("Terminal {id} declares alternate pin functions and cannot carry fixed-function differential-pair metadata."),
+            });
+            continue;
+        }
         let Some(partner_id) = pin.partner_terminal_id.as_deref() else {
             issues.push(DifferentialTerminalIssue {
                 terminal: pin.number.clone(),
@@ -266,6 +276,17 @@ pub fn diagnose_differential_terminals(pins: &[PinDefinition]) -> Vec<Differenti
             });
             continue;
         };
+        if !partner.alternates.is_empty() {
+            issues.push(DifferentialTerminalIssue {
+                terminal: pin.number.clone(),
+                partner_terminal_id: Some(partner_id.to_owned()),
+                kind: DifferentialTerminalIssueKind::MultifunctionTerminal,
+                message: format!(
+                    "Terminal {id} references multifunction terminal {partner_id}, which cannot be a fixed-function differential partner."
+                ),
+            });
+            continue;
+        }
         let target_claimants = incoming.get(partner_id).map_or(0, Vec::len);
         let self_claimants = incoming.get(id).map_or(0, Vec::len);
         if target_claimants > 1 || self_claimants > 1 {

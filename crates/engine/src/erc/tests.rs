@@ -2573,3 +2573,169 @@ fn differential_pair_waivers_and_check_job_match_run() {
     let stale_job_report = stale_job.take_report().unwrap();
     assert_eq!(serde_json::to_vec(&stale_job_report).unwrap(), serde_json::to_vec(&changed).unwrap());
 }
+
+/// Differential metadata on a multifunction terminal (either endpoint declares alternate functions)
+/// is diagnosed as invalid fixed-function metadata and excluded from ERC polarity checks and
+/// wrong-partner witness selection before and after switching the alternate function, while
+/// genuinely fixed pairs on the same symbol remain active.
+#[test]
+fn multifunction_differential_terminals_are_excluded_from_erc_and_diagnostics() {
+    use crate::schematic::DifferentialTerminalIssueKind;
+
+    let manifest = json!({
+        "format": "pcbcraft-library/1",
+        "id": "mixed-diff",
+        "name": "Mixed Diff",
+        "license": "MIT OR Apache-2.0",
+    });
+    let lead = json!({
+        "orientation": "right",
+        "length_nm": 1_270_000,
+        "style": "line",
+        "show_name": true,
+        "show_number": true,
+        "name_height_nm": 800_000,
+        "number_height_nm": 700_000,
+    });
+    // Pins 1<->2 declare reciprocal roles, but pin 2 has a selectable GPIO alternate.
+    // Pins 3<->4 and 5<->6 are genuinely fixed-function reciprocal pairs on the same symbol.
+    let symbol = json!({
+        "format": library::SYMBOL_FORMAT_V14,
+        "id": "mixed-part",
+        "revision": 1,
+        "name": "Mixed Part",
+        "reference_prefix": "U",
+        "default_value": "MIXED",
+        "terminals": [
+            {"id": "1", "name": "D+", "electrical_type": "bidirectional", "partner_terminal_id": "2", "role": "positive"},
+            {
+                "id": "2", "name": "D-", "electrical_type": "bidirectional",
+                "partner_terminal_id": "1", "role": "negative",
+                "alternates": [{"name": "GPIO", "electrical_type": "bidirectional"}]
+            },
+            {"id": "3", "name": "L1+", "electrical_type": "bidirectional", "partner_terminal_id": "4", "role": "positive"},
+            {"id": "4", "name": "L1-", "electrical_type": "bidirectional", "partner_terminal_id": "3", "role": "negative"},
+            {"id": "5", "name": "L2+", "electrical_type": "bidirectional", "partner_terminal_id": "6", "role": "positive"},
+            {"id": "6", "name": "L2-", "electrical_type": "bidirectional", "partner_terminal_id": "5", "role": "negative"}
+        ],
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "rect", "min_nm": [-2_540_000, -10_160_000], "max_nm": [2_540_000, 10_160_000]}],
+            "pins": [
+                {"terminal": "1", "at_nm": [-5_080_000, -7_620_000], "appearance": lead},
+                {"terminal": "2", "at_nm": [-5_080_000, -5_080_000], "appearance": lead},
+                {"terminal": "3", "at_nm": [-5_080_000, -2_540_000], "appearance": lead},
+                {"terminal": "4", "at_nm": [-5_080_000, 0], "appearance": lead},
+                {"terminal": "5", "at_nm": [-5_080_000, 2_540_000], "appearance": lead},
+                {"terminal": "6", "at_nm": [-5_080_000, 5_080_000], "appearance": lead}
+            ]
+        }]
+    });
+    let docs = Documents::from([("library.json".into(), manifest.to_string()), ("symbols/mixed-part.json".into(), symbol.to_string())]);
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "mixed-diff", "documents": docs})).unwrap();
+    let definition = s.libraries().symbol("mixed-diff", "mixed-part", 1).unwrap().clone();
+
+    let issues = crate::schematic::diagnose_differential_terminals(definition.pins());
+    assert_eq!(issues.len(), 2, "expected multifunction diagnostics only for 1 and 2: {issues:?}");
+    assert_eq!((issues[0].terminal.as_str(), issues[0].kind), ("1", DifferentialTerminalIssueKind::MultifunctionTerminal));
+    assert_eq!((issues[1].terminal.as_str(), issues[1].kind), ("2", DifferentialTerminalIssueKind::MultifunctionTerminal));
+
+    let digest = symbol_digest(&definition).unwrap();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({
+            "library": "mixed-diff", "definition": "mixed-part", "definition_revision": 1,
+            "definition_digest": digest, "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let part_id = s.project().unwrap().components().next().unwrap().id();
+    let pins = s.project().unwrap().symbols()[0].pins();
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"name": "USB_P", "style": "local", "x_nm": pins[1].x_nm, "y_nm": pins[1].y_nm, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"name": "USB_N", "style": "local", "x_nm": pins[0].x_nm, "y_nm": pins[0].y_nm, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let pos_label = s.project().unwrap().net_labels()[0].object_id();
+    let neg_label = s.project().unwrap().net_labels()[1].object_id();
+    let pair = declare_pair_with_policy(&mut s, 9140, "USB", "USB_P", "USB_N", Some(crate::nets::PolarityPolicy::Required));
+
+    let move_pair = |s: &mut Session, pos_pin: Point, neg_pin: Point| {
+        // Park USB_P off-grid first so swapping two pins never shorts the named nets.
+        for (id, name, x_nm, y_nm) in [
+            (&pos_label, "USB_P", 25_400_000, 0),
+            (&neg_label, "USB_N", neg_pin.x_nm, neg_pin.y_nm),
+            (&pos_label, "USB_P", pos_pin.x_nm, pos_pin.y_nm),
+        ] {
+            s.apply(
+                crate::net_labels::SET,
+                &json!({"id": id, "name": name, "style": "local", "x_nm": x_nm, "y_nm": y_nm, "expected_revision": s.revision()}),
+            )
+            .unwrap();
+        }
+    };
+
+    for selected_function in [Value::Null, json!("GPIO")] {
+        s.apply(
+            crate::pin_functions::SET,
+            &json!({"target": {"part": part_id, "terminal": "2"}, "function": selected_function, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+        let component = s.project().unwrap().components().next().unwrap();
+        assert_eq!(s.project().unwrap().pin_function(component, "2"), selected_function.as_str());
+        // Both directions on 1<->2 and cross-wiring a fixed pin (3 or 4) against either end of
+        // the multifunction pair (1 or 2) must yield 0 findings under all three policies.
+        for (pos_idx, neg_idx, label) in [
+            (1, 0, "reversed multifunction pair"),
+            (0, 1, "forward multifunction pair"),
+            (2, 1, "fixed pin 3 with multifunction pin 2"),
+            (2, 0, "fixed pin 3 with fixed partner 1 of multifunction pin 2"),
+            (1, 3, "multifunction pin 2 with fixed pin 4"),
+            (0, 3, "fixed partner 1 of multifunction pin 2 with fixed pin 4"),
+        ] {
+            move_pair(&mut s, pins[pos_idx], pins[neg_idx]);
+            for policy in ["unspecified", "required", "inversion_allowed"] {
+                s.apply(
+                    crate::nets::UPDATE_PAIR,
+                    &json!({
+                        "pair": pair.id, "name": "USB", "positive": pair.positive, "negative": pair.negative,
+                        "polarity_policy": policy, "expected_revision": s.revision()
+                    }),
+                )
+                .unwrap();
+                let dp = run(s.project().unwrap(), s.revision()).differential_pair().unwrap().clone();
+                assert_eq!(dp.total_findings, 0, "fn={selected_function} case={label} policy={policy}: {dp:?}");
+            }
+        }
+    }
+
+    // Genuinely fixed pairs on the same symbol still report polarity swaps and wrong partners.
+    move_pair(&mut s, pins[3], pins[2]);
+    s.apply(
+        crate::nets::UPDATE_PAIR,
+        &json!({
+            "pair": pair.id, "name": "USB", "positive": pair.positive, "negative": pair.negative,
+            "polarity_policy": "required", "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let swapped = run(s.project().unwrap(), s.revision()).differential_pair().unwrap().clone();
+    assert_eq!((swapped.total_findings, swapped.total_errors), (2, 2));
+    assert!(swapped.polarity_findings.iter().all(|f| f.rule == "polarity_swapped" && f.severity == "error"));
+
+    move_pair(&mut s, pins[2], pins[3]);
+    assert_eq!(run(s.project().unwrap(), s.revision()).differential_pair().unwrap().total_findings, 0);
+
+    move_pair(&mut s, pins[2], pins[5]);
+    let wrong_partner = run(s.project().unwrap(), s.revision()).differential_pair().unwrap().clone();
+    assert_eq!((wrong_partner.total_findings, wrong_partner.total_errors), (2, 2));
+    assert!(wrong_partner.polarity_findings.iter().all(|f| f.rule == "wrong_physical_partner" && f.severity == "error"));
+}

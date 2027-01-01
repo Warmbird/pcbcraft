@@ -91,6 +91,44 @@ fn differential_partners_must_be_valid_for_publication_and_save_as() {
     }
 }
 
+/// Differential metadata on a terminal with alternate functions (or pointing at one) stays
+/// editable and savable as a draft, but blocks standalone export, publication, and Save As until
+/// the alternate or the differential metadata is removed.
+#[test]
+fn multifunction_differential_partners_save_as_draft_but_block_publication() {
+    use crate::schematic::AlternatePinFunction;
+
+    let item = Item::new(Kind::Symbol).unwrap();
+    let manifest = new_library("workshop", "Workshop", &item.license).unwrap();
+    let mut editor = Session::new(item.clone(), true).unwrap();
+    editor.execute(0, pair_first_two(&item)).unwrap();
+    let mut pin2 = editor.snapshot().objects[&3].clone();
+    let Primitive::Pin { alternates, .. } = &mut pin2 else { panic!("pin expected") };
+    alternates.push(AlternatePinFunction { name: "GPIO".into(), electrical_type: ElectricalType::Bidirectional });
+    editor.execute(1, Action::Replace { object: 3, primitive: pin2 }).unwrap();
+
+    let draft = editor.snapshot();
+    let encoded = draft.encode().unwrap();
+    let reopened = Arc::new(Item::decode(&encoded).unwrap());
+    let error = reopened.export_native().unwrap_err();
+    assert!(error.contains("multifunction"), "{error}");
+    assert_eq!(prepare(reopened.clone(), &manifest, 0, None, false).unwrap_err(), error);
+    assert_eq!(publishing::prepare_copy(reopened, &manifest).unwrap_err(), error);
+
+    // Removing the alternate restores a fixed-function pair that publishes cleanly.
+    let mut fixed_pin2 = draft.objects[&3].clone();
+    let Primitive::Pin { alternates, .. } = &mut fixed_pin2 else { panic!("pin expected") };
+    alternates.clear();
+    editor.execute(2, Action::Replace { object: 3, primitive: fixed_pin2 }).unwrap();
+    let fixed = editor.snapshot();
+    for prepared in [prepare(fixed.clone(), &manifest, 0, None, false).unwrap(), publishing::prepare_copy(fixed, &manifest).unwrap()] {
+        let native = prepared.item().export_native().unwrap();
+        assert_eq!(native["format"], library::SYMBOL_FORMAT_V14);
+        assert_eq!(native["terminals"][0]["partner_terminal_id"], "2");
+        assert_eq!(native["terminals"][1]["partner_terminal_id"], "1");
+    }
+}
+
 /// A format-12 symbol already permits stacked contacts. Adding polarity elsewhere must not narrow it.
 #[test]
 fn differential_promotion_keeps_swap_groups_and_shared_contacts() {

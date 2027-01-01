@@ -157,6 +157,16 @@ def check_symbol_polarity(checks):
                     raise ValueError(f"{validator.schema['$id']} disagrees on {tag} role {role!r}")
             t1.pop("partner_terminal_id", None)
             t1.pop("role", None)
+            if revision == 14:
+                t1["alternates"] = [{"name": "GPIO", "electrical_type": "bidirectional"}]
+                validator.validate(symbol)
+                for extra in ({"partner_terminal_id": "2"}, {"role": "positive"}, {"partner_terminal_id": "2", "role": "positive"}):
+                    t1.update(extra)
+                    if validator.is_valid(symbol):
+                        raise ValueError(f"{validator.schema['$id']} must reject multifunction differential fields {extra!r}")
+                    for key in extra:
+                        t1.pop(key, None)
+                t1.pop("alternates", None)
 
 
 def records(root):
