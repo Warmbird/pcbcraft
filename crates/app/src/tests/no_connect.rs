@@ -1516,7 +1516,7 @@ fn erc_dialog_lists_a_case_only_label_conflict() {
     }
     let revision = app.session.revision();
     let snapshot = app.session.snapshot().unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
     h.get_by_label("Label name conflicts: 1");
@@ -1552,7 +1552,7 @@ fn erc_dialog_lists_a_local_global_label_conflict() {
     );
     let revision = app.session.revision();
     let snapshot = app.session.snapshot().unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
     h.get_by_label("Label name conflicts: 1");
@@ -1682,7 +1682,7 @@ fn erc_dialog_shows_omission_notice_for_shortened_waived_label_findings() {
     app.run(waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Expected spellings","expected_revision":rev}));
     assert!(app.message.is_none(), "{:?}", app.message);
 
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
     let (report, _) = h.state().session.erc_report().unwrap();
@@ -1729,7 +1729,7 @@ fn erc_dialog_shows_omission_notice_for_shortened_waived_label_findings() {
     app.run(waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Expected placements","expected_revision":rev}));
     assert!(app.message.is_none(), "{:?}", app.message);
 
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
     let (report, _) = h.state().session.erc_report().unwrap();
@@ -2093,7 +2093,7 @@ fn erc_dialog_shows_multiple_net_names_resolved_name_and_resolution_rule() {
     }
     assert!(app.message.is_none(), "{:?}", app.message);
 
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
 
@@ -2135,7 +2135,7 @@ fn erc_dialog_reruns_with_the_selected_lone_label_severity() {
     let id = app.session.project().unwrap().net_labels().last().unwrap().id;
     let revision = app.session.revision();
     let snapshot = app.session.snapshot().unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
     let ignored = h.state().session.erc_report().unwrap().0;

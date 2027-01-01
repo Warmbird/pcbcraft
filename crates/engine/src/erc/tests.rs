@@ -672,8 +672,8 @@ fn usb_pair_with_only_usb_p_declared_reports_one_error() {
     assert_eq!(finding.member_state, MemberState::RetiredRemoved);
     assert_eq!(finding.message, "Missing negative net for differential pair USB (positive net USB_P).");
     assert_eq!(ran["erc_report"]["total_findings"], 1);
-    assert_eq!(ran["erc_report"]["rules"][10]["rule"], "differential_pair");
-    assert_eq!(ran["erc_report"]["rules"][10]["total_findings"], 1);
+    assert_eq!(ran["erc_report"]["rules"][13]["rule"], "differential_pair");
+    assert_eq!(ran["erc_report"]["rules"][13]["total_findings"], 1);
 
     // Restoring USB_N through Undo clears the finding on the next run.
     s.apply("edit.undo", &json!({})).unwrap();
@@ -693,7 +693,7 @@ fn frame_budget_trims_differential_pair_details_but_keeps_exact_errors() {
     let limit = serde_json::to_vec(&json!({"result": budget::current(&report)})).unwrap().len() - 1;
     budget::fit(&mut report, limit);
     let pairs = report.differential_pair().unwrap();
-    assert!(pairs.findings.is_empty() && pairs.truncated && report.rules[10].truncated);
+    assert!(pairs.findings.is_empty() && pairs.truncated && report.rules[13].truncated);
     assert_eq!((pairs.total_findings, report.total_findings, report.total_errors()), (1, 1, 1));
     assert!(serde_json::to_vec(&json!({"result": budget::current(&report)})).unwrap().len() <= limit);
 }
