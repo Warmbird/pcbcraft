@@ -22,6 +22,7 @@ pub mod clearance;
 pub mod clipboard;
 pub mod component_clearance;
 pub mod compound_pad;
+pub mod connectivity_selection;
 pub mod correspondence;
 mod cutouts;
 pub mod definition;
@@ -40,6 +41,7 @@ pub(crate) mod gap_text;
 pub mod geometry;
 pub mod height;
 pub mod identity;
+pub mod idf;
 pub mod impedance;
 pub mod land_pattern;
 mod layer_copper;
@@ -74,6 +76,7 @@ pub mod pad_process;
 pub mod padstack;
 mod pair_index;
 pub mod panel;
+pub mod parallel;
 pub mod placement_forces;
 pub mod placement_report;
 pub mod plane_zone;
@@ -103,6 +106,7 @@ pub mod silkscreen;
 pub mod slot;
 pub mod spacing_tables;
 pub mod specctra;
+pub mod stack_exchange;
 pub mod statistics;
 pub mod stitch;
 pub mod swap_proposal;
@@ -562,6 +566,8 @@ fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Poi
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Board {
     pub(crate) relations: Option<Arc<relations::Relations>>,
+    /// Absent for the default so older boards retain their original encoding.
+    pub(crate) removal_limit: Option<u32>,
     /// How a turn keeps the placement dimensions; saved only when not the default.
     pub(crate) dimension_follow: relations::Follow,
     /// Board-local defaults, profiles and their reviewed sources are outside the physical stackup.
@@ -601,14 +607,15 @@ pub(crate) struct Board {
     by_component: BTreeMap<u64, usize>,
 }
 impl Board {
-    /// Return whether two boards have identical physical state. Three authored records are not
-    /// physical copper and are ignored: reference-only `relations`, `reference_intent` (plane
-    /// defaults and profiles) and `waivers`, so editing one alone never counts as a physical change.
+    /// Return whether two boards have identical physical state. Ignore nonphysical records:
+    /// `relations`, `dimension_follow`, `removal_limit`, `reference_intent` (plane defaults
+    /// and profiles) and `waivers`.
     /// Exhaustively destructures `Board` so new physical fields are never missed.
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
         let Self {
             relations: _,
             dimension_follow: _,
+            removal_limit: _,
             reference_intent: _,
             local_nets,
             zones,
