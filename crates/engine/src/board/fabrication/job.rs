@@ -128,10 +128,8 @@ impl Session {
             let preflight = self.lifecycle_job(capture.target()).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
             let snapshot = preflight.source().snapshot.clone();
             let writer = Box::pin(async move {
-                let build = Build {
-                    variant: variant.and_then(|id| snapshot.assembly_variants().iter().find(|build| build.id == id)),
-                    skip_unfitted_paste,
-                };
+                let build =
+                    Build { variant: variant.and_then(|id| snapshot.assembly_variants().iter().find(|build| build.id == id)), skip_unfitted_paste };
                 let generated = capture.generate_for_build(build, false).map_err(CommandError::Unavailable)?;
                 match archive_name {
                     Some(name) => {
@@ -171,10 +169,8 @@ impl Session {
                 if read_only {
                     super::pour_missing_fill(view, selection)?;
                 }
-                let build = Build {
-                    variant: variant.and_then(|id| snapshot.assembly_variants().iter().find(|build| build.id == id)),
-                    skip_unfitted_paste,
-                };
+                let build =
+                    Build { variant: variant.and_then(|id| snapshot.assembly_variants().iter().find(|build| build.id == id)), skip_unfitted_paste };
                 let captured = Captured::inline(view, selection, build, neutral).await?;
                 match archive_name {
                     Some(name) => super::archive_reply(name, &captured.into_archive()?, super::MAX_ARCHIVE_REPLY_BYTES),

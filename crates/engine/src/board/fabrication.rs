@@ -2312,9 +2312,7 @@ impl Session {
         neutral_net_names: bool,
     ) -> Result<GeneratedRun, CommandError> {
         let build = Build::requested(self.open_project()?, params)?;
-        self.capture_fabrication_recipe(params, recipe, pour_missing)?
-            .generate_for_build(build, neutral_net_names)
-            .map_err(CommandError::Unavailable)
+        self.capture_fabrication_recipe(params, recipe, pour_missing)?.generate_for_build(build, neutral_net_names).map_err(CommandError::Unavailable)
     }
 
     /// Resolve the addressed board and optional output selection once so preflight and generation

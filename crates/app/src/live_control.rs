@@ -3880,11 +3880,15 @@ mod fabrication_tests {
         let (mut app, ctx, board) = large_neutral_fixture();
 
         // All live fabrication exports, including opt-in `neutral_net_names: true`, take the deferred path.
-        assert!(defer_fabrication(&json!({"method":"engine.execute","params":{"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board,"neutral_net_names":true}}})));
+        assert!(defer_fabrication(
+            &json!({"method":"engine.execute","params":{"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board,"neutral_net_names":true}}})
+        ));
         assert!(defer_fabrication(
             &json!({"method":"engine.execute","params":{"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board}}})
         ));
-        assert!(defer_fabrication(&json!({"method":"engine.execute","params":{"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board,"neutral_net_names":false}}})));
+        assert!(defer_fabrication(
+            &json!({"method":"engine.execute","params":{"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board,"neutral_net_names":false}}})
+        ));
         assert!(!defer_fabrication(&json!({"method":"engine.execute","params":{"command":"project.inspect","params":{}}})));
 
         // Start returns immediately without generating synchronously; one poll advances one bounded batch.
