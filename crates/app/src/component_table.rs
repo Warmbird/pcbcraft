@@ -302,6 +302,24 @@ impl<'a> DisplayRow<'a> {
         self.members.len() > 1
     }
 
+    fn member_footprint_key(member: &ComponentRow, col_key: &str, pending: &BTreeMap<(String, String), PendingValue>) -> Option<String> {
+        if let Some(staged) = pending.get(&(member.component.clone(), col_key.to_owned())) {
+            match staged {
+                PendingValue::Footprint { key, .. } => Some(key.clone()),
+                PendingValue::Text(_) => None,
+            }
+        } else {
+            member.footprint.as_ref().map(|fp| footprint_key(&fp.library, &fp.definition, fp.definition_revision))
+        }
+    }
+
+    /// Footprint key shared by every member of this row, or `None` when unassigned or mixed.
+    fn uniform_footprint_key(&self, col_key: &str, pending: &BTreeMap<(String, String), PendingValue>) -> Option<String> {
+        let mut members = self.members.iter();
+        let first = Self::member_footprint_key(members.next()?, col_key, pending)?;
+        members.all(|m| Self::member_footprint_key(m, col_key, pending).as_deref() == Some(first.as_str())).then_some(first)
+    }
+
     /// Cell text and state for `column`, applying any staged pending edits for the row's members.
     fn cell_display(&self, column: &Column, pending: &BTreeMap<(String, String), PendingValue>) -> CellDisplay {
         match column {
@@ -1671,7 +1689,8 @@ impl PcbApp {
         let fp_keys: Vec<String> = catalog.iter().map(|d| footprint_key(&d.library, &d.id, d.revision)).collect();
         let fp_labels: Vec<String> = catalog.iter().map(|d| format!("{} · {} / {} r{}", d.name, d.library, d.id, d.revision)).collect();
 
-        let pending_visible_count = table.pending.keys().filter(|(comp_id, _)| visible_components.iter().any(|r| r.component == *comp_id)).count();
+        let visible_ids: BTreeSet<&str> = visible_components.iter().map(|r| r.component.as_str()).collect();
+        let pending_visible_count = table.pending.keys().filter(|(comp_id, _)| visible_ids.contains(comp_id.as_str())).count();
 
         let (mut preview_bulk, mut preview_cells, mut discard_cells, mut apply, mut cancel, mut close, mut reveal_component) =
             (false, auto_preview_cells, false, false, false, false, false);
@@ -1781,14 +1800,10 @@ impl PcbApp {
                     if is_editing {
                         let opened = table.editing.as_mut().is_some_and(|e| std::mem::take(&mut e.just_opened));
                         if *col == Column::Footprint {
-                            let current_key = table.pending.get(&(row.representative().component.clone(), col_key.clone())).and_then(|v| match v {
-                                PendingValue::Footprint { key, .. } => Some(key.as_str()),
-                                PendingValue::Text(_) => None,
-                            });
-                            let base_key =
-                                row.representative().footprint.as_ref().map(|fp| footprint_key(&fp.library, &fp.definition, fp.definition_revision));
-                            let active_key = current_key.or(base_key.as_deref()).unwrap_or("");
-                            let mut idx = fp_keys.iter().position(|k| k == active_key).unwrap_or(0);
+                            let mut idx = row
+                                .uniform_footprint_key(&col_key, &table.pending)
+                                .and_then(|key| fp_keys.iter().position(|k| k == &key))
+                                .unwrap_or(usize::MAX);
                             let options: Vec<(&str, &str)> = fp_keys.iter().zip(&fp_labels).map(|(k, l)| (k.as_str(), l.as_str())).collect();
                             if options.is_empty() {
                                 inline_finished = true;

@@ -94,8 +94,7 @@ comment that another branch adds is still there after a merge.
 The current `pcbcraft-project/91`, like `/80` through `/90`, has `"comments": true` in
 `project.json` from its first saved comment on, also after the last one is deleted. The field is
 omitted while the project does not own the `comments` folder; `false` is refused, and so is the
-field in `/79` and earlier formats (`pcbcraft-project/90` is reserved for other
-pending features and refused by this build).
+field in `/79` and earlier formats.
 
 When merging an older `/79` with a newer format, Git can report a conflict in `project.json`. Keep the newer format and add `"comments": true`. Without it
 the comment files stay in the folder, but PCBCraft does not read them.

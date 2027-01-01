@@ -2041,7 +2041,7 @@ single-file encoding refuses parameters.
 
 Components, placed symbols, wires, junctions, net labels, hierarchical labels and
 sheet symbols have persistent UUIDs (see [object identity](object-identity.md#schematic-object-uuids)).
-Opening a project without saved schematic UUIDs (`pcbcraft-project/87` or earlier)
+Opening a project without saved schematic UUIDs (`pcbcraft-project/90` or earlier)
 allocates new random IDs in memory. The first Save (desktop Save, browser Download
 or headless `file.save`) upgrades the file to `pcbcraft-project/91` and persists
 them, even if no edit was made. New objects also get random UUIDs.
@@ -2061,8 +2061,8 @@ schematic object record of `project.json` and all its sheets must carry a non-ni
 `uuid` in lower-case hyphenated form; missing values, `null`, other text forms and
 other types are refused. Saved schematic UUIDs are unique across these seven kinds
 in all the project's documents and differ from its project and sheet ids. A `uuid`
-under `pcbcraft-project/87` or any earlier project format is refused. Older builds
-that read up to `pcbcraft-project/87` refuse `pcbcraft-project/91` with a
+under `pcbcraft-project/90` or any earlier project format is refused. Older builds
+that read up to `pcbcraft-project/90` refuse `pcbcraft-project/91` with a
 newer-format error instead of failing on an unknown field. Saving an empty project
 or deleting the last schematic object keeps `pcbcraft-project/91`. The diagnostic
 single-file encoding refuses projects with a schematic UUID table.

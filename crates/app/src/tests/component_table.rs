@@ -1445,3 +1445,128 @@ fn spreadsheet_preview_and_apply_send_permanent_component_uuids() {
     grouped_apply_ids.sort();
     assert_eq!(grouped_apply_ids, expected_group);
 }
+
+/// Opening an unassigned inline Footprint cell must not preselect catalog index 0; picking the
+/// first catalog entry stages a pending edit, previews via dry_run, and applies in one undo step
+/// on both flat and grouped rows.
+#[test]
+fn inline_footprint_cell_assigns_first_catalog_entry_on_unassigned_flat_and_grouped_rows() {
+    let mut h = editor();
+    let before = bytes(&h);
+    let revision = h.state().session.revision();
+    let first_fp = h.state().session.project().unwrap().footprint_catalog().into_iter().next().unwrap();
+    let first_label = format!("{} · {} / {} r{}", first_fp.name, first_fp.library, first_fp.id, first_fp.revision);
+    let expected = (first_fp.library.as_str(), first_fp.id.as_str(), first_fp.revision);
+
+    // 1. Flat unassigned part: pick catalog index 0 for R1.
+    open(&mut h);
+    click(&mut h, "Spreadsheet");
+    click(&mut h, "R1 — Footprint");
+    click(&mut h, "R1 — Footprint");
+    assert_eq!(h.query_all_by_label(&first_label).count(), 1, "unassigned footprint cell must not preselect index 0");
+    click(&mut h, &first_label);
+
+    h.get_by_label("Preview 1 cell edit");
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(bytes(&h), before);
+    click(&mut h, "Preview 1 cell edit");
+    h.get_by_label("1 field changes on 1 components");
+    click(&mut h, "Apply");
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    {
+        let rows = h.state().session.project().unwrap().component_rows();
+        let r1 = rows.iter().find(|row| row.reference == "R1").unwrap();
+        let assigned = r1.footprint.as_ref().expect("R1 should receive the first catalog footprint");
+        assert_eq!((assigned.library.as_str(), assigned.definition.as_str(), assigned.definition_revision), expected);
+        assert!(rows.iter().filter(|row| row.reference != "R1").all(|row| row.footprint.is_none()));
+    }
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(bytes(&h), before);
+
+    // 2. Grouped unassigned row: pick catalog index 0 for R2, R3.
+    let revision = h.state().session.revision();
+    click(&mut h, "Group identical parts");
+    click(&mut h, "R2, R3 — Footprint");
+    click(&mut h, "R2, R3 — Footprint");
+    assert_eq!(h.query_all_by_label(&first_label).count(), 1, "unassigned grouped footprint must not preselect index 0");
+    click(&mut h, &first_label);
+
+    h.get_by_label("Preview 2 cell edits");
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(bytes(&h), before);
+    click(&mut h, "Preview 2 cell edits");
+    h.get_by_label("2 field changes on 2 components");
+    click(&mut h, "Apply");
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    {
+        let rows = h.state().session.project().unwrap().component_rows();
+        for reference in ["R2", "R3"] {
+            let assigned = rows.iter().find(|row| row.reference == reference).unwrap().footprint.as_ref().expect("group member footprint");
+            assert_eq!((assigned.library.as_str(), assigned.definition.as_str(), assigned.definition_revision), expected);
+        }
+        assert!(rows.iter().filter(|row| row.reference != "R2" && row.reference != "R3").all(|row| row.footprint.is_none()));
+    }
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(bytes(&h), before);
+}
+
+/// When a grouped row has a mixed staged Footprint (`(varies)`), opening the inline dropdown must
+/// not preselect the first member's footprint: dismissing keeps per-member staging intact, and
+/// picking that member's footprint stages and applies it to every member in the group.
+#[test]
+fn inline_footprint_cell_on_mixed_grouped_row_can_pick_first_members_footprint() {
+    let mut h = editor();
+    let before = bytes(&h);
+    let revision = h.state().session.revision();
+    let resistor_fp = h.state().session.project().unwrap().footprint_catalog().into_iter().find(|d| d.id == "resistor-0402").unwrap();
+    let resistor_label = format!("{} · {} / {} r{}", resistor_fp.name, resistor_fp.library, resistor_fp.id, resistor_fp.revision);
+    let expected = (resistor_fp.library.as_str(), resistor_fp.id.as_str(), resistor_fp.revision);
+
+    open(&mut h);
+    click(&mut h, "Spreadsheet");
+    // Stage resistor-0402 on R2 alone so R2, R3 has a mixed Footprint cell once grouped.
+    click(&mut h, "R2 — Footprint");
+    click(&mut h, "R2 — Footprint");
+    click(&mut h, &resistor_label);
+    h.get_by_label("Preview 1 cell edit");
+
+    click(&mut h, "Group identical parts");
+    h.get_by_label("R2, R3");
+    h.get_by_label("(varies)");
+
+    // Opening and dismissing the mixed Footprint cell preserves R2's staged edit without touching R3.
+    click(&mut h, "(varies)");
+    click(&mut h, "(varies)");
+    assert_eq!(h.query_all_by_label(&resistor_label).count(), 1, "mixed grouped footprint must not preselect member 0");
+    row(&mut h, "R1", Modifiers::NONE);
+    h.get_by_label("Preview 1 cell edit");
+    h.get_by_label("(varies)");
+
+    // Reopening the mixed cell and picking R2's own footprint stages it for both R2 and R3.
+    click(&mut h, "(varies)");
+    click(&mut h, "(varies)");
+    click(&mut h, &resistor_label);
+    h.get_by_label("Preview 2 cell edits");
+    assert_eq!(bytes(&h), before);
+
+    click(&mut h, "Preview 2 cell edits");
+    h.get_by_label("2 field changes on 2 components");
+    click(&mut h, "Apply");
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    {
+        let rows = h.state().session.project().unwrap().component_rows();
+        for reference in ["R2", "R3"] {
+            let assigned = rows.iter().find(|row| row.reference == reference).unwrap().footprint.as_ref().expect("group member footprint");
+            assert_eq!((assigned.library.as_str(), assigned.definition.as_str(), assigned.definition_revision), expected);
+        }
+        assert!(rows.iter().filter(|row| row.reference != "R2" && row.reference != "R3").all(|row| row.footprint.is_none()));
+    }
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(bytes(&h), before);
+}
