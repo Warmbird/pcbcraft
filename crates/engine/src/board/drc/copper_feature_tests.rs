@@ -1522,6 +1522,185 @@ fn isolated_sliver_elbows_neither_hide_nor_split_a_strip() {
     }
 }
 
+/// Require a marker on an arc centerline, away from its endpoints.
+fn on_arc_arm(arc: &crate::board::arc::ArcTrack, at: &serde_json::Value, inset: f64) -> bool {
+    use crate::board::arc::Direction;
+    use std::f64::consts::TAU;
+
+    let p = [at["x_nm"].as_i64().unwrap() as f64, at["y_nm"].as_i64().unwrap() as f64];
+    let c = [arc.center.x_nm as f64, arc.center.y_nm as f64];
+    let s = [arc.start.x_nm as f64, arc.start.y_nm as f64];
+    let e = [arc.end.x_nm as f64, arc.end.y_nm as f64];
+    let r = (s[0] - c[0]).hypot(s[1] - c[1]);
+    let rp = (p[0] - c[0]).hypot(p[1] - c[1]);
+    if (rp - r).abs() > 1.0 {
+        return false;
+    }
+    let a_s = (s[1] - c[1]).atan2(s[0] - c[0]);
+    let a_e = (e[1] - c[1]).atan2(e[0] - c[0]);
+    let a_p = (p[1] - c[1]).atan2(p[0] - c[0]);
+    let (span, offset) = match arc.direction {
+        Direction::Clockwise => ((a_e - a_s).rem_euclid(TAU), (a_p - a_s).rem_euclid(TAU)),
+        Direction::Counterclockwise => ((a_s - a_e).rem_euclid(TAU), (a_s - a_p).rem_euclid(TAU)),
+    };
+    let ang_inset = inset / r;
+    offset > ang_inset && offset < span - ang_inset
+}
+
+/// Equal-width line/arc (concave and convex inner wall) and arc/arc bends widen
+/// only inside their elbow pocket and must give one sliver on a narrow arm rather
+/// than splitting the strip into separate tails.
+#[test]
+fn isolated_arc_bearing_elbows_report_one_sliver() {
+    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+
+    struct Case {
+        name: &'static str,
+        line: Option<[[i64; 2]; 2]>,
+        arcs: Vec<(u128, [i64; 2], [i64; 2], [i64; 2], Direction)>,
+    }
+
+    let cases = [
+        Case {
+            name: "line_plus_concave_inner_arc_135",
+            line: Some([[9 * MM, 5 * MM], [5 * MM, 5 * MM]]),
+            arcs: vec![(0xa11c_0101, [10 * MM, 10 * MM], [5 * MM, 5 * MM], [9 * MM, 3 * MM], Direction::Clockwise)],
+        },
+        Case {
+            name: "line_plus_convex_inner_arc_135",
+            line: Some([[9 * MM, 5 * MM], [5 * MM, 5 * MM]]),
+            arcs: vec![(0xa11c_0102, [0, 0], [5 * MM, 5 * MM], [7 * MM, MM], Direction::Counterclockwise)],
+        },
+        Case {
+            name: "all_arc_bend",
+            line: None,
+            arcs: vec![
+                (0xa11c_0103, [10 * MM, 32 * MM], [5 * MM, 20 * MM], [10 * MM, 19 * MM], Direction::Clockwise),
+                (0xa11c_0104, [10 * MM, 8 * MM], [5 * MM, 20 * MM], [10 * MM, 21 * MM], Direction::Counterclockwise),
+            ],
+        },
+    ];
+
+    for case in cases {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+        let top = copper_layers(&s)[0];
+        let board = view(&s).target.board;
+        let line_pts: Option<Vec<Point>> = case.line.map(|pts| pts.into_iter().map(|[x_nm, y_nm]| Point { x_nm, y_nm }).collect());
+        if let Some(points) = &line_pts {
+            s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":80_000,"points":points,"expected_revision":s.revision()})).unwrap();
+        }
+        let arcs: Vec<ArcTrack> = case
+            .arcs
+            .iter()
+            .map(|&(id, center, start, end, direction)| ArcTrack {
+                id: Uuid::from_u128(id),
+                layer: top,
+                width_nm: 80_000,
+                center: Point { x_nm: center[0], y_nm: center[1] },
+                start: Point { x_nm: start[0], y_nm: start[1] },
+                end: Point { x_nm: end[0], y_nm: end[1] },
+                direction,
+            })
+            .collect();
+        s.apply(SET_ARCS, &json!({"board":board,"expected_revision":s.revision(),"arcs":arcs})).unwrap();
+        let expected_items = usize::from(line_pts.is_some()) + arcs.len();
+        let revision = s.revision();
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        for (limit, expected) in [(100_000, 1), (80_001, 1), (80_000, 0)] {
+            for connection in [None, Some(limit), Some(150_000)] {
+                let mut params = json!({"board":board,"min_copper_sliver_nm":limit});
+                if let Some(width) = connection {
+                    params["min_connection_width_nm"] = json!(width);
+                }
+                let report = &s.execute(CHECK_DESIGN, &params).unwrap()["design_check"];
+                assert!(findings(report, "connection_width").is_empty(), "{} {params}: {report:#}", case.name);
+                let strips = findings(report, "copper_sliver");
+                assert_eq!(strips.len(), expected, "{} {params}: {report:#}", case.name);
+                if let Some(strip) = strips.first() {
+                    assert_eq!(strip["measure"], json!({"value":80_000,"limit":limit,"layer":top}), "{}: {strip:#}", case.name);
+                    assert_eq!(strip["items"].as_array().unwrap().len(), expected_items, "{}: {strip:#}", case.name);
+                    let on_line = line_pts.as_ref().is_some_and(|pts| on_strip_arm(pts, &strip["at"], 100_000.0));
+                    let on_arc = arcs.iter().any(|arc| on_arc_arm(arc, &strip["at"], 100_000.0));
+                    assert!(on_line || on_arc, "{} marker must sit on a narrow arm outside the elbow: {strip:#}", case.name);
+                }
+                let mut job = s.design_check_job(&params).unwrap();
+                while !job.step(1) {}
+                assert_eq!(&serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+            }
+        }
+        assert_eq!(s.revision(), revision);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// Real lands on a line/arc bend still anchor a single connection-width bridge (no sliver)
+/// and a real pad placed at the bend joint is preserved rather than discarded as an elbow.
+#[test]
+fn real_lands_on_arc_bearing_elbow_are_preserved() {
+    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+    use crate::board::definition::PadShape;
+
+    // Terminal pads at both ends of an 80,000 nm line/arc bend form one narrow connection.
+    // Place the bend to the right so each footprint's second pad (-3 mm in X) stays clear.
+    let mut s = contact_board(PadShape::Circle, 140_000, 140_000, [[5 * MM, 5 * MM], [5 * MM, 3 * MM]]);
+    let top = copper_layers(&s)[0];
+    let board = view(&s).target.board;
+    let bridge_line = [Point { x_nm: 5 * MM, y_nm: 5 * MM }, Point { x_nm: 9 * MM, y_nm: 5 * MM }];
+    s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":80_000,"points":bridge_line,"expected_revision":s.revision()})).unwrap();
+    let bridge_arc = ArcTrack {
+        id: Uuid::from_u128(0xa11c_0105),
+        layer: top,
+        width_nm: 80_000,
+        center: Point { x_nm: 4 * MM, y_nm: 10 * MM },
+        start: Point { x_nm: 9 * MM, y_nm: 5 * MM },
+        end: Point { x_nm: 5 * MM, y_nm: 3 * MM },
+        direction: Direction::Counterclockwise,
+    };
+    s.apply(SET_ARCS, &json!({"board":board,"expected_revision":s.revision(),"arcs":[bridge_arc]})).unwrap();
+    for (conn_limit, sliver_limit) in [(110_000, Some(100_000)), (150_000, None)] {
+        let mut params = json!({"board":board,"min_connection_width_nm":conn_limit});
+        if let Some(sliver) = sliver_limit {
+            params["min_copper_sliver_nm"] = json!(sliver);
+        }
+        let report = &s.execute(CHECK_DESIGN, &params).unwrap()["design_check"];
+        assert!(findings(report, "copper_sliver").is_empty(), "{params}: {report:#}");
+        let necks = findings(report, "connection_width");
+        assert_eq!(necks.len(), 1, "{params}: {report:#}");
+        assert_eq!(necks[0]["measure"], json!({"value":80_000,"limit":conn_limit,"layer":top}));
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(&serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    }
+
+    // A 140,000 nm pad placed directly at the bend joint is a real land: the two 4 mm arms
+    // protrude from it and must both be kept as protruding slivers rather than merging the pad away.
+    let mut s = contact_board(PadShape::Circle, 140_000, 140_000, [[5 * MM, 5 * MM], [20 * MM, 5 * MM]]);
+    let top = copper_layers(&s)[0];
+    let board = view(&s).target.board;
+    let line = [Point { x_nm: 9 * MM, y_nm: 5 * MM }, Point { x_nm: 5 * MM, y_nm: 5 * MM }];
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xa11c_0106),
+        layer: top,
+        width_nm: 80_000,
+        center: Point { x_nm: 10 * MM, y_nm: 10 * MM },
+        start: Point { x_nm: 5 * MM, y_nm: 5 * MM },
+        end: Point { x_nm: 9 * MM, y_nm: 3 * MM },
+        direction: Direction::Clockwise,
+    };
+    s.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":80_000,"points":line,"expected_revision":s.revision()})).unwrap();
+    s.apply(SET_ARCS, &json!({"board":board,"expected_revision":s.revision(),"arcs":[arc]})).unwrap();
+    let params = json!({"board":board,"min_copper_sliver_nm":100_000,"min_connection_width_nm":110_000});
+    let report = &s.execute(CHECK_DESIGN, &params).unwrap()["design_check"];
+    assert!(findings(report, "connection_width").is_empty(), "{report:#}");
+    let strips = findings(report, "copper_sliver");
+    assert_eq!(strips.len(), 2, "pad at bend must remain a real land with two protruding arms: {report:#}");
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(1) {}
+    assert_eq!(&serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+}
+
 /// The four elbows survive erosion after the straight sections disappear. Their
 /// combined centre is in air, and the surviving elbow cores are wider (>0.093 mm)
 /// than the 0.080 mm arms. The finding must still report the true 0.080 mm arm width

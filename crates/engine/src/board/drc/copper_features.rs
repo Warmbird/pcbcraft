@@ -39,7 +39,7 @@ use pcbcraft_geometry::planar::{Boundary, Edge, Operation, Regions};
 use std::{
     cmp::Ordering as CmpOrdering,
     collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
-    f64::consts::TAU,
+    f64::consts::{FRAC_PI_2, PI, TAU},
     future::Future,
     pin::Pin,
     sync::{
@@ -2632,126 +2632,332 @@ fn contour_to_region(contour: &Contour) -> Option<Regions> {
     (!region.is_empty()).then_some(region)
 }
 
-/// At a miter the two parallel wall pairs end at the projections of a
-/// single reflex vertex. The outside wall is a circular cap of radius r
-/// about the intersection of the two track axes. The r-radius arc about
-/// the *inside* vertex connects the two centerlines tangentially.
+/// Curved centerline constraint for an arc arm of an equal-width elbow:
+/// `sign * (|pt - center| - radius) <= 0` (`+1` for concave inner wall, `-1` for convex).
+#[derive(Clone, Copy)]
+struct ElbowCircle {
+    center: [f64; 2],
+    radius: f64,
+    sign: f64,
+}
+
+/// At an equal-width bend (line/line, line/arc, or arc/arc) the two opposing wall
+/// pairs meet at a single inside reflex vertex and share a circular outside cap of
+/// radius `r` at the joint center. The `r`-radius arc about the inside vertex
+/// connects the two centerlines tangentially.
 struct Elbow {
     radius: f64,
     turn: GeomEdge,
     pocket: [f64; 4],
-    /// Outward half-planes `(unit_normal, max_dot)` of the triangle `(cap, start, end)`.
-    /// For any turn angle strictly in `(0, pi)`, every erosion core of radius `> radius`
-    /// caused solely by the elbow lies inside this triangle.
-    planes: [([f64; 2], f64); 3],
+    /// Outward half-planes `(unit_normal, max_dot)` bounding the elbow pocket
+    /// (two outer-side envelopes at the cap and two radial/normal cuts at the inside vertex).
+    planes: [([f64; 2], f64); 4],
+    /// Exact curved centerline bounds for any arc arm (`None` for a straight arm).
+    circles: [Option<ElbowCircle>; 2],
 }
 
-async fn equal_width_elbows(boundaries: &[Boundary], limit: i64) -> Vec<Elbow> {
-    let mut caps: Vec<ArcEdge> = Vec::new();
-    for boundary in boundaries {
-        yield_unit().await;
-        for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
-            yield_unit().await;
-            // Boolean union may split the outside cap, including at the loop seam.
-            let first = caps.len();
-            let joins = |a: ArcEdge, b: ArcEdge| {
-                dist(a.center, b.center) <= 1e-4
-                    && (a.radius - b.radius).abs() <= 1e-4
-                    && (a.start_angle + a.sweep - b.start_angle).sin().abs() < 1e-9
-                    && (a.start_angle + a.sweep - b.start_angle).cos() > 0.0
-            };
-            for edge in GeomEdge::from_boundary_loop(edges) {
-                yield_unit().await;
-                if let GeomEdge::Arc { center, radius, start_angle, sweep, .. } = edge
-                    && sweep > 0.0
-                    && 2.0 * radius + WIDTH_TOL_NM < limit as f64
-                {
-                    let cap = ArcEdge { center, radius, start_angle, sweep };
-                    if let Some(last) = caps[first..].last_mut()
-                        && joins(*last, cap)
-                    {
-                        last.sweep += sweep;
-                    } else {
-                        caps.push(cap);
-                    }
-                }
+impl Elbow {
+    fn contains_point(&self, pt: [f64; 2]) -> bool {
+        if !self.planes.iter().all(|&(n, limit)| dot(pt, n) <= limit + 1e-4) {
+            return false;
+        }
+        for circle in self.circles.into_iter().flatten() {
+            if circle.sign * (dist(pt, circle.center) - circle.radius) > 1e-4 {
+                return false;
             }
-            if caps.len() > first + 1
-                && joins(caps[caps.len() - 1], caps[first])
-                && let Some(last) = caps.pop()
-            {
-                caps[first].start_angle = last.start_angle;
-                caps[first].sweep += last.sweep;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ElbowCap {
+    before: GeomEdge,
+    cap: ArcEdge,
+    after: GeomEdge,
+}
+
+#[derive(Clone, Copy)]
+struct MatchedElbowArm {
+    n_cap: [f64; 2],
+    n_v: [f64; 2],
+    u_away: [f64; 2],
+    side_plane: ([f64; 2], f64),
+    circle: Option<ElbowCircle>,
+}
+
+fn geom_arc_joins(a: GeomEdge, b: GeomEdge) -> bool {
+    let (
+        GeomEdge::Arc { center: c1, radius: r1, start_angle: s1, sweep: w1, .. },
+        GeomEdge::Arc { center: c2, radius: r2, start_angle: s2, sweep: w2, .. },
+    ) = (a, b)
+    else {
+        return false;
+    };
+    w1.signum() == w2.signum()
+        && (w1 + w2).abs() <= TAU + 1e-9
+        && dist(c1, c2) <= 1e-4
+        && (r1 - r2).abs() <= 1e-4
+        && (s1 + w1 - s2).sin().abs() < 1e-9
+        && (s1 + w1 - s2).cos() > 0.0
+}
+
+fn merge_boundary_edge(prev: GeomEdge, next: GeomEdge) -> Option<GeomEdge> {
+    match (prev, next) {
+        (GeomEdge::Line(a, b), GeomEdge::Line(c, d)) if collinear_continue((a, b), (c, d)) => Some(GeomEdge::Line(a, d)),
+        (GeomEdge::Arc { center, radius, start_angle, sweep: w1, start, .. }, GeomEdge::Arc { sweep: w2, end, .. }) if geom_arc_joins(prev, next) => {
+            Some(GeomEdge::Arc { center, radius, start_angle, sweep: w1 + w2, start, end })
+        }
+        _ => None,
+    }
+}
+
+async fn merged_loop_edges(edges: &[Edge]) -> Vec<GeomEdge> {
+    let mut merged: Vec<GeomEdge> = Vec::new();
+    for edge in GeomEdge::from_boundary_loop(edges) {
+        yield_unit().await;
+        let valid = match edge {
+            GeomEdge::Line(a, b) => dist(a, b) > 1e-9,
+            GeomEdge::Arc { radius, sweep, .. } => radius > 1e-9 && sweep.abs() > 1e-9,
+        };
+        if !valid {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && let Some(combined) = merge_boundary_edge(*last, edge)
+        {
+            *last = combined;
+        } else {
+            merged.push(edge);
+        }
+    }
+    if merged.len() > 1
+        && let Some(combined) = merge_boundary_edge(merged[merged.len() - 1], merged[0])
+    {
+        merged.pop();
+        merged[0] = combined;
+    }
+    merged
+}
+
+/// Verify that an inside wall (`inner`, leaving `v` when `is_next` or arriving at `v` otherwise)
+/// and the corresponding outer wall (`outer`, immediately adjacent to `cap`) form a uniform arm
+/// of half-width `r` extending at least past the projection of `v`.
+fn match_elbow_arm(inner: GeomEdge, outer: GeomEdge, v: [f64; 2], cap: [f64; 2], r: f64, is_next: bool) -> Option<MatchedElbowArm> {
+    match inner {
+        GeomEdge::Line(a, b) => {
+            let ab = sub(b, a);
+            let len = hypot(ab);
+            if len <= 1e-9 {
+                return None;
+            }
+            let t = [ab[0] / len, ab[1] / len];
+            let n_v = [-t[1], t[0]];
+            if (dot(sub(cap, v), n_v) - r).abs() > 1e-4 {
+                return None;
+            }
+            let u_away = if is_next { t } else { [-t[0], -t[1]] };
+            if dot(sub(v, cap), u_away) <= 1e-6 {
+                return None;
+            }
+            let GeomEdge::Line(oa, ob) = outer else { return None };
+            let oab = sub(ob, oa);
+            let olen = hypot(oab);
+            if olen <= 1e-9 {
+                return None;
+            }
+            let ot = [oab[0] / olen, oab[1] / olen];
+            if dot(ot, t) >= -1.0 + 1e-9 {
+                return None;
+            }
+            let v_outer = [v[0] + 2.0 * r * n_v[0], v[1] + 2.0 * r * n_v[1]];
+            if dist(v_outer, point_to_segment(v_outer, oa, ob)) > 1e-4 {
+                return None;
+            }
+            Some(MatchedElbowArm { n_cap: n_v, n_v, u_away, side_plane: (n_v, dot(cap, n_v)), circle: None })
+        }
+        GeomEdge::Arc { center: o, radius: r_in, sweep, .. } => {
+            if r_in <= 1e-9 || sweep.abs() <= 1e-9 {
+                return None;
+            }
+            let s = if sweep > 0.0 { -1.0 } else { 1.0 };
+            let r_mid = r_in + s * r;
+            let r_out = r_mid + s * r;
+            if r_mid <= r + 1e-4 || r_out <= 1e-4 {
+                return None;
+            }
+            let dc = sub(cap, o);
+            let dc_len = hypot(dc);
+            if dc_len <= 1e-9 || (dc_len - r_mid).abs() > 1e-4 {
+                return None;
+            }
+            let dv = sub(v, o);
+            let dv_len = hypot(dv);
+            if dv_len <= 1e-9 {
+                return None;
+            }
+            let n_cap = [s * dc[0] / dc_len, s * dc[1] / dc_len];
+            let n_v = [s * dv[0] / dv_len, s * dv[1] / dv_len];
+            let arm_dir = if is_next { sweep.signum() } else { -sweep.signum() };
+            let da_cv = ((dv[1].atan2(dv[0]) - dc[1].atan2(dc[0])) * arm_dir).rem_euclid(TAU);
+            if !(da_cv > 1e-9 && da_cv < FRAC_PI_2 - 1e-6) {
+                return None;
+            }
+            let u_away = if is_next { [n_v[1], -n_v[0]] } else { [-n_v[1], n_v[0]] };
+            let GeomEdge::Arc { center: oc, radius: orad, start_angle: os_ang, sweep: osw, .. } = outer else { return None };
+            if dist(oc, o) > 1e-4 || (orad - r_out).abs() > 1e-4 || osw.signum() != s || osw.abs() + 1e-6 < da_cv || !arc_accepts(dv, os_ang, osw) {
+                return None;
+            }
+            let side_plane = if s > 0.0 {
+                (n_cap, dot(cap, n_cap))
+            } else {
+                let p_v = [v[0] + r * n_v[0], v[1] + r * n_v[1]];
+                let sec = sub(p_v, cap);
+                let sec_len = hypot(sec);
+                if sec_len <= 1e-9 {
+                    return None;
+                }
+                let n_sec = if is_next { [-sec[1] / sec_len, sec[0] / sec_len] } else { [sec[1] / sec_len, -sec[0] / sec_len] };
+                if dot(n_sec, n_cap) <= 0.0 {
+                    return None;
+                }
+                (n_sec, dot(cap, n_sec))
+            };
+            Some(MatchedElbowArm { n_cap, n_v, u_away, side_plane, circle: Some(ElbowCircle { center: o, radius: r_mid, sign: s }) })
+        }
+    }
+}
+
+/// Tight axis-aligned bounding box of a bounded intersection of 4 half-planes.
+fn half_planes_bbox(planes: &[([f64; 2], f64); 4]) -> Option<[f64; 4]> {
+    let mut angs = planes.map(|(n, _)| n[1].atan2(n[0]));
+    angs.sort_unstable_by(f64::total_cmp);
+    for i in 0..4 {
+        let gap = (angs[(i + 1) % 4] - angs[i]).rem_euclid(TAU);
+        if gap >= PI - 1e-6 {
+            return None;
+        }
+    }
+    let mut bbox: Option<[f64; 4]> = None;
+    for i in 0..4 {
+        let (n1, d1) = planes[i];
+        for &(n2, d2) in &planes[i + 1..] {
+            let det = cross(n1, n2);
+            if det.abs() <= 1e-9 {
+                continue;
+            }
+            let p = [(d1 * n2[1] - n1[1] * d2) / det, (n1[0] * d2 - d1 * n2[0]) / det];
+            if planes.iter().all(|&(n, d)| dot(p, n) <= d + 1e-4) {
+                bbox = Some(match bbox {
+                    Some([x0, y0, x1, y1]) => [x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])],
+                    None => [p[0], p[1], p[0], p[1]],
+                });
             }
         }
     }
-    let mut elbows = Vec::new();
-    if caps.is_empty() {
-        return elbows;
-    }
+    bbox
+}
+
+async fn equal_width_elbows(boundaries: &[Boundary], limit: i64) -> Vec<Elbow> {
+    let mut loops: Vec<Vec<GeomEdge>> = Vec::new();
+    let mut caps: Vec<ElbowCap> = Vec::new();
     for boundary in boundaries {
         yield_unit().await;
         for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
             yield_unit().await;
-            let mut iter = GeomEdge::from_boundary_loop(edges);
-            let Some(first) = iter.next() else { continue };
-            let mut prev = first;
-            for next in iter.chain(std::iter::once(first)) {
-                yield_unit().await;
-                let pair = (prev, next);
-                prev = next;
-                let (GeomEdge::Line(a, center), GeomEdge::Line(_, b)) = pair else { continue };
-                let in_vec = sub(center, a);
-                let out_vec = sub(b, center);
-                let in_len = hypot(in_vec);
-                let out_len = hypot(out_vec);
-                if in_len <= 1e-9 || out_len <= 1e-9 {
-                    continue;
-                }
-                let from = [-out_vec[1] / out_len, out_vec[0] / out_len];
-                let to = [-in_vec[1] / in_len, in_vec[0] / in_len];
-                let cos = dot(from, to);
-                let sin = cross(from, to);
-                let bisector = [from[0] + to[0], from[1] + to[1]];
-                let bisector_len = hypot(bisector);
-                if !(sin > 1e-9 && bisector_len > 1e-9) {
-                    continue;
-                }
-                let sweep = sin.atan2(cos);
-                let toward_corner = [-bisector[0] / bisector_len, -bisector[1] / bisector_len];
-                for &ArcEdge { center: cap, radius, start_angle, sweep: angle } in &caps {
+            let merged = merged_loop_edges(edges).await;
+            let n = merged.len();
+            if n >= 3 {
+                for i in 0..n {
                     yield_unit().await;
-                    // Both supporting lines must be exactly r from the cap center.
-                    // Match the entire outside turn, not an unrelated nearby pad.
-                    let delta = sub(cap, center);
-                    if (angle - sweep).abs() > 1e-6
-                        || dist(from, [start_angle.cos(), start_angle.sin()]) > 1e-6
-                        || (dot(delta, from) - radius).abs() > 1e-4
-                        || (dot(delta, to) - radius).abs() > 1e-4
+                    if let GeomEdge::Arc { center, radius, start_angle, sweep, .. } = merged[i]
+                        && sweep > 0.0
+                        && 2.0 * radius + WIDTH_TOL_NM < limit as f64
                     {
+                        caps.push(ElbowCap {
+                            before: merged[(i + n - 1) % n],
+                            cap: ArcEdge { center, radius, start_angle, sweep },
+                            after: merged[(i + 1) % n],
+                        });
+                    }
+                }
+            }
+            loops.push(merged);
+        }
+    }
+    let mut elbows = Vec::new();
+    if !caps.is_empty() {
+        for merged in &loops {
+            yield_unit().await;
+            let n = merged.len();
+            if n < 2 {
+                continue;
+            }
+            for i in 0..n {
+                yield_unit().await;
+                let prev = merged[i];
+                let next = merged[(i + 1) % n];
+                let in_tan = prev.tangent(true);
+                let out_tan = next.tangent(false);
+                if cross(in_tan, out_tan) >= -1e-9 * hypot(in_tan) * hypot(out_tan) {
+                    continue;
+                }
+                let center = next.start();
+                for &ElbowCap { before, cap: ArcEdge { center: cap, radius, start_angle, sweep: angle }, after } in &caps {
+                    yield_unit().await;
+                    let Some(next_arm) = match_elbow_arm(next, before, center, cap, radius, true) else {
+                        continue;
+                    };
+                    let Some(prev_arm) = match_elbow_arm(prev, after, center, cap, radius, false) else {
+                        continue;
+                    };
+                    let (from_cap, to_cap) = (next_arm.n_cap, prev_arm.n_cap);
+                    let sin_c = cross(from_cap, to_cap);
+                    if sin_c <= 1e-9 {
                         continue;
                     }
-                    let project = |n: [f64; 2]| [center[0] + radius * n[0], center[1] + radius * n[1]];
-                    let (start, end) = (project(from), project(to));
-                    let turn = GeomEdge::Arc { center, radius, start_angle: from[1].atan2(from[0]), sweep, start, end };
-                    let pocket = [
-                        cap[0].min(start[0]).min(end[0]),
-                        cap[1].min(start[1]).min(end[1]),
-                        cap[0].max(start[0]).max(end[0]),
-                        cap[1].max(start[1]).max(end[1]),
+                    let exp_sweep = sin_c.atan2(dot(from_cap, to_cap));
+                    if (angle - exp_sweep).abs() > 1e-6 || dist(from_cap, [start_angle.cos(), start_angle.sin()]) > 1e-6 {
+                        continue;
+                    }
+                    let (from_v, to_v) = (next_arm.n_v, prev_arm.n_v);
+                    let sin_v = cross(from_v, to_v);
+                    if sin_v <= 1e-9 {
+                        continue;
+                    }
+                    let turn_sweep = sin_v.atan2(dot(from_v, to_v));
+                    let project = |u: [f64; 2]| [center[0] + radius * u[0], center[1] + radius * u[1]];
+                    let (start, end) = (project(from_v), project(to_v));
+                    let turn = GeomEdge::Arc { center, radius, start_angle: from_v[1].atan2(from_v[0]), sweep: turn_sweep, start, end };
+                    let planes = [
+                        next_arm.side_plane,
+                        prev_arm.side_plane,
+                        (next_arm.u_away, dot(center, next_arm.u_away)),
+                        (prev_arm.u_away, dot(center, prev_arm.u_away)),
                     ];
-                    let planes = [(from, dot(cap, from)), (to, dot(cap, to)), (toward_corner, dot(start, toward_corner))];
-                    elbows.push(Elbow { radius, turn, pocket, planes });
+                    let Some(pocket) = half_planes_bbox(&planes) else {
+                        continue;
+                    };
+                    elbows.push(Elbow { radius, turn, pocket, planes, circles: [next_arm.circle, prev_arm.circle] });
                     break;
                 }
             }
         }
     }
+    while let Some(mut merged) = loops.pop() {
+        while merged.pop().is_some() {
+            yield_unit().await;
+        }
+        yield_unit().await;
+    }
+    while caps.pop().is_some() {
+        yield_unit().await;
+    }
     elbows
 }
 
-/// Whether `part` lies completely inside the convex triangle `(cap, start, end)` of `elbow`.
-async fn region_in_elbow_triangle(part: &Regions, elbow: &Elbow) -> bool {
+/// Whether `part` lies completely inside the elbow pocket bounded by `elbow.planes` and `elbow.circles`.
+async fn region_in_elbow_pocket(part: &Regions, elbow: &Elbow) -> bool {
     yield_unit().await;
     let Ok(boundaries) = part.boundaries() else { return false };
     let mut inside = !boundaries.is_empty();
@@ -2773,6 +2979,33 @@ async fn region_in_elbow_triangle(part: &Regions, elbow: &Elbow) -> bool {
                     break 'check;
                 }
             }
+            for circle in elbow.circles.into_iter().flatten() {
+                if circle.sign > 0.0 {
+                    if dist(start, circle.center) > circle.radius + 1e-4 {
+                        inside = false;
+                        break 'check;
+                    }
+                    if let GeomEdge::Arc { center, radius, start_angle, sweep, .. } = edge {
+                        let delta = sub(center, circle.center);
+                        let d = hypot(delta);
+                        if d > 1e-9 && arc_accepts(delta, start_angle, sweep) && d + radius > circle.radius + 1e-4 {
+                            inside = false;
+                            break 'check;
+                        }
+                    }
+                } else {
+                    let min_dist = match edge {
+                        GeomEdge::Line(a, b) => dist(circle.center, point_to_segment(circle.center, a, b)),
+                        GeomEdge::Arc { center, radius, start_angle, sweep, start, end } => {
+                            dist(circle.center, point_to_arc(circle.center, center, radius, start_angle, sweep, start, end))
+                        }
+                    };
+                    if min_dist + 1e-4 < circle.radius {
+                        inside = false;
+                        break 'check;
+                    }
+                }
+            }
         }
     }
     release_boundaries(boundaries).await;
@@ -2785,9 +3018,9 @@ enum ElbowFilter<'a> {
     OnlyIfIsolated(&'a [Elbow]),
 }
 
-/// Above the track half-width a miter can leave a small isolated erosion
-/// core inside the triangle `(cap, start, end)` of the elbow. Discard only such
-/// cores before dilation; a component extending into a land stays intact.
+/// Above the track half-width a bend can leave a small isolated erosion
+/// core inside the elbow pocket. Discard only such cores before dilation;
+/// a component extending into a land stays intact.
 async fn without_elbow_cores(core: Regions, erosion: i64, filter: ElbowFilter<'_>) -> Option<Regions> {
     let (ElbowFilter::All(elbows) | ElbowFilter::OnlyIfIsolated(elbows)) = filter;
     if elbows.is_empty() || core.is_empty() {
@@ -2802,7 +3035,7 @@ async fn without_elbow_cores(core: Regions, erosion: i64, filter: ElbowFilter<'_
                 if erosion as f64 > elbow.radius
                     && point_in_bounds([x0, y0], elbow.pocket, 1e-4)
                     && point_in_bounds([x1, y1], elbow.pocket, 1e-4)
-                    && region_in_elbow_triangle(&part, elbow).await
+                    && region_in_elbow_pocket(&part, elbow).await
                 {
                     continue 'part;
                 }
@@ -3489,7 +3722,7 @@ impl WitnessDomain<'_> {
             Self::OutsideElbows(elbows) => {
                 for elbow in elbows {
                     yield_unit().await;
-                    if elbow.planes.iter().all(|&(n, limit)| dot(pt, n) <= limit + 1e-4) {
+                    if elbow.contains_point(pt) {
                         return false;
                     }
                 }
