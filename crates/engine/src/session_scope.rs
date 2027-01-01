@@ -125,6 +125,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::bus_selection::RESOLVE_BUS
             | board::via_nets::INSPECT_VIA_CONTACTS
             | board::power::TRACK_CAPACITY
+            | board::power::CURRENT_NECKS
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_forces::PLACEMENT_FORCES
@@ -173,6 +174,8 @@ pub fn is_read_command(id: &str) -> bool {
             | crate::rule_set::EXPORT_TEMPLATE
             | crate::rule_set::PREVIEW
             | crate::rule_set::DIFF
+            | crate::rule_set::EXPORT_CSV
+            | crate::rule_set::PREVIEW_CSV
             | net_classes::RESOLVE
             | creepage::INSPECT_REQUIREMENTS
             | creepage::MEASURE_SURFACE_PATHS

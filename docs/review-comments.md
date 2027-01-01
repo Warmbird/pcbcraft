@@ -90,7 +90,8 @@ comments. `pcbcraft-project/79` implies ownership. While a net class overrides a
 slot width limit, the project uses `pcbcraft-project/84`. With matching groups and no board it uses
 `pcbcraft-project/85`, with a current or temperature-rise target on a net or class
 `pcbcraft-project/86`, with a panel recipe `pcbcraft-project/87`, with BOM-only parts `pcbcraft-project/88`, with schematic routing directives
-`pcbcraft-project/89`, and with [pairwise insulation requirements](formats/insulation-requirements.md) `pcbcraft-project/90`. Clearing the last such record returns
+`pcbcraft-project/89`, with embedded STEP bytes retained only by variant substitutions `pcbcraft-project/90`, and with
+[pairwise insulation requirements](formats/insulation-requirements.md) `pcbcraft-project/91`. Clearing the last such record returns
 a project that owns comments to `pcbcraft-project/79`, `/80` with decoupling data, `/81` with
 voltage rating rules, `/82` with ERC waivers, or `/83` with custom placement columns.
 

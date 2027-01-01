@@ -343,7 +343,7 @@ fn net_class_lifecycle_guards_referenced_insulation_requirements() {
 }
 
 /// Lazy versioned persistence: projects without insulation requirements stay at project/68 with
-/// identical bytes; adding a requirement writes project/90; folder and packed archive round-trip
+/// identical bytes; adding a requirement writes project/91; folder and packed archive round-trip
 /// identically; corrupted/mismatched headers and unknown/non-canonical fields are rejected.
 #[test]
 fn lazy_native_storage_round_trip_and_strict_validation() {
@@ -488,7 +488,7 @@ fn insulation_preserves_decoupling_format_when_cleared() {
     assert_eq!(parse_doc(&baseline, ENTRY_POINT)["format"], "pcbcraft-project/80");
     apply(&mut session, SET_REQUIREMENT, json!({"class_a":a,"class_b":b,"requirement":{"insulation":"basic"}}));
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(parse_doc(&saved, ENTRY_POINT)["format"], "pcbcraft-project/90");
+    assert_eq!(parse_doc(&saved, ENTRY_POINT)["format"], "pcbcraft-project/91");
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     let collision = edit_doc(&saved, ENTRY_POINT, |v| v["format"] = json!("pcbcraft-project/80"));
     assert!(decode_documents(&collision).unwrap_err().contains("insulation_requirements"));
@@ -535,7 +535,7 @@ fn insulation_composes_with_every_record_of_the_preceding_formats() {
     apply(&mut session, SET_REQUIREMENT, json!({"class_a":a,"class_b":b,"requirement":{"insulation":"basic"}}));
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry = parse_doc(&saved, ENTRY_POINT);
-    assert_eq!((&entry["format"], &entry["simulation_setup"]), (&json!("pcbcraft-project/90"), &json!(true)));
+    assert_eq!((&entry["format"], &entry["simulation_setup"]), (&json!("pcbcraft-project/91"), &json!(true)));
     let reopened = decode_documents(&saved).unwrap();
     let project = session.project().unwrap();
     assert_eq!(reopened.insulation_requirements(), project.insulation_requirements());

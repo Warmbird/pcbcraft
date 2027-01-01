@@ -786,7 +786,7 @@ fn schematic_groups_round_trip_with_insulation_requirements() {
     apply(&mut session, crate::creepage::SET_REQUIREMENT, pair);
     let saved = save(&session);
     let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], "pcbcraft-project/90");
+    assert_eq!(entry["format"], "pcbcraft-project/91");
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.matching_groups(), session.project().unwrap().matching_groups());
     assert_eq!(reopened.insulation_requirements().len(), 1);

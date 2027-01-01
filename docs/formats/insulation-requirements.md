@@ -93,6 +93,6 @@ below-limit findings.
 - Deleting a net class referenced by an insulation requirement is refused until
   the requirement is cleared.
 - Records are stored lazily in `project.json` under `insulation_requirements`
-  using `pcbcraft-project/90`. Projects without insulation requirements omit the
+  using `pcbcraft-project/91`. Projects without insulation requirements omit the
   field and retain their existing project format and bytes. See
   [native project storage](native-project-storage.md).
