@@ -15,6 +15,20 @@ use crate::{
 };
 use std::{cell::Cell, sync::Arc};
 
+/// A track on a severed finger belongs to neither the module's pin nor its other face.
+#[test]
+fn castellated_part_unroute_does_not_claim_the_detached_finger() {
+    let (mut session, module) = crate::board::definition::tests::split_castellation(true);
+    let layer = copper_layers(&session)[0];
+    let points = [1_200_000, 3_000_000].map(|x_nm| Point { x_nm, y_nm: 22_000_000 });
+    session.apply(crate::ADD_TRACKS, &json!({"layer":layer,"points":points,"width_nm":150_000,"expected_revision":session.revision()})).unwrap();
+    let args = json!({"board":view(&session).target.board,"footprint":module,"expected_revision":session.revision(),"dry_run":true});
+    let preview = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(preview["removed_by_net"], json!([]));
+    assert_eq!(preview["kept_by_net"], json!([]));
+    assert_eq!(view(&session).tracks().len(), 1);
+}
+
 /// Import a board without a schematic: selected part R1 has a front pad at the origin, and R2 has
 /// a pad on the same net at (10, 0) mm on layer `back`. `routing` is KiCad copper, whose vias get
 /// a board-local net. `automatic_vias` lists x positions in nm on y = 0 for native vias without a

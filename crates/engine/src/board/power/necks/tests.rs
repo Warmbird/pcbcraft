@@ -17,6 +17,25 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// The full round land is not a width measurement of the half left by profiling.
+#[test]
+fn castellated_pad_entry_does_not_use_the_uncut_diameter() {
+    let (mut session, module) = crate::board::definition::tests::split_castellation(true);
+    set_thickness(&mut session);
+    let layer = copper_layers(&session)[0];
+    let placed = view(&session).footprints().find(|f| f.id == module).unwrap();
+    let pad = placed.pads.iter().find(|p| p.number == "1").unwrap();
+    assert!(pad.is_cut());
+    let net = net_of(&session, pad.net_membership.unwrap());
+    let points = [500_000, 3_000_000].map(|x_nm| Point { x_nm, y_nm: 1_900_000 });
+    session.apply(ADD_TRACKS, &json!({"layer":layer,"points":points,"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+    let target = net_target(&session, net);
+    set_intent(&mut session, target, inputs("1", "10"));
+    let affected = row(&necks(&mut session), net);
+    assert_eq!(affected["pads_unchecked"], 1);
+    assert_eq!(affected["pads_checked"], 0);
+}
+
 /// Route one 0.2 mm front track from the first connected pad 3 mm into free space. With
 /// `thickness`, both copper strata first get a finished 35 µm nominal thickness. Returns the
 /// session, the routed pad's persistent net and the front copper layer.
