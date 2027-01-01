@@ -25,6 +25,7 @@ use crate::{
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 /// Generate a board's fabrication drawing as one PDF, without editing it.
 pub const EXPORT_FABRICATION_DRAWING: &str = "pcb.export_fabrication_drawing";
@@ -167,20 +168,25 @@ impl Symbol {
 /// One drill tool with its holes in board coordinates.
 struct Tool {
     symbol: Symbol,
-    /// File-qualified tool number, also printed above its side view.
+    /// `PTH T1`, `PTH L1-L2 T1` or `NPTH T1`, as the drill files name and number their tools.
     name: String,
+    plating: DrillPlating,
     /// One-based copper pair for partial drills, absent for board-wide tools.
     layers: Option<[usize; 2]>,
     size: String,
-    plating: DrillPlating,
+    /// `Plated`, `Non-plated`, or `Blind` or `Buried` for a blind or buried via file, whose
+    /// layers the name gives.
+    kind: String,
     diameter_nm: i64,
     /// The cap centres of each opening; equal centres are a round hole.
     openings: Vec<[Point; 2]>,
 }
 
 impl Tool {
-    /// Walk the same file and tool order as the drill chart, including repeated T numbers.
-    fn list(plated: &DrillHits, spans: &std::collections::BTreeMap<[usize; 2], DrillHits>, non_plated: &DrillHits) -> Vec<Self> {
+    /// The tools of every drill file in the order of their drill chart: the plated file, the
+    /// blind and buried via files by their layers (1-based, of `copper` copper layers), then the
+    /// non-plated file.
+    fn list(plated: &DrillHits, spans: &BTreeMap<[usize; 2], DrillHits>, non_plated: &DrillHits, copper: usize) -> Vec<Self> {
         let chart = DrillChart::new(plated, spans, non_plated);
         let hits = plated.iter().chain(spans.values().flatten()).chain(non_plated);
         chart
@@ -189,22 +195,23 @@ impl Tool {
             .zip(hits)
             .enumerate()
             .map(|(index, (row, (_, openings)))| {
-                let file = match row.plating {
-                    DrillPlating::Plated => "PTH",
-                    DrillPlating::NonPlated => "NPTH",
+                let (file, kind) = match (row.plating, row.layers) {
+                    (DrillPlating::Plated, None) => ("PTH".to_owned(), "Plated".to_owned()),
+                    (DrillPlating::Plated, Some(layers @ [first, last])) => {
+                        (format!("PTH L{first}-L{last}"), super::depth(layers, copper).to_owned())
+                    }
+                    (DrillPlating::NonPlated, _) => ("NPTH".to_owned(), "Non-plated".to_owned()),
                 };
-                let name = match row.layers {
-                    Some([a, b]) => format!("L{a}-L{b} T{}", row.tool),
-                    None => format!("{file} T{}", row.tool),
-                };
+                let name = format!("{file} T{}", row.tool);
                 let mut openings = openings.clone();
                 openings.sort_by_key(|[a, b]| (a.x_nm, a.y_nm, b.x_nm, b.y_nm));
                 Self {
                     symbol: Symbol::new(index, &format!("#{}", index + 1)),
                     name,
+                    plating: row.plating,
                     layers: row.layers,
                     size: row.size_mm,
-                    plating: row.plating,
+                    kind,
                     diameter_nm: row.diameter_nm,
                     openings,
                 }
@@ -280,11 +287,7 @@ fn drill_table(tools: &[Tool]) -> Table {
                 Cell::Symbol(tool.symbol.clone()),
                 tool.name.as_str().into(),
                 tool.size.as_str().into(),
-                match tool.plating {
-                    DrillPlating::Plated => "Plated",
-                    DrillPlating::NonPlated => "Non-plated",
-                }
-                .into(),
+                tool.kind.as_str().into(),
                 (tool.openings.len() - slots).to_string().into(),
                 slots.to_string().into(),
             ]
@@ -757,7 +760,8 @@ impl Plan {
 impl BoardView<'_> {
     /// Draw this board's fabrication drawing as one PDF, as [`EXPORT_FABRICATION_DRAWING`]
     /// describes. Refuses a board without a closed Board Outline and one whose holes the drill
-    /// files cannot hold.
+    /// files cannot hold. Blind and buried vias are listed under the tools of their own drill
+    /// files, with their layers.
     pub fn fabrication_drawing(self) -> Result<FabricationDrawing, CommandError> {
         let drawings = self.profile_drawings().map_err(CommandError::Unavailable)?;
         let outline: Vec<_> =
@@ -768,7 +772,7 @@ impl BoardView<'_> {
         let order = self.setup().map(copper_order).unwrap_or_default();
         let (plated, spans) = self.plated_drill_files(&order).map_err(CommandError::Unavailable)?;
         let non_plated = self.non_plated_drill_hits().map_err(CommandError::Unavailable)?;
-        let tools = Tool::list(&plated, &spans, &non_plated);
+        let tools = Tool::list(&plated, &spans, &non_plated, order.len());
         let name = &self.project().name;
         let (pages, bytes) = self.draw_fabrication(name, &outline, &tools).map_err(|error| CommandError::Unavailable(error.to_string()))?;
         Ok(FabricationDrawing { name: format!("{}-Fabrication_Drawing.pdf", file_part(name)), pages, bytes })

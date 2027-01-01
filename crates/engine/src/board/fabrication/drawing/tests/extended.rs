@@ -138,7 +138,7 @@ fn equal_tools_link_to_distinct_copper_spans() {
     let drawing = view(&four_layer()).fabrication_drawing().unwrap();
     let bytes = &drawing.bytes;
     for (tool, count, plating) in
-        [("PTH T1", "1", "Plated"), ("L1-L2 T1", "2", "Plated"), ("L2-L3 T1", "1", "Plated"), ("NPTH T1", "1", "Non-plated")]
+        [("PTH T1", "1", "Plated"), ("PTH L1-L2 T1", "2", "Blind"), ("PTH L2-L3 T1", "1", "Buried"), ("NPTH T1", "1", "Non-plated")]
     {
         assert_eq!(line(bytes, tool), [tool, "0.300", plating, count, "0"]);
     }
@@ -151,7 +151,7 @@ fn equal_tools_link_to_distinct_copper_spans() {
     let at = |name: &str| runs.iter().find(|(t, _)| t == name).unwrap().1;
     let y = |name| at(name)[5] + TEXT / 2.;
     let left = at("L1")[4];
-    for (dx, name, start, end) in [(50., "PTH T1", "L1", "L4"), (110., "L1-L2 T1", "L1", "L2"), (170., "L2-L3 T1", "L2", "L3")] {
+    for (dx, name, start, end) in [(50., "PTH T1", "L1", "L4"), (110., "PTH L1-L2 T1", "L1", "L2"), (170., "PTH L2-L3 T1", "L2", "L3")] {
         let x = left + dx;
         assert!(runs.iter().any(|(t, m)| t == name && (m[5] + TEXT / 2. - y("L1") - 12.).abs() < 0.01 && (m[4] - x).abs() < 28.));
         assert!(ink.contains(&format!("2.00000 w\n{x:.5} {:.5} m\n{x:.5} {:.5} l", y(start), y(end))), "{name}");

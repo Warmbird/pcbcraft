@@ -51,16 +51,23 @@ pub enum Selector {
 
 impl<'de> Deserialize<'de> for Selector {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged, deny_unknown_fields)]
-        enum Endpoint {
-            Physical(CopperSelector),
-            Role { role: CopperRole },
+        let map: serde_json::Map<String, Value> = crate::board::fabrication_profile::keyed(deserializer)?;
+        if let Some(side) = map.get("side") {
+            match side.as_str() {
+                Some("mounting") if map.len() == 1 => Ok(Self::Physical(CopperSelector::Mounting)),
+                Some("opposite") if map.len() == 1 => Ok(Self::Physical(CopperSelector::Opposite)),
+                Some("inner") if map.len() == 2 && map.contains_key("index") => {
+                    let index: u8 = serde_json::from_value(map["index"].clone()).map_err(serde::de::Error::custom)?;
+                    Ok(Self::Physical(CopperSelector::Inner { index }))
+                }
+                _ => Err(serde::de::Error::custom("invalid copper selector")),
+            }
+        } else if map.len() == 1 && map.contains_key("role") {
+            let role: CopperRole = serde_json::from_value(map["role"].clone()).map_err(serde::de::Error::custom)?;
+            Ok(Self::Role { role })
+        } else {
+            Err(serde::de::Error::custom("expected copper selector with side or role"))
         }
-        Ok(match crate::board::fabrication_profile::keyed(deserializer)? {
-            Endpoint::Physical(selector) => Self::Physical(selector),
-            Endpoint::Role { role } => Self::Role { role },
-        })
     }
 }
 
@@ -134,6 +141,12 @@ pub(crate) fn schema() -> Value {
         "id":id,"name":{"type":"string","minLength":1,"maxLength":80},"kind":{"type":"string","enum":["through","blind","buried"]},
         "start":id,"end":id,"diameter_nm":{"type":"integer","maximum":MAX_VIA_DIAMETER_NM,"minimum":MIN_VIA_DRILL_NM+1},
         "drill_nm":{"type":"integer","minimum":MIN_VIA_DRILL_NM,"maximum":MAX_VIA_DIAMETER_NM-1},"requirements":{"type":"string","maxLength":256}}}})
+}
+
+pub(crate) fn stored_schema() -> Value {
+    let mut value = schema();
+    value["minItems"] = json!(1);
+    value
 }
 
 fn common<L: PartialEq>(types: &[Construction<L>]) -> Result<(), String> {
@@ -299,6 +312,8 @@ pub(crate) struct Review {
     pub(crate) errors: Vec<String>,
     pub(crate) conflicts: Vec<String>,
     pub(crate) unverified: Vec<String>,
+    /// Limits the profile does not state.
+    pub(crate) not_checked: Vec<String>,
 }
 
 /// Evaluate a resolved via construction against an optional fabrication profile.
@@ -381,7 +396,9 @@ impl Session {
             None => types.iter().map(|t| t.id).collect(),
         };
         let mut portable = Vec::new();
-        let candidates = types;
+        // A reorder alone is not an edit: review and return the saved order.
+        let reordered = types.len() == before.len() && types.iter().all(|t| before.contains(t));
+        let candidates = if reordered { before.clone() } else { types };
         let mut types = Vec::new();
         for t in candidates {
             match t.endpoints(&layers) {

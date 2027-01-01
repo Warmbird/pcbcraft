@@ -19,8 +19,10 @@ the command too but does not save its file yet, so save the drawing from Output 
   thickness, and how many counterbores and countersinks the machining files list.
 - **Drill table:** one row per drill tool with its symbol, finished size, plating, and the number of
   round holes and slots. The tools are numbered as in the [drill files](drill-files.md): `PTH T1` is
-  tool 1 of the through-plated file, `NPTH T1` tool 1 of the non-plated file and `L1-L2 T1`
-  tool 1 of the plated file between the first and second copper layers. The size of a slot is its width.
+  tool 1 of the through-plated file, `NPTH T1` tool 1 of the non-plated file. Blind and buried vias are
+  listed under the tools of [their own files](drill-files.md#blind-and-buried-vias): `PTH L1-L2 T1`
+  is tool 1 of the file for vias from layer 1 to layer 2, and its plating reads `Blind`, or
+  `Buried` between two inner layers. The size of a slot is its width.
 - **Plated drill spans:** match a symbol and tool label to the drill table. Each vertical line
   joins the first and last copper layers reached by that tool. L1 is the top copper. The side view
   uses equal layer spacing, not the physical thicknesses. Only placed holes contribute tools.
