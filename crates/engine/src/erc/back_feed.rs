@@ -14,7 +14,7 @@
 
 use super::{
     power_protection::{is_fitted_overcurrent_protection, map_return_nets, map_supply_rails},
-    power_tree::{PowerTree, Rail, VoltageInfo, VoltageRefInfo, VoltageStatus},
+    power_tree::{PowerTree, Rail, ReturnState, VoltageRefInfo, VoltageStatus},
     waivers::{self, Screen},
 };
 use crate::{
@@ -78,6 +78,7 @@ pub enum Reason {
     PowerTreeUnavailable,
     MissingRailVoltage,
     ConflictingRailVoltage,
+    ConflictingReferenceVoltage,
     RailVoltageNeedsReview,
     RailVoltageNotDc,
     RailVoltageNotToReturn,
@@ -109,13 +110,6 @@ pub struct Report {
     pub not_checked: Vec<NotChecked>,
     pub total_not_checked: usize,
     pub truncated: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReturnState {
-    Unstated,
-    Zero,
-    NonZero,
 }
 
 #[derive(Clone, Debug)]
@@ -176,26 +170,6 @@ fn push_not_checked(report: &mut Report, item: impl FnOnce() -> NotChecked) {
     }
 }
 
-fn return_states(tree: &PowerTree) -> HashMap<Uuid, ReturnState> {
-    let mut states = HashMap::new();
-    let classify = |voltage: Option<&VoltageInfo>| match voltage {
-        None => ReturnState::Unstated,
-        Some(v) if v.is_current_zero_dc_earth() => ReturnState::Zero,
-        Some(_) => ReturnState::NonZero,
-    };
-    for r in &tree.reference_nets {
-        if let Some(id) = r.net_id {
-            states.insert(id, classify(r.voltage.as_ref()));
-        }
-    }
-    for r in &tree.rails {
-        if let Some(id) = r.net_id {
-            states.entry(id).or_insert_with(|| classify(r.voltage.as_ref()));
-        }
-    }
-    states
-}
-
 fn valid_rail_voltage<'a>(rail: &'a Rail, returns: &HashMap<Uuid, ReturnState>) -> Result<&'a str, Reason> {
     match rail.voltage_status {
         VoltageStatus::Missing => return Err(Reason::MissingRailVoltage),
@@ -213,11 +187,11 @@ fn valid_rail_voltage<'a>(rail: &'a Rail, returns: &HashMap<Uuid, ReturnState>) 
     }
     match &voltage.reference {
         VoltageRefInfo::Earth => {}
-        VoltageRefInfo::Net { net, .. } => {
-            if !matches!(returns.get(net), Some(&ReturnState::Unstated | &ReturnState::Zero)) {
-                return Err(Reason::RailVoltageNotToReturn);
-            }
-        }
+        VoltageRefInfo::Net { net, .. } => match returns.get(net) {
+            Some(ReturnState::Unstated | ReturnState::Zero) => {}
+            Some(ReturnState::Conflicting) => return Err(Reason::ConflictingReferenceVoltage),
+            Some(ReturnState::Invalid) | None => return Err(Reason::RailVoltageNotToReturn),
+        },
     }
     if !is_canonical_decimal(&voltage.magnitude.value) {
         return Err(Reason::MissingRailVoltage);
@@ -300,7 +274,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
         return;
     }
     let return_nets = map_return_nets(project, tree);
-    let returns = return_states(tree);
+    let returns = tree.return_states();
 
     let mut owners = HashMap::<u64, u64>::new();
     for symbol in project.all_symbols() {

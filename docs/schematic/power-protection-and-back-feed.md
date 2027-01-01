@@ -5,6 +5,12 @@ unprotected external power connectors and diode or MOSFET body-diode back-feed
 paths between distinct declared DC supply rails. Neither rule edits the project,
 adds an undo step, or guesses device roles from reference prefixes or net names.
 
+Both checks accept a current DC voltage relative to Earth, an unstated reference
+net or a declared 0 V DC Earth return. Conflicting class voltages on the reference
+net are not an unstated return: the check reports `conflicting_reference_voltage`
+in `not_checked`. Each rule lists up to 256 findings and 256 unchecked items;
+the totals include entries omitted from the lists.
+
 ## Overcurrent protection (`power_protection`)
 
 Checks that every populated external connector attached to a declared DC supply
@@ -15,8 +21,8 @@ rail has series overcurrent protection.
 - **External connectors** are identified by pinned bundled connector symbols
   (`connector`, `header-3`, `header-4`, `header-6`, `header-8`, `header-2x3`)
   or an explicit boolean part field `pcbcraft:external-connector = true`
-  (selected MPN `specifications` first, falling back to generic part
-  `fixed_parameters`). Setting `pcbcraft:external-connector = false` opts a
+  (selected MPN `specifications`, or generic part `fixed_parameters` when
+  no MPN is selected). Setting `pcbcraft:external-connector = false` opts a
   bundled connector out.
 - **Overcurrent protection** is a fitted two-pin passive bundled `fuse` symbol
   or any fitted two-pin passive part with `pcbcraft:overcurrent-protection = true`.
@@ -34,7 +40,8 @@ rail has series overcurrent protection.
     for `power_protection` (ferrite beads are not traversed), so a connector
     fed only through a ferrite bead—or through a fuse followed by a ferrite
     bead—does not appear in findings, `total_protected`, or `not_checked`.
-- Declared `0 V DC` Earth return nets are skipped.
+- The power tree excludes `0 V DC` Earth returns without a populated driver
+  or a populated rated input from the supplies checked here.
 - Missing, stale (`needs_review`), AC, conflicting, or non-return-referenced
   rail voltages, invalid `pcbcraft:external-connector` field types, and DNP
   connectors are reported explicitly in `not_checked`.

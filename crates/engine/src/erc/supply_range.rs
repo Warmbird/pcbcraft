@@ -10,7 +10,7 @@
 //! reported explicitly in `not_checked` and never silently pass.
 
 use super::{
-    power_tree::{PowerTree, Rail, RailTerminalPin, SupplyRangeInfo, VoltageInfo, VoltageRefInfo, VoltageStatus},
+    power_tree::{PowerTree, Rail, RailTerminalPin, ReturnState, SupplyRangeInfo, VoltageRefInfo, VoltageStatus},
     waivers::{self, Screen},
 };
 use crate::{
@@ -129,15 +129,6 @@ pub struct Report {
     pub truncated: bool,
 }
 
-/// Whether a referenced net is an acceptable 0 V / unstated return for comparing rail voltage.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReturnState {
-    Unstated,
-    Zero,
-    Conflicting,
-    Invalid,
-}
-
 enum UvloLookup {
     Missing,
     Invalid(&'static str),
@@ -220,29 +211,6 @@ fn push_not_checked(report: &mut Report, item: impl FnOnce() -> NotChecked) {
     }
 }
 
-/// Classify referenced nets, including those without power pins. Only a genuinely missing
-/// declaration is unstated: a conflict also lacks a voltage value but cannot serve as a return.
-fn return_states(tree: &PowerTree) -> HashMap<Uuid, ReturnState> {
-    let mut states = HashMap::new();
-    let classify = |status, voltage: Option<&VoltageInfo>| match (status, voltage) {
-        (VoltageStatus::Missing, None) => ReturnState::Unstated,
-        (VoltageStatus::Declared, Some(v)) if v.is_current_zero_dc_earth() => ReturnState::Zero,
-        (VoltageStatus::ConflictingClasses, _) => ReturnState::Conflicting,
-        _ => ReturnState::Invalid,
-    };
-    for r in &tree.reference_nets {
-        if let Some(id) = r.net_id {
-            states.insert(id, classify(r.voltage_status, r.voltage.as_ref()));
-        }
-    }
-    for r in &tree.rails {
-        if let Some(id) = r.net_id {
-            states.entry(id).or_insert_with(|| classify(r.voltage_status, r.voltage.as_ref()));
-        }
-    }
-    states
-}
-
 /// Accept current DC declarations relative to Earth, an unstated reference or a verified zero.
 /// Report rail and reference conflicts separately before comparing any consumer bounds.
 fn valid_rail_voltage<'a>(rail: &'a Rail, returns: &HashMap<Uuid, ReturnState>) -> Result<&'a str, Reason> {
@@ -312,7 +280,7 @@ struct ConsumerEntry<'a> {
 fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, report: &mut Report) {
     let parts_by_id: HashMap<String, &PartInstance> = project.components().map(|part| (part.id(), part)).collect();
     let rails_by_key: BTreeMap<&str, &Rail> = tree.rails.iter().map(|r| (r.rail.as_str(), r)).collect();
-    let returns = return_states(tree);
+    let returns = tree.return_states();
     // A declared ground return is neither a supply input to compare nor a second supply for UVLO.
     let return_rails = tree.return_rails();
     let supplies = |rails: &[String]| rails.iter().filter(|rail| !return_rails.contains(rail.as_str())).count();

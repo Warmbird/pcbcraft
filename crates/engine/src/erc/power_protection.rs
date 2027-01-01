@@ -6,13 +6,13 @@
 //!
 //! Connector identity comes only from pinned bundled connector/header symbols
 //! (`connector`, `header-3`, `header-4`, `header-6`, `header-8`, `header-2x3`) or an explicit
-//! `pcbcraft:external-connector` boolean field (MPN specifications first, fallback to generic
-//! `fixed_parameters`). Reference prefixes and net names are never guessed. Declared `0 V DC`
+//! `pcbcraft:external-connector` boolean field (selected MPN specifications, or generic
+//! `fixed_parameters` when no MPN is selected). Reference prefixes and net names are never guessed. Declared `0 V DC`
 //! Earth return nets are skipped. Missing, stale, AC, conflicting, or non-return-referenced rail
 //! voltages and DNP connectors are reported explicitly in `not_checked`.
 
 use super::{
-    power_tree::{PowerTree, Rail, VoltageInfo, VoltageRefInfo, VoltageStatus},
+    power_tree::{PowerTree, Rail, ReturnState, VoltageInfo, VoltageRefInfo, VoltageStatus},
     waivers::{self, Screen},
 };
 use crate::{
@@ -73,6 +73,7 @@ pub enum Reason {
     InvalidExternalConnector,
     MissingRailVoltage,
     ConflictingRailVoltage,
+    ConflictingReferenceVoltage,
     RailVoltageNeedsReview,
     RailVoltageNotDc,
     RailVoltageNotToReturn,
@@ -105,13 +106,6 @@ pub struct Report {
     pub not_checked: Vec<NotChecked>,
     pub total_not_checked: usize,
     pub truncated: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReturnState {
-    Unstated,
-    Zero,
-    NonZero,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,26 +221,6 @@ fn push_not_checked(report: &mut Report, item: impl FnOnce() -> NotChecked) {
     }
 }
 
-fn return_states(tree: &PowerTree) -> HashMap<Uuid, ReturnState> {
-    let mut states = HashMap::new();
-    let classify = |voltage: Option<&VoltageInfo>| match voltage {
-        None => ReturnState::Unstated,
-        Some(v) if v.is_current_zero_dc_earth() => ReturnState::Zero,
-        Some(_) => ReturnState::NonZero,
-    };
-    for r in &tree.reference_nets {
-        if let Some(id) = r.net_id {
-            states.insert(id, classify(r.voltage.as_ref()));
-        }
-    }
-    for r in &tree.rails {
-        if let Some(id) = r.net_id {
-            states.entry(id).or_insert_with(|| classify(r.voltage.as_ref()));
-        }
-    }
-    states
-}
-
 fn valid_rail_voltage<'a>(rail: &'a Rail, returns: &HashMap<Uuid, ReturnState>) -> Result<&'a str, Reason> {
     match rail.voltage_status {
         VoltageStatus::Missing => return Err(Reason::MissingRailVoltage),
@@ -264,11 +238,11 @@ fn valid_rail_voltage<'a>(rail: &'a Rail, returns: &HashMap<Uuid, ReturnState>) 
     }
     match &voltage.reference {
         VoltageRefInfo::Earth => {}
-        VoltageRefInfo::Net { net, .. } => {
-            if !matches!(returns.get(net), Some(&ReturnState::Unstated | &ReturnState::Zero)) {
-                return Err(Reason::RailVoltageNotToReturn);
-            }
-        }
+        VoltageRefInfo::Net { net, .. } => match returns.get(net) {
+            Some(ReturnState::Unstated | ReturnState::Zero) => {}
+            Some(ReturnState::Conflicting) => return Err(Reason::ConflictingReferenceVoltage),
+            Some(ReturnState::Invalid) | None => return Err(Reason::RailVoltageNotToReturn),
+        },
     }
     if !is_canonical_decimal(&voltage.magnitude.value) {
         return Err(Reason::MissingRailVoltage);
@@ -484,7 +458,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
         return;
     }
     let return_nets = map_return_nets(project, tree);
-    let returns = return_states(tree);
+    let returns = tree.return_states();
 
     let mut owners = HashMap::<u64, u64>::new();
     for symbol in project.all_symbols() {
@@ -502,6 +476,8 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
     let fitted_fuses: BTreeSet<u64> =
         parts_by_ord.iter().filter_map(|(&ord, &part)| is_fitted_overcurrent_protection(project, part).then_some(ord)).collect();
 
+    // Index pin numbers once per definition instead of scanning a large part for each terminal.
+    let mut pin_indices_by_def = HashMap::<usize, HashMap<&str, usize>>::new();
     for (net_idx, group) in electrical.nets.iter().enumerate() {
         for terminal in group {
             let Some(&comp_ord) = owners.get(&terminal.symbol) else { continue };
@@ -513,7 +489,11 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
             if classify_connector(part) == ConnectorClass::Yes {
                 connectors_on_net.entry(net_idx).or_default().insert(comp_ord);
             }
-            if let Some(pin) = part.definition.pins().iter().find(|p| p.number == terminal.number()) {
+            let pin_map = pin_indices_by_def
+                .entry(std::sync::Arc::as_ptr(&part.definition) as usize)
+                .or_insert_with(|| part.definition.pins().iter().enumerate().map(|(idx, pin)| (pin.number.as_str(), idx)).collect());
+            if let Some(&idx) = pin_map.get(terminal.number()) {
+                let pin = &part.definition.pins()[idx];
                 if part.definition.power_terminal() == Some(pin.number.as_str()) {
                     continue;
                 }
@@ -607,6 +587,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
                     let why = match reason {
                         Reason::MissingRailVoltage => "rail voltage is not stated",
                         Reason::ConflictingRailVoltage => "rail has conflicting class working voltages",
+                        Reason::ConflictingReferenceVoltage => "reference net has conflicting working voltages",
                         Reason::RailVoltageNeedsReview => "rail working voltage needs review",
                         Reason::RailVoltageNotDc => "rail working voltage is not DC",
                         Reason::RailVoltageNotToReturn => "rail working voltage is not referenced to earth or a 0 V return",

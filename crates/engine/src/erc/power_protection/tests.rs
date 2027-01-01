@@ -8,7 +8,7 @@ use crate::{
         parts::{CATEGORY_FORMAT, Category, CategoryBinding, Field, FieldType, Package, Reference},
         sources,
     },
-    net_labels, nets,
+    net_classes, net_labels, nets,
     part_authoring::Record as Draft,
     part_instances::PLACE_PART,
     persistence::{decode_documents, encode_documents},
@@ -367,10 +367,11 @@ fn series_fuse_protects_connector_and_dnp_fuse_does_not() {
     assert_eq!(prot.total_findings, 0);
     assert_eq!(prot.total_protected, 1);
 
-    // Marking the fuse DNP removes protection.
+    // Without the fitted fuse the connector no longer reaches a rail.
     h.mark_dnp(&fuse, true);
     let dnp_report = erc::run(h.session.project().unwrap(), h.session.revision());
-    assert_eq!(dnp_report.power_protection().unwrap().total_protected, 0);
+    let prot = dnp_report.power_protection().unwrap();
+    assert_eq!((prot.total_protected, prot.total_findings, prot.total_not_checked), (0, 0, 0));
 }
 
 #[test]
@@ -426,6 +427,74 @@ fn explicit_fields_return_nets_and_not_checked_reasons() {
     let protected = erc::run(h.session.project().unwrap(), h.session.revision());
     assert_eq!(protected.power_protection().unwrap().total_findings, 0);
     assert_eq!(protected.power_protection().unwrap().total_protected, 1);
+}
+
+/// The connector and diode share a rail referenced to a passive net. Unstated is acceptable;
+/// conflicting class voltages on that same reference must block both checks, even after redo.
+#[test]
+fn conflicting_reference_blocks_protection_and_back_feed() {
+    let mut h = Harness::new();
+    h.register_part("source", "Supply", &[("1", "VOUT", ElectricalType::PowerOut)], BTreeMap::new());
+    let source = h.place_part("source", "U1", "USB");
+    let board = h.place_part("source", "U2", "Board");
+    let conn = h.place_bundled("connector");
+    let diode = h.place_bundled("diode");
+    h.label_pin(&source, "1", "USB");
+    h.label_pin(&conn, "1", "USB");
+    h.label_pin(&diode, "2", "USB");
+    h.label_pin(&board, "1", "BOARD");
+    h.label_pin(&diode, "1", "BOARD");
+    h.label_pin(&conn, "2", "REF");
+    let reference = h.promote_pin(&conn, "2");
+    let usb = h.promote_pin(&source, "1");
+    let board_net = h.promote_pin(&board, "1");
+    h.set_net_voltage_vs_earth(board_net, "5");
+    let project = h.session.project().unwrap();
+    let id = project.id();
+    let scope = project.net_scope();
+    let address = |net: Uuid| json!({"project": id, "scope": scope, "net": net});
+    let params = json!({
+        "version": 1, "target": {"kind": "net", "address": address(usb)},
+        "intent": {"working_voltage": {"magnitude": {"value": "5", "unit": "V"}, "basis": "dc",
+            "reference": {"kind": "net", "address": address(reference)}}},
+        "expected_revision": h.session.revision()
+    });
+    h.session.apply(nets::intent::SET, &params).unwrap();
+    let mut classes = Vec::new();
+    for value in ["0", "5"] {
+        let name = format!("Class{value}V");
+        let create = json!({"name": name, "rules": {}, "expected_revision": h.session.revision()});
+        h.session.apply(net_classes::CREATE, &create).unwrap();
+        let class = h.session.project().unwrap().net_classes().definitions.iter().find(|d| d.name == name).unwrap().id;
+        let params = json!({
+            "version": 1, "target": {"kind": "net_class", "project": id, "class": class},
+            "intent": {"working_voltage": {"magnitude": {"value": value, "unit": "V"}, "basis": "dc", "reference": {"kind": "earth"}}},
+            "expected_revision": h.session.revision()
+        });
+        h.session.apply(nets::intent::SET, &params).unwrap();
+        classes.push(class);
+    }
+    let target = nets::ClassTarget::Persistent { project: id, scope, net: reference };
+    let assign = json!({"target": target, "classes": classes, "expected_revision": h.session.revision()});
+    h.session.execute(erc::RUN, &json!({})).unwrap();
+    h.session.apply(nets::SET_CLASSES, &assign).unwrap();
+    assert_eq!(h.session.execute(erc::REPORT, &json!({})).unwrap()["status"], "stale");
+    let check_conflict = |session: &Session| {
+        let report = erc::run(session.project().unwrap(), session.revision());
+        let prot = report.power_protection().unwrap();
+        let feed = report.back_feed().unwrap();
+        assert_eq!((prot.total_findings, prot.total_not_checked), (0, 1));
+        assert_eq!(prot.not_checked[0].reason, Reason::ConflictingReferenceVoltage);
+        assert_eq!((feed.total_findings, feed.total_not_checked), (0, 1));
+        assert_eq!(feed.not_checked[0].reason, erc::back_feed::Reason::ConflictingReferenceVoltage);
+    };
+    check_conflict(&h.session);
+    h.session.apply("edit.undo", &json!({})).unwrap();
+    let restored = erc::run(h.session.project().unwrap(), h.session.revision());
+    assert_eq!(restored.power_protection().unwrap().total_findings, 1);
+    assert_eq!(restored.back_feed().unwrap().total_findings, 1);
+    h.session.apply("edit.redo", &json!({})).unwrap();
+    check_conflict(&h.session);
 }
 
 #[test]

@@ -44,7 +44,39 @@ pub struct PowerTree {
     pub voltage_warnings: Vec<VoltageWarning>,
 }
 
+/// Whether a referenced net is an acceptable 0 V / unstated return for comparing rail voltage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReturnState {
+    Unstated,
+    Zero,
+    Conflicting,
+    Invalid,
+}
+
 impl PowerTree {
+    /// Classify referenced nets, including those without power pins. Only a genuinely missing
+    /// declaration is unstated: a conflict also lacks a voltage value but cannot serve as a return.
+    pub(super) fn return_states(&self) -> HashMap<Uuid, ReturnState> {
+        let mut states = HashMap::new();
+        let classify = |status, voltage: Option<&VoltageInfo>| match (status, voltage) {
+            (VoltageStatus::Missing, None) => ReturnState::Unstated,
+            (VoltageStatus::Declared, Some(v)) if v.is_current_zero_dc_earth() => ReturnState::Zero,
+            (VoltageStatus::ConflictingClasses, _) => ReturnState::Conflicting,
+            _ => ReturnState::Invalid,
+        };
+        for r in &self.reference_nets {
+            if let Some(id) = r.net_id {
+                states.insert(id, classify(r.voltage_status, r.voltage.as_ref()));
+            }
+        }
+        for r in &self.rails {
+            if let Some(id) = r.net_id {
+                states.entry(id).or_insert_with(|| classify(r.voltage_status, r.voltage.as_ref()));
+            }
+        }
+        states
+    }
+
     /// Keys of the rails that only return current: declared as a current 0 V DC working voltage to
     /// Earth, without a populated driver or populated rated input. A consumer's pin on one of them
     /// is its ground, not a second supply. A net without that declaration is never a return,
