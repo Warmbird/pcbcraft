@@ -42,5 +42,5 @@ keeps that sheet's labels.
 In `pcbcraft-project/91`, showing references adds `"page_references": {"limit": 5}`
 to `project.json` at the default limit. Turning them off removes the field without
 changing the format. The earlier `pcbcraft-project/78` requires this field, while
-`/79` through `/89` accept it optionally.
+`/79` through `/90` accept it optionally.
 See [native project storage](../formats/native-project-storage.md).

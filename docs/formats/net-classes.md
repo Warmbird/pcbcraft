@@ -246,7 +246,7 @@ and `pcbcraft-net-classes/7`, even in a schematic-only project. Project format 8
 at least one such override, and earlier versions reject these properties. Under
 `pcbcraft-project/84`, projects that own review comments carry `"comments": true`.
 Decoupling, voltage rating rules, ERC waivers and custom placement columns are optional in format 84.
-Formats `/85`, `/86`, `/87`, `/88`, `/89` and `/91` also accept these overrides optionally.
+Formats `/85`, `/86`, `/87`, `/88`, `/89`, `/90` and `/91` also accept these overrides optionally.
 Removing the last override can lower the catalog version, but the project stays at `/91`.
 
 Thermal settings require at least `pcbcraft-project/75` and `pcbcraft-net-classes/2`.

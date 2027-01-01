@@ -25,8 +25,8 @@ pub(crate) use documents::{
     BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURVED_DRAWING_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, HATCHED_ZONE_BOARD_FORMAT,
     LOCAL_NETS_BOARD_FORMAT, MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT,
     PAD_OVERRIDE_BOARD_FORMAT, POUR_KEEPOUT_BOARD_FORMAT, PRE_OBJECT_ID_PROJECT_FORMAT, READ_EARLY_RELATION_HEADERS, READABLE_TEXT_BOARD_FORMAT,
-    RELATIONS_BOARD_FORMAT, RESERVED_PROJECT_FORMATS, SIZING_PROJECT_FORMAT, STITCH_GROUP_BOARD_FORMAT, TIED_PLANE_BOARD_FORMAT,
-    VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT, ZONE_MIN_WIDTH_BOARD_FORMAT, check_omitted_entry_bytes,
+    RELATIONS_BOARD_FORMAT, SIZING_PROJECT_FORMAT, STITCH_GROUP_BOARD_FORMAT, TIED_PLANE_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT,
+    WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT, ZONE_MIN_WIDTH_BOARD_FORMAT, check_omitted_entry_bytes,
     decode_documents_with_relation_policy, design_rules_entry, historical_documents, schematic_directives_entry, take_board_record_writes,
 };
 pub(crate) use documents::{
@@ -40,9 +40,9 @@ pub use documents::{
     BOM_PARTS_PROJECT_FORMAT, CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents,
     DocumentsEncoder, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MAX_STORED_BYTES, MODEL_PROJECT_FORMAT,
     OLDEST_READABLE_PROJECT_FORMAT, PAGE_REFERENCE_PROJECT_FORMAT, SIMULATION_PROJECT_FORMAT, SIMULATION_SETUP_PATH, STORAGE_PROJECT_FORMAT,
-    VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents, document_format, document_limit, encode_documents, has_current_write_formats,
-    is_document_path, migrate_board_layout, project_board_path, project_instances_path, project_layout_root, project_owns_comments,
-    project_owns_simulation_setup, project_owns_variants, project_registered_board_id,
+    VARIANT_MODEL_STORAGE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents, document_format, document_limit,
+    encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path, project_instances_path,
+    project_layout_root, project_owns_comments, project_owns_simulation_setup, project_owns_variants, project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -91,6 +91,8 @@ pub fn adopt_paper(project: Arc<Project>) -> Arc<Project> {
 }
 #[cfg(test)]
 mod split_tests;
+#[cfg(test)]
+pub(crate) use split_tests::embedded_substitution;
 
 /// Encode a test snapshot with its other authored fields intact, but without schematic UUIDs.
 /// Only current-format documents may carry UUIDs; a fixture for an older envelope must omit them.

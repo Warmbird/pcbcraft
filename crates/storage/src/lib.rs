@@ -683,7 +683,7 @@ mod tests {
     /// A legacy project/86 sizing project opens without writing to disk, allocates fresh
     /// independent UUIDs per open, upgrades cleanly to project/91 on first save while preserving
     /// sizing targets and an unrelated unowned comments folder, reopens with stable UUIDs,
-    /// round-trips across folder and packed archive conversions, and refuses reserved /88-/90.
+    /// round-trips across folder and packed archive conversions, and refuses future /92.
     #[test]
     fn legacy_sizing_project_upgrades_saves_reopens_and_converts() {
         use pcbcraft_engine::{
@@ -784,14 +784,14 @@ mod tests {
         assert_eq!(document_format(&reopened_archive_docs[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
         assert_eq!(reopened_archive_docs, encode_documents(saved_archive).unwrap());
 
-        // Reserved format /90 is refused without touching files on disk.
-        let reserved = "pcbcraft-project/90";
+        // Future format /92 is refused without touching files on disk.
+        let future = "pcbcraft-project/92";
         let mut entry: Value = serde_json::from_slice(&legacy[ENTRY_POINT]).unwrap();
-        entry["format"] = json!(reserved);
+        entry["format"] = json!(future);
         fs::write(root.join(ENTRY_POINT), serde_json::to_vec(&entry).unwrap()).unwrap();
         let snapshot_before = tree(&root);
         let error = open(&root).unwrap_err();
-        assert!(error.contains(&format!("project format {reserved} is reserved")), "{reserved}: {error}");
+        assert!(error.contains(&format!("saved by a newer PCBCraft in format {future}")), "{future}: {error}");
         assert_eq!(tree(&root), snapshot_before);
     }
 

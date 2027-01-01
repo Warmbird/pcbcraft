@@ -1018,27 +1018,19 @@ fn malformed_saved_object_ids_are_refused() {
     repeated.insert(sheet.clone(), text.replacen(field, &format!("{field},{field}"), 1).into_bytes());
     assert!(decode_documents(&repeated).unwrap_err().contains("duplicate field `uuid`"));
     // Component UUIDs require the current project format (project/91); older formats including
-    // 68, 75, 79 and 86 refuse them, formats 88 through 90 are reserved for other pending
-    // features and refused explicitly, and format 92 is refused as saved by a newer PCBCraft.
+    // 68, 75, 79, 86 and 90 refuse them, and format 92 is refused as saved by a newer PCBCraft.
     let component_requirement = format!("component uuids require {}", persistence::CURRENT_PROJECT_FORMAT);
-    for older in
-        ["pcbcraft-project/23", "pcbcraft-project/25", "pcbcraft-project/68", "pcbcraft-project/75", "pcbcraft-project/79", "pcbcraft-project/86"]
-    {
+    for older in [
+        "pcbcraft-project/23",
+        "pcbcraft-project/25",
+        "pcbcraft-project/68",
+        "pcbcraft-project/75",
+        "pcbcraft-project/79",
+        "pcbcraft-project/86",
+        "pcbcraft-project/90",
+    ] {
         let error = edit(ENTRY_POINT, &|value| value["format"] = json!(older));
         assert!(error.contains(&component_requirement), "{older}: {error}");
-    }
-    for reserved_format in persistence::RESERVED_PROJECT_FORMATS {
-        let expected_reserved = format!("project format {reserved_format} is reserved and is not supported by this version.");
-        let reserved = edit(ENTRY_POINT, &|value| value["format"] = json!(reserved_format));
-        assert!(reserved.contains(&expected_reserved), "{reserved_format}: {reserved}");
-        let reserved_with_extra = edit(ENTRY_POINT, &|value| {
-            value["format"] = json!(reserved_format);
-            for part in value["components"].as_array_mut().unwrap() {
-                part.as_object_mut().unwrap().remove("uuid");
-            }
-            value["components"][0]["pending_feature_field"] = json!([{"mpn": "HEATSINK-1"}]);
-        });
-        assert!(reserved_with_extra.contains(&expected_reserved), "{reserved_format}: {reserved_with_extra}");
     }
     let future = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/92"));
     assert!(
