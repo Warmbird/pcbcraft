@@ -285,6 +285,11 @@ impl CapturedRun {
     /// Refuses missing captured recipe or board state, non-millimeter units, assembly profile
     /// selections, invalid origin coordinates, or any fabrication/review failure.
     pub(super) fn generate_with_options(&self, options: FabricationOptions) -> Result<GeneratedRun, String> {
+        self.generate_with_net_names(options, false)
+    }
+
+    /// The desktop can request neutral copper names without changing the captured recipe.
+    pub(super) fn generate_with_net_names(&self, options: FabricationOptions, neutral_net_names: bool) -> Result<GeneratedRun, String> {
         let recipe =
             self.project.output_recipes().iter().find(|saved| saved.id == self.recipe).ok_or("The captured output recipe is unavailable.")?;
         if recipe.content.units != Units::Mm {
@@ -299,9 +304,11 @@ impl CapturedRun {
         } else {
             super::file_attributes::snapshot_header(&self.project.name, self.project_guid(), self.captured_at_utc(), self.source_revision())?
         };
-        let mut fabrication = view.fabrication_selection(Selection::recipe(recipe, &header, &self.zone_fill), options)?;
+        let selection = Selection::recipe(recipe, &header, &self.zone_fill);
+        let mut fabrication = super::job::finish(view.write_fabrication(selection, options, neutral_net_names, None, |_, _| {}))?;
         let recipe_bytes = serde_json::to_vec(recipe).map_err(|error| error.to_string())?;
         let mut manifest = Manifest::from_outputs(&fabrication.files, true);
+        manifest.neutral_net_names = neutral_net_names;
         manifest.variant = options.variant;
         manifest.skip_unfitted_paste = options.skip_unfitted_paste;
         manifest.set_fabrication_origin(fabrication.origin.record()?);
@@ -321,7 +328,8 @@ impl CapturedRun {
             manifest,
         };
         let archive = if options.drill_maps {
-            let (manifest, archive) = super::handoff::package(view, &mut fabrication, options, Some(&recipe.content), Some(&record))?;
+            let (manifest, archive) =
+                super::handoff::package(view, &mut fabrication, options, Some(&recipe.content), Some(&record), neutral_net_names)?;
             record.manifest = manifest;
             archive
         } else if recipe.content.assembly_layers {

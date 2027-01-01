@@ -109,6 +109,7 @@ pub(super) fn package(
     options: FabricationOptions,
     content: Option<&Content>,
     record: Option<&RunRecord>,
+    neutral_net_names: bool,
 ) -> Result<(Manifest, Option<Archive>), String> {
     let project = view.project();
     let variant = project.selected_variant(&json!({"variant":options.variant})).map_err(|error| error.to_string())?;
@@ -154,6 +155,7 @@ pub(super) fn package(
     }
     let erc = crate::erc::run(project, record.map_or(0, |run| run.revision));
     let mut manifest = Manifest::from_outputs(&fabrication.files, content.is_some());
+    manifest.neutral_net_names = neutral_net_names;
     manifest.variant = options.variant;
     manifest.skip_unfitted_paste = options.skip_unfitted_paste;
     manifest.set_fabrication_origin(fabrication.origin.record()?);
