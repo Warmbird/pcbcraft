@@ -233,7 +233,7 @@ fn is_fitted_ferrite_bead(project: &Project, part: &PartInstance) -> bool {
         && library::compatibility::migration::matches_bundled_symbol(&part.definition)
 }
 
-fn hop_appearances(project: &Project, hops: &[DirectedEdge]) -> Vec<Appearance> {
+fn hop_appearances(project: &Project, hops: &[&DirectedEdge]) -> Vec<Appearance> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::<(Uuid, String, i64, i64)>::new();
     for hop in hops {
@@ -265,6 +265,75 @@ fn finding_key(from_rail: &str, to_rail: &str) -> String {
     } else {
         format!("{RULE_ID}/long/{}", waivers::fingerprint(&[from_rail.to_owned(), to_rail.to_owned()]))
     }
+}
+
+/// Earlier BFS prefixes ending on the same net with the same diode flag. A single
+/// visited bit would lose alternatives when the first prefix blocks a later hop.
+#[derive(Default)]
+struct Prefixes {
+    via: Option<Vec<usize>>,
+    avoiding: BTreeMap<usize, Prefixes>,
+}
+
+impl Prefixes {
+    /// Keep one witness per exclusion branch. If an earlier prefix can't take a
+    /// candidate's suffix, some intermediate net of that prefix must occur in the
+    /// suffix. Try avoiding each such net absent from the candidate. A child witness
+    /// avoids all exclusions above it, so each descent consumes a distinct suffix net.
+    fn admit(&mut self, intermediates: &[&DirectedEdge], remaining: usize) -> bool {
+        let Some(via) = &self.via else {
+            self.via = Some(intermediates.iter().map(|h| h.to_net).collect());
+            return true;
+        };
+        if remaining == 0 {
+            return false;
+        }
+        for &net in via {
+            if !intermediates.iter().any(|h| h.to_net == net) && self.avoiding.entry(net).or_default().admit(intermediates, remaining - 1) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn shortest_paths<'a>(
+    start_net: usize,
+    supply_rails: &BTreeMap<usize, &Rail>,
+    adj: &'a BTreeMap<usize, Vec<DirectedEdge>>,
+) -> BTreeMap<usize, Vec<&'a DirectedEdge>> {
+    let mut found = BTreeMap::new();
+    let mut prefixes = BTreeMap::<(usize, bool), Prefixes>::new();
+    let mut queue = VecDeque::from([(start_net, false, Vec::<&DirectedEdge>::new())]);
+    while let Some((cur_net, has_diode, path)) = queue.pop_front() {
+        let Some(edges) = adj.get(&cur_net) else { continue };
+        for edge in edges {
+            // A diode in a closed side loop is not on a conduction path between rails.
+            if edge.to_net == start_net || path.iter().any(|h| h.to_net == edge.to_net) {
+                continue;
+            }
+            let next_diode = has_diode || edge.is_diode;
+            if supply_rails.contains_key(&edge.to_net) {
+                if next_diode {
+                    found.entry(edge.to_net).or_insert_with(|| {
+                        let mut hops = path.clone();
+                        hops.push(edge);
+                        hops
+                    });
+                }
+                continue;
+            }
+            // Reserve the final hop for the destination rail. Only intermediate
+            // nets can collide with the prefix; neither rail occurs inside it.
+            let depth = path.len() + 1;
+            if depth < MAX_PATH_HOPS && prefixes.entry((edge.to_net, next_diode)).or_default().admit(&path, MAX_PATH_HOPS - depth - 1) {
+                let mut hops = path.clone();
+                hops.push(edge);
+                queue.push_back((edge.to_net, next_diode, hops));
+            }
+        }
+    }
+    found
 }
 
 fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, report: &mut Report) {
@@ -379,42 +448,8 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
     ordered_starts.sort_by(|(_, a), (_, b)| a.name.cmp(&b.name).then_with(|| a.rail.cmp(&b.rail)));
 
     for (start_net, from_rail) in ordered_starts {
-        // BFS from `start_net` for shortest paths containing at least one diode/body-diode hop
-        // to another distinct supply rail, without transiting through any third supply rail.
-        let mut found_paths = BTreeMap::<usize, Vec<DirectedEdge>>::new();
-        let mut queue = VecDeque::<(usize, bool, Vec<DirectedEdge>)>::new();
-        let mut visited_state = BTreeSet::<(usize, bool)>::new();
-        queue.push_back((start_net, false, Vec::new()));
-        visited_state.insert((start_net, false));
-
-        while let Some((cur_net, has_diode, path)) = queue.pop_front() {
-            if path.len() >= MAX_PATH_HOPS {
-                continue;
-            }
-            let Some(edges) = adj.get(&cur_net) else { continue };
-            for edge in edges {
-                if edge.to_net == start_net || path.iter().any(|h| h.comp_ord == edge.comp_ord) {
-                    continue;
-                }
-                let next_diode = has_diode || edge.is_diode;
-                let mut next_path = path.clone();
-                next_path.push(edge.clone());
-
-                if supply_rails.contains_key(&edge.to_net) {
-                    if next_diode {
-                        found_paths.entry(edge.to_net).or_insert(next_path);
-                    }
-                    // Never transit through another supply rail.
-                    continue;
-                }
-
-                if visited_state.insert((edge.to_net, next_diode)) {
-                    queue.push_back((edge.to_net, next_diode, next_path));
-                }
-            }
-        }
-
-        let mut targets: Vec<(&Rail, Vec<DirectedEdge>)> =
+        let found_paths = shortest_paths(start_net, &supply_rails, &adj);
+        let mut targets: Vec<(&Rail, Vec<&DirectedEdge>)> =
             found_paths.into_iter().filter_map(|(net, path)| supply_rails.get(&net).map(|&r| (r, path))).collect();
         targets.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name).then_with(|| a.rail.cmp(&b.rail)));
 

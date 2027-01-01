@@ -375,6 +375,40 @@ fn series_fuse_protects_connector_and_dnp_fuse_does_not() {
 }
 
 #[test]
+fn fused_contacts_share_one_voltage_result_and_do_not_duplicate_a_direct_contact() {
+    let mut h = Harness::new();
+    h.register_part("psu24", "24V Supply", &[("1", "VOUT", ElectricalType::PowerOut)], BTreeMap::new());
+    let psu = h.place_part("psu24", "U1", "24V Supply");
+    let conn = h.place_bundled("header-3");
+    h.label_pin(&psu, "1", "V24");
+    h.label_pin(&conn, "1", "OUT1");
+    h.label_pin(&conn, "2", "OUT2");
+    for output in ["OUT1", "OUT1", "OUT2"] {
+        let fuse = h.place_bundled("fuse");
+        h.label_pin(&fuse, "1", "V24");
+        h.label_pin(&fuse, "2", output);
+    }
+    let missing = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!((missing.total_protected, missing.total_findings, missing.total_not_checked), (0, 0, 1));
+    let item = &missing.not_checked[0];
+    assert_eq!(item.reason, Reason::MissingRailVoltage);
+    assert_eq!(item.rail_name.as_deref(), Some("V24"));
+    assert!(item.rail.is_some() && item.component.is_some() && item.reference.is_some());
+    assert_eq!(item.appearances.len(), 2);
+    assert!(item.appearances.iter().all(|app| app.symbol == conn));
+
+    let v24 = h.promote_pin(&psu, "1");
+    h.set_net_voltage_vs_earth(v24, "24");
+    let protected = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!((protected.total_protected, protected.total_findings, protected.total_not_checked), (1, 0, 0));
+
+    h.label_pin(&conn, "3", "V24");
+    let direct = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!((direct.total_protected, direct.total_findings, direct.total_not_checked), (0, 1, 0));
+    assert_eq!(direct.findings[0].terminals, ["3"]);
+}
+
+#[test]
 fn explicit_fields_return_nets_and_not_checked_reasons() {
     let mut h = Harness::new();
     h.register_part("psu24", "24V Supply", &[("1", "VOUT", ElectricalType::PowerOut), ("2", "GND", ElectricalType::PowerIn)], BTreeMap::new());
@@ -445,6 +479,11 @@ fn conflicting_reference_blocks_protection_and_back_feed() {
     h.label_pin(&board, "1", "BOARD");
     h.label_pin(&diode, "1", "BOARD");
     h.label_pin(&conn, "2", "REF");
+    let fuse = h.place_bundled("fuse");
+    let fused_conn = h.place_bundled("connector");
+    h.label_pin(&fuse, "1", "USB");
+    h.label_pin(&fuse, "2", "FUSED");
+    h.label_pin(&fused_conn, "1", "FUSED");
     let reference = h.promote_pin(&conn, "2");
     let usb = h.promote_pin(&source, "1");
     let board_net = h.promote_pin(&board, "1");
@@ -483,8 +522,12 @@ fn conflicting_reference_blocks_protection_and_back_feed() {
         let report = erc::run(session.project().unwrap(), session.revision());
         let prot = report.power_protection().unwrap();
         let feed = report.back_feed().unwrap();
-        assert_eq!((prot.total_findings, prot.total_not_checked), (0, 1));
-        assert_eq!(prot.not_checked[0].reason, Reason::ConflictingReferenceVoltage);
+        assert_eq!((prot.total_protected, prot.total_findings, prot.total_not_checked), (0, 0, 2));
+        for (item, symbol) in prot.not_checked.iter().zip([&conn, &fused_conn]) {
+            assert_eq!(item.reason, Reason::ConflictingReferenceVoltage);
+            assert_eq!(item.rail_name.as_deref(), Some("USB"));
+            assert_eq!(&item.appearances[0].symbol, symbol);
+        }
         assert_eq!((feed.total_findings, feed.total_not_checked), (0, 1));
         assert_eq!(feed.not_checked[0].reason, erc::back_feed::Reason::ConflictingReferenceVoltage);
     };
@@ -492,6 +535,7 @@ fn conflicting_reference_blocks_protection_and_back_feed() {
     h.session.apply("edit.undo", &json!({})).unwrap();
     let restored = erc::run(h.session.project().unwrap(), h.session.revision());
     assert_eq!(restored.power_protection().unwrap().total_findings, 1);
+    assert_eq!(restored.power_protection().unwrap().total_protected, 1);
     assert_eq!(restored.back_feed().unwrap().total_findings, 1);
     h.session.apply("edit.redo", &json!({})).unwrap();
     check_conflict(&h.session);

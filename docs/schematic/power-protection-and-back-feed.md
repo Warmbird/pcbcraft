@@ -43,8 +43,10 @@ rail has series overcurrent protection.
 - The power tree excludes `0 V DC` Earth returns without a populated driver
   or a populated rated input from the supplies checked here.
 - Missing, stale (`needs_review`), AC, conflicting, or non-return-referenced
-  rail voltages, invalid `pcbcraft:external-connector` field types, and DNP
-  connectors are reported explicitly in `not_checked`.
+  rail voltages are reported in `not_checked` for both direct and series-fused
+  connections. Multiple pins or fuse routes to the same rail count once per
+  connector; a direct contact takes precedence. Invalid `pcbcraft:external-connector`
+  field types and DNP connectors on a rail also appear in `not_checked`.
 - Each unprotected connector-to-rail connection emits one waivable `warning`
   finding (`power_protection/<component>/<rail>`).
 
@@ -65,8 +67,9 @@ through diodes and MOSFET intrinsic body diodes.
   and bundled `ferrite-bead` parts are traversed as bidirectional hops, but a
   path is reported only when it includes at least one diode or body-diode hop
   (up to 8 hops total).
-- Declared `0 V DC` Earth return nets are excluded, and paths never transit
-  through a third supply rail.
+- Paths cannot revisit a net, cross a declared `0 V DC` Earth return, or pass
+  through a third supply rail. A diode loop off a fuse-only route therefore
+  does not qualify. This is a connectivity check, not a current simulation.
 - Each ordered pair of rails with a conduction path emits one waivable
   `warning` finding (`back_feed/<from_rail>/<to_rail>`), reporting the shortest
   path found (and binding its waiver fingerprint to that reported path).

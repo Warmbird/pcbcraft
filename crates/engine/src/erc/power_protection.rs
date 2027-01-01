@@ -553,6 +553,40 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
                 Some((rail, net_idx, terms.iter().cloned().collect()))
             })
             .collect();
+        // Group indirect contacts before checking voltage, so the same rail reached
+        // through several pins or fuses gets one result with the relevant terminals.
+        if class == ConnectorClass::Yes && !part.metadata.attributes.do_not_populate {
+            let mut fused = BTreeMap::<usize, Vec<String>>::new();
+            for (&net_idx, terms) in nets {
+                if direct_rails.contains(&net_idx) || !fuse_neighbors.contains_key(&net_idx) {
+                    continue;
+                }
+                let other_connectors = connectors_on_net.get(&net_idx).is_some_and(|set| set.iter().any(|&other| other != comp_ord));
+                if other_connectors && !fuse_reaches_driven_net(net_idx, comp_ord, &fuse_neighbors, &power_out_on_net) {
+                    continue;
+                }
+                let mut visited = BTreeSet::from([net_idx]);
+                let mut queue = VecDeque::from([(net_idx, 0usize)]);
+                while let Some((cur, depth)) = queue.pop_front() {
+                    if supply_rails.contains_key(&cur) {
+                        if !direct_rails.contains(&cur) {
+                            fused.entry(cur).or_default().extend(terms.iter().cloned());
+                        }
+                        continue;
+                    }
+                    if depth < MAX_FUSE_HOPS
+                        && let Some(next_hops) = fuse_neighbors.get(&cur)
+                    {
+                        for &nb in next_hops {
+                            if visited.insert(nb) {
+                                queue.push_back((nb, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+            rail_entries.extend(fused.into_iter().map(|(net, terms)| (supply_rails[&net], net, terms)));
+        }
         rail_entries.sort_by(|(a, _, _), (b, _, _)| a.name.cmp(&b.name).then_with(|| a.rail.cmp(&b.rail)));
 
         for (rail, net_idx, terminals) in rail_entries {
@@ -606,6 +640,11 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
                 }
             };
 
+            if !direct_rails.contains(&net_idx) {
+                report.total_protected += 1;
+                continue;
+            }
+
             // A fitted series fuse protects the connector on this rail when no other populated
             // supply driver (`power_out`) shares the connector's own net and either:
             //   1. the fuse leads to a driven supply side (`power_out` on the far side of the
@@ -657,50 +696,6 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
                     report.findings.push(build());
                 }
             }
-        }
-
-        // Series-fused connections: connector on a non-rail net bridged by fitted series fuses
-        // (up to MAX_FUSE_HOPS) to a valid DC supply rail that the connector does not also touch
-        // directly.
-        if class == ConnectorClass::Yes && !part.metadata.attributes.do_not_populate {
-            let mut protected_rails = BTreeSet::<usize>::new();
-            for &net_idx in nets.keys() {
-                if supply_rails.contains_key(&net_idx) {
-                    continue;
-                }
-                let other_connectors = connectors_on_net.get(&net_idx).is_some_and(|set| set.iter().any(|&other| other != comp_ord));
-                let driven_across_fuse = fuse_reaches_driven_net(net_idx, comp_ord, &fuse_neighbors, &power_out_on_net);
-                if other_connectors && !driven_across_fuse {
-                    continue;
-                }
-                let Some(first_hops) = fuse_neighbors.get(&net_idx) else { continue };
-                let mut visited = BTreeSet::from([net_idx]);
-                let mut queue = VecDeque::new();
-                for &nb in first_hops {
-                    if visited.insert(nb) {
-                        queue.push_back((nb, 1usize));
-                    }
-                }
-                while let Some((cur, depth)) = queue.pop_front() {
-                    if let Some(&rail) = supply_rails.get(&cur) {
-                        if !direct_rails.contains(&cur) && valid_rail_voltage(rail, &returns).is_ok() {
-                            protected_rails.insert(cur);
-                        }
-                        continue;
-                    }
-                    if depth >= MAX_FUSE_HOPS {
-                        continue;
-                    }
-                    if let Some(next_hops) = fuse_neighbors.get(&cur) {
-                        for &nb in next_hops {
-                            if visited.insert(nb) {
-                                queue.push_back((nb, depth + 1));
-                            }
-                        }
-                    }
-                }
-            }
-            report.total_protected += protected_rails.len();
         }
     }
 }

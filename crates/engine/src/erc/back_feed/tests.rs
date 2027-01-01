@@ -359,6 +359,86 @@ fn missing_voltage_and_no_transit_through_third_rail() {
 }
 
 #[test]
+fn side_loop_does_not_qualify_a_fuse_path_or_hide_a_real_alternative() {
+    let mut h = Harness::new();
+    h.register_source("src", "Rail");
+    let a = h.place_part("src", "U1", "R_A");
+    let b = h.place_part("src", "U2", "R_B");
+    h.label_pin(&a, "1", "R_A");
+    h.label_pin(&b, "1", "R_B");
+    // A -- X -- B is passive. X -> Y -> X is a diode detour, not back-feed.
+    for (kind, from, to) in [("fuse", "R_A", "X"), ("fuse", "X", "R_B"), ("diode", "X", "Y"), ("diode", "Y", "X")] {
+        let part = h.place_bundled(kind);
+        h.label_pin(&part, "2", from);
+        h.label_pin(&part, "1", to);
+    }
+    let alternate = h.place_bundled("diode");
+    h.label_pin(&alternate, "2", "R_A");
+    h.label_pin(&alternate, "1", "Z");
+    let bridge = h.place_bundled("fuse");
+    h.label_pin(&bridge, "2", "Z");
+    h.label_pin(&bridge, "1", "Y");
+    h.mark_dnp(&alternate, true);
+    let na = h.promote_pin(&a, "1");
+    let nb = h.promote_pin(&b, "1");
+    h.set_net_voltage_vs_earth(na, "5");
+    h.set_net_voltage_vs_earth(nb, "5");
+    let passive = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!((passive.total_findings, passive.total_not_checked), (0, 0));
+
+    // A-X-Y reaches (Y, diode) first but cannot return via X. A-Z-Y can.
+    h.mark_dnp(&alternate, false);
+    let active = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!((active.total_findings, active.total_not_checked), (1, 0));
+    let finding = &active.findings[0];
+    assert_eq!(finding.from_rail.name, "R_A");
+    assert_eq!(finding.to_rail.name, "R_B");
+    assert_eq!(finding.path.iter().map(|hop| hop.kind).collect::<Vec<_>>(), ["diode", "fuse", "diode", "fuse"]);
+}
+
+#[test]
+fn back_feed_stops_at_eight_hops_and_keeps_the_first_shortest_path() {
+    let mut h = Harness::new();
+    h.register_source("src", "Rail");
+    let a = h.place_part("src", "U1", "Input");
+    let b = h.place_part("src", "U2", "Output");
+    h.label_pin(&a, "1", "N0");
+    h.label_pin(&b, "1", "N9");
+    for idx in 0..9 {
+        let part = h.place_bundled(if idx == 0 { "diode" } else { "fuse" });
+        h.label_pin(&part, "2", &format!("N{idx}"));
+        h.label_pin(&part, "1", &format!("N{}", idx + 1));
+    }
+    let shortcut = h.place_bundled("fuse");
+    h.label_pin(&shortcut, "1", "N7");
+    h.label_pin(&shortcut, "2", "N9");
+    h.mark_dnp(&shortcut, true);
+    let direct = h.place_bundled("diode");
+    let parallel = h.place_bundled("diode");
+    for part in [&direct, &parallel] {
+        h.label_pin(part, "2", "N0");
+        h.label_pin(part, "1", "N9");
+        h.mark_dnp(part, true);
+    }
+    let na = h.promote_pin(&a, "1");
+    let nb = h.promote_pin(&b, "1");
+    h.set_net_voltage_vs_earth(na, "5");
+    h.set_net_voltage_vs_earth(nb, "5");
+    let nine = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!((nine.total_findings, nine.total_not_checked), (0, 0));
+    h.mark_dnp(&shortcut, false);
+    let eight = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!(eight.total_findings, 1);
+    assert_eq!(eight.findings[0].path.len(), 8);
+    h.mark_dnp(&direct, false);
+    h.mark_dnp(&parallel, false);
+    let shortest = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!(shortest.total_findings, 1);
+    assert_eq!(shortest.findings[0].path.len(), 1);
+    assert_eq!(shortest.findings[0].appearances[0].symbol, direct);
+}
+
+#[test]
 fn opposing_diodes_and_pure_fuse_emit_zero_back_feed_findings() {
     let mut h = Harness::new();
     h.register_source("src", "Rail");
