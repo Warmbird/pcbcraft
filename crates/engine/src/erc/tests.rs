@@ -1762,7 +1762,7 @@ fn wrong_physical_partner_is_error_under_all_policies_and_ignores_invalid_metada
 }
 
 /// Swapping both USB_P -> D- and USB_N -> D+ reports two errors under Polarity required in
-/// canonical polarity order; swapping both back clears every finding.
+/// canonical polarity order; swapping both back clears both errors.
 #[test]
 fn swapping_both_usb_pair_members_reports_both_polarity_errors_and_clears_when_restored() {
     let mut s = Session::default();
@@ -1817,8 +1817,11 @@ fn swapping_both_usb_pair_members_reports_both_polarity_errors_and_clears_when_r
     assert_eq!(resolver.active_name(project, pos_net, pos_gen), "USB_P");
     assert_eq!(resolver.active_name(project, neg_net, neg_gen), "USB_N");
     let fixed = run(project, s.revision());
-    assert_eq!(fixed.total_findings, 0);
     assert_eq!(fixed.differential_pair().unwrap().total_findings, 0);
+    assert_eq!(fixed.total_errors(), 0);
+    // Correcting polarity does not add a second contact to either labeled net.
+    assert_eq!(fixed.single_pin_net().unwrap().total_findings, 2);
+    assert_eq!(fixed.total_findings, 2);
 }
 
 /// Pin polarity never comes from pin names (`D+`/`D-`), and pair membership never comes from
