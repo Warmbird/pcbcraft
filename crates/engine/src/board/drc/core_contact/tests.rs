@@ -289,8 +289,8 @@ fn core_contact_large_report_preparation_is_bounded() -> Result<(), Box<dyn std:
         (None, warnings, None, false),
     ] {
         let page = Page { after: cursor, ..Page::default() };
-        let collector =
-            || Findings { filter: filter.clone(), net_items: net_item.into_iter().map(str::to_owned).collect(), ..Findings::new(page.clone()) };
+        let net_items = Arc::new(net_item.into_iter().map(str::to_owned).collect());
+        let collector = || Findings { filter: filter.clone(), net_items: Arc::clone(&net_items), ..Findings::new(page.clone()) };
         let mut sync = collector();
         sync.push(contacts.clone().short(view).ok_or("missing short")?);
         assert_eq!(sync.listed.len(), usize::from(listed));
