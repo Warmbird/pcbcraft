@@ -2,7 +2,7 @@
 //! sparse inspection, strict validation and saved round trips.
 
 use super::{INSPECT, LengthKind, MAX_LENGTH_NM, SET};
-use crate::persistence::{Documents, ENTRY_POINT, decode_documents, encode_documents};
+use crate::persistence::{CURRENT_PROJECT_FORMAT, Documents, ENTRY_POINT, LENGTH_LIMITS_PROJECT_FORMAT, decode_documents, encode_documents};
 use crate::{
     CommandError, Session, net_classes, net_labels,
     nets::{AnchorKind, NetAddress},
@@ -78,7 +78,7 @@ fn length_limits_set_preview_inspect_and_undo() {
     session.apply(SET, &request(&session, &target, &together)).unwrap();
     assert_eq!(inspect(&mut session, &target)["max_length_nm"], MAX_LENGTH_NM);
     assert_eq!(inspect(&mut session, &target)["working_voltage"]["magnitude"]["value"], "3.3");
-    session.apply(SET, &request(&session, &target, &json!({}))).unwrap();
+    session.apply(SET, &request(&session, &target, &json!({"min_length_nm":null,"max_length_nm":null}))).unwrap();
     assert_eq!(inspect(&mut session, &target), unset);
 }
 
@@ -189,7 +189,7 @@ fn saved_length_limits_round_trip_and_refuse_invalid_values() {
         "belong to a net",
     );
 
-    session.apply(SET, &request(&session, &target, &json!({}))).unwrap();
+    session.apply(SET, &request(&session, &target, &json!({"min_length_nm":null,"max_length_nm":null}))).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), without, "clearing the limits restores the earlier bytes");
 }
 
@@ -310,7 +310,8 @@ fn length_limits_follow_split_ambiguous_and_merge_review_rules() {
     assert!(matches!(session.project().unwrap().net_registry.record(net).unwrap().state, crate::nets::State::Retired { .. }));
     assert_eq!(report(&mut session, &target)["requirement"], review(json!(["net_merged"])));
     assert!(matches!(session.apply(SET, &request(&session, &target, &limits)), Err(CommandError::Unavailable(_))));
-    session.apply(SET, &request(&session, &target, &json!({}))).unwrap();
+    assert!(matches!(session.apply(SET, &request(&session, &target, &json!({}))), Err(CommandError::Unavailable(_))));
+    session.apply(SET, &request(&session, &target, &json!({"min_length_nm":null,"max_length_nm":null}))).unwrap();
     assert_eq!(report(&mut session, &target)["requirement"], Value::Null);
 
     let (mut session, pins) = pin_circuit(6);
@@ -328,7 +329,8 @@ fn length_limits_follow_split_ambiguous_and_merge_review_rules() {
     apply(&mut session, crate::DELETE_ITEMS, json!({"items":selected}));
     assert_eq!(report(&mut session, &target)["requirement"], review(json!(["net_ambiguous"])));
     assert!(matches!(session.apply(SET, &request(&session, &target, &limits)), Err(CommandError::Unavailable(_))));
-    session.apply(SET, &request(&session, &target, &json!({}))).unwrap();
+    assert!(matches!(session.apply(SET, &request(&session, &target, &json!({}))), Err(CommandError::Unavailable(_))));
+    session.apply(SET, &request(&session, &target, &json!({"min_length_nm":null,"max_length_nm":null}))).unwrap();
     assert_eq!(report(&mut session, &target)["requirement"], Value::Null);
 }
 
@@ -518,4 +520,174 @@ fn length_limits_preserve_sizing_targets_and_review_baselines() {
     reopened.open_snapshot(decode_documents(&saved).unwrap());
     let reopened_report = report(&mut reopened, &target);
     assert_eq!((&reopened_report["intent"], &reopened_report["requirement"]), (&after_sizing["intent"], &after_sizing["requirement"]));
+}
+
+/// Without `only`, a v1 voltage-only edit that omits both length keys preserves authored length
+/// limits and their split-review baseline, matching sizing-target compatibility: replaying only
+/// voltage is a strict no-op, reaffirming voltage after a split restores `declared_voltage` while
+/// leaving length limits flagged, supplying either length key replaces the pair, and a historical
+/// owner still requires an explicit complete clear.
+#[test]
+fn legacy_voltage_resubmit_preserves_length_limits_and_split_review() {
+    use crate::erc::voltage_rating::Declared;
+    let report = |session: &mut Session, target: &Value| session.execute(INSPECT, &json!({"version":1,"target":target})).unwrap();
+    let current = json!({"source":"authored_on_net","verification":"unverified","review":"current","reasons":[]});
+    let split_review = json!({"source":"authored_on_net","verification":"unverified","review":"needs_review","reasons":["net_split"]});
+    let voltage = json!({"magnitude":{"value":"12","unit":"V"},"basis":"dc","reference":{"kind":"earth"}});
+    let expected_voltage = Declared::Voltage { volts: "12".into(), peak: false, reference: None };
+
+    let (mut session, pins) = pin_circuit(4);
+    wire(&mut session, &pins[0], &pins[1]);
+    let middle = wire(&mut session, &pins[1], &pins[2]);
+    wire(&mut session, &pins[2], &pins[3]);
+    let target = promoted(&mut session, &pins[0]);
+    let net: uuid::Uuid = serde_json::from_value(target["address"]["net"].clone()).unwrap();
+    let full = json!({"working_voltage":voltage,"min_length_nm":10_000_000,"max_length_nm":25_000_000});
+    session.apply(SET, &request(&session, &target, &full)).unwrap();
+
+    // Unscoped voltage-only replay before any split is a strict no-op and preserves both bounds.
+    let before_replay = session.snapshot().unwrap();
+    let rev = session.revision();
+    assert_eq!(session.apply(SET, &request(&session, &target, &json!({"working_voltage":voltage}))).unwrap(), rev);
+    assert!(Arc::ptr_eq(&before_replay, &session.snapshot().unwrap()));
+    assert_eq!(inspect(&mut session, &target), full);
+
+    // Splitting the active net flags both voltage and length limits for review.
+    apply(&mut session, crate::DELETE_WIRE, json!({"wire":middle}));
+    assert_eq!(session.project().unwrap().declared_voltage(net), Declared::Unclear);
+    assert_eq!(report(&mut session, &target)["requirement"], split_review);
+    assert_eq!(report(&mut session, &target)["length_requirement"], split_review);
+
+    // An unscoped v1 voltage-only resubmit restores declared_voltage for ERC while keeping length
+    // limits and their pending split review intact across save/reopen and Undo/Redo.
+    let rev_before = session.revision();
+    assert_eq!(session.apply(SET, &request(&session, &target, &json!({"working_voltage":voltage}))).unwrap(), rev_before + 1);
+    let after_resubmit = session.snapshot().unwrap();
+    assert_eq!(after_resubmit.declared_voltage(net), expected_voltage);
+    let inspected = report(&mut session, &target);
+    assert_eq!(inspected["intent"], full);
+    assert_eq!(inspected["requirement"], split_review);
+    assert_eq!(inspected["length_requirement"], split_review);
+    assert_eq!(session.project().unwrap().inspect_working_voltage_requirement(&target).unwrap(), current);
+
+    // Replaying the same voltage-only payload is now a strict no-op.
+    assert_eq!(session.apply(SET, &request(&session, &target, &json!({"working_voltage":voltage}))).unwrap(), rev_before + 1);
+    assert!(Arc::ptr_eq(&after_resubmit, &session.snapshot().unwrap()));
+
+    let saved = encode_documents(after_resubmit.clone()).unwrap();
+    let mut reader = Session::default();
+    reader.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(reader.project().unwrap().declared_voltage(net), expected_voltage);
+    assert_eq!(report(&mut reader, &target)["intent"], full);
+    assert_eq!(report(&mut reader, &target)["length_requirement"], split_review);
+
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(session.project().unwrap().declared_voltage(net), Declared::Unclear);
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(session.project().unwrap().declared_voltage(net), expected_voltage);
+
+    // Unscoped `{}` on an active net clears voltage while keeping length limits intact.
+    session.apply(SET, &request(&session, &target, &json!({}))).unwrap();
+    assert_eq!(inspect(&mut session, &target), json!({"working_voltage":null,"min_length_nm":10_000_000,"max_length_nm":25_000_000}));
+    assert_eq!(report(&mut session, &target)["length_requirement"], split_review);
+
+    // Supplying either length key without `only` replaces the pair (omitted partner is unset).
+    session.apply(SET, &request(&session, &target, &json!({"max_length_nm":30_000_000}))).unwrap();
+    assert_eq!(inspect(&mut session, &target), json!({"working_voltage":null,"max_length_nm":30_000_000}));
+    assert_eq!(report(&mut session, &target)["length_requirement"], current);
+
+    // Passing explicit null for either length key without `only` clears both bounds.
+    session.apply(SET, &request(&session, &target, &json!({"min_length_nm":null}))).unwrap();
+    assert_eq!(inspect(&mut session, &target), json!({"working_voltage":null}));
+    assert_eq!(report(&mut session, &target)["length_requirement"], Value::Null);
+
+    // On a retired net, unscoped `{}` would retain saved length limits and is therefore refused;
+    // an explicit complete clear removes voltage and length limits together.
+    session.apply(SET, &request(&session, &target, &full)).unwrap();
+    wire(&mut session, &pins[1], &pins[2]);
+    let retired_snapshot = session.snapshot().unwrap();
+    assert!(matches!(session.apply(SET, &request(&session, &target, &json!({}))), Err(CommandError::Unavailable(_))));
+    assert!(Arc::ptr_eq(&retired_snapshot, &session.snapshot().unwrap()));
+    session.apply(SET, &request(&session, &target, &json!({"working_voltage":null,"min_length_nm":null,"max_length_nm":null}))).unwrap();
+    assert_eq!(inspect(&mut session, &target), json!({"working_voltage":null}));
+    assert_eq!(report(&mut session, &target)["requirement"], Value::Null);
+}
+
+/// Every record that selects an earlier project format stays optional in project/91: Simulation
+/// setup, comments, class drill limits, matching groups, sizing targets and schematic directives
+/// are kept beside length limits, omitted-byte accounting stays exact, and clearing the limits
+/// restores the exact format and bytes from before them.
+#[test]
+fn length_limits_keep_the_records_of_earlier_project_formats() {
+    use crate::directives::{Directive, Entry};
+    use crate::net_classes::Property;
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":false})).unwrap();
+    let add_net = |session: &mut Session, name: &str, y_nm: i64| {
+        apply(session, net_labels::ADD, json!({"name":name,"style":"local","x_nm":0,"y_nm":y_nm}));
+        let project = session.project().unwrap();
+        let label = project.net_labels().iter().find(|label| label.name == name).unwrap();
+        let net = project.net_registry.records.iter().find(|r| r.primary.kind == AnchorKind::Label && r.primary.object == label.id).unwrap().id;
+        NetAddress { project: project.id(), scope: project.net_scope(), net }
+    };
+    let first = add_net(&mut session, "CLK_A", 0);
+    let second = add_net(&mut session, "CLK_B", 25_400_000);
+    let target = json!({"kind":"net","address":first});
+    let check = |session: &mut Session, format: &str, comments: bool, setup: bool| {
+        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        let before_entry: Value = serde_json::from_slice(&before[ENTRY_POINT]).unwrap();
+        assert_eq!(before_entry["format"], format);
+        let args = json!({"version":1,"expected_revision":session.revision(),"target":target,"only":"length_limits","intent":{"max_length_nm":25_000_000}});
+        session.apply(SET, &args).unwrap();
+        let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+        // Clipboard validation drops the registry and its length limits before encoding.
+        let project = session.snapshot().unwrap();
+        let mut stripped = (*project).clone();
+        stripped.net_registry = Default::default();
+        if project.schematic_matching_groups().is_empty() && project.schematic_directives().is_empty() {
+            let entry_bytes = crate::persistence::omitted_entry_bytes(&project, &stripped).unwrap();
+            let registry_bytes = crate::persistence::omitted_instances_bytes(&project, &stripped).unwrap();
+            let stripped_docs = encode_documents(Arc::new(stripped)).unwrap();
+            assert_eq!(entry_bytes + registry_bytes, saved[ENTRY_POINT].len() - stripped_docs[ENTRY_POINT].len());
+        }
+        let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], LENGTH_LIMITS_PROJECT_FORMAT);
+        assert_eq!(entry["comments"], if comments { json!(true) } else { Value::Null });
+        assert_eq!(entry["simulation_setup"], if setup { json!(true) } else { Value::Null });
+        assert_eq!(crate::persistence::project_owns_comments(&saved[ENTRY_POINT]), comments);
+        assert_eq!(crate::persistence::project_owns_simulation_setup(&saved[ENTRY_POINT]), setup);
+        assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+        let clear = json!({"version":1,"expected_revision":session.revision(),"target":target,"only":"length_limits","intent":{}});
+        session.apply(SET, &clear).unwrap();
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    };
+    check(&mut session, CURRENT_PROJECT_FORMAT, false, false);
+    let sheet = session.project().unwrap().sheet_target();
+    apply(&mut session, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet.id(),"configuration":{"playback_speed":2.0}}));
+    check(&mut session, "pcbcraft-project/74", false, true);
+    let comment = json!({"expected_revision":session.revision(),"at":{"x_nm":0,"y_nm":0},"text":"Check length","author":"Ada"});
+    session.execute(crate::review_comments::ADD, &comment).unwrap();
+    check(&mut session, "pcbcraft-project/79", true, true);
+    apply(&mut session, net_classes::CREATE, json!({"name":"Power","rules":{"min_plated_drill_nm":300_000}}));
+    check(&mut session, "pcbcraft-project/84", true, true);
+    let member = |net: uuid::Uuid| json!({"kind":"net","net":net});
+    let group = json!({
+        "expected_revision":session.revision(), "name":"Pair",
+        "members":[member(first.net), member(second.net)], "reference":member(first.net),
+        "tolerance":{"kind":"relative_to_reference","length_nm":1_000_000},
+    });
+    session.execute(crate::board::matching_groups::CREATE, &group).unwrap();
+    check(&mut session, "pcbcraft-project/85", true, true);
+    let sizing = json!({"version":1,"expected_revision":session.revision(),"target":target,"only":"working_voltage","intent":{"maximum_continuous_current":{"value":"2","unit":"A"}}});
+    session.apply(SET, &sizing).unwrap();
+    check(&mut session, "pcbcraft-project/86", true, true);
+    let project_id = session.project().unwrap().id();
+    let directive = Directive {
+        id: uuid::Uuid::from_u128(0x91),
+        net: first.net,
+        topology_changed: false,
+        entries: vec![Entry::Rule { property: Property::ClearanceNm, value_nm: 150_000, priority: 1 }],
+    };
+    session.set_schematic_directives(project_id, session.revision(), vec![directive]).unwrap();
+    check(&mut session, "pcbcraft-project/89", true, true);
 }

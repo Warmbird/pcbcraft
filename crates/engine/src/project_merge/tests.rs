@@ -1020,6 +1020,67 @@ fn clearing_board_net_sizing_targets_on_both_sides_steps_the_project_format_back
     }
 }
 
+/// Net length limits need `pcbcraft-project/91` in the merged project too, beside a first
+/// comment from the other copy. When two copies each clear a different board-owned net's length
+/// limit, both carry identical `project.json` headers yet the merge steps the format back (and
+/// keeps `/91` while another net retains a limit).
+#[test]
+fn length_limits_select_and_step_back_the_merged_project_format() {
+    let set_limit = |session: &mut Session, name: &str, max_nm: Option<i64>| {
+        let project = session.project().unwrap();
+        let label = project.net_labels().iter().find(|label| label.name == name).unwrap().id;
+        let net = project.net_registry.records.iter().find(|record| record.primary.object == label).unwrap().id;
+        let target = json!({"kind":"net","address":{"project":project.id(),"scope":project.net_scope(),"net":net}});
+        let intent = match max_nm {
+            Some(limit) => json!({"max_length_nm":limit}),
+            None => json!({}),
+        };
+        apply(session, crate::nets::intent::SET, json!({"version":1,"target":target,"only":"length_limits","intent":intent}));
+    };
+    let plain = edited(&base(), |session| {
+        for (index, name) in ["CLK_A", "CLK_B", "CLK_C"].into_iter().enumerate() {
+            let y_nm = 25_400_000 * (index as i64 + 1);
+            apply(session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":0,"y_nm":y_nm}));
+        }
+    });
+    let comments = edited(&plain, |session| {
+        comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    });
+    let limited = edited(&plain, |session| set_limit(session, "CLK_A", Some(25_000_000)));
+    for (ours, theirs) in [(&comments, &limited), (&limited, &comments)] {
+        let merged = merge(&plain, ours, theirs, None).unwrap().documents;
+        let entry = &parse(&merged).unwrap()[ENTRY_POINT];
+        assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/91"), &json!(true)));
+        let session = open(&merged);
+        assert_eq!(session.project().unwrap().review_comments().len(), 1);
+        assert_eq!(save(&session), merged);
+    }
+
+    for (before, format) in [(&plain, "pcbcraft-project/68"), (&comments, "pcbcraft-project/79")] {
+        assert_eq!(parse(before).unwrap()[ENTRY_POINT]["format"], format);
+        let both = edited(before, |session| {
+            set_limit(session, "CLK_A", Some(25_000_000));
+            set_limit(session, "CLK_B", Some(30_000_000));
+        });
+        let first = edited(&both, |session| set_limit(session, "CLK_A", None));
+        let second = edited(&both, |session| set_limit(session, "CLK_B", None));
+        for (ours, theirs) in [(&first, &second), (&second, &first)] {
+            assert_eq!(ours[ENTRY_POINT], theirs[ENTRY_POINT]);
+            assert_eq!(parse(ours).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/91");
+            let merged = merge(&both, ours, theirs, None).unwrap().documents;
+            assert_eq!(&merged, before);
+            assert_eq!(save(&open(&merged)), merged);
+        }
+
+        let three = edited(&both, |session| set_limit(session, "CLK_C", Some(20_000_000)));
+        let first = edited(&three, |session| set_limit(session, "CLK_A", None));
+        let second = edited(&three, |session| set_limit(session, "CLK_B", None));
+        let merged = merge(&three, &first, &second, None).unwrap().documents;
+        assert_eq!(merged, edited(before, |session| set_limit(session, "CLK_C", Some(20_000_000))));
+        assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/91");
+    }
+}
+
 /// Schematic directives need `pcbcraft-project/89` in the merged project too, beside a first
 /// comment from the other copy. When each copy clears a different directive, the header steps back.
 #[test]

@@ -170,6 +170,11 @@ impl Registry {
         self.records.iter().any(|record| record.authored_intent.has_sizing())
     }
 
+    /// Whether any record carries a minimum or maximum routed length limit, which needs a newer project header.
+    pub(crate) fn has_lengths(&self) -> bool {
+        self.records.iter().any(|record| record.authored_intent.has_lengths())
+    }
+
     /// Numbered identities select the newer native envelope; old unnumbered files stay exact.
     pub(crate) fn has_generated_numbers(&self) -> bool {
         self.records.iter().any(|record| record.generated_number.is_some())

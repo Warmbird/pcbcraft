@@ -1554,6 +1554,107 @@ fn schematic_directives_signal_a_newer_project_to_readers_up_to_88() {
     }
 }
 
+/// Authored routed length limits write `pcbcraft-project/91` for either or both bounds, refuse
+/// earlier headers and empty `/91` headers, coexist with `/90` substitution-only embedded assets
+/// and earlier records, match incremental `DocumentsEncoder` step-by-step output, and step back
+/// to the exact earlier format and bytes when the last limit is cleared.
+#[test]
+fn a_format_91_project_with_length_limits_is_refused_by_earlier_readers() {
+    use super::documents::{
+        BOM_PARTS_PROJECT_FORMAT, DIRECTIVES_PROJECT_FORMAT, PANEL_PROJECT_FORMAT, SIZING_PROJECT_FORMAT, refuse_newer_format,
+    };
+
+    let (mut s, sub_path, component, variant) = embedded_substitution();
+    apply(&mut s, crate::net_labels::ADD, json!({"name":"CLK","style":"local","x_nm":0,"y_nm":0}));
+    let target = {
+        let project = s.project().unwrap();
+        let label = project.net_labels().iter().find(|label| label.name == "CLK").unwrap().id;
+        let net = project.net_registry.records.iter().find(|record| record.primary.object == label).unwrap().id;
+        json!({"kind":"net","address":{"project":project.id(),"scope":project.net_scope(),"net":net}})
+    };
+    let before_90 = documents(&s);
+    assert_eq!(document_format(&before_90[ENTRY_POINT]).as_deref(), Some(VARIANT_MODEL_STORAGE_PROJECT_FORMAT));
+
+    // A `/91` header without any authored length limit is refused.
+    let mut forged = before_90.clone();
+    edit(&mut forged, ENTRY_POINT, |v| v["format"] = json!(LENGTH_LIMITS_PROJECT_FORMAT));
+    assert!(decode_documents(&forged).unwrap_err().contains("require pcbcraft-project/91"));
+
+    for limits in [
+        json!({"min_length_nm":10_000_000}),
+        json!({"max_length_nm":25_000_000}),
+        json!({"min_length_nm":10_000_000,"max_length_nm":25_000_000}),
+    ] {
+        apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"only":"length_limits","intent":limits}));
+        let saved = documents(&s);
+        let format = document_format(&saved[ENTRY_POINT]).unwrap();
+        assert_eq!(format, LENGTH_LIMITS_PROJECT_FORMAT);
+
+        // Incremental streaming encoding at 1 record per step matches snapshot encoding byte for byte.
+        let mut encoder = DocumentsEncoder::new(s.snapshot().unwrap());
+        let streamed = loop {
+            if let Some(docs) = encoder.step(1).unwrap() {
+                break docs;
+            }
+        };
+        assert_eq!(streamed, saved);
+
+        let reopened = decode_documents(&saved).unwrap();
+        assert!(has_current_write_formats(&saved, &reopened));
+        assert_eq!(reopened.asset_payload(&sub_path), Some(saved[&sub_path].as_slice()));
+        assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+        let archive = encode_packed(s.snapshot().unwrap()).unwrap();
+        let unpacked = decode_packed(&archive).unwrap();
+        assert_eq!(unpacked.documents, saved);
+        assert_eq!(encode_packed(unpacked.project).unwrap(), archive);
+
+        for earlier in [
+            SIZING_PROJECT_FORMAT,
+            PANEL_PROJECT_FORMAT,
+            BOM_PARTS_PROJECT_FORMAT,
+            DIRECTIVES_PROJECT_FORMAT,
+            VARIANT_MODEL_STORAGE_PROJECT_FORMAT,
+        ] {
+            let refused = refuse_newer_format(ENTRY_POINT, &format, earlier).unwrap_err();
+            assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/91", earlier));
+            let mut downgraded = saved.clone();
+            edit(&mut downgraded, ENTRY_POINT, |v| v["format"] = json!(earlier));
+            assert!(decode_documents(&downgraded).unwrap_err().contains("require pcbcraft-project/91"), "{earlier}");
+        }
+    }
+
+    // Ownership flags (comments, simulation_setup, variants) coexist with project/91.
+    let sheet = s.project().unwrap().sheet_target().id();
+    apply(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet,"configuration":{"playback_speed":2.0}}));
+    let comment = json!({"expected_revision":s.revision(),"at":{"x_nm":0,"y_nm":0},"text":"Check length","author":"Ada"});
+    s.execute(crate::review_comments::ADD, &comment).unwrap();
+    let combined = documents(&s);
+    let entry: Value = serde_json::from_slice(&combined[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], LENGTH_LIMITS_PROJECT_FORMAT);
+    assert_eq!(entry["comments"], json!(true));
+    assert_eq!(entry["simulation_setup"], json!(true));
+    assert!(project_owns_comments(&combined[ENTRY_POINT]));
+    assert!(project_owns_simulation_setup(&combined[ENTRY_POINT]));
+    assert!(project_owns_variants(&combined[ENTRY_POINT]));
+    assert_eq!(encode_documents(decode_documents(&combined).unwrap()).unwrap(), combined);
+
+    // Clearing the substitution while length limits remain stays on `/91` and drops the substitute asset.
+    apply(&mut s, "project.set_variant_substitution", json!({"variant":variant,"component":component,"substitute":null}));
+    let without_substitute = documents(&s);
+    assert_eq!(document_format(&without_substitute[ENTRY_POINT]).as_deref(), Some(LENGTH_LIMITS_PROJECT_FORMAT));
+    assert!(!without_substitute.contains_key(&sub_path));
+    assert_eq!(encode_documents(decode_documents(&without_substitute).unwrap()).unwrap(), without_substitute);
+
+    // Clearing the last length limit steps back to the format the remaining records need (`/79` for comments).
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"only":"length_limits","intent":{}}));
+    let cleared = documents(&s);
+    assert_eq!(document_format(&cleared[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/79"));
+    assert!(project_owns_comments(&cleared[ENTRY_POINT]));
+    assert!(project_owns_simulation_setup(&cleared[ENTRY_POINT]));
+    assert_eq!(encode_documents(decode_documents(&cleared).unwrap()).unwrap(), cleared);
+}
+
 /// Each versioned document saved by a newer release is refused as newer before any field or
 /// cross-document check, through full decoding and the entry-point path helpers alike. The input
 /// is the production encoder's output with only the format number raised.
@@ -1568,7 +1669,7 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => VARIANT_MODEL_STORAGE_PROJECT_FORMAT,
+        ENTRY_POINT => LENGTH_LIMITS_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
         path if path.ends_with("/board.json") => super::documents::REMOVAL_LIMIT_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,

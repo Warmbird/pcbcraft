@@ -537,7 +537,7 @@ impl IntentV1 {
     }
 
     /// Whether either minimum or maximum routed length is authored.
-    fn has_lengths(&self) -> bool {
+    pub(crate) fn has_lengths(&self) -> bool {
         self.min_length_nm.is_some() || self.max_length_nm.is_some()
     }
 
@@ -690,6 +690,7 @@ impl IntentV1 {
     /// without allowing new historical values.
     fn prepare_set(input: IntentInput, only: Option<IntentSection>, project: &Project, target: Target) -> Result<(&Self, Self), CommandError> {
         let sizing_omitted = input.maximum_continuous_current.is_none() && input.allowed_temperature_rise.is_none();
+        let lengths_omitted = input.min_length_nm.is_none() && input.max_length_nm.is_none();
         match only {
             None => {
                 let (min_length_nm, max_length_nm, length_splits_seen) =
@@ -700,15 +701,24 @@ impl IntentV1 {
                 let mut intent = Self { voltage, current_a, rise_k, sizing_net_splits_seen, min_length_nm, max_length_nm, length_splits_seen };
                 let before = target.existing(project, !intent.is_empty())?;
                 // A v1 voltage editor reviews or replaces voltage without reviewing or clearing
-                // sizing it does not know about.
-                if sizing_omitted && before.has_sizing() {
+                // sizing or length limits it does not know about.
+                let keep_sizing = sizing_omitted && before.has_sizing();
+                let keep_lengths = lengths_omitted && before.has_lengths();
+                if keep_sizing || keep_lengths {
                     if intent.is_empty() {
-                        // A historical owner only accepts a complete clear, not retained sizing.
+                        // A historical owner only accepts a complete clear, not retained sizing or length limits.
                         target.existing(project, true)?;
                     }
-                    intent.current_a.clone_from(&before.current_a);
-                    intent.rise_k.clone_from(&before.rise_k);
-                    intent.sizing_net_splits_seen = before.sizing_net_splits_seen;
+                    if keep_sizing {
+                        intent.current_a.clone_from(&before.current_a);
+                        intent.rise_k.clone_from(&before.rise_k);
+                        intent.sizing_net_splits_seen = before.sizing_net_splits_seen;
+                    }
+                    if keep_lengths {
+                        intent.min_length_nm = before.min_length_nm;
+                        intent.max_length_nm = before.max_length_nm;
+                        intent.length_splits_seen = before.length_splits_seen;
+                    }
                 }
                 Ok((before, intent))
             }
