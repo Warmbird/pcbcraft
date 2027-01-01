@@ -1169,8 +1169,9 @@ fn capture_component_geometry(board: BoardView<'_>, catalog: &Catalog, footprint
         }
     };
 
-    // Use the detailed inspection below for imported bodies, including non-STEP faults.
-    match select_footprint_model(project, footprint, Some(catalog), false) {
+    // Clearance checks the base placement, not an assembly variant. Inspect imported bodies
+    // separately below so non-STEP faults are reported too.
+    match select_footprint_model(project, footprint, Some(catalog), false, None) {
         SelectedFootprintModel::NoBody => CapturedGeometry::NoBody,
         SelectedFootprintModel::Unbound | SelectedFootprintModel::Imported { .. } => {
             let Some(fp_def) = project.board.definition_for(footprint) else {
