@@ -1892,52 +1892,27 @@ fn castellated_unresolved_pad_is_found_by_its_net() {
     assert_eq!(json!(job.take_report().unwrap()), report);
 }
 
-/// A detached castellated lobe uses the edge clearance of the net it is actually connected to,
-/// not the pad's own net, while the whole-land check against other edges stays under the pad's
-/// own rule rather than inheriting the detached lobe's stricter class.
-#[test]
-fn castellated_detached_finger_uses_its_own_net_edge_clearance() {
-    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+fn split_with_strict_edge(pad: &str) -> (Session, String) {
     let (mut s, module) = split_castellation(true);
-    let front = copper_layers(&s)[0];
-    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
-    let outline_id = view(&s).authored_outline()[0].id;
-    let set_top = |s: &mut Session, top: i64| {
-        let points = [p(0, 0), p(20_000_000, 0), p(20_000_000, top), p(0, top)];
-        s.apply(crate::SET_DRAWING, &json!({"drawing":outline_id,"closed":true,"points":points,"expected_revision":s.revision()})).unwrap();
-    };
-    set_top(&mut s, 22_700_000);
     s.apply(crate::net_classes::CREATE, &json!({"name":"StrictEdge","rules":{"edge_clearance_nm":600_000},"expected_revision":s.revision()}))
         .unwrap();
     let strict = s.project().unwrap().net_classes().definitions.last().unwrap().id;
-    let pad1_target = view(&s).net_class_target_for_copper(&format!("{module}:1")).unwrap().unwrap();
-    s.apply(crate::nets::SET_CLASSES, &json!({"target":pad1_target,"classes":[strict],"expected_revision":s.revision()})).unwrap();
+    let target = view(&s).net_class_target_for_copper(&format!("{module}:{pad}")).unwrap().unwrap();
+    s.apply(crate::nets::SET_CLASSES, &json!({"target":target,"classes":[strict],"expected_revision":s.revision()})).unwrap();
+    (s, module)
+}
 
-    // Control without the stricter connection: detached front finger is 550 um from y = 22.7 mm,
-    // which satisfies the 300 um board default.
-    let control = view(&s).check_design(Default::default());
-    assert!(control.violations.iter().all(|v| v.kind != Kind::EdgeClearance), "{:?}", control.violations);
-    check_in_steps(&s);
+fn set_split_height(s: &mut Session, top: i64) {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let outline_id = view(s).authored_outline()[0].id;
+    let points = [p(0, 0), p(20_000_000, 0), p(20_000_000, top), p(0, top)];
+    s.apply(crate::SET_DRAWING, &json!({"drawing":outline_id,"closed":true,"points":points,"expected_revision":s.revision()})).unwrap();
+}
 
-    // Connect the detached front finger to pad 1's 600 um net via an assigned via and track that
-    // each clear y = 22.7 mm (> 600 um). Only the loose finger violates at 550 um < 600 um.
-    s.apply(crate::ADD_VIA, &json!({"at":p(1_200_000, 21_000_000),"target":pad1_target,"expected_revision":s.revision()})).unwrap();
-    add_tracks(&mut s, front, &[p(1_200_000, 21_000_000), p(1_200_000, 22_000_000)]);
-    let report = view(&s).check_design(Default::default());
-    let edge: Vec<_> = report.violations.iter().filter(|v| v.kind == Kind::EdgeClearance).collect();
-    assert_eq!(edge.len(), 1, "{edge:?}");
-    assert_eq!(edge[0].items, vec![format!("{module}:10")]);
-    assert!(edge[0].message.contains("another board edge"), "{:?}", edge[0]);
-    let measure = edge[0].measure.expect("grouped edge finding must include measurement");
-    assert_eq!((measure.value, measure.limit, measure.crosses), (550_000, 600_000, false), "{measure:?}");
-    let listed = s.check_design(&json!({})).unwrap();
-    let row = listed["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "edge_clearance").unwrap();
-    assert_eq!(row["rule_source"], "class_rules", "{row}");
-    check_in_steps(&s);
-
-    // Move y back to 25 mm and place an interior cutout 550 um from pad 10's barrel (far from the
-    // detached finger and via). Pad 1's stricter 600 um rule must not apply to the full pad shape.
-    set_top(&mut s, 25_000_000);
+fn add_barrel_cutout(s: &mut Session) -> Uuid {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let outline_layer = view(s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let outline_id = view(s).authored_outline()[0].id;
     s.apply(
         crate::ADD_DRAWING,
         &json!({
@@ -1947,13 +1922,47 @@ fn castellated_detached_finger_uses_its_own_net_edge_clearance() {
         }),
     )
     .unwrap();
-    let cutout_id = view(&s).authored_outline().into_iter().find(|d| d.id != outline_id).unwrap().id;
-    let barrel_clear = view(&s).check_design(Default::default());
-    assert!(barrel_clear.violations.iter().all(|v| v.kind != Kind::EdgeClearance), "{:?}", barrel_clear.violations);
-    check_in_steps(&s);
+    view(s).authored_outline().into_iter().find(|d| d.id != outline_id).unwrap().id
+}
 
-    // Bringing the cutout within 250 um of pad 10's barrel still reports the whole-land check at
-    // pad 10's 300 um default rather than pad 1's 600 um class.
+/// The detached finger touches the bound segment. Its zero gap must not hide a second,
+/// unrelated boundary finding, or give the barrel the finger's stricter class.
+#[test]
+fn castellated_detached_finger_uses_its_own_net_edge_clearance() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (mut s, module) = split_with_strict_edge("1");
+    let front = copper_layers(&s)[0];
+    let check = |s: &Session, finger_limit: i64, other: Option<(i64, i64)>| {
+        let report = view(s).check_design(Default::default());
+        let edge: Vec<_> = report.violations.iter().filter(|v| v.kind == Kind::EdgeClearance).collect();
+        assert_eq!(edge.len(), 1 + usize::from(other.is_some()), "{edge:?}");
+        let listed = s.check_design(&json!({})).unwrap();
+        let verify = |message: &str, distance, limit| {
+            let finding = edge.iter().find(|v| v.message.contains(message)).unwrap();
+            assert_eq!(finding.items, vec![format!("{module}:10")]);
+            let measure = finding.measure.unwrap();
+            assert_eq!((measure.value, measure.limit, measure.crosses), (distance, limit, false), "{finding:?}");
+            let row = listed["violations"].as_array().unwrap().iter().find(|v| v["message"] == finding.message).unwrap();
+            assert_eq!(row["rule_source"], if limit == 600_000 { "class_rules" } else { "sources" }, "{row}");
+        };
+        verify("bound board edge", 0, finger_limit);
+        if let Some((distance, limit)) = other {
+            verify("another board edge", distance, limit);
+        }
+        check_in_steps(s);
+    };
+    check(&s, 300_000, None);
+    let pad1_target = view(&s).net_class_target_for_copper(&format!("{module}:1")).unwrap().unwrap();
+    s.apply(crate::ADD_VIA, &json!({"at":p(1_200_000, 21_000_000),"target":pad1_target,"expected_revision":s.revision()})).unwrap();
+    add_tracks(&mut s, front, &[p(1_200_000, 21_000_000), p(1_200_000, 22_000_000)]);
+    check(&s, 600_000, None);
+    set_split_height(&mut s, 22_700_000);
+    check(&s, 600_000, Some((550_000, 600_000)));
+
+    // A cutout 550 um from the barrel clears the board default; at 250 um it fails.
+    set_split_height(&mut s, 25_000_000);
+    let cutout_id = add_barrel_cutout(&mut s);
+    check(&s, 600_000, None);
     s.apply(
         crate::SET_DRAWING,
         &json!({
@@ -1963,16 +1972,37 @@ fn castellated_detached_finger_uses_its_own_net_edge_clearance() {
         }),
     )
     .unwrap();
-    let barrel_hit = view(&s).check_design(Default::default());
-    let edge: Vec<_> = barrel_hit.violations.iter().filter(|v| v.kind == Kind::EdgeClearance).collect();
-    assert_eq!(edge.len(), 1, "{edge:?}");
-    assert_eq!(edge[0].items, vec![format!("{module}:10")]);
-    let measure = edge[0].measure.expect("barrel edge finding must include measurement");
-    assert_eq!((measure.value, measure.limit, measure.crosses), (250_000, 300_000, false), "{measure:?}");
-    let listed = s.check_design(&json!({})).unwrap();
-    let row = listed["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "edge_clearance").unwrap();
-    assert_eq!(row["rule_source"], "sources", "{row}");
-    check_in_steps(&s);
+    check(&s, 600_000, Some((250_000, 300_000)));
+}
+
+/// Reverse the class assignment. Only the unconnected finger is 550 um from the top;
+/// the joined copper ends at y = 19.75 mm, 2.95 mm from that edge.
+#[test]
+fn castellated_barrel_edge_rule_does_not_reach_a_detached_finger() {
+    let (mut s, module) = split_with_strict_edge("10");
+    let rules = Rules { edge_clearance_nm: 0, ..Default::default() };
+    let board = view(&s).target.board;
+    s.apply(crate::SET_RULES, &json!({"board":board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+    set_split_height(&mut s, 22_700_000);
+    let check = |s: &Session, expected: &[(i64, i64, bool)]| {
+        let report = view(s).check_design(rules);
+        let pad = format!("{module}:10");
+        let measured: Vec<_> = report
+            .violations
+            .iter()
+            .filter(|v| v.kind == Kind::EdgeClearance && v.items.contains(&pad))
+            .map(|v| {
+                let m = v.measure.unwrap();
+                (m.value, m.limit, m.crosses)
+            })
+            .collect();
+        assert_eq!(measured, expected, "{:?}", report.violations);
+        check_in_steps(s);
+    };
+    check(&s, &[]);
+    // Move the same 550 um gap to the actual barrel; the strict rule now applies.
+    add_barrel_cutout(&mut s);
+    check(&s, &[(550_000, 600_000, false)]);
 }
 
 /// An authored pad-local clearance override applies only to the barrel-connected pad copper, not

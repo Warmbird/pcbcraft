@@ -694,16 +694,30 @@ impl Report {
 /// Interleaving different checks must not change the cursor for an otherwise identical page.
 type Key = (Kind, i64, i64, Vec<String>, usize);
 
-/// The worst crossing of another edge by one castellated pad, held until all its layer groups
-/// are measured.
-#[derive(Clone, Debug)]
+/// Keep a loose piece at the bound edge from hiding an unrelated boundary failure.
+/// Each slot holds the worst measurement across the pad's pieces and layer groups.
 struct PendingCrossing {
     name: String,
+    bound: Option<EdgeFailure>,
+    other: Option<EdgeFailure>,
+}
+
+struct EdgeFailure {
     origin: Origin,
     at: Point,
     distance: f64,
     crosses: bool,
     limit_nm: i64,
+}
+
+impl EdgeFailure {
+    fn worse_than(&self, other: &Self) -> bool {
+        if self.crosses != other.crosses {
+            return self.crosses;
+        }
+        let shortfall = |failure: &Self| failure.limit_nm as f64 - failure.distance;
+        shortfall(self) > shortfall(other) || (shortfall(self) == shortfall(other) && self.distance < other.distance)
+    }
 }
 
 /// Report each placed castellated pad without a valid edge binding once, even before setup supplies
@@ -821,19 +835,25 @@ impl Findings {
         Self { waivers: waivers::Applied::new(view), ..Self::new(page) }
     }
 
-    /// Emit any aggregated worst-layer crossing violation for a bound castellated pad.
+    /// Emit the bound-edge and unrelated-edge findings independently, once per pad.
     fn flush_pending_crossing(&mut self) {
         let Some(pending) = self.pending_crossing.take() else { return };
-        self.push(Violation {
-            origin: pending.origin,
-            kind: Kind::EdgeClearance,
-            message: "Castellated pad violates clearance to another board edge".into(),
-            at: pending.at,
-            items: vec![pending.name],
-            clearance: None,
-            nets: Vec::new(),
-            measure: Some(Measure { crosses: pending.crosses, ..Measure::new(pending.distance, pending.limit_nm) }),
-        });
+        for (failure, message) in [
+            (pending.bound, "Detached copper of a castellated pad violates clearance to the bound board edge"),
+            (pending.other, "Castellated pad violates clearance to another board edge"),
+        ] {
+            let Some(failure) = failure else { continue };
+            self.push(Violation {
+                origin: failure.origin,
+                kind: Kind::EdgeClearance,
+                message: message.into(),
+                at: failure.at,
+                items: vec![pending.name.clone()],
+                clearance: None,
+                nets: Vec::new(),
+                measure: Some(Measure { crosses: failure.crosses, ..Measure::new(failure.distance, failure.limit_nm) }),
+            });
+        }
     }
 
     /// Retain bounded detail without losing totals; board-level outline findings are reported
@@ -2237,8 +2257,9 @@ impl BoardView<'_> {
     /// Require a closed Board Outline and ordinary edge clearance. A gap short of the edge
     /// clearance by no more than the whole-nanometre rounding slack
     /// ([`ROUNDING_SLACK_NM`](super::clearance::ROUNDING_SLACK_NM)) passes. A resolved castellation
-    /// exempts only its bound edge: its original land is measured against all other edges, and the
-    /// caller flushes the last such crossing. Closed contours whose boundaries meet are
+    /// exempts only barrel-connected copper at its bound edge. Measure setbacks per retained
+    /// piece, but guard against profiling through the authored land elsewhere. The caller flushes
+    /// the final pad's findings. Closed contours whose boundaries meet are
     /// grouped into one union component and reported as `ambiguous_outline`, while disjoint
     /// contours continue to nest by even-odd parity so a cut-out away from an overlap stays a
     /// cut-out and names its drawing. Penetration remains a finding at zero required clearance.
@@ -2358,56 +2379,27 @@ impl BoardView<'_> {
             if let Some(land) = geometry.lands.get(index)
                 && let Some((bound, _, _)) = &land.contact
             {
-                let plated;
-                let contour = if item.piece.detached {
-                    &item.contour
-                } else {
-                    plated = land.plated_contour();
-                    &plated
-                };
-                let mut worst: Option<(f64, bool)> = None;
+                let plated = land.barrel_connected.then(|| land.plated_contour());
                 for (ordinal, edge) in edges.iter().enumerate() {
-                    if ordinal == *bound {
+                    let at_binding = ordinal == *bound;
+                    if at_binding && land.barrel_connected {
                         continue;
                     }
-                    let (gap, crosses) = edge.measure(contour);
-                    if crosses || super::clearance::short_of_rule(gap, rules.edge_clearance_nm as f64) {
-                        worst = Some(match worst {
-                            Some((best_gap, true)) if !crosses => (best_gap, true),
-                            Some((best_gap, best_crosses)) if best_crosses == crosses && best_gap <= gap => (best_gap, best_crosses),
-                            _ => (gap, crosses),
-                        });
+                    // Clipping can erase a penetration by another edge. Only that crossing
+                    // needs the original artwork; its gap can belong to a different island.
+                    let (distance, crosses) = match plated.as_ref().map(|original| edge.measure(original)) {
+                        Some((gap, true)) => (gap, true),
+                        _ => edge.measure(&item.contour),
+                    };
+                    if !crosses && !super::clearance::short_of_rule(distance, rules.edge_clearance_nm as f64) {
+                        continue;
                     }
-                }
-                if let Some((distance, crosses)) = worst {
-                    match &mut found.pending_crossing {
-                        Some(pending) if pending.name == item.name => {
-                            let shortfall = rules.edge_clearance_nm as f64 - distance;
-                            let pending_shortfall = pending.limit_nm as f64 - pending.distance;
-                            let worse = (crosses && !pending.crosses)
-                                || (crosses == pending.crosses
-                                    && (shortfall > pending_shortfall
-                                        || (shortfall == pending_shortfall
-                                            && (distance < pending.distance
-                                                || (distance == pending.distance && rules.edge_clearance_nm > pending.limit_nm)))));
-                            if worse {
-                                pending.distance = distance;
-                                pending.crosses = crosses;
-                                pending.at = item.at;
-                                pending.origin = Origin::land(Some(land));
-                                pending.limit_nm = rules.edge_clearance_nm;
-                            }
-                        }
-                        _ => {
-                            found.pending_crossing = Some(PendingCrossing {
-                                name: item.name.clone(),
-                                origin: Origin::land(Some(land)),
-                                at: item.at,
-                                distance,
-                                crosses,
-                                limit_nm: rules.edge_clearance_nm,
-                            });
-                        }
+                    let pending = found.pending_crossing.get_or_insert_with(|| PendingCrossing { name: item.name.clone(), bound: None, other: None });
+                    let worst = if at_binding { &mut pending.bound } else { &mut pending.other };
+                    let at = if land.barrel_connected { item.at } else { edge_marker(std::slice::from_ref(edge), &item.contour).unwrap_or(item.at) };
+                    let failure = EdgeFailure { origin: Origin::land(Some(land)), at, distance, crosses, limit_nm: rules.edge_clearance_nm };
+                    if worst.as_ref().is_none_or(|current| failure.worse_than(current)) {
+                        *worst = Some(failure);
                     }
                 }
                 continue;
