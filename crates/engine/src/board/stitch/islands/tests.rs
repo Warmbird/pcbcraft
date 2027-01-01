@@ -302,6 +302,79 @@ fn same_zone_multilayer_and_non_zone_track_overlap() {
     assert_eq!(res2["stitch_islands"]["still_disconnected"].as_array().unwrap().len(), 0);
 }
 
+#[test]
+fn shared_track_site_beats_single_patch_pour_site() {
+    use crate::board::zones::{Connection, PourKeepout};
+
+    let (mut s, front, back, net_a, _) = board_with_layers(4);
+    let board = view(&s).target.board;
+    let copper = track::copper_stack(s.project().unwrap());
+    let (inner, route) = (copper[1], copper[2]);
+    let pad = view(&s).footprints().next().unwrap().pads.iter().find(|p| p.number.as_str() == "1").unwrap().center;
+    let via_at = route_pad_via(&mut s, board, front, pad, 6);
+    s.apply(
+        ADD_TRACKS,
+        &json!({"board": board, "layer": route, "width_nm": 1_000_000, "points": [via_at, mm(17, 6)], "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let opts = Options { connection: Connection::Solid, ..Options::default() };
+    s.apply(
+        ADD_ZONE,
+        &json!({"board": board, "layers": [front, inner], "target": net_a, "points": rect(10, 5, 18, 9), "options": opts, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let zone = view(&s).zones()[0].id;
+    let net = view(&s).zones()[0].net;
+    s.apply(
+        ADD_ZONE,
+        &json!({"board": board, "layer": back, "net": net, "points": rect(1, 3, 13, 11), "options": opts, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    // Only the front patch overlaps the back reference pour. The reference track extends
+    // past the inner keepout so a single via there can connect both floating patches.
+    let mut project = s.snapshot().unwrap().as_ref().clone();
+    Arc::make_mut(&mut project.board).pour_keepouts.push(PourKeepout {
+        name: "Trim inner patch".into(),
+        layers: vec![inner],
+        points: rect(9, 4, 15, 10),
+        holes: vec![],
+    });
+    s.open_snapshot(Arc::new(project));
+    s.execute(REFILL_ZONES, &json!({"board": board})).unwrap();
+    let baseline = drc_fingerprints(&s);
+    let (zone_net, terminals, front_points) = reference_terminals_for_zone(&s, zone, front);
+    let (_, _, inner_points) = reference_terminals_for_zone(&s, zone, inner);
+    assert_eq!(front_points.len(), 1);
+    assert_eq!(inner_points.len(), 1);
+    let via_count = view(&s).vias().len();
+
+    // Control: the competing single-patch pour site is legal when only the front is selected.
+    let mut params = json!({"via_diameter_nm": 600_000, "via_drill_nm": 300_000, "dry_run": true});
+    let mut front_only = params.clone();
+    front_only["layer"] = json!(front);
+    let single = stitch_islands(&mut s, zone, front_only).unwrap();
+    assert_eq!(single["stitch_islands"]["placed"], 1);
+    assert!(single["stitch_islands"]["vias"][0]["at"]["x_nm"].as_i64().unwrap() < 13_000_000);
+
+    let preview = stitch_islands(&mut s, zone, params.clone()).unwrap();
+    let dry = &preview["stitch_islands"];
+    assert_eq!(dry["placed"], 1, "{dry:#}");
+    assert_eq!(dry["vias"][0]["repaired_patches"], 2);
+    assert_eq!(dry["repaired"].as_array().unwrap().len(), 2);
+    assert_eq!(view(&s).vias().len(), via_count);
+    params["dry_run"] = json!(false);
+    let result = stitch_islands(&mut s, zone, params).unwrap();
+    let applied = &result["stitch_islands"];
+    assert_eq!(applied["placed"], 1);
+    assert_eq!(applied["vias"][0]["at"], dry["vias"][0]["at"]);
+    assert_eq!(applied["repaired"], dry["repaired"]);
+    assert_eq!(applied["still_disconnected"], json!([]));
+    assert_eq!(view(&s).vias().len(), via_count + 1);
+    assert_witnesses_reach_terminals(&s, zone, zone_net, front, &front_points, &terminals);
+    assert_witnesses_reach_terminals(&s, zone, zone_net, inner, &inner_points, &terminals);
+    assert_no_new_drc_findings(&baseline, &drc_fingerprints(&s));
+}
+
 /// 3. Two disconnected patches sharing one component are repaired by a single via (no redundant vias).
 #[test]
 fn two_patches_sharing_component_use_single_via() {

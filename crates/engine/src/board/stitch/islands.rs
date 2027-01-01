@@ -1194,8 +1194,8 @@ pub(super) async fn prepare(
 
         struct RankedCandidate {
             tight: u8,
-            kind: u8,
             extra_patches: Reverse<usize>,
+            kind: u8,
             dist_sq: i128,
             at: Point,
         }
@@ -1401,8 +1401,8 @@ pub(super) async fn prepare(
                 accepted_sites.insert(key);
                 raw_candidates.push(RankedCandidate {
                     tight: u8::from(tight),
-                    kind: dst.kind_priority(),
                     extra_patches: Reverse(extra_patches),
+                    kind: dst.kind_priority(),
                     dist_sq: dx * dx + dy * dy,
                     at,
                 });
@@ -1426,7 +1426,9 @@ pub(super) async fn prepare(
             continue;
         }
 
-        raw_candidates.sort_unstable_by_key(|c| (c.tight, c.kind, c.extra_patches, c.dist_sq, c.at.y_nm, c.at.x_nm));
+        // The first verified site sticks. For equal clearance, prefer a shared via even when
+        // it lands on a track rather than a pour; destination kind only breaks coverage ties.
+        raw_candidates.sort_unstable_by_key(|c| (c.tight, c.extra_patches, c.kind, c.dist_sq, c.at.y_nm, c.at.x_nm));
 
         let mut last_trial_reason: Option<String> = None;
         let mut hit_trial_budget = false;
