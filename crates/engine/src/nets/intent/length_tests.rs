@@ -529,7 +529,7 @@ fn length_limits_preserve_sizing_targets_and_review_baselines() {
 /// owner still requires an explicit complete clear.
 #[test]
 fn legacy_voltage_resubmit_preserves_length_limits_and_split_review() {
-    use crate::erc::voltage_rating::Declared;
+    use super::Declared;
     let report = |session: &mut Session, target: &Value| session.execute(INSPECT, &json!({"version":1,"target":target})).unwrap();
     let current = json!({"source":"authored_on_net","verification":"unverified","review":"current","reasons":[]});
     let split_review = json!({"source":"authored_on_net","verification":"unverified","review":"needs_review","reasons":["net_split"]});
