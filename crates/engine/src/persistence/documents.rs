@@ -2012,9 +2012,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     }
     let length_limits = stored_registry.is_some_and(crate::nets::Registry::has_lengths);
     if length_limits != length_limits_format {
-        return Err(format!(
-            "Routed length limits require {LENGTH_LIMITS_PROJECT_FORMAT}, and that format requires at least one limit."
-        ));
+        return Err(format!("Routed length limits require {LENGTH_LIMITS_PROJECT_FORMAT}, and that format requires at least one limit."));
     }
     let sizing =
         stored_registry.is_some_and(crate::nets::Registry::has_sizing) || net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_sizing);
@@ -4109,13 +4107,7 @@ const COMMENTS_FLAG_FIELD: &[u8] = b"  \"comments\": true,\n";
 const SIMULATION_SETUP_FLAG_FIELD: &[u8] = b"  \"simulation_setup\": true,\n";
 
 /// Whether `project.json` writes `"comments": true` because a newer format takes precedence over project/79.
-fn writes_comments_flag(
-    p: &Project,
-    has_sizing: bool,
-    has_bom_parts: bool,
-    has_variant_model_storage: bool,
-    has_length_limits: bool,
-) -> bool {
+fn writes_comments_flag(p: &Project, has_sizing: bool, has_bom_parts: bool, has_variant_model_storage: bool, has_length_limits: bool) -> bool {
     p.owns_comments
         && (!p.decoupling.is_empty()
             || !p.rating_rules.is_empty()
@@ -4207,9 +4199,10 @@ pub(crate) fn omitted_entry_bytes(full_project: &Project, stripped_project: &Pro
         0
     };
     let has_alternates = full_project.components.values().any(|part| !part.alternates.is_empty());
-    let simulation_delta = if writes_simulation_setup_flag(full_project, has_alternates, full_sizing, has_bom_parts, variant_model_storage, full_lengths)
-        && !writes_simulation_setup_flag(stripped_project, has_alternates, stripped_sizing, has_bom_parts, variant_model_storage, stripped_lengths)
-    {
+    let simulation_delta =
+        if writes_simulation_setup_flag(full_project, has_alternates, full_sizing, has_bom_parts, variant_model_storage, full_lengths)
+            && !writes_simulation_setup_flag(stripped_project, has_alternates, stripped_sizing, has_bom_parts, variant_model_storage, stripped_lengths)
+        {
         SIMULATION_SETUP_FLAG_FIELD.len()
     } else {
         0

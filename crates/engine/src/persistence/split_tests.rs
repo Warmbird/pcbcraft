@@ -1560,9 +1560,7 @@ fn schematic_directives_signal_a_newer_project_to_readers_up_to_88() {
 /// to the exact earlier format and bytes when the last limit is cleared.
 #[test]
 fn a_format_91_project_with_length_limits_is_refused_by_earlier_readers() {
-    use super::documents::{
-        BOM_PARTS_PROJECT_FORMAT, DIRECTIVES_PROJECT_FORMAT, PANEL_PROJECT_FORMAT, SIZING_PROJECT_FORMAT, refuse_newer_format,
-    };
+    use super::documents::{BOM_PARTS_PROJECT_FORMAT, DIRECTIVES_PROJECT_FORMAT, PANEL_PROJECT_FORMAT, SIZING_PROJECT_FORMAT, refuse_newer_format};
 
     let (mut s, sub_path, component, variant) = embedded_substitution();
     apply(&mut s, crate::net_labels::ADD, json!({"name":"CLK","style":"local","x_nm":0,"y_nm":0}));
