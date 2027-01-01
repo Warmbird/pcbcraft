@@ -791,7 +791,7 @@ fn routing_layers_retry_compact_memberships_and_refuse_overflow_before_publicati
     let history = (session.revision(), session.undo.len(), session.redo.len());
     let names: Vec<_> = (0..64).map(|i| format!("{}{i:02}", "🟢".repeat(62))).collect();
     let error = edit(&mut session, layers::SET, policy(json!(names))).unwrap_err();
-    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
+    assert!(matches!(&error, CommandError::InvalidParams(message) if crate::limits::reports_document_overflow(message)), "{error:?}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!((session.revision(), session.undo.len(), session.redo.len()), history);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
