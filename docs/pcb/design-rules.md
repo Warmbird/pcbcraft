@@ -129,7 +129,10 @@ unresolved, `effective` is omitted.
 
 `winner` and `level` still describe the saved rule. Use `value_nm` for the
 resolved minimum: the larger of that winner and the calculated floor, or the
-only available bound. If a saved preference falls below this floor, the
+only available bound. If a pinned minimum exceeds the supported range,
+`winner` and `value_nm` are null and `effective` is omitted. A successful
+current calculation remains in `derived.value_nm` for diagnosis, not as a
+usable minimum. If a saved preference falls below this floor, the
 minimum-width query reports the conflict and lists the preference as a
 contributor even when there is no saved minimum. The floor stays in force.
 The `derived` report is null without a current or rise

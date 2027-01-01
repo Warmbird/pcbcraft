@@ -114,6 +114,8 @@ impl Project {
         };
         resolution.derived = sizing.map(|(_, report)| report);
         if unresolved {
+            // The estimate remains useful in `derived`, but cannot stand in for a failed hard limit.
+            resolution.value_nm = None;
             return Ok(LimitResolution { resolution, value_nm: None, profile: None });
         }
         let baseline = resolution.winner.map_or_else(|| kind.value(&base), |rule| rule.value_nm);

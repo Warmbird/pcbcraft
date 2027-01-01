@@ -650,8 +650,7 @@ fn pin_min_trace_width(s: &mut crate::Session, board: uuid::Uuid, id: uuid::Uuid
     apply(s, crate::PIN_FABRICATION_PROFILE, json!({"board": board, "pin": {"profile": id, "revision": revision}}));
 }
 
-#[test]
-fn pinned_profile_preserves_current_floor_preference_conflict() {
+fn three_amp_width_fixture() -> (Session, uuid::Uuid, uuid::Uuid, Value) {
     let (mut s, pins) = circuit(2, true);
     connect(&mut s, &pins[0], &pins[1]);
     let power = class(&mut s, "Power", json!({}));
@@ -667,6 +666,49 @@ fn pinned_profile_preserves_current_floor_preference_conflict() {
     apply(&mut s, crate::SET_BOARD_SETUP, json!({"board": board, "setup": setup}));
     let intent = json!({"maximum_continuous_current": {"value": "3", "unit": "A"}, "allowed_temperature_rise": {"value": "10", "unit": "K"}});
     apply(&mut s, crate::nets::intent::SET, json!({"version": 1, "target": target, "intent": intent}));
+    (s, board, net, layer)
+}
+
+#[test]
+fn pinned_profile_hard_conflict_keeps_current_estimate_only_as_diagnostic() {
+    let (mut s, board, net, layer) = three_amp_width_fixture();
+    apply(
+        &mut s,
+        CREATE,
+        json!({"definition":{"name":"Minimum","kind":"min_track_width_nm","value_nm":2_000_000,"scope":{"nets":[net]},
+            "priority":0,"enabled":{"live":true,"full":true}}}),
+    );
+    let id = uuid::Uuid::from_u128(0xfab12);
+    let query = |mode: &str| json!({"resolve":{"board":board,"net":net,"layer":layer,"kind":"min_track_width_nm","mode":mode}});
+    pin_min_trace_width(&mut s, board, id, 1, 2_100_000);
+    let mut controls = Vec::new();
+    for mode in ["live", "full"] {
+        let valid = s.execute(INSPECT, &query(mode)).unwrap();
+        assert_eq!(valid["winner"]["value_nm"], 2_000_000);
+        assert_eq!(valid["value_nm"], 2_000_000);
+        assert_eq!(valid["effective"]["value_nm"], 2_100_000);
+        assert!(valid["conflicts"].as_array().unwrap().is_empty());
+        assert!((1_350_000..1_380_000).contains(&valid["derived"]["value_nm"].as_i64().unwrap()));
+        controls.push((mode, valid));
+    }
+
+    pin_min_trace_width(&mut s, board, id, 2, 10_000_001);
+    for (mode, valid) in controls {
+        let result = s.execute(INSPECT, &query(mode)).unwrap();
+        assert_eq!(result.get("winner"), Some(&Value::Null));
+        assert_eq!(result.get("value_nm"), Some(&Value::Null));
+        assert!(result.get("effective").is_none());
+        assert_eq!(result["derived"], valid["derived"]);
+        assert_eq!(result["contributors"], valid["contributors"]);
+        assert_eq!(result["contributors"][0]["value_nm"], 2_000_000);
+        assert_eq!(result["conflicts"][0]["properties"], json!(["min_track_width_nm"]));
+        assert_eq!(result["conflicts"][0]["message"], "Effective limit is outside the supported geometry range.");
+    }
+}
+
+#[test]
+fn pinned_profile_preserves_current_floor_preference_conflict() {
+    let (mut s, board, net, layer) = three_amp_width_fixture();
     apply(
         &mut s,
         CREATE,

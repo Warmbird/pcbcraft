@@ -548,7 +548,8 @@ impl Session {
     ///
     /// Without `resolve`, return `{revision, rules}` with the rules in ascending id order.
     /// With `resolve` (`board`, `kind`, `mode`, optional `net` and `layer`), return
-    /// `{revision, winner, level, contributors, conflicts}` from [`Project::resolve_design_rule_on_layer`].
+    /// `{revision, winner, level, contributors, conflicts}` from [`Project::resolve_design_limit_on_layer`],
+    /// plus `effective` when the profile raises a resolved bound.
     /// Net minimum-width queries also include `value_nm` (null if unresolved) and `derived`
     /// (sizing inputs and status, or null without sizing targets).
     /// No match gives null winner and level; an unresolved match retains its level and conflicts.
