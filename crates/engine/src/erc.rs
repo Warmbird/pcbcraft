@@ -245,14 +245,14 @@ pub const SUPPLY_RANGE: Rule = Rule {
 pub const POWER_PROTECTION: Rule = Rule {
     id: power_protection::RULE_ID,
     title: "Power rail overcurrent protection",
-    evaluate: |project, revision, _, screen| RuleResult::PowerProtection(power_protection::screen(project, revision, screen)),
+    evaluate: |project, revision, _, _, screen| RuleResult::PowerProtection(power_protection::screen(project, revision, screen)),
 };
 
 /// Supply rail back-feed paths through diodes and MOSFET intrinsic body diodes.
 pub const BACK_FEED: Rule = Rule {
     id: back_feed::RULE_ID,
     title: "Supply rail back-feed paths",
-    evaluate: |project, revision, _, screen| RuleResult::BackFeed(back_feed::screen(project, revision, screen)),
+    evaluate: |project, revision, _, _, screen| RuleResult::BackFeed(back_feed::screen(project, revision, screen)),
 };
 
 /// The registry, in evaluation and report order. Later rules append here.
