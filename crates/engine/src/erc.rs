@@ -820,12 +820,7 @@ impl Session {
         self.open_project()?;
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("No project is open.".into()))?;
         Ok(CheckJob::new(
-            CheckSource {
-                snapshot,
-                session: self.clearance_identity.clone(),
-                opening: self.history_root_revision(),
-                revision: self.revision(),
-            },
+            CheckSource { snapshot, session: self.clearance_identity.clone(), opening: self.history_root_revision(), revision: self.revision() },
             strict,
             severities,
         ))
