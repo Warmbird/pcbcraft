@@ -674,7 +674,7 @@ fn insulation_composes_with_review_comments_and_design_rules() {
     assert_eq!(unpacked.project.design_rules().len(), 1);
     assert_eq!(unpacked.project.insulation_requirements().len(), 1);
 
-    // Explicit `comments: false` in /90 and `comments: true` in /79 are rejected.
+    // Explicit `comments: false` in /91 and `comments: true` in /79 are rejected.
     let false_flag = edit_doc(&saved, ENTRY_POINT, |v| v["comments"] = json!(false));
     assert!(!crate::persistence::project_owns_comments(&false_flag[ENTRY_POINT]));
     assert!(decode_documents(&false_flag).is_err());
@@ -682,7 +682,7 @@ fn insulation_composes_with_review_comments_and_design_rules() {
     let comment_flag_in_79 = edit_doc(&comment_baseline, ENTRY_POINT, |v| v["comments"] = json!(true));
     assert!(decode_documents(&comment_flag_in_79).is_err());
 
-    // A /90 entry without `comments: true` does not own comments/ and refuses comment files.
+    // A /91 entry without `comments: true` does not own comments/ and refuses comment files.
     let comment_path = format!("comments/{comment_id}.json");
     let unowned = edit_doc(&saved, ENTRY_POINT, |v| {
         v.as_object_mut().unwrap().remove("comments");
@@ -693,4 +693,30 @@ fn insulation_composes_with_review_comments_and_design_rules() {
     // Clearing the insulation requirement drops back cleanly to /79 while preserving comments and rules.
     apply(&mut session, SET_REQUIREMENT, json!({"class_a": a, "class_b": b, "requirement": null}));
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), comment_baseline);
+}
+
+/// Pairwise insulation requirements compose with substitution-only embedded 3D model storage:
+/// saving uses `pcbcraft-project/91`, preserves the embedded substitute asset, refuses `/90`
+/// with `insulation_requirements`, and returns to `pcbcraft-project/90` when cleared.
+#[test]
+fn insulation_composes_with_variant_model_storage() {
+    let (mut session, path, _, _) = crate::persistence::embedded_substitution();
+    let a = create_class(&mut session, "Primary");
+    let b = create_class(&mut session, "Secondary");
+    let baseline = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(parse_doc(&baseline, ENTRY_POINT)["format"], crate::persistence::VARIANT_MODEL_STORAGE_PROJECT_FORMAT);
+
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a": a, "class_b": b, "requirement": {"insulation": "basic"}}));
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(parse_doc(&saved, ENTRY_POINT)["format"], INSULATION_PROJECT_FORMAT);
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.insulation_requirements().len(), 1);
+    assert_eq!(reopened.asset_payload(&path), Some(baseline[&path].as_slice()));
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    let downgraded = edit_doc(&saved, ENTRY_POINT, |v| v["format"] = json!(crate::persistence::VARIANT_MODEL_STORAGE_PROJECT_FORMAT));
+    assert!(decode_documents(&downgraded).unwrap_err().contains("insulation_requirements"));
+
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a": a, "class_b": b, "requirement": null}));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), baseline);
 }
