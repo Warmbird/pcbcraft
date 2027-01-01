@@ -604,6 +604,6 @@ fn board_without_limits_reports_no_length_findings() {
     assert!(reply["violations"].as_array().unwrap().iter().all(|v| v.get("length").is_none()));
 
     limit(&mut session, &nets[0], json!({"max_length_nm":25_000_000}));
-    limit(&mut session, &nets[0], json!({}));
+    limit(&mut session, &nets[0], json!({"min_length_nm":null,"max_length_nm":null}));
     assert_eq!(check(&session), before);
 }

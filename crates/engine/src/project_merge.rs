@@ -199,10 +199,10 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
     let fits = |error| format!("The merged project does not fit together: {error}");
     let mut mixed = mixed_formats(&our_json, &their_json);
     // The project header also states what other documents hold, so it can need another format while
-    // both copies have the same one: it may claim the dropped setup document, current and rise
-    // targets that were on board-owned nets and that the copies cleared between them, or assets
-    // retained only by substitutions. With Embed and variants, even unchanged variant files can
-    // need a new header if board or local-library footprints stop packaging the same STEP bytes.
+    // both copies have the same one: it may claim the dropped setup document, current/rise targets
+    // or length limits that were on board-owned nets and that the copies cleared between them, or
+    // assets retained only by substitutions. With Embed and variants, even unchanged variant files
+    // can need a new header if board or local-library footprints stop packaging the same STEP bytes.
     let instances_changed = mixed.iter().any(|path| path == "instances.json" || path.ends_with("/instances.json"));
     let variants_changed = mixed.iter().any(|path| path.starts_with("variants/"));
     let variant_storage = merged.get(ENTRY_POINT).is_some_and(|entry| !entry["model_storage"].is_null() && !entry["assembly_variants"].is_null());

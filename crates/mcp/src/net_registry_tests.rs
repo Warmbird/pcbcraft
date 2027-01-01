@@ -1381,6 +1381,66 @@ fn length_review_survives_independent_reaffirmation_and_reopen_on_both_hosts() {
     }
 }
 
+/// A v1 voltage-only MCP client that omits `only` and length keys preserves saved length limits
+/// and their pending split review in both live and headless hosts.
+#[test]
+fn legacy_voltage_replay_preserves_length_limits_on_both_hosts() {
+    use pcbcraft_engine::{DELETE_WIRE, nets::intent};
+    let mut setup = circuit(4);
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":"symbol-3","terminal":"1"},"to":{"symbol":"symbol-4","terminal":"1"}}));
+    let middle = setup.project().unwrap().wires().last().unwrap().id();
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":"symbol-4","terminal":"1"},"to":{"symbol":"symbol-5","terminal":"1"}}));
+    apply(&mut setup, nets::PROMOTE, json!({"anchor":{"symbol":"symbol-2","terminal":"1"}}));
+    let project = setup.snapshot().unwrap();
+    let registry = project.inspect_net_registry().unwrap();
+    let target = json!({"kind":"net","address":{"project":project.id(),"scope":registry["scope"],"net":registry["records"][0]["id"]}});
+    let voltage = json!({"magnitude":{"value":"3.3","unit":"V"},"basis":"dc","reference":{"kind":"earth"}});
+    let initial = json!({"working_voltage":voltage,"min_length_nm":10_000_000,"max_length_nm":25_000_000});
+
+    let mut headless = Headless::with_project(project.clone());
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let mut live = OpenEditor { session, blocked: false };
+
+    let set_both = json!({"command":intent::SET,"inspect":false,"params":{"version":1,"expected_revision":live.session.revision(),"target":target,"intent":initial}});
+    let saved = call_editor(&mut live, &json!({"method":"engine.execute","params":set_both})).unwrap();
+    assert_eq!(headless.call("engine.execute", set_both).unwrap(), saved);
+
+    // Unscoped voltage-only replay must be a no-op and preserve both saved bounds.
+    let snapshot = live.session.snapshot().unwrap();
+    let legacy = json!({"command":intent::SET,"inspect":false,"params":{"version":1,"expected_revision":saved["revision"],"target":target,"intent":{"working_voltage":voltage}}});
+    let replay = call_editor(&mut live, &json!({"method":"engine.execute","params":legacy})).unwrap();
+    assert_eq!(headless.call("engine.execute", legacy).unwrap(), replay);
+    assert_eq!(replay["revision"], saved["revision"]);
+    assert!(Arc::ptr_eq(&snapshot, &live.session.snapshot().unwrap()));
+
+    let query = json!({"command":intent::INSPECT,"inspect":false,"params":{"version":1,"target":target}});
+    let read = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+    assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), read);
+    assert_eq!(read["intent"], initial);
+    assert_eq!(read["length_requirement"], json!({"source":"authored_on_net","verification":"unverified","review":"current","reasons":[]}));
+
+    // After a split, an unscoped voltage-only resubmit reaffirms voltage while preserving length
+    // limits and their pending `net_split` review on both hosts.
+    let split_cmd = json!({"command":DELETE_WIRE,"inspect":false,"params":{"expected_revision":live.session.revision(),"wire":middle}});
+    let split = call_editor(&mut live, &json!({"method":"engine.execute","params":split_cmd})).unwrap();
+    assert_eq!(headless.call("engine.execute", split_cmd).unwrap(), split);
+
+    let resubmit = json!({"command":intent::SET,"inspect":false,"params":{"version":1,"expected_revision":split["revision"],"target":target,"intent":{"working_voltage":voltage}}});
+    let after = call_editor(&mut live, &json!({"method":"engine.execute","params":resubmit})).unwrap();
+    assert_eq!(headless.call("engine.execute", resubmit).unwrap(), after);
+    assert_eq!(after["revision"].as_u64().unwrap(), split["revision"].as_u64().unwrap() + 1);
+
+    let after_read = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+    assert_eq!(headless.call("engine.execute", query).unwrap(), after_read);
+    assert_eq!(after_read["intent"], initial);
+    assert_eq!(after_read["requirement"]["reasons"], json!(["net_split"]));
+    assert_eq!(
+        after_read["length_requirement"],
+        json!({"source":"authored_on_net","verification":"unverified","review":"needs_review","reasons":["net_split"]})
+    );
+}
+
 /// Wire appearance uses the same catalog, scoped targets, revision checks and blocked-editor
 /// refusal as other net edits; both hosts see the same read payload and one undoable change.
 #[test]

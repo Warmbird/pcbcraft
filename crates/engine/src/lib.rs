@@ -9493,7 +9493,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "intent",
                 kind: ParamKind::AuthoredIntent,
                 required: true,
-                summary: "Omitted or null working_voltage clears voltage. Omit both maximum_continuous_current and allowed_temperature_rise to preserve sizing and its pending split review; supplying either replaces the pair. Use `only` to update voltage/sizing or length_limits independently; in length_limits, omit a bound to keep it, use null to clear it or {} to clear both.",
+                summary: "Omitted or null working_voltage clears voltage. Without `only`, omitting both sizing keys preserves sizing and its pending split review, and omitting both length keys preserves length limits and their pending split review; supplying either key of a pair replaces that pair. Use `only` to update voltage/sizing or length_limits independently; in length_limits, omit a bound to keep it, use null to clear it or {} to clear both.",
             },
             Param {
                 name: "only",
