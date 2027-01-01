@@ -1043,6 +1043,38 @@ fn spreadsheet_range_paste_50_values_previews_and_undoes_in_one_step() {
     assert_eq!(bytes(&h), before);
 }
 
+/// Invalid multi-cell clipboard data must not replace a live draft or move keyboard focus.
+#[test]
+fn refused_range_paste_preserves_the_last_row_draft_and_pending_edits() {
+    let mut h = editor();
+    let before = bytes(&h);
+    open(&mut h);
+    click(&mut h, "Spreadsheet");
+    click(&mut h, "R4 — Manufacturer");
+    click(&mut h, "R4 — Manufacturer");
+    h.event(egui::Event::Text("First".into()));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    h.event(egui::Event::Text("Draft".into()));
+    h.run();
+    h.event(egui::Event::Paste("A\nB".into()));
+    h.run();
+    h.get_by_label_contains("does not fit from row 5");
+    h.get_by_label("Preview 1 cell edit");
+    assert!(h.query_by_label("Apply").is_none());
+    h.event(egui::Event::Text(" Maker".into()));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    click(&mut h, "Preview 2 cell edits");
+    h.get_by_label("2 field changes on 2 components");
+    assert_eq!(bytes(&h), before);
+    click(&mut h, "Apply");
+    assert_eq!(field_of(&h, "R4", "manufacturer").as_deref(), Some("First"));
+    assert_eq!(field_of(&h, "U1", "manufacturer").as_deref(), Some("Draft Maker"));
+}
+
 /// Pasting a 2D multi-column TSV range writes across columns, while out-of-bounds and oversized
 /// pastes are refused cleanly without changing any staged cells or project state.
 #[test]

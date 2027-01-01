@@ -1577,6 +1577,16 @@ mod tests {
             reply["hits"].as_array().unwrap().iter().map(|hit| hit["object_id"].as_str().unwrap().to_owned()).collect()
         };
 
+        // Component Table must agree with Find on the same connectivity, not on display strings.
+        let components = |session: &Session, query: &str| {
+            let project = session.project().unwrap();
+            let rows = project.component_rows();
+            project.filter_component_rows(&rows, query).unwrap().into_iter().map(|i| rows[i].reference.clone()).collect::<Vec<_>>()
+        };
+        assert!(components(&session, r#"net = "Unconnected""#).is_empty());
+        assert_eq!(components(&session, r#"net != "Unconnected""#), ["R1", "R2", "R3"]);
+        assert_eq!(components(&session, r#"net = """#), ["R1", "R2", "R3"]);
+
         // Before adding labels literally named `Unconnected`, equality finds none and inequality finds all three.
         let before_eq = session.execute(SEARCH, &json!({"query": r#"kind = "symbol" and net = "Unconnected""#, "mode": "query"})).unwrap();
         assert_eq!(before_eq["total_hits"], 0);
@@ -1606,6 +1616,9 @@ mod tests {
         assert_eq!(symbol_ids(&eq), vec![symbols[1].clone(), symbols[2].clone()]);
         let ne = session.execute(SEARCH, &json!({"query": r#"kind = "symbol" and net != "Unconnected""#, "mode": "query"})).unwrap();
         assert_eq!(symbol_ids(&ne), vec![symbols[0].clone()]);
+        assert_eq!(components(&session, r#"net = "Unconnected""#), ["R2", "R3"]);
+        assert_eq!(components(&session, r#"net != "Unconnected""#), ["R1"]);
+        assert_eq!(components(&session, r#"net = """#), ["R1"]);
         let after_text = session.execute(SEARCH, &json!({"query": "Unconnected", "mode": "text"})).unwrap();
         assert_eq!(after_text["total_hits"], 2);
         assert!(after_text["hits"].as_array().unwrap().iter().all(|hit| hit["kind"] == "net_label"));
@@ -1625,6 +1638,9 @@ mod tests {
         };
         assert_ne!(generated_name, "Unconnected");
         let gen_query = format!(r#"kind = "symbol" and net = "{generated_name}""#);
+        assert_eq!(components(&session, &gen_query), ["R1", "R2"]);
+        assert!(components(&session, r#"net = """#).is_empty());
+        assert_eq!(components(&session, r#"net != "Unconnected""#), ["R1"]);
         let by_generated = session.execute(SEARCH, &json!({"query": gen_query, "mode": "query"})).unwrap();
         assert_eq!(symbol_ids(&by_generated), vec![symbols[0].clone(), symbols[1].clone()]);
         // Adding a generated net on R1.1 still never makes R1.2's dangling stub match `Unconnected`.

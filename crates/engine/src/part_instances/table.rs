@@ -264,9 +264,9 @@ impl<'a> ComponentQueryIndex<'a> {
                         let entry = nets.entry(symbol.component).or_default();
                         for terminal in symbol.terminals() {
                             if let Some(net_index) = connectivity.net_index_for(terminal) {
-                                let primary = connectivity.net_name(net_index);
-                                if !primary.is_empty() {
-                                    entry.insert(primary);
+                                // The display fallback for an unnamed stub isn't an electrical name.
+                                if let Some(primary) = connectivity.borrowed_net_name(net_index).filter(|name| !name.is_empty()) {
+                                    entry.insert(primary.to_owned());
                                 }
                                 for name in connectivity.net_names(net_index) {
                                     if !name.is_empty() {

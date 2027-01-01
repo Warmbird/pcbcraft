@@ -1114,7 +1114,9 @@ frame the selected component on its sheet. Double-click an editable cell (or pre
 from the clipboard starting at the active cell, or use the **Field** / **New value**
 controls for a grouped selection edit. A paste accepts up to 1 MiB, 4,096 rows, 128 columns
 and 16,384 cells. After expanding groups, the incoming cells and other pending edits must
-fit within 16,384 cells and 1 MiB of values. An empty value removes an optional field and its
+fit within 16,384 cells and 1 MiB of values. If a range is refused, the open cell keeps
+its draft. If a grouped edit exceeds those limits, shorten the draft or press **Escape**
+to cancel it before moving on. An empty value removes an optional field and its
 saved appearance on every unit. Reference and Value require nonempty text, and Reference
 stays read-only on multi-part grouped rows. **Preview** runs a dry-run validation and
 lists every change, old and new, on the shown rows; hidden rows are never edited, and

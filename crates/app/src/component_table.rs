@@ -626,26 +626,71 @@ impl Table {
         Ok(())
     }
 
-    fn stage_cell(&mut self, row: &DisplayRow<'_>, column: &Column, value: PendingValue) {
+    /// Retire the editor only after the complete group fits. On refusal the caller must not
+    /// change the selection, regroup the rows or continue to Preview or Apply.
+    #[must_use]
+    fn stage_cell(&mut self, row: &DisplayRow<'_>, column: &Column, value: PendingValue) -> bool {
+        self.preview = None;
+        self.notice = None;
         if let Err(error) = self.stage_cells(&[(row, column, value)]) {
-            self.preview = None;
             self.error = Some(error);
+            if let Some(edit) = &mut self.editing {
+                edit.just_opened = true;
+                self.reveal_active = true;
+            }
+            return false;
         }
+        self.error = None;
+        self.editing = None;
+        true
     }
 
-    /// Commit the open inline text editor's draft into `self.pending` and close the editor.
+    /// Commit the open text draft, or keep it for correction when staging fails.
     /// Leaving a mixed grouped cell untouched preserves its existing per-member staged edits.
-    fn commit_inline_edit(&mut self, displayed: &[DisplayRow<'_>], cols: &[Column]) {
-        let Some(edit) = self.editing.take() else { return };
+    #[must_use]
+    fn commit_inline_edit(&mut self, displayed: &[DisplayRow<'_>], cols: &[Column]) -> bool {
+        let Some(edit) = &self.editing else { return true };
         if edit.draft == edit.initial_draft && !(edit.mixed && edit.touched) {
-            return;
+            self.editing = None;
+            return true;
         }
         if let Some(row) = displayed.iter().find(|r| r.key == edit.row_key)
             && let Some(col) = cols.iter().find(|c| c.key() == edit.col_key)
             && *col != Column::Footprint
             && col.is_editable(row.is_multi())
         {
-            self.stage_cell(row, col, PendingValue::Text(edit.draft));
+            return self.stage_cell(row, col, PendingValue::Text(edit.draft.clone()));
+        }
+        self.preview = None;
+        self.error = Some("The edited cell is no longer available. Press Escape to cancel the draft.".into());
+        false
+    }
+
+    /// Consume inline navigation keys even when the requested move fails. In that case the
+    /// editor keeps the rejected draft instead of opening the destination and clearing the error.
+    fn inline_keys(&mut self, input: &mut egui::InputState, displayed: &[DisplayRow<'_>], cols: &[Column]) {
+        let Some(active) = &self.editing else { return };
+        let (dr, dc) = if input.consume_key(Modifiers::NONE, Key::Escape) {
+            self.editing = None;
+            self.error = None;
+            return;
+        } else if input.consume_key(Modifiers::SHIFT, Key::Tab) {
+            (0, -1)
+        } else if input.consume_key(Modifiers::NONE, Key::Tab) {
+            (0, 1)
+        } else if input.consume_key(Modifiers::NONE, Key::Enter) {
+            (1, 0)
+        } else {
+            return;
+        };
+        let pos = displayed.iter().position(|r| r.key == active.row_key).zip(cols.iter().position(|c| c.key() == active.col_key));
+        if self.commit_inline_edit(displayed, cols)
+            && let Some((r, c)) = pos
+            && let Some((nr, nc)) = step_editable_cell(displayed, cols, r, c, dr, dc)
+        {
+            self.selected = BTreeSet::from([displayed[nr].key.clone()]);
+            self.anchor = Some(displayed[nr].key.clone());
+            self.begin_inline_edit(displayed, cols, nr, nc);
         }
     }
 
@@ -1526,7 +1571,7 @@ impl PcbApp {
                 found
             });
             if let Some(text) = pasted {
-                table.editing = None;
+                table.preview = None;
                 table.error = None;
                 table.notice = None;
                 match parse_spreadsheet_range(&text) {
@@ -1546,6 +1591,7 @@ impl PcbApp {
                                 .and_then(|(start_row, start_col)| table.apply_paste_grid(&project, &displayed, &cols, start_row, start_col, &grid))
                             {
                                 Ok(count) => {
+                                    table.editing = None;
                                     table.notice = Some(format!(
                                         "Pasted {count} cell{} ({}×{}). Review the dry-run preview and Apply to commit.",
                                         if count == 1 { "" } else { "s" },
@@ -1564,50 +1610,8 @@ impl PcbApp {
         }
 
         // 2. Keyboard navigation for active inline edit or active cell cursor.
-        if let Some(active) = &table.editing {
-            enum InlineKey {
-                Cancel,
-                CommitNextRow,
-                CommitNextCol,
-                CommitPrevCol,
-            }
-            let key_action = ctx.input_mut(|input| {
-                if input.consume_key(Modifiers::NONE, Key::Escape) {
-                    Some(InlineKey::Cancel)
-                } else if input.consume_key(Modifiers::SHIFT, Key::Tab) {
-                    Some(InlineKey::CommitPrevCol)
-                } else if input.consume_key(Modifiers::NONE, Key::Tab) {
-                    Some(InlineKey::CommitNextCol)
-                } else if input.consume_key(Modifiers::NONE, Key::Enter) {
-                    Some(InlineKey::CommitNextRow)
-                } else {
-                    None
-                }
-            });
-            if let Some(action) = key_action {
-                let pos = displayed.iter().position(|r| r.key == active.row_key).zip(cols.iter().position(|c| c.key() == active.col_key));
-                match action {
-                    InlineKey::Cancel => {
-                        table.editing = None;
-                    }
-                    InlineKey::CommitNextRow | InlineKey::CommitNextCol | InlineKey::CommitPrevCol => {
-                        table.commit_inline_edit(&displayed, &cols);
-                        if let Some((r, c)) = pos {
-                            let next = match action {
-                                InlineKey::CommitNextRow => step_editable_cell(&displayed, &cols, r, c, 1, 0),
-                                InlineKey::CommitNextCol => step_editable_cell(&displayed, &cols, r, c, 0, 1),
-                                InlineKey::CommitPrevCol => step_editable_cell(&displayed, &cols, r, c, 0, -1),
-                                InlineKey::Cancel => None,
-                            };
-                            if let Some((nr, nc)) = next {
-                                table.selected = BTreeSet::from([displayed[nr].key.clone()]);
-                                table.anchor = Some(displayed[nr].key.clone());
-                                table.begin_inline_edit(&displayed, &cols, nr, nc);
-                            }
-                        }
-                    }
-                }
-            }
+        if table.editing.is_some() {
+            ctx.input_mut(|input| table.inline_keys(input, &displayed, &cols));
         } else if !filter_or_bulk_focused
             && !ctx.egui_wants_keyboard_input()
             && let Some((rk, ck)) = table.active_cell.clone()
@@ -1676,6 +1680,7 @@ impl PcbApp {
         let mut inline_finished = false;
         let mut inline_footprint_picked: Option<(usize, usize, PendingValue)> = None;
         let prev_grouped = table.grouped;
+        let prev_filter = table.editing.as_ref().map(|_| (table.filter.clone(), table.filter_mode));
 
         let focused_row = table
             .editing
@@ -1868,9 +1873,38 @@ impl PcbApp {
         table.filter_widget_id = next_filter_widget_id;
         table.bulk_value_widget_id = next_bulk_value_widget_id;
 
+        // Stage against the rows that owned the editor before changing the display or acting on
+        // a preview. A click may report both focus loss and a second action in the same frame.
+        let filter_changed = prev_filter.as_ref().is_some_and(|(filter, mode)| filter != &table.filter || *mode != table.filter_mode);
+        let leaving_cell = inline_finished
+            || table.grouped != prev_grouped
+            || filter_changed
+            || cell_clicked.is_some()
+            || row_clicked.is_some()
+            || preview_cells
+            || preview_bulk
+            || apply
+            || reveal_component;
+        let staged = if discard_cells || close || closing {
+            true
+        } else if let Some((r_idx, c_idx, fp_val)) = inline_footprint_picked {
+            table.stage_cell(&displayed[r_idx], &cols[c_idx], fp_val)
+        } else {
+            !leaving_cell || table.commit_inline_edit(&displayed, &cols)
+        };
+        if !staged {
+            table.grouped = prev_grouped;
+            if let Some((filter, mode)) = prev_filter {
+                table.filter = filter;
+                table.filter_mode = mode;
+            }
+            self.dialog = Dialog::ComponentTable(table);
+            ctx.request_repaint();
+            return;
+        }
+
         // Handle grouped mode toggle: remap selection cleanly between component keys and group keys.
         if table.grouped != prev_grouped {
-            table.commit_inline_edit(&displayed, &cols);
             let selected_components: BTreeSet<String> = if prev_grouped {
                 displayed
                     .iter()
@@ -1893,33 +1927,22 @@ impl PcbApp {
             table.preview = None;
         }
 
-        if let Some((r_idx, c_idx, fp_val)) = inline_footprint_picked {
-            table.stage_cell(&displayed[r_idx], &cols[c_idx], fp_val);
-            table.editing = None;
-        } else if inline_finished {
-            table.commit_inline_edit(&displayed, &cols);
-        }
-
         if let Some((r_idx, c_idx, double_clicked, modifiers)) = cell_clicked {
             let keys_ref: Vec<&str> = displayed.iter().map(|row| row.key.as_str()).collect();
             let clicked_row_key = displayed[r_idx].key.clone();
             let clicked_col_key = cols[c_idx].key();
             let was_active = table.active_cell.as_ref().is_some_and(|(rk, ck)| *rk == clicked_row_key && *ck == clicked_col_key);
             if modifiers.shift || modifiers.command {
-                table.commit_inline_edit(&displayed, &cols);
                 click(&mut table.selected, &mut table.anchor, &keys_ref, r_idx, modifiers);
                 table.active_cell = Some((clicked_row_key, clicked_col_key));
             } else if double_clicked || (was_active && cols[c_idx].is_editable(displayed[r_idx].is_multi())) {
-                table.commit_inline_edit(&displayed, &cols);
                 click(&mut table.selected, &mut table.anchor, &keys_ref, r_idx, Modifiers::NONE);
                 table.begin_inline_edit(&displayed, &cols, r_idx, c_idx);
             } else {
-                table.commit_inline_edit(&displayed, &cols);
                 click(&mut table.selected, &mut table.anchor, &keys_ref, r_idx, Modifiers::NONE);
                 table.active_cell = Some((clicked_row_key, clicked_col_key));
             }
         } else if let Some((index, modifiers)) = row_clicked {
-            table.commit_inline_edit(&displayed, &cols);
             let keys_ref: Vec<&str> = displayed.iter().map(|row| row.key.as_str()).collect();
             click(&mut table.selected, &mut table.anchor, &keys_ref, index, modifiers);
             if let Some(row) = displayed.get(index)
@@ -1949,7 +1972,6 @@ impl PcbApp {
             }
         }
         if preview_cells {
-            table.commit_inline_edit(&displayed, &cols);
             let inputs = table.cell_inputs(&visible_components);
             match table.pending_edits(&project, &visible_components, &data_cols) {
                 Ok(edits) => self.run_component_table_preview(&mut table, edits, inputs),
@@ -1959,7 +1981,6 @@ impl PcbApp {
                 }
             }
         } else if preview_bulk {
-            table.commit_inline_edit(&displayed, &cols);
             let column = data_cols.iter().find(|column| column.key() == table.field).cloned().unwrap_or(Column::Value);
             let inputs = table.bulk_inputs(&targets);
             let proposals = table.proposals(&Operation::Set(self.session.revision()), &column, &visible_components, &targets);
@@ -2021,12 +2042,9 @@ mod unit_tests {
         assert_eq!(exact.revision, 4);
     }
 
-    #[test]
-    fn grouped_paste_preflights_expanded_bytes_and_cells_atomically() {
-        let mut session = pcbcraft_engine::Session::default();
-        session.execute("project.new", &json!({})).unwrap();
-        let project = session.project().unwrap();
-        let rows: Vec<_> = (0..=MAX_PASTE_ROWS)
+    /// One independent row followed by a group of identical parts.
+    fn budget_rows(group_size: usize) -> Vec<ComponentRow> {
+        (0..=group_size)
             .map(|i| ComponentRow {
                 component: format!("component-{}", i + 1),
                 identity: ComponentIdentity::default(),
@@ -2039,11 +2057,56 @@ mod unit_tests {
                 bom_parts: Vec::new(),
                 footprint: None,
             })
-            .collect();
+            .collect()
+    }
+
+    /// A refused keyboard commit keeps the original cell open and doesn't erase other drafts.
+    #[test]
+    fn grouped_inline_budget_refusal_keeps_the_editor_until_corrected() {
+        let rows = budget_rows(2048);
+        let displayed = build_display_rows(&rows.iter().collect::<Vec<_>>(), true);
+        let cols = [Column::Value, Column::Standard("manufacturer"), Column::Standard("manufacturer_part_number")];
+        let mut table = Table::default();
+        assert!(table.stage_cell(&displayed[0], &cols[0], PendingValue::Text("3k".into())));
+        let before = table.pending.clone();
+        table.begin_inline_edit(&displayed, &cols, 1, 1);
+        let active = table.active_cell.clone();
+        let oversized = "x".repeat(513);
+        table.editing.as_mut().unwrap().draft.clone_from(&oversized);
+        let press = |table: &mut Table, key, modifiers| {
+            let mut input = egui::InputState::default();
+            input.events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+            table.inline_keys(&mut input, &displayed, &cols);
+            assert!(input.events.is_empty());
+        };
+        for (key, modifiers) in [(Key::Tab, Modifiers::NONE), (Key::Tab, Modifiers::SHIFT), (Key::Enter, Modifiers::NONE)] {
+            press(&mut table, key, modifiers);
+            assert_eq!(table.active_cell, active);
+            let edit = table.editing.as_ref().unwrap();
+            assert_eq!(edit.draft, oversized);
+            assert!(edit.just_opened);
+            assert!(table.error.as_deref().unwrap().contains("1024 KiB"));
+            assert_eq!(table.pending, before);
+        }
+        table.editing.as_mut().unwrap().draft = "Acme".into();
+        press(&mut table, Key::Tab, Modifiers::NONE);
+        assert!(table.error.is_none());
+        assert_eq!(table.editing.as_ref().unwrap().col_key, cols[2].key());
+        assert_eq!(table.pending.len(), 2049);
+        assert_eq!(displayed[0].cell_display(&cols[0], &table.pending).text, "3k");
+        assert_eq!(displayed[1].cell_display(&cols[1], &table.pending).text, "Acme");
+    }
+
+    #[test]
+    fn grouped_paste_preflights_expanded_bytes_and_cells_atomically() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.execute("project.new", &json!({})).unwrap();
+        let project = session.project().unwrap();
+        let rows = budget_rows(MAX_PASTE_ROWS);
         let displayed = build_display_rows(&rows.iter().collect::<Vec<_>>(), true);
         assert_eq!(displayed[1].members.len(), MAX_PASTE_ROWS);
         let mut table = Table::default();
-        table.stage_cell(&displayed[0], &Column::Value, PendingValue::Text("3k".into()));
+        assert!(table.stage_cell(&displayed[0], &Column::Value, PendingValue::Text("3k".into())));
         let before = table.pending.clone();
         let grid = vec![vec!["4k".into()], vec!["x".repeat(MAX_PASTE_BYTES - 3)]];
         let error = table.apply_paste_grid(project, &displayed, &[Column::Value], 0, 0, &grid).unwrap_err();
