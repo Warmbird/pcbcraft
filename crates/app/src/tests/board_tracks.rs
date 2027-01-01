@@ -5825,7 +5825,10 @@ fn drc_hidden_layer_cue_for_bottom_track_and_bottom_smd_pad() {
     let (bottom_track_msg, top_track_msg) = (msg_for(&bottom_track), msg_for(&top_track));
 
     // 1. Focus the hidden Bottom track with the Tracks selection filter disabled.
-    h.get_by_label(&format!("Track width · {bottom_track_msg}")).click();
+    let bottom_row = format!("Track width · {bottom_track_msg}");
+    h.get_by_label(&bottom_row).scroll_to_me();
+    h.run();
+    h.get_by_label(&bottom_row).click();
     h.run();
     assert!(bottom_ends.iter().all(|&end| camera_shows(&h.state().views.active.camera, end)), "hidden Bottom track is still framed");
     assert_eq!(h.state().views.active.board.hidden_layers, hidden_before, "focus never auto-unhides layers");
@@ -5834,7 +5837,10 @@ fn drc_hidden_layer_cue_for_bottom_track_and_bottom_smd_pad() {
     assert!(h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom.").is_some(), "hidden Bottom cue is shown");
 
     // 2. Focus a visible Top track: hidden-layer cue clears.
-    h.get_by_label(&format!("Track width · {top_track_msg}")).click();
+    let top_row = format!("Track width · {top_track_msg}");
+    h.get_by_label(&top_row).scroll_to_me();
+    h.run();
+    h.get_by_label(&top_row).click();
     h.run();
     assert!(top_ends.iter().all(|&end| camera_shows(&h.state().views.active.camera, end)), "visible Top track is framed");
     assert!(h.query_by_label_contains("hidden layer(s)").is_none(), "cue clears when focused finding has no hidden objects");

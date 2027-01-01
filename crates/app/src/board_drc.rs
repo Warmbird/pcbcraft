@@ -1218,7 +1218,6 @@ impl Drc {
                 let lifecycle = |ui: &mut Ui| {
                     if ran.lifecycle.has_findings() && ran.lifecycle.belongs_to(session, board) {
                         ui.collapsing(format!("Library lifecycle · {}", ran.lifecycle.summary(session)), |ui| ran.lifecycle.show(ui));
-                        ui.separator();
                     }
                 };
                 if !short {
