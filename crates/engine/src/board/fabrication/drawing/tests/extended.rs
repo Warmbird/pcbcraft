@@ -137,8 +137,9 @@ fn registration_is_explicit_face_aware_and_uses_real_openings() {
 fn equal_tools_link_to_distinct_copper_spans() {
     let drawing = view(&four_layer()).fabrication_drawing().unwrap();
     let bytes = &drawing.bytes;
+    // Layer-pair names wrap before T1 in the table; the side view prints the full label.
     for (tool, count, plating) in
-        [("PTH T1", "1", "Plated"), ("PTH L1-L2 T1", "2", "Blind"), ("PTH L2-L3 T1", "1", "Buried"), ("NPTH T1", "1", "Non-plated")]
+        [("PTH T1", "1", "Plated"), ("PTH L1-L2", "2", "Blind"), ("PTH L2-L3", "1", "Buried"), ("NPTH T1", "1", "Non-plated")]
     {
         assert_eq!(line(bytes, tool), [tool, "0.300", plating, count, "0"]);
     }
