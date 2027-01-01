@@ -147,7 +147,7 @@ fn table_is_stored_as_sorted_lines_and_round_trips() {
 
     set(&mut session, "output:output", "warning");
     let first = encode_documents(session.snapshot().unwrap()).unwrap();
-    let (removed, added) = changed_lines(&original_entry.replace(CURRENT_PROJECT_FORMAT, "pcbcraft-project/89"), &entry(&first));
+    let (removed, added) = changed_lines(&original_entry.replace(CURRENT_PROJECT_FORMAT, "pcbcraft-project/91"), &entry(&first));
     assert!(removed.is_empty(), "the first edit only adds a field: {removed:?}");
     assert_eq!(added, ["  \"erc_pin_conflicts\": {", "    \"output:output\": \"warning\"", "  },"]);
     assert!(encode(session.snapshot().unwrap()).unwrap_err().contains("ERC pin-conflict tables require split documents"));
@@ -187,7 +187,7 @@ fn custom_table_preserves_page_references() {
     assert!(entry(&shown).contains("pcbcraft-project/78"));
     set(&mut session, "output:output", "warning");
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert!(entry(&saved).contains("pcbcraft-project/89"));
+    assert!(entry(&saved).contains("pcbcraft-project/91"));
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.page_reference_settings(), session.project().unwrap().page_reference_settings());
     assert_eq!(encode_documents(reopened).unwrap(), saved);
@@ -210,7 +210,7 @@ fn custom_table_preserves_comments_and_optional_decoupling() {
         assert!(entry(&before).contains(prior));
         set(&mut session, "output:output", "warning");
         let saved = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert!(entry(&saved).contains("pcbcraft-project/89"));
+        assert!(entry(&saved).contains("pcbcraft-project/91"));
         assert!(crate::persistence::project_owns_comments(&saved[ENTRY_POINT]));
         assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
         session.execute(SET_PIN_CONFLICT, &json!({"reset":true,"expected_revision":session.revision()})).unwrap();
@@ -227,7 +227,7 @@ fn malformed_stored_tables_are_refused() {
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let text = entry(&saved);
     let line = "    \"output:output\": \"warning\"";
-    let format = "\"format\": \"pcbcraft-project/89\"";
+    let format = "\"format\": \"pcbcraft-project/91\"";
     let cases = [
         ("unknown cell", "non-canonical ERC pin-conflict cell `output:fuse`", text.replace(line, "    \"output:fuse\": \"warning\"")),
         ("non-canonical cell", "non-canonical ERC pin-conflict cell `output:input`", text.replace(line, "    \"output:input\": \"warning\"")),
@@ -317,7 +317,7 @@ fn reordered_keys_and_templates_keep_table_in_canonical_order() {
     assert!(entry(&copy_saved).contains(canonical_block));
 }
 
-/// BOM-only parts (project/88) remain optional under project/89 and step back to project/88 on reset.
+/// BOM-only parts (project/88) remain optional under project/91 and step back to project/88 on reset.
 #[test]
 fn custom_table_preserves_bom_only_parts() {
     let mut session = driven_net();
@@ -329,7 +329,7 @@ fn custom_table_preserves_bom_only_parts() {
 
     set(&mut session, "output:output", "warning");
     let combined = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert!(entry(&combined).contains("pcbcraft-project/89"));
+    assert!(entry(&combined).contains("pcbcraft-project/91"));
     let reopened = decode_documents(&combined).unwrap();
     assert_eq!(reopened.erc_pin_conflicts(), session.project().unwrap().erc_pin_conflicts());
     assert_eq!(reopened.components().next().unwrap().bom_parts.len(), 1);
