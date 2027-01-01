@@ -37772,6 +37772,11 @@
     "rules.inspect": {
       "params": {
         "additionalProperties": false,
+        "if": {
+          "required": [
+            "scope_query"
+          ]
+        },
         "properties": {
           "resolve": {
             "additionalProperties": false,
@@ -37869,6 +37874,11 @@
           }
         },
         "required": [],
+        "then": {
+          "properties": {
+            "resolve": false
+          }
+        },
         "type": "object"
       }
     },

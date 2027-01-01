@@ -231,7 +231,11 @@ class DesignRulesSchemaTests(unittest.TestCase):
     def test_scope_query_requires_a_board_and_bounded_text(self):
         """A scope query is an object holding exactly a board UUID and bounded query text."""
         base = {"board": SAMPLE_ID, "text": 'kind = "track"'}
+        resolve = {"board": SAMPLE_ID, "kind": "clearance_nm", "mode": "full"}
+        self.assertTrue(self.inspect_validator.is_valid({}))
+        self.assertTrue(self.inspect_validator.is_valid({"resolve": resolve}))
         self.assertTrue(self.inspect_validator.is_valid({"scope_query": base}))
+        self.assertFalse(self.inspect_validator.is_valid({"scope_query": base, "resolve": resolve}))
         self.assertTrue(self.inspect_validator.is_valid({"scope_query": {**base, "text": "x" * 16_384}}))
         for bad in (
             None,

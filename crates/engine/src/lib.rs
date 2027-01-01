@@ -3058,6 +3058,11 @@ impl Command {
         if self.id == library::sources::GENERATE_LAND_PATTERN_FOOTPRINT {
             schema["oneOf"] = json!([{"required":["input"]}, {"required":["preset"]}]);
         }
+        if self.id == design_rules::INSPECT {
+            // Catalog reads take neither option; only the new translation form excludes resolve.
+            schema["if"] = json!({"required":["scope_query"]});
+            schema["then"] = json!({"properties":{"resolve":false}});
+        }
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
         }
