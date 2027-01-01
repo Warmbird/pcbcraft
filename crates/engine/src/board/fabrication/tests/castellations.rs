@@ -1990,27 +1990,28 @@ fn castellated_detached_piece_does_not_inherit_pad_local_clearance() {
     for definition in board.definitions.values_mut() {
         let definition = std::sync::Arc::make_mut(definition);
         if let Some(pad) = definition.pads.iter_mut().find(|pad| pad.number == "10") {
-            pad.process = Some(Process { clearance_nm: Some(800_000), ..Process::default() });
+            pad.process = Some(Process { clearance_nm: Some(380_000), ..Process::default() });
         }
     }
     s.open_snapshot(std::sync::Arc::new(project));
     let front = copper_layers(&s)[0];
 
-    // 500 um from the detached front finger (y = 22.15 mm): clears the 300 um board default,
-    // inside pad 10's 800 um local clearance, so the detached finger must not report it.
-    add_tracks(&mut s, front, &[p(500_000, 22_725_000), p(1_500_000, 22_725_000)]);
+    // 300 um from the detached front finger (y = 22.15 mm): clears the 200 um board default,
+    // inside pad 10's 380 um local clearance (pad 9 is 400 um away), so the detached finger must
+    // not inherit pad 10's override.
+    add_tracks(&mut s, front, &[p(500_000, 22_525_000), p(1_500_000, 22_525_000)]);
     let clear = view(&s).check_design(Default::default());
     assert!(clear.violations.iter().all(|v| v.kind != Kind::Clearance), "{:?}", clear.violations);
     check_in_steps(&s);
 
-    // 500 um from pad 10's barrel (x = 750 um): must report pad 10's 800 um local clearance.
-    add_tracks(&mut s, front, &[p(1_325_000, 18_800_000), p(1_325_000, 19_200_000)]);
+    // 300 um from pad 10's barrel (x = 750 um): must report pad 10's 380 um local clearance.
+    add_tracks(&mut s, front, &[p(1_125_000, 18_800_000), p(1_125_000, 19_200_000)]);
     let hit = view(&s).check_design(Default::default());
     let clearance: Vec<_> = hit.violations.iter().filter(|v| v.kind == Kind::Clearance).collect();
     assert_eq!(clearance.len(), 1, "{clearance:?}");
     assert!(clearance[0].items.iter().any(|item| item == &format!("{module}:10")), "{clearance:?}");
     let measure = clearance[0].measure.expect("pad clearance finding must include measurement");
-    assert_eq!((measure.value, measure.limit), (500_000, 800_000), "{measure:?}");
+    assert_eq!((measure.value, measure.limit), (300_000, 380_000), "{measure:?}");
     let listed = s.check_design(&json!({})).unwrap();
     let row = listed["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "clearance").unwrap();
     assert_eq!(row["rule_source"], "pad", "{row}");
