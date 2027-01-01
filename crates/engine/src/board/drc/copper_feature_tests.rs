@@ -1554,29 +1554,61 @@ fn on_arc_arm(arc: &crate::board::arc::ArcTrack, at: &serde_json::Value, inset: 
 fn isolated_arc_bearing_elbows_report_one_sliver() {
     use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
 
+    struct ArcSpec {
+        id: u128,
+        center: [i64; 2],
+        start: [i64; 2],
+        end: [i64; 2],
+        direction: Direction,
+    }
+
     struct Case {
         name: &'static str,
         line: Option<[[i64; 2]; 2]>,
-        arcs: Vec<(u128, [i64; 2], [i64; 2], [i64; 2], Direction)>,
+        arcs: Vec<ArcSpec>,
     }
 
     let cases = [
         Case {
             name: "line_plus_concave_inner_arc_135",
             line: Some([[9 * MM, 5 * MM], [5 * MM, 5 * MM]]),
-            arcs: vec![(0xa11c_0101, [10 * MM, 10 * MM], [5 * MM, 5 * MM], [9 * MM, 3 * MM], Direction::Clockwise)],
+            arcs: vec![ArcSpec {
+                id: 0xa11c_0101,
+                center: [10 * MM, 10 * MM],
+                start: [5 * MM, 5 * MM],
+                end: [9 * MM, 3 * MM],
+                direction: Direction::Clockwise,
+            }],
         },
         Case {
             name: "line_plus_convex_inner_arc_135",
             line: Some([[9 * MM, 5 * MM], [5 * MM, 5 * MM]]),
-            arcs: vec![(0xa11c_0102, [0, 0], [5 * MM, 5 * MM], [7 * MM, MM], Direction::Counterclockwise)],
+            arcs: vec![ArcSpec {
+                id: 0xa11c_0102,
+                center: [0, 0],
+                start: [5 * MM, 5 * MM],
+                end: [7 * MM, MM],
+                direction: Direction::Counterclockwise,
+            }],
         },
         Case {
             name: "all_arc_bend",
             line: None,
             arcs: vec![
-                (0xa11c_0103, [10 * MM, 32 * MM], [5 * MM, 20 * MM], [10 * MM, 19 * MM], Direction::Clockwise),
-                (0xa11c_0104, [10 * MM, 8 * MM], [5 * MM, 20 * MM], [10 * MM, 21 * MM], Direction::Counterclockwise),
+                ArcSpec {
+                    id: 0xa11c_0103,
+                    center: [10 * MM, 32 * MM],
+                    start: [5 * MM, 20 * MM],
+                    end: [10 * MM, 19 * MM],
+                    direction: Direction::Clockwise,
+                },
+                ArcSpec {
+                    id: 0xa11c_0104,
+                    center: [10 * MM, 8 * MM],
+                    start: [5 * MM, 20 * MM],
+                    end: [10 * MM, 21 * MM],
+                    direction: Direction::Counterclockwise,
+                },
             ],
         },
     ];
@@ -1594,14 +1626,14 @@ fn isolated_arc_bearing_elbows_report_one_sliver() {
         let arcs: Vec<ArcTrack> = case
             .arcs
             .iter()
-            .map(|&(id, center, start, end, direction)| ArcTrack {
-                id: Uuid::from_u128(id),
+            .map(|spec| ArcTrack {
+                id: Uuid::from_u128(spec.id),
                 layer: top,
                 width_nm: 80_000,
-                center: Point { x_nm: center[0], y_nm: center[1] },
-                start: Point { x_nm: start[0], y_nm: start[1] },
-                end: Point { x_nm: end[0], y_nm: end[1] },
-                direction,
+                center: Point { x_nm: spec.center[0], y_nm: spec.center[1] },
+                start: Point { x_nm: spec.start[0], y_nm: spec.start[1] },
+                end: Point { x_nm: spec.end[0], y_nm: spec.end[1] },
+                direction: spec.direction,
             })
             .collect();
         s.apply(SET_ARCS, &json!({"board":board,"expected_revision":s.revision(),"arcs":arcs})).unwrap();
