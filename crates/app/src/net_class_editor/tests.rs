@@ -954,7 +954,7 @@ fn net_rules_ui_inspects_routing_layers_and_agrees_with_mcp() {
     assert!(status_shown(&h, "Allowed layers: Unresolved (needs review)"));
     assert!(status_shown(&h, "Routing layer evaluation: Not evaluated (authoring target only)"));
     assert!(h.query_by_label("Routing layers need review").is_some());
-    click(&mut h, "Cancel");
+    click_footer_close(&mut h);
 
     // Create board, initialize 2 copper layers, add a rule area, and map overlapping + contradictory policies.
     let app = h.state_mut();
